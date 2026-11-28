@@ -68,7 +68,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use victory_metal::MetalTransport;
 use victory_metal::VmBufferId;
 use victory_metal::macos::bindings::{
-    DescriptorTableKind, ReflectedStage, RootParameterKind, RootParameterSpec, RootSignatureLayout,
+    DescriptorTableKind, ReflectedStage, RootParameterKind, RootParameterMap, RootParameterSlot,
+    RootParameterSpec, RootSignatureLayout,
 };
 use victory_metal::macos::device::DirectMetalTransport;
 use victory_metal::macos::device::PipelineAbi;
@@ -212,6 +213,9 @@ fragment float4 declared_fragment(constant float4 &tint [[buffer(2)]]) {
 
 /// Second graphics pipeline of the table proof: one declared texture table.
 const HANDLE_DECLARED_TABLE_PIPELINE: u64 = 0x7A03;
+/// Cycle 25's paired constants proof: a signature whose stage layout really
+/// declares the constants parameter the map-only pipeline only names.
+const HANDLE_DECLARING_CONSTANTS_PIPELINE: u64 = 0x7A04;
 
 struct TempDir(PathBuf);
 
@@ -1478,6 +1482,233 @@ fn a_constant_write_on_a_declaring_signature_stays_fail_closed() {
     eprintln!(
         "root_constants_gpu: declared-constants valid=(0,0),(0,1) refusals=0; \
          slot=3 refused by name refusals=1 inert=0; 16 bytes into the 8-byte block refused"
+    );
+
+    watchdog.stage(STAGE_TEARDOWN);
+    transport
+        .wait_for_gpu()
+        .expect("GPU idle before unregistering a page");
+    transport
+        .unregister_buffer(vertex_id)
+        .expect("unregister the test page");
+}
+
+/// Cycle 25 hardware proof: the map-only constants block, and the layout-declared
+/// one, under the same mismatched plan entry.
+///
+/// Boot #46 measured 532 refusals as
+/// `graphics root constants plan names a non-constant root argument`: the
+/// translated root-parameter map declared a `(0,0)` constants block for the
+/// stage's user data, converter reflection declared no constants parameter at
+/// all, and the plan entry replayed at the written slot was a root view at
+/// `(1,1)`. The map-only identity is not bindable: a constants write resolved to
+/// it has no stage layout to land in, so no shader can read it through the
+/// root-constants path. Its submission must encode, counted in
+/// `inert_undeclared_constants`, not refuse.
+///
+/// The paired pipeline declares the constants parameter in a stage layout. The
+/// same plan shape must never be inert there: the deterministic ladder reroutes
+/// the write to the one declared block, and exact pixels prove the bytes landed.
+#[test]
+fn a_map_only_constants_block_is_inert_and_a_layout_declared_block_binds() {
+    let watchdog = Watchdog::start();
+    let dir = TempDir::new("map-only-constants");
+    let Some(inert_metallib) = compile_source(dir.path(), "map_only_constants", INERT_MSL) else {
+        eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
+        return;
+    };
+    let Some(declaring_metallib) = compile_source(dir.path(), "layout_constants", MSL) else {
+        eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
+        return;
+    };
+
+    let mut vertex_page = HostPage::new(16 * 1024);
+    vertex_page.write(0, &vertex_bytes());
+    vertex_page.write(64, &index_bytes());
+
+    let Some(transport) = open_transport() else {
+        return;
+    };
+    let transport = CaseTransport::lift(transport);
+
+    watchdog.stage(STAGE_REGISTER);
+    // Case A: the map declares the user-data constants identity and the root
+    // view the plan names; no stage layout declares a constants parameter.
+    let map_only_view = RootSignatureLayout::from_parameters(
+        ReflectedStage::Fragment,
+        &[RootParameterSpec {
+            kind: RootParameterKind::ConstantBufferView,
+            size: 8,
+            register: 1,
+            space: 1,
+        }],
+    )
+    .expect("one root view and no constants parameter");
+    assert!(
+        map_only_view
+            .parameters()
+            .iter()
+            .all(|parameter| parameter.kind() != RootParameterKind::Constants),
+        "no stage layout may declare the constants parameter in the map-only case"
+    );
+    let map_only_constants = RootParameterSlot::new(0, 0, RootParameterKind::Constants, 4);
+    let map_only_root_view = RootParameterSlot::new(1, 1, RootParameterKind::ConstantBufferView, 8);
+    let map_only_abi = PipelineAbi::graphics(None, Some(map_only_view))
+        .with_root_parameters(RootParameterMap::from_slots(vec![
+            map_only_constants,
+            map_only_root_view,
+        ]));
+    assert_eq!(
+        map_only_abi
+            .root_parameters
+            .as_ref()
+            .expect("the fixture carries a map")
+            .slots()
+            .iter()
+            .filter(|slot| slot.kind() == RootParameterKind::Constants)
+            .count(),
+        1,
+        "the map must declare exactly the user-data constants identity"
+    );
+    transport
+        .register_content_hashed_graphics_pipeline(
+            HANDLE_PIPELINE,
+            &inert_metallib,
+            "inert_vertex",
+            &encoded_state_with_fragment(&position_layout(), "inert_fragment"),
+            map_only_abi,
+        )
+        .expect("the map-only pipeline registers");
+
+    // Case B: the same plan shape, but a stage layout declares the constants
+    // block (the vertex offset and the fragment tint share `(0,0)`).
+    let declaring_abi = PipelineAbi::graphics(
+        Some(constants_layout(ReflectedStage::Vertex, 8)),
+        Some(constants_layout(ReflectedStage::Fragment, 24)),
+    )
+    .with_root_parameters(RootParameterMap::from_slots(vec![RootParameterSlot::new(
+        0,
+        0,
+        RootParameterKind::Constants,
+        24,
+    )]));
+    transport
+        .register_content_hashed_graphics_pipeline(
+            HANDLE_DECLARING_CONSTANTS_PIPELINE,
+            &declaring_metallib,
+            "root_vertex",
+            &encoded_state_with_fragment(&position_layout(), "root_fragment"),
+            declaring_abi,
+        )
+        .expect("the declaring pipeline registers");
+    transport
+        .register_registry_texture(HANDLE_TARGET, rgba8_desc(EDGE, EDGE))
+        .expect("the colour target creates");
+
+    // SAFETY: the page is a live, 16 KiB-aligned allocation that outlives the
+    // transport (declared above it).
+    let vertex_id = unsafe { transport.register_zerocopy(vertex_page.raw(), 16 * 1024) }
+        .expect("the vertex page registers");
+    let mut allocations = HashMap::new();
+    allocations.insert((ALLOC_TARGET, 1), VmBufferId(HANDLE_TARGET));
+    allocations.insert((ALLOC_VERTICES, 1), vertex_id);
+
+    // The same plan in both cases: title slot 1 names a root view at `(1,1)`,
+    // while the command replayed at that slot is a constants write.
+    let mismatched_plan = RootParameterPlan::from_entries(vec![RootPlanEntry {
+        root_parameter: 1,
+        space: 1,
+        kind: PlanArgumentKind::RootView,
+        register: 1,
+        offset: 0,
+        size: 8,
+    }])
+    .expect("the mismatched plan is valid");
+
+    // --- Case A: the map-only identity is not bindable, so the write is inert -
+    let commands = with_root_constants(
+        draw_commands(),
+        vec![CommandV3::SetRootConstants(RootConstantsV3 {
+            slot: 1,
+            bytes: float_bytes(&[0.25, 0.6, 0.75, 1.0]),
+        })],
+    );
+    let before = RootCounters::of(&transport);
+    submit(
+        &transport,
+        &allocations,
+        commands,
+        Some(&mismatched_plan),
+        1,
+        &watchdog,
+    );
+    watchdog.stage(STAGE_ASSERT);
+    assert_eq!(
+        RootCounters::of(&transport).delta(before),
+        RootCounters {
+            inert_undeclared_constants: 1,
+            inert_undeclared_table_kind: 0,
+            abi_refusals: 0,
+            plan_fallbacks: 0,
+        },
+        "a map-only constants identity is accepted inertly, never bound or refused"
+    );
+
+    watchdog.stage(STAGE_READBACK);
+    let pixels = transport
+        .read_registered_texture_rgba8(HANDLE_TARGET)
+        .expect("the inert map-only target reads back");
+    assert_eq!(pixels.len(), PIXELS, "readback size");
+    // The inert write reached no shader: the quad is centred and the constant
+    // fragment colour is exact.
+    assert_pixel(&pixels, 32, 32, EXACT_PIXEL, "map-only inert, quad centre");
+    assert_pixel(&pixels, 26, 30, EXACT_PIXEL, "map-only inert, quad interior");
+    assert_pixel(&pixels, 12, 28, CLEAR, "map-only inert, the quad was not shifted");
+    assert_pixel(&pixels, 48, 32, CLEAR, "map-only inert, the quad did not move");
+
+    // --- Case B: the layout-declared block binds the same write, exact pixels --
+    let commands = with_root_constants(
+        draw_commands_for(HANDLE_DECLARING_CONSTANTS_PIPELINE),
+        vec![CommandV3::SetRootConstants(RootConstantsV3 {
+            slot: 1,
+            bytes: float_bytes(&[-0.5, 0.0, 0.25, 0.6, 0.75, 1.0]),
+        })],
+    );
+    let before = RootCounters::of(&transport);
+    submit(
+        &transport,
+        &allocations,
+        commands,
+        Some(&mismatched_plan),
+        2,
+        &watchdog,
+    );
+    watchdog.stage(STAGE_ASSERT);
+    assert_eq!(
+        RootCounters::of(&transport).delta(before),
+        RootCounters {
+            inert_undeclared_constants: 0,
+            inert_undeclared_table_kind: 0,
+            abi_refusals: 0,
+            plan_fallbacks: 1,
+        },
+        "a layout-declared constants block is rerouted, never accepted inertly"
+    );
+
+    watchdog.stage(STAGE_READBACK);
+    let pixels = transport
+        .read_registered_texture_rgba8(HANDLE_TARGET)
+        .expect("the declaring target reads back");
+    // The rerouted 24 bytes are the vertex offset (`[-0.5,0]`) plus the exact
+    // fragment colour: the write a shader can read is delivered, not dropped.
+    assert_pixel(&pixels, 12, 28, EXACT_PIXEL, "declared block shifts the quad");
+    assert_pixel(&pixels, 20, 36, EXACT_PIXEL, "declared block fills the quad");
+    assert_pixel(&pixels, 32, 32, CLEAR, "centre is outside the shifted quad");
+    assert_pixel(&pixels, 48, 32, CLEAR, "right half is outside the shifted quad");
+    eprintln!(
+        "root_constants_gpu: map-only constants slot=1 plan=(1,1)/root-view \
+         inert=1 refusals=0 exact={EXACT_PIXEL:?}; layout-declared block bound \
+         plan_fallbacks=1 inert=0 refusals=0"
     );
 
     watchdog.stage(STAGE_TEARDOWN);
