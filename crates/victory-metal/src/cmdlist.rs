@@ -77,9 +77,10 @@
 //! released but the record is never re-delivered.
 //!
 //! [`ListLedger`] is independent of the ring and may be called from the same
-//! consumer thread. It bounds its executed history and refuses new in-flight
-//! lists once that in-flight cap is reached; in-flight entries are never
-//! evicted.
+//! consumer thread. It bounds its total retained identity history, evicting
+//! only the oldest *completed* identity when it is genuinely full, and bounds
+//! the number of live claims separately. A live claim is never evicted; a
+//! refused submission releases its claim instead of leaving it live forever.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -108,8 +109,23 @@ pub const MIN_CAPACITY_BYTES: usize = MAX_RECORD_BYTES + RECORD_ALIGN;
 /// Maximum number of completed list keys retained by [`ListLedger`].
 pub const LEDGER_EXECUTED_CAPACITY: usize = 4096;
 
-/// Maximum number of concurrently in-flight list keys in [`ListLedger`].
-pub const LEDGER_INFLIGHT_CAPACITY: usize = 1024;
+/// Maximum number of list identities [`ListLedger`] retains at once: live
+/// claims plus completed history.
+///
+/// The bound exists so a long session cannot grow without limit. When a new
+/// claim would exceed it, the oldest **completed** identity is evicted and
+/// counted; a live claim is never evicted.
+pub const LEDGER_RETAINED_CAPACITY: usize = LEDGER_EXECUTED_CAPACITY;
+
+/// Maximum number of simultaneously live (claimed but neither completed nor
+/// released) list keys in [`ListLedger`].
+///
+/// The title publishes about four lists per frame and the host resolves each
+/// submission before it reads the next, so the measured live window is one
+/// claim per session. This bound is 64, sixteen frames' worth at four lists
+/// per frame: far above the measured window and small enough to bound memory,
+/// rather than the previous flat 1,024 that was a guess rather than a count.
+pub const LEDGER_INFLIGHT_CAPACITY: usize = 64;
 
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"VMCL");
 const PADDING_MAGIC: u32 = u32::from_le_bytes(*b"VMPD");
@@ -519,6 +535,23 @@ struct LedgerState {
     executed: HashSet<LedgerKey>,
     executed_identities: HashSet<LedgerIdentity>,
     executed_order: VecDeque<LedgerKey>,
+    /// Completed identities evicted to keep the ledger bounded.
+    evictions: u64,
+}
+
+/// Observable counters of one [`ListLedger`].
+///
+/// `evictions` is the number of oldest-completed identities forgotten to make
+/// room for a new claim. It is the proof that a full ledger made progress
+/// instead of refusing live work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LedgerStats {
+    /// Live claims currently held.
+    pub inflight: usize,
+    /// Completed identities currently retained.
+    pub executed: usize,
+    /// Oldest completed identities evicted to admit a new claim.
+    pub evictions: u64,
 }
 
 /// Bounded exactly-once ledger for executed command lists.
@@ -528,11 +561,15 @@ struct LedgerState {
 /// list identity that is already in flight or executed with any sequence; a
 /// retry of the same recording can therefore never execute twice.
 ///
-/// At most [`LEDGER_EXECUTED_CAPACITY`] completed keys are retained, oldest
-/// first out. At most [`LEDGER_INFLIGHT_CAPACITY`] lists may be in flight;
-/// beyond that `begin` returns [`RingError::Full`]. In-flight entries are
-/// never evicted, so a slow or uncertain execution cannot be silently
-/// forgotten.
+/// The ledger retains at most [`LEDGER_RETAINED_CAPACITY`] identities (live
+/// plus completed). When a new claim would exceed that total, the oldest
+/// completed key is evicted and counted; a live claim is never evicted. At
+/// most [`LEDGER_INFLIGHT_CAPACITY`] lists may be live at once; beyond that
+/// `begin` returns [`RingError::Full`] and changes nothing.
+///
+/// A claim that will not execute must be [`Self::release`]d. `release` forgets
+/// the claim without recording an execution, so a refused submission cannot
+/// accumulate live entries until the ledger refuses every later frame.
 #[derive(Debug, Default)]
 pub struct ListLedger {
     state: Mutex<LedgerState>,
@@ -548,6 +585,8 @@ impl ListLedger {
     ///
     /// Returns [`RingError::AlreadyExecuted`] when the identity is already in
     /// flight or completed, and leaves the ledger unchanged in that case.
+    /// Returns [`RingError::Full`] when the live-claim bound is reached or no
+    /// completed identity can be evicted, again leaving the ledger unchanged.
     pub fn begin(&self, identity: ListIdentity, sequence: u32) -> Result<(), RingError> {
         validate_identity(identity)?;
         if sequence == 0 {
@@ -568,6 +607,14 @@ impl ListLedger {
         if state.inflight.len() >= LEDGER_INFLIGHT_CAPACITY {
             return Err(RingError::Full);
         }
+        // Make room only by forgetting completed history. The loop is bounded
+        // because `inflight` is below its own cap and each iteration removes
+        // exactly one completed key.
+        while state.inflight.len() + state.executed.len() >= LEDGER_RETAINED_CAPACITY {
+            if !evict_oldest_executed(&mut state) {
+                return Err(RingError::Full);
+            }
+        }
 
         state.inflight.insert(key);
         state.inflight_identities.insert(identity_key);
@@ -578,7 +625,7 @@ impl ListLedger {
     ///
     /// A pair that was not begun is ignored. Completed history is bounded by
     /// [`LEDGER_EXECUTED_CAPACITY`]; eviction only forgets the oldest completed
-    /// key, never an in-flight one.
+    /// key, never a live one.
     pub fn complete(&self, identity: ListIdentity, sequence: u32) {
         let identity_key = (identity.list_id, identity.list_generation);
         let key = (identity.list_id, identity.list_generation, sequence);
@@ -592,19 +639,35 @@ impl ListLedger {
         state.executed_identities.insert(identity_key);
         state.executed_order.push_back(key);
 
-        while state.executed_order.len() > LEDGER_EXECUTED_CAPACITY {
-            let Some(old_key) = state.executed_order.pop_front() else {
+        while state.executed.len() > LEDGER_EXECUTED_CAPACITY {
+            if !evict_oldest_executed(&mut state) {
                 break;
-            };
-            state.executed.remove(&old_key);
-            let old_identity = (old_key.0, old_key.1);
-            let still_executed = state
-                .executed
-                .iter()
-                .any(|key| (key.0, key.1) == old_identity);
-            if !still_executed {
-                state.executed_identities.remove(&old_identity);
             }
+        }
+    }
+
+    /// Releases a claim without recording an execution.
+    ///
+    /// Use this for a submission that was refused: no accepted work ran, so
+    /// the identity must stay retryable and must not occupy a live slot until
+    /// the ledger's capacity refuses every later frame.
+    pub fn release(&self, identity: ListIdentity, sequence: u32) {
+        let identity_key = (identity.list_id, identity.list_generation);
+        let key = (identity.list_id, identity.list_generation, sequence);
+        let mut state = self.lock_state();
+
+        if state.inflight.remove(&key) {
+            state.inflight_identities.remove(&identity_key);
+        }
+    }
+
+    /// Current live, completed and eviction counts.
+    pub fn stats(&self) -> LedgerStats {
+        let state = self.lock_state();
+        LedgerStats {
+            inflight: state.inflight.len(),
+            executed: state.executed.len(),
+            evictions: state.evictions,
         }
     }
 
@@ -613,6 +676,27 @@ impl ListLedger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Forgets the oldest completed identity. Returns `false` when no completed
+/// identity is left to evict.
+fn evict_oldest_executed(state: &mut LedgerState) -> bool {
+    let Some(old_key) = state.executed_order.pop_front() else {
+        return false;
+    };
+    if !state.executed.remove(&old_key) {
+        return true;
+    }
+    let old_identity = (old_key.0, old_key.1);
+    let still_executed = state
+        .executed
+        .iter()
+        .any(|key| (key.0, key.1) == old_identity);
+    if !still_executed {
+        state.executed_identities.remove(&old_identity);
+    }
+    state.evictions = state.evictions.saturating_add(1);
+    true
 }
 
 fn validate_identity(identity: ListIdentity) -> Result<(), RingError> {
@@ -923,6 +1007,85 @@ mod tests {
         assert_eq!(ledger.begin(fresh, 9), Ok(()));
         ledger.complete(fresh, 9);
         assert_eq!(ledger.begin(fresh, 9), Err(RingError::AlreadyExecuted));
+    }
+
+    /// A full completed history evicts exactly one oldest identity to admit a
+    /// new claim; no live claim is involved and the count records the eviction.
+    #[test]
+    fn a_full_completed_history_evicts_one_oldest_identity() {
+        let ledger = ListLedger::new();
+        for index in 0..LEDGER_RETAINED_CAPACITY {
+            let list = identity(index as u64 + 1, 1);
+            assert_eq!(ledger.begin(list, 1), Ok(()), "claim {index}");
+            ledger.complete(list, 1);
+        }
+        let full = ledger.stats();
+        assert_eq!(full.executed, LEDGER_RETAINED_CAPACITY);
+        assert_eq!(full.inflight, 0);
+        assert_eq!(full.evictions, 0);
+
+        let fresh = identity(LEDGER_RETAINED_CAPACITY as u64 + 1, 1);
+        assert_eq!(
+            ledger.begin(fresh, 1),
+            Ok(()),
+            "a full history must make room"
+        );
+        let after = ledger.stats();
+        assert_eq!(after.evictions, 1, "one completed identity was evicted");
+        assert_eq!(after.inflight, 1);
+        assert_eq!(after.executed, LEDGER_RETAINED_CAPACITY - 1);
+
+        // The evicted oldest identity is forgotten, so a new recording of it
+        // is accepted; the retained ones are still exactly-once.
+        assert_eq!(
+            ledger.begin(identity(3, 1), 2),
+            Err(RingError::AlreadyExecuted),
+            "a retained completed identity is still refused"
+        );
+        assert_eq!(ledger.begin(identity(1, 1), 2), Ok(()));
+    }
+
+    /// A ledger full of live claims refuses by name and changes nothing: the
+    /// bound protects in-flight work, so there is nothing safe to evict.
+    #[test]
+    fn a_full_live_window_refuses_by_name_and_evicts_nothing() {
+        let ledger = ListLedger::new();
+        for index in 0..LEDGER_INFLIGHT_CAPACITY {
+            let list = identity(index as u64 + 100, 1);
+            assert_eq!(ledger.begin(list, 1), Ok(()), "live claim {index}");
+        }
+        let blocked = identity(LEDGER_INFLIGHT_CAPACITY as u64 + 1000, 1);
+        assert_eq!(ledger.begin(blocked, 1), Err(RingError::Full));
+
+        let refused = ledger.stats();
+        assert_eq!(refused.inflight, LEDGER_INFLIGHT_CAPACITY);
+        assert_eq!(refused.executed, 0);
+        assert_eq!(refused.evictions, 0, "a live claim is never evicted");
+        assert_eq!(
+            ledger.begin(identity(100, 1), 2),
+            Err(RingError::AlreadyExecuted),
+            "the refusal must not release a live claim"
+        );
+
+        // Releasing one live claim admits the previously refused identity.
+        ledger.release(identity(100, 1), 1);
+        assert_eq!(ledger.begin(blocked, 1), Ok(()));
+        assert_eq!(ledger.stats().inflight, LEDGER_INFLIGHT_CAPACITY);
+    }
+
+    /// A released claim is gone from the live set and is retryable; it is not
+    /// remembered as executed.
+    #[test]
+    fn a_released_claim_is_retryable_and_not_executed() {
+        let ledger = ListLedger::new();
+        let list = identity(61, 1);
+
+        assert_eq!(ledger.begin(list, 1), Ok(()));
+        ledger.release(list, 1);
+        let stats = ledger.stats();
+        assert_eq!(stats.inflight, 0, "the claim must not stay live");
+        assert_eq!(stats.executed, 0, "a refusal is not an execution");
+        assert_eq!(ledger.begin(list, 1), Ok(()), "a refused list is retryable");
     }
 
     #[test]
