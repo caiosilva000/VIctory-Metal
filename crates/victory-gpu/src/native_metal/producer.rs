@@ -6771,10 +6771,10 @@ mod tests {
             .position(|command| matches!(command, CommandV3::SetDescriptorHeaps(_)))
             .expect("the heaps command is on the wire");
         for segment in &plan {
-            let SegmentKind::Compute(range) = &segment.kind else {
+            let SegmentKind::Compute(indexes) = &segment.kind else {
                 continue;
             };
-            for index in range.clone() {
+            for &index in indexes {
                 let list_wide = matches!(commands[index], CommandV3::SetDescriptorHeaps(_));
                 assert_eq!(
                     list_wide,
@@ -6788,10 +6788,10 @@ mod tests {
         let mut render_clear_loads = 0usize;
         let mut render_viewports = 0usize;
         for segment in &plan {
-            let SegmentKind::Render { range, .. } = &segment.kind else {
+            let SegmentKind::Render { carried, body, .. } = &segment.kind else {
                 continue;
             };
-            for index in range.clone() {
+            for index in carried.iter().copied().chain(body.clone()) {
                 match &commands[index] {
                     CommandV3::BeginRenderPass(pass) => {
                         render_clear_loads += pass
@@ -6906,7 +6906,8 @@ mod tests {
         let in_render_segment = plan.iter().any(|segment| {
             matches!(
                 &segment.kind,
-                SegmentKind::Render { range, .. } if range.contains(&viewport_index)
+                SegmentKind::Render { carried, body, .. }
+                    if carried.contains(&viewport_index) || body.contains(&viewport_index)
             )
         });
         assert!(
@@ -7008,7 +7009,9 @@ mod tests {
             let plan = plan_encoder_segments(commands).expect("the host planner accepts the pass");
             assert!(plan.iter().any(|segment| matches!(
                 &segment.kind,
-                SegmentKind::Render { range, .. } if range.contains(&index_at) && range.contains(&draw_at)
+                SegmentKind::Render { carried, body, .. }
+                    if (carried.contains(&index_at) || body.contains(&index_at))
+                        && (carried.contains(&draw_at) || body.contains(&draw_at))
             )));
         }
 
@@ -7132,15 +7135,15 @@ mod tests {
 
         // Both compute segments carry the root constants the kernel reads.
         for segment in &plan {
-            let SegmentKind::Compute(range) = &segment.kind else {
+            let SegmentKind::Compute(indexes) = &segment.kind else {
                 continue;
             };
             assert!(
-                range.clone().any(|index| matches!(
+                indexes.iter().any(|&index| matches!(
                     &commands[index],
                     CommandV3::SetRootConstants(constants) if constants.slot == 0 && !constants.bytes.is_empty()
                 )),
-                "compute range {range:?} re-emits its root constants"
+                "compute segment {indexes:?} re-emits its root constants"
             );
         }
     }
