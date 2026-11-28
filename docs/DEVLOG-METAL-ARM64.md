@@ -2975,3 +2975,133 @@ should move to guarded temporary directories, a Cycle 25 hygiene item); no
 surviving host, converter, Wine or guest process; GPU lock free; every Wave 24A
 worker `target/` pruned. Frozen state: `integrate/metal-arm64` at `67542e72`,
 tag `cycle-24` annotated.
+
+# Cycle 25 — the last refusal class, and what a uniform frame is made of
+
+Tag `cycle-25`, base `a66e1fc4` (tag `cycle-24`). Cycle 24 published the
+instruments and could not boot. Cycle 25 booted first, and the boot decided the
+wave: one refusal class accounted for every refused submission, and the fix for
+it raised `draw_indexed_encoded` from 0 to 8,470 while the presented surface
+stayed uniformly transparent black. That contrast is the cycle's result.
+
+### 25.1 Boot #46: one class, and the indexed data was never empty
+
+Boot #46 on `a66e1fc4` (presenting, 30 s window, frame probe + draw trace + state
+trace): 2,435 frames, 2,967 submissions, **532 refused**, all 532 classified
+`graphics-root-argument`, `refusals_classified = 532`, `unnamed_refusals = 0`.
+`plan_fallbacks = 794`, `descriptor_table_inert_acceptances = 1707`,
+`inert_undeclared_constants = 0`, `inert_undeclared_table_kind = 50`.
+`draws_encoded = 1,326`, **`draw_indexed_encoded = 0`**, 9,468 indexed draws held
+in refused submissions, 569 dispatches and 796 passes encoded.
+
+Two measurements mattered more than the counts. The bounded stderr identity was
+always the same one: `domain=graphics slot=1 space=1 register=1
+reason=graphics root constants plan names a non-constant root argument`. And the
+new Cycle 24 trace showed the indexed work had real data:
+`draw_trace_indexed ordinal=1 … index_count=30 … index_format=u16 pipeline=5
+vertex_bytes_nonzero=true index_bytes_nonzero=true`. The uniform frame was not a
+missing vertex or index upload. It was a root-argument resolution that refused
+the whole submission before its draws could encode.
+
+### 25.2 The inert gate counted the wrong declaration set (ADR-090)
+
+`accept_inert_undeclared_constants` (Cycle 24, ADR-084) refused to accept when
+`declared_root_kind_count(abi, Constants) != 0`, and that count unions the
+authoritative root-parameter map with the stage layouts. The translator emits a
+`Constants` parameter for a stage whenever the stage uses *any* user-data dword,
+and user data also carries root-descriptor metadata. So a pipeline with a root
+descriptor and no title constants block has a map-only `Constants` identity: the
+gate saw 1 and kept refusing, while the layouts-only ladder
+(`unique_declared_root_kind`) saw 0 and could not resolve the write either — the
+named refusal.
+
+Cycle 25 gates on `bindable_root_kind_count`, the distinct
+`(space, register, kind)` identities in the **stage layouts** only — exactly the
+declarations `abi_parameter_index` can place a `PendingAbiBinding::Constants`
+into. A map-only identity receives no bytes and no shader can read it, so it
+cannot make the write readable. A layout-declared block is unchanged: never
+inert, resolution and overrun refusals intact, `abi_refusals` intact. The paired
+M4 Max proofs are new cases in `root_constants_gpu` (map-only shape accepted,
+inert +1, the following `DrawIndexed` writes exact nonzero pixels; a
+layout-declared block keeps the fail-closed path and writes the shifted quad at
+its exact pixels).
+
+### 25.3 A census, not eight stderr lines (ADR-091)
+
+`telemetry.json` publishes a bounded `root_argument_census` beside
+`descriptor_table_refusal_census`: keys are
+`(pipeline_id, domain, wire_slot, plan_kind, outcome, reason)` with the bound
+pipeline's declared constants/views/tables, capped at 64 keys and 16 KiB with an
+`omitted` counter, cumulative over the boot, fixed vocabulary only
+(`root-constants`/`root-view`/`descriptor-table`/`sampler-table`,
+`refused`/`inert`/`fallback`,
+`no-declared-parameter`/`plan-identity-undeclared`/`plan-kind-mismatch`/
+`declared-parameter-rejected`/`declared-size-overrun`). The indexed-draw trace
+adds `plan_kind`, `root_command_kind`, `plan_match`, `declared_root_known` and
+the three declared counts without removing a key. The device resolver records a
+key at each refusal, inert acceptance and plan reroute.
+
+### 25.4 Boot #47: refusals 0, 8,470 indexed draws, still uniform
+
+| Boot | committed | refused | draws | draw_indexed | passes | plan_fallbacks | inert (const/table) |
+|---|---|---|---|---|---|---|---|
+| #45b | `7ffb133e`-base | 587 | 1,232 | 0 | 695 | 693 | 0 / — |
+| #46 | `a66e1fc4` | 532 | 1,326 | 0 | 796 | 794 | 0 / 50 |
+| #47 | `4d3c6b6b` | **0** | 1,693 | **8,470** | 1,695 | 1,693 | 952 / 51 |
+
+Boot #47: 2,692 frames/submissions, `abi_refusals = 0`, `abi_bound_parameters =
+11,291`, `descriptor_table_inert_acceptances = 10,009`, host
+p50/p95/p99 `0.005/4.638/4.829` ms, 565 presented frames, `d3dmetal_loaded =
+false`. The census attributes the clearances exactly: 952 inert at wire slot 1
+with `declared_constants = 0` on pipelines 3, 5 and 6, and 1,693 fallbacks on the
+root-view/descriptor-table plan entries.
+
+And the frame is still uniformly transparent black: `non_black_pixels = 0`,
+`unique_luma_buckets = 1`, `uniform_color = transparent_black`, `frame_crc = 0`,
+`rt_nonzero_bytes = 0`, `rt_distinct_pixels = 1`. The trace now says why, and it
+is not the draw path: all three sampled texture bindings are
+`sampled_is_pass_target = 3`, `class_zero = 3` — every fragment texture a draw
+samples is the pass's own render target and reads zero. `present_trace` agrees:
+`composition_source = pass-target`, `surface_path_pass_target = 563`,
+`surface_pass_targets_not_surface = 1`, `composition_copies = 0`,
+`fallback_clear = 1`. The draws encode and write into an attachment whose only
+readable source is itself.
+
+### 25.5 Cycle 26 #1 blocker
+
+Attribute and break that feedback loop: a fragment source that is the active
+pass target must either be resolved to the last completed content (a copy or an
+alias of the prior pass) or the pass must not sample its own store target.
+`sampled_textures.class_zero = 3` of 3 and `composition_source = pass-target`
+are the measured predicates; every material path currently samples zero, so a
+correctly encoded 4K draw list can only produce a uniform frame.
+
+### 25.6 Clean-room regression (31/31 steps, exit 0)
+
+Win64 `diag`; Win64 all-targets `victory-metal`, `victory-gpu` (diag),
+`victory-hle`; Win64 and local x86_64 `victory-irconverter`; ARM64 host bin and
+all-targets; `victory-metal` **602/0/10**; `victory-shader` **260/0/2** (+3
+integration); `victory-gpu --lib` **499/0/1** and `root_argument_plan` 11/0;
+`victory` bin 20/0; Wine `victory-hle` **198/0/1**; `git diff --check` clean.
+Hardware re-run serially on M4 Max: `root_constants_gpu` **6/0** (including the
+two new cycle proofs), `draw_trace_gpu` 1/0/5, `vrab_host_binding_gpu` 2/0 with
+both `VRAB` proof lines present. `descriptor_table_kind_gpu` was again run
+**without** an outer lock (ADR-089): 6 real proofs, no `PARTIAL` line, no
+multi-hundred-second wait.
+
+### 25.7 Gate
+
+`aaa-preboot-gate.sh --runs 2 --out ../.swarm/logs/c25-gate-out`: PASS both,
+checksum `11527919792119713699` (unchanged since Cycle 21), p50/p95/p99
+`0.762/0.953/1.020` and `0.768/0.889/0.974` ms, 1282.00 / 1277.08 FPS, zero
+session leftovers and zero gate temp directories.
+
+### 25.8 Hygiene
+
+SSD free 119 GB; zero `victory-title.*` entries after both boots; zero
+`victory-aaa-*` gate temp dirs; zero surviving host/converter/Wine/guest
+processes; GPU lock free; both Wave 25A worker `target/` directories pruned;
+worktree clean; annotated local tag `cycle-25` on `integrate/metal-arm64`; no
+pushes. Boots used the existing human-authorized local launcher configuration
+(ADR-086 superseded by explicit human re-authorization); no external asset was
+added, and this record names no proprietary binary, package or path.
