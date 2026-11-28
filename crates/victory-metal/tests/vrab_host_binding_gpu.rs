@@ -14,7 +14,11 @@
 //!
 //! The host test builds the authoritative slot map from those root-signature
 //! bytes with [`victory_shader::emit::translated_pipeline_root_signature`] and
-//! submits wire root arguments by their root-parameter slot. It proves:
+//! submits wire root arguments by their root-parameter slot. The wire command
+//! carries no register space, so the submission also carries the versioned
+//! root-argument plan (`VRAB`) built from the same bytes: a signature with two
+//! `(space 2, srv)` parameters cannot be resolved from the slot index alone.
+//! It proves:
 //!
 //! * a translated vertex/pixel pair draws an exact RGBA8 colour from a
 //!   USER_DATA_SPACE constant block plus a ROOT_CBV_SPACE buffer;
@@ -91,12 +95,15 @@ use std::time::Duration;
 
 use victory_metal::MetalTransport;
 use victory_metal::compiler_pool::{CompileJob, CompilerPool, PoolConfig};
-use victory_metal::macos::bindings::{ReflectedStage, RootParameterMap, RootSignatureLayout};
+use victory_metal::macos::bindings::{
+    ReflectedStage, RootParameterKind, RootParameterMap, RootSignatureLayout,
+};
 use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
 use victory_metal::macos::registry::{
     FunctionRole, PipelineStage as RegistryPipelineStage, PipelineState, StageLibrary, TextureDesc,
     TextureDimension, TextureFormat, TextureUsage,
 };
+use victory_metal::root_arguments::{PlanArgumentKind, RootParameterPlan, RootPlanEntry};
 use victory_metal::wire::Dispatch1d;
 use victory_metal::wire_v3::{
     BeginRenderPass, ColorAttachment, CommandV3, DrawState, LoadOp, PipelineRef, PrimitiveTopology,
@@ -332,6 +339,42 @@ fn signature_map(signature: &RootSignature) -> RootParameterMap {
     RootParameterMap::from_versioned_blob(&blob).expect("parse translated root signature")
 }
 
+/// The versioned root-argument plan (`VRAB`) a guest records beside a
+/// submission: one entry per title root-parameter index, naming the translated
+/// `(space, register, kind)` the authoritative map declares for it.
+///
+/// A wire root command carries a slot index but no register space. This
+/// signature declares two `(space 2, srv)` parameters, so the wire slot alone is
+/// ambiguous: the plan-less legacy lookup resolves slot 1 by register and lands
+/// on `s2r1` instead of the root UAV `s1r0`. The plan is exactly the evidence a
+/// title sends; the test builds it from the same bytes it parsed the map from.
+fn translated_plan(map: &RootParameterMap, slots: &[u16]) -> RootParameterPlan {
+    let entries = slots
+        .iter()
+        .map(|&slot| {
+            let declared = map
+                .slot(usize::from(slot))
+                .unwrap_or_else(|| panic!("slot {slot} is not declared"));
+            let kind = match declared.kind() {
+                RootParameterKind::Constants => PlanArgumentKind::Constants,
+                RootParameterKind::ConstantBufferView
+                | RootParameterKind::ShaderResourceView
+                | RootParameterKind::UnorderedAccessView => PlanArgumentKind::RootView,
+                other => panic!("slot {slot} is not a bindable root kind: {other:?}"),
+            };
+            RootPlanEntry {
+                root_parameter: slot,
+                space: u16::try_from(declared.space()).expect("space fits u16"),
+                kind,
+                register: u16::try_from(declared.register()).expect("register fits u16"),
+                offset: 0,
+                size: u32::try_from(declared.size()).expect("size fits u32"),
+            }
+        })
+        .collect();
+    RootParameterPlan::from_entries(entries).expect("valid root-argument plan")
+}
+
 #[test]
 #[ignore = "GPU hardware proof; run with --ignored --test-threads=1"]
 fn translated_graphics_reads_user_data_and_root_cbv() {
@@ -528,6 +571,16 @@ fn translated_compute_reads_user_data_and_memory_space() {
     assert!(compute.metallib.starts_with(b"MTLB"));
     let layout = translated_layout(&compute.reflection, ReflectedStage::Compute);
     assert_eq!(layout.parameters().len(), 4);
+    let declared: Vec<_> = layout
+        .parameters()
+        .iter()
+        .map(|parameter| (parameter.space(), parameter.register(), parameter.size()))
+        .collect();
+    assert_eq!(
+        declared,
+        vec![(0, 0, 4), (1, 0, 8), (2, 0, 8), (2, 1, 8)],
+        "the converter declares constants, the root UAV, then the two memory-space SRVs"
+    );
 
     let mut cs = described_shader(HwStage::Cs, 1);
     cs.root_uavs = vec![0];
@@ -540,6 +593,11 @@ fn translated_compute_reads_user_data_and_memory_space() {
     assert_eq!(map.slot(1).expect("slot 1").space(), 1);
     assert_eq!(map.slot(2).expect("slot 2").space(), 2);
     assert_eq!(map.slot(3).expect("slot 3").space(), 2);
+    // The plan names the translated identity of every wire slot this
+    // submission sets. Without it the host has only the slot index, and a
+    // signature with two `(space 2, srv)` parameters makes the plan-less
+    // legacy lookup bind slot 1 (the root UAV) to `s2r1` instead.
+    let plan = translated_plan(&map, &[0, 1, 2]);
 
     let transport = DirectMetalTransport::new().expect("Metal device should open");
     let state = PipelineState::default().encode(RegistryPipelineStage::Compute);
@@ -610,12 +668,19 @@ fn translated_compute_reads_user_data_and_memory_space() {
         ],
     };
     let (reply, stats) = transport
-        .submit_v3_with_stats(&submission, &snapshot)
+        .submit_v3_with_stats_and_plan(&submission, &snapshot, Some(&plan))
         .expect("compute submission");
     assert_eq!(reply.status, victory_metal::wire::ReplyStatus::Ok);
     assert_eq!(stats.compute_encoders, 1);
     transport.wait_for_gpu().expect("GPU completion");
 
+    // Every planned entry resolved through the plan itself; a reroute would
+    // mean the plan named an identity the signature does not declare.
+    assert_eq!(
+        transport.plan_fallback_count(),
+        0,
+        "all three planned root arguments resolved through the plan"
+    );
     assert_eq!(
         output.read_f32(0),
         10.0,
@@ -627,8 +692,12 @@ fn translated_compute_reads_user_data_and_memory_space() {
         "one unbound MEMORY_SPACE parameter got one zero-filled 8-byte buffer"
     );
 
-    // An argument naming a slot the layout does not declare is refused, and
-    // counted, instead of silently continuing.
+    // An argument naming a root view slot the layout does not declare is
+    // refused, and counted, instead of silently continuing. A *constants*
+    // write at an undeclared slot is deliberately not used here: the host's
+    // single-of-kind ladder binds it to the signature's only constants block,
+    // while a view slot has three declared views to choose between and must be
+    // refused rather than guessed.
     let before = transport.abi_refusal_count();
     let mut other = HostPage::new(PAGE_BYTES);
     other.write(0, &0.0f32.to_le_bytes());
@@ -644,9 +713,12 @@ fn translated_compute_reads_user_data_and_memory_space() {
             CommandV3::SetComputePipeline(PipelineRef {
                 pipeline_id: COMPUTE_HANDLE,
             }),
-            CommandV3::SetRootConstants(RootConstantsV3 {
+            CommandV3::SetRootBufferView(RootBufferView {
                 slot: 9,
-                bytes: 1.0f32.to_le_bytes().to_vec(),
+                allocation_id: 1,
+                generation: 1,
+                offset: 0,
+                length: 4,
             }),
             CommandV3::Dispatch1d(Dispatch1d {
                 pipeline_id: COMPUTE_HANDLE,
@@ -661,7 +733,7 @@ fn translated_compute_reads_user_data_and_memory_space() {
         .expect_err("an undeclared root argument must be refused");
     let text = error.to_string();
     assert!(
-        text.contains("root parameter") || text.contains("root argument"),
+        text.contains("root buffer view") && text.contains("no declared parameter"),
         "bounded refusal names the root argument: {text}"
     );
     assert_eq!(transport.abi_refusal_count(), before + 1);
