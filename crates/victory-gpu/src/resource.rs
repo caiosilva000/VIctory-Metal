@@ -4323,6 +4323,30 @@ static HEAP_FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// `WriteToSubresource` (slot 12): the CPU writes a resource's memory
+/// directly. It returns void, so no HRESULT can carry a refusal; the call is
+/// counted as a drop in the guest command census instead of disappearing into
+/// the generic `missing` stub (which would only log once).
+extern "system" fn write_to_subresource(
+    _: This,
+    subresource: u32,
+    box_: *const u8,
+    _data: *const u8,
+    row_pitch: u32,
+    depth_pitch: u32,
+) {
+    crate::list::census::enter(
+        crate::list::census::Method::WriteSubresource,
+        [
+            u64::from(subresource),
+            u64::from(row_pitch),
+            u64::from(depth_pitch),
+            u64::from(!box_.is_null()),
+        ],
+    )
+    .dropped();
+}
+
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
 /// console ones).
 static RESOURCE_FUNCTIONS: Table<32> = {
@@ -4334,6 +4358,7 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[9] = unmap as *const (); // 0x48
     f[10] = resource_desc as *const (); // 0x50
     f[11] = gpu_address as *const (); // 0x58
+    f[12] = write_to_subresource as *const (); // 0x60
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };

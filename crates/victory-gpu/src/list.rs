@@ -194,6 +194,21 @@ fn metal_list_id() -> u64 {
     NEXT.fetch_add(1, Relaxed)
 }
 
+/// What a [`with_metal`] call did.
+///
+/// Not `#[must_use]`: most call sites are state setters whose result does not
+/// matter, while the command census matches on it.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetalRun {
+    /// No producer ran (another backend, a null list, no native list).
+    NotRun,
+    /// The producer recorded the command.
+    Forwarded,
+    /// The producer refused the command by name.
+    Refused,
+}
+
 /// Runs `f` on the native producer of a title list, when `VICTORY_BACKEND`
 /// selects Metal.
 ///
@@ -201,23 +216,34 @@ fn metal_list_id() -> u64 {
 /// backend is `D3d12` the closure never runs and the host recording below it
 /// stays untouched. A refusal is remembered by the [`MetalList`] and returns
 /// its HRESULT from `Close`; nothing falls back to D3D12/D3DMetal (ADR-008).
+
+/// Runs `f` on the native producer and reports what happened.
+///
+/// `NotRun` means the call did not reach a producer (another backend, a null
+/// list, or no native list attached); `Forwarded` means the producer recorded
+/// the command; `Refused` means it refused it by name (the refusal is already
+/// in the telemetry and is returned from `Close`). The command census uses
+/// this to tell a forwarded command from a refusal or a drop.
 #[cfg(windows)]
 pub(crate) fn with_metal(
     this: This,
     f: impl FnOnce(
         &mut crate::native_metal::producer::MetalProducer,
     ) -> Result<(), crate::native_metal::producer::ProducerError>,
-) {
+) -> MetalRun {
     if crate::backend::GpuBackend::from_env() != crate::backend::GpuBackend::Metal || this.is_null()
     {
-        return;
+        return MetalRun::NotRun;
     }
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
     let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(metal) = metal.as_mut() {
-        let result = f(metal.producer_mut());
-        if let Err(error) = result {
+    let Some(metal) = metal.as_mut() else {
+        return MetalRun::NotRun;
+    };
+    match f(metal.producer_mut()) {
+        Ok(()) => MetalRun::Forwarded,
+        Err(error) => {
             // Record the refusal where it happens: `Close` returns the
             // HRESULT and the list submits nothing, so waiting until
             // `ExecuteCommandLists` would lose the opcode.
@@ -226,6 +252,7 @@ pub(crate) fn with_metal(
                 crate::native_metal::telemetry::note_named_refusal(operation);
             }
             metal.note_error(error);
+            MetalRun::Refused
         }
     }
 }
@@ -237,6 +264,402 @@ pub(crate) fn with_metal(
 #[cfg(windows)]
 fn metal_list(this: This) -> bool {
     crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal && !this.is_null()
+}
+
+/// Guest-side command census.
+///
+/// Every command-list entry point that can produce GPU work records one of
+/// four outcomes: the call reached the entry point (`calls`), the producer
+/// recorded a wire command (`forwarded`), the producer refused it by name
+/// (`refused`), or no producer ran and no reason was recorded (`dropped`).
+/// [`Entry`] makes the last case impossible to forget: a call that is not
+/// marked forwarded or refused is counted as a drop when the guard falls out
+/// of scope.
+///
+/// The totals are logged by [`crate::queue`] on the power-of-two
+/// "frame presented" cadence, with field names that match the host's
+/// `*_encoded` counters one-to-one. The first call of each distinct method is
+/// logged once with its argument shape (counts, strides and byte sizes only;
+/// never an address, a path or a payload).
+pub(crate) mod census {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// Every entry point the census tracks.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Method {
+        DrawInstanced = 0,
+        DrawIndexed,
+        Dispatch,
+        DispatchMesh,
+        ExecuteIndirect,
+        CopyTexture,
+        CopyResource,
+        CopyBuffer,
+        Resolve,
+        ClearRtv,
+        ClearDsv,
+        Discard,
+        ClearUnordered,
+        WriteSubresource,
+        CopyMemory,
+        BarrierGroups,
+    }
+
+    /// The number of [`Method`] values.
+    pub(crate) const METHODS: usize = 16;
+
+    /// The fake kinds [`signature_miss`] uses for a signature that could not
+    /// be read at all, or that names more than one argument record.
+    pub(crate) const SIG_MISS_NO_LAYOUT: u32 = u32::MAX;
+    pub(crate) const SIG_MISS_MULTI_ARGUMENT: u32 = u32::MAX - 1;
+
+    impl Method {
+        pub(crate) const fn index(self) -> usize {
+            self as usize
+        }
+
+        pub(crate) const fn name(self) -> &'static str {
+            match self {
+                Self::DrawInstanced => "DrawInstanced",
+                Self::DrawIndexed => "DrawIndexedInstanced",
+                Self::Dispatch => "Dispatch",
+                Self::DispatchMesh => "DispatchMesh",
+                Self::ExecuteIndirect => "ExecuteIndirect",
+                Self::CopyTexture => "CopyTextureRegion",
+                Self::CopyResource => "CopyResource",
+                Self::CopyBuffer => "CopyBufferRegion",
+                Self::Resolve => "ResolveSubresource",
+                Self::ClearRtv => "ClearRenderTargetView",
+                Self::ClearDsv => "ClearDepthStencilView",
+                Self::Discard => "DiscardResource",
+                Self::ClearUnordered => "ClearUnorderedAccessView",
+                Self::WriteSubresource => "WriteToSubresource",
+                Self::CopyMemory => "CopyMemoryToMemoryX",
+                Self::BarrierGroups => "BarrierGroups",
+            }
+        }
+    }
+
+    static CALLS: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
+    static FORWARDED: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
+    static REFUSED: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
+    static DROPPED: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
+    /// Set once per method, so the shape line is bounded.
+    static FIRST: [AtomicBool; METHODS] = [const { AtomicBool::new(false) }; METHODS];
+
+    /// A slot whose handler is a sentinel (`ignored_state`, the state flush,
+    /// or a platform no-op) was called this many times.
+    static SENTINELS: Mutex<Option<BTreeMap<&'static str, u64>>> = Mutex::new(None);
+    /// ExecuteIndirect signatures whose layout could not be lowered, by
+    /// argument kind (or one of the `SIG_MISS_*` pseudo-kinds).
+    static SIGNATURE_MISSES: Mutex<Option<BTreeMap<u32, u64>>> = Mutex::new(None);
+
+    /// One entry point call in progress.
+    pub(crate) struct Entry {
+        method: Method,
+        done: bool,
+    }
+
+    /// Counts a call and logs its shape the first time the method is seen.
+    ///
+    /// `shape` is four numbers that describe the call's arguments: counts,
+    /// strides, indices, flags or byte sizes. Never pass an address, a path or
+    /// a pointer value.
+    pub(crate) fn enter(method: Method, shape: [u64; 4]) -> Entry {
+        CALLS[method.index()].fetch_add(1, Ordering::Relaxed);
+        if !FIRST[method.index()].swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                method = method.name(),
+                arg0 = shape[0],
+                arg1 = shape[1],
+                arg2 = shape[2],
+                arg3 = shape[3],
+                "first call of this command (counts, strides or byte sizes only)"
+            );
+        }
+        Entry { method, done: false }
+    }
+
+    impl Entry {
+        /// The producer recorded the command.
+        pub(crate) fn forwarded(mut self) {
+            FORWARDED[self.method.index()].fetch_add(1, Ordering::Relaxed);
+            self.done = true;
+        }
+
+        /// The producer refused the command by name.
+        pub(crate) fn refused(mut self) {
+            REFUSED[self.method.index()].fetch_add(1, Ordering::Relaxed);
+            self.done = true;
+        }
+
+        /// The call produced neither a command nor a named refusal. This is
+        /// the visible form of a silent drop; prefer a refusal where the
+        /// operation is expressible.
+        pub(crate) fn dropped(mut self) {
+            DROPPED[self.method.index()].fetch_add(1, Ordering::Relaxed);
+            self.done = true;
+        }
+
+        /// The call was handled correctly without a wire command (for example
+        /// `ExecuteIndirect` with a maximum count of zero, which D3D12 defines
+        /// as executing nothing). It is neither forwarded nor a drop.
+        pub(crate) fn dismissed(mut self) {
+            self.done = true;
+        }
+    }
+
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            if !self.done {
+                DROPPED[self.method.index()].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Counts a call that landed on a sentinel handler instead of a real
+    /// producer. The first call per name is logged, so a mis-mapped console
+    /// slot shows up as a count and a name rather than silence.
+    pub(crate) fn sentinel(name: &'static str) {
+        let mut map = SENTINELS.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map
+            .get_or_insert_with(BTreeMap::new)
+            .entry(name)
+            .or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            tracing::warn!(
+                sentinel = name,
+                "a list slot bound to a sentinel handler was called"
+            );
+        }
+    }
+
+    /// Counts one ExecuteIndirect argument kind that no wire command can
+    /// express. `kind` is the D3D12 indirect argument type, or one of the
+    /// `SIG_MISS_*` pseudo-kinds.
+    pub(crate) fn signature_miss(kind: u32) {
+        let mut map = SIGNATURE_MISSES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = map
+            .get_or_insert_with(BTreeMap::new)
+            .entry(kind)
+            .or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            tracing::warn!(
+                kind,
+                "ExecuteIndirect: a signature layout no wire command can express"
+            );
+        }
+    }
+
+    /// Four counters for one method.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        pub calls: u64,
+        pub forwarded: u64,
+        pub refused: u64,
+        pub dropped: u64,
+    }
+
+    /// A consistent-enough read of the census for one log line.
+    pub(crate) struct Snapshot {
+        pub methods: [Counts; METHODS],
+        pub sentinels: Vec<(&'static str, u64)>,
+        pub signature_misses: Vec<(u32, u64)>,
+    }
+
+    impl Snapshot {
+        /// The counters of one method.
+        pub(crate) fn method(&self, method: Method) -> Counts {
+            self.methods[method.index()]
+        }
+
+        /// Summed calls over every method.
+        pub(crate) fn calls(&self) -> u64 {
+            self.methods.iter().map(|c| c.calls).sum()
+        }
+
+        /// Summed forwarded commands over every method.
+        pub(crate) fn forwarded(&self) -> u64 {
+            self.methods.iter().map(|c| c.forwarded).sum()
+        }
+
+        /// Summed named refusals over every method.
+        pub(crate) fn refused(&self) -> u64 {
+            self.methods.iter().map(|c| c.refused).sum()
+        }
+
+        /// Summed silent drops over every method.
+        pub(crate) fn dropped(&self) -> u64 {
+            self.methods.iter().map(|c| c.dropped).sum()
+        }
+
+        /// How many times a sentinel handler with this name was called.
+        pub(crate) fn sentinel_count(&self, name: &str) -> u64 {
+            self.sentinels
+                .iter()
+                .find(|(seen, _)| *seen == name)
+                .map_or(0, |(_, count)| *count)
+        }
+
+        /// How many ExecuteIndirect signatures of this kind could not be
+        /// lowered.
+        pub(crate) fn signature_miss_count(&self, kind: u32) -> u64 {
+            self.signature_misses
+                .iter()
+                .find(|(seen, _)| *seen == kind)
+                .map_or(0, |(_, count)| *count)
+        }
+    }
+
+    /// Reads every counter.
+    pub(crate) fn snapshot() -> Snapshot {
+        let methods = std::array::from_fn(|index| Counts {
+            calls: CALLS[index].load(Ordering::Relaxed),
+            forwarded: FORWARDED[index].load(Ordering::Relaxed),
+            refused: REFUSED[index].load(Ordering::Relaxed),
+            dropped: DROPPED[index].load(Ordering::Relaxed),
+        });
+        let sentinels = SENTINELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|map| map.iter().map(|(&name, &count)| (name, count)).collect())
+            .unwrap_or_default();
+        let signature_misses = SIGNATURE_MISSES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|map| map.iter().map(|(&kind, &count)| (kind, count)).collect())
+            .unwrap_or_default();
+        Snapshot {
+            methods,
+            sentinels,
+            signature_misses,
+        }
+    }
+
+    /// Zeroes every counter. Tests only: the counters are process-wide.
+    #[cfg(test)]
+    pub(crate) fn reset_for_test() {
+        for index in 0..METHODS {
+            CALLS[index].store(0, Ordering::Relaxed);
+            FORWARDED[index].store(0, Ordering::Relaxed);
+            REFUSED[index].store(0, Ordering::Relaxed);
+            DROPPED[index].store(0, Ordering::Relaxed);
+            FIRST[index].store(false, Ordering::Relaxed);
+        }
+        *SENTINELS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SIGNATURE_MISSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        static LOCK: Mutex<()> = Mutex::new(());
+
+        /// Serializes and zeroes the process-wide counters.
+        fn fresh() -> std::sync::MutexGuard<'static, ()> {
+            let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset_for_test();
+            guard
+        }
+
+        #[test]
+        fn a_call_that_reaches_an_entry_point_is_counted() {
+            let _guard = fresh();
+            let entry = enter(Method::DrawInstanced, [3, 1, 0, 0]);
+            entry.forwarded();
+            let snapshot = snapshot();
+            let counts = snapshot.method(Method::DrawInstanced);
+            assert_eq!(counts.calls, 1);
+            assert_eq!(counts.forwarded, 1);
+            assert_eq!(counts.refused, 0);
+            assert_eq!(counts.dropped, 0);
+        }
+
+        #[test]
+        fn a_wired_path_and_a_named_refusal_are_separate() {
+            let _guard = fresh();
+            enter(Method::DrawIndexed, [6, 1, 0, 0]).forwarded();
+            enter(Method::DrawIndexed, [0, 1, 0, 0]).refused();
+            let counts = snapshot().method(Method::DrawIndexed);
+            assert_eq!(counts.calls, 2);
+            assert_eq!(counts.forwarded, 1);
+            assert_eq!(counts.refused, 1);
+            assert_eq!(counts.dropped, 0);
+        }
+
+        #[test]
+        fn an_unmarked_call_is_counted_as_a_drop_and_never_as_forwarded() {
+            let _guard = fresh();
+            drop(enter(Method::Dispatch, [1, 1, 1, 0]));
+            let counts = snapshot().method(Method::Dispatch);
+            assert_eq!(counts.calls, 1);
+            assert_eq!(counts.forwarded, 0);
+            assert_eq!(counts.refused, 0);
+            assert_eq!(counts.dropped, 1);
+        }
+
+        #[test]
+        fn the_sentinel_counter_fires_for_an_unknown_slot() {
+            let _guard = fresh();
+            sentinel("list_slot_0x4a8");
+            sentinel("list_slot_0x4a8");
+            let snapshot = snapshot();
+            assert_eq!(
+                snapshot.sentinel_count("list_slot_0x4a8"),
+                2,
+                "a sentinel hit must be visible as a count"
+            );
+        }
+
+        /// A no-op state slot (the non-Windows stand-in for a console method)
+        /// records itself as a sentinel when called.
+        #[cfg(not(windows))]
+        #[test]
+        fn a_no_op_state_slot_counts_as_a_sentinel() {
+            let _guard = fresh();
+            super::super::state::unknown_state_flush(std::ptr::null());
+            assert_eq!(
+                snapshot().sentinel_count("unknown_state_flush"),
+                1,
+                "a call on a sentinel slot must not disappear"
+            );
+        }
+
+        #[test]
+        fn execute_indirect_signature_misses_are_counted_by_kind() {
+            let _guard = fresh();
+            signature_miss(7);
+            signature_miss(7);
+            signature_miss(SIG_MISS_MULTI_ARGUMENT);
+            let snapshot = snapshot();
+            assert_eq!(snapshot.signature_miss_count(7), 2);
+            assert_eq!(snapshot.signature_miss_count(SIG_MISS_MULTI_ARGUMENT), 1);
+        }
+
+        #[test]
+        fn the_first_call_shape_is_logged_only_once_per_method() {
+            let _guard = fresh();
+            assert!(!census_first(Method::ExecuteIndirect));
+            enter(Method::ExecuteIndirect, [4, 16, 0, 0]).forwarded();
+            assert!(census_first(Method::ExecuteIndirect));
+            // A later entry does not clear the first-call latch.
+            enter(Method::ExecuteIndirect, [8, 16, 0, 0]).forwarded();
+            assert!(census_first(Method::ExecuteIndirect));
+        }
+
+        fn census_first(method: Method) -> bool {
+            FIRST[method.index()].load(Ordering::Relaxed)
+        }
+    }
 }
 
 /// Sends one kind 8 attachment registration over the live queue.
@@ -2488,7 +2911,11 @@ extern "system" fn copy_buffer_region(
 ) {
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
-        with_metal(this, |producer| {
+        let entry = census::enter(
+            census::Method::CopyBuffer,
+            [dst_offset, src_offset, len, 0],
+        );
+        match with_metal(this, |producer| {
             use crate::native_metal::queue;
 
             let (src_address, src_size) = crate::resource::buffer_bytes(src).ok_or(
@@ -2526,7 +2953,11 @@ extern "system" fn copy_buffer_region(
             let src = crate::native_metal::producer::ResourceId::from_range(&source)?;
             let dst = crate::native_metal::producer::ResourceId::from_range(&destination)?;
             producer.copy_buffer(src, src_offset, dst, dst_offset, len)
-        });
+        }) {
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
+        }
         return;
     }
     #[cfg(windows)]
@@ -2599,7 +3030,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         use crate::native_metal::queue;
 
-        with_metal(this, |producer| {
+        let entry = census::enter(
+            census::Method::CopyResource,
+            [
+                crate::resource::buffer_bytes(dst).map_or(0, |(_, size)| size),
+                crate::resource::buffer_bytes(src).map_or(0, |(_, size)| size),
+                0,
+                0,
+            ],
+        );
+        match with_metal(this, |producer| {
             if let (Some((to, to_size)), Some((from, from_size))) = (
                 crate::resource::buffer_bytes(dst),
                 crate::resource::buffer_bytes(src),
@@ -2636,7 +3076,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 "CopyResource: a resource is neither a buffer nor a texture",
                 Some(victory_metal::wire_v3::OP_COPY_TEXTURE),
             )
-        });
+        }) {
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
+        }
         return;
     }
     #[cfg(windows)]
@@ -2784,14 +3228,28 @@ extern "system" fn copy_texture_region(
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         use crate::native_metal::producer::ProducerError;
+        let entry = census::enter(
+            census::Method::CopyTexture,
+            [u64::from(x), u64::from(y), u64::from(z), 0],
+        );
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
+            match with_metal(this, |producer| {
+                producer.refuse(
+                    "CopyTextureRegion: no location",
+                    Some(victory_metal::wire_v3::OP_COPY_TEXTURE_REGION),
+                )
+            }) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         };
         let copy_refused = |why: &'static str| {
             ProducerError::unsupported_opcode(why, victory_metal::wire_v3::OP_COPY_TEXTURE_REGION)
         };
-        with_metal(this, |producer| {
+        match with_metal(this, |producer| {
             // A buffer footprint is an upload (buffer -> texture) or a
             // readback (texture -> buffer). The upload has a Wire v3 command;
             // a readback still does not.
@@ -2906,7 +3364,11 @@ extern "system" fn copy_texture_region(
                 crate::resource::note_copy_destination(base as u64);
             }
             producer.copy_texture_region(from, to, origin, [x, y, z], size)
-        });
+        }) {
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
+        }
         return;
     }
     #[cfg(windows)]
@@ -3165,14 +3627,22 @@ extern "system" fn resolve(
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         let _ = format;
-        with_metal(this, |producer| {
+        let entry = census::enter(
+            census::Method::Resolve,
+            [u64::from(dst_sub), u64::from(src_sub), u64::from(format), 0],
+        );
+        match with_metal(this, |producer| {
             let to = metal_subresource(dst, dst_sub)?;
             let from = metal_subresource(src, src_sub)?;
             if let Some((base, _)) = crate::resource::texture_memory(dst) {
                 crate::resource::note_copy_destination(base as u64);
             }
             producer.resolve_subresource(from, to)
-        });
+        }) {
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
+        }
         return;
     }
     #[cfg(windows)]
@@ -3246,24 +3716,33 @@ extern "system" fn clear_rtv(
     #[cfg(windows)]
     if metal_list(this) {
         use crate::native_metal::producer::ProducerError;
+        let entry = census::enter(census::Method::ClearRtv, [u64::from(count), 0, 0, 0]);
         // SAFETY: the title passes four floats (null is tolerated).
         let color = unsafe { color.as_ref() }.copied();
         let Some(color) = color else {
-            with_metal(this, |producer| {
+            match with_metal(this, |producer| {
                 producer.refuse(
                     "ClearRenderTargetView: no clear colour",
                     Some(victory_metal::wire_v3::OP_BEGIN_RENDER_PASS),
                 )
-            });
+            }) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         };
         if count > 0 || !rects.is_null() {
-            with_metal(this, |producer| {
+            match with_metal(this, |producer| {
                 producer.refuse(
                     "ClearRenderTargetView: partial rectangles",
                     Some(victory_metal::wire_v3::OP_BEGIN_RENDER_PASS),
                 )
-            });
+            }) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         }
         let resolved: Result<_, ProducerError> = (|| {
@@ -3277,11 +3756,16 @@ extern "system" fn clear_rtv(
                 register_attachment_host,
             )
         })();
-        match resolved {
+        let result = match resolved {
             Ok(resource) => with_metal(this, |producer| {
                 producer.clear_render_target(resource, color)
             }),
             Err(error) => with_metal(this, |_| Err(error)),
+        };
+        match result {
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
         }
         return;
     }
@@ -3338,13 +3822,26 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     if metal_list(this) {
         use crate::native_metal::producer::ProducerError;
+        let entry = census::enter(
+            census::Method::ClearDsv,
+            [
+                u64::from(flags),
+                u64::from(count),
+                u64::from(depth.to_bits()),
+                u64::from(stencil),
+            ],
+        );
         if count > 0 || !rects.is_null() {
-            with_metal(this, |producer| {
+            match with_metal(this, |producer| {
                 producer.refuse(
                     "ClearDepthStencilView: partial rectangles",
                     Some(victory_metal::wire_v3::OP_BEGIN_RENDER_PASS),
                 )
-            });
+            }) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         }
         let resolved: Result<_, ProducerError> = (|| {
@@ -3358,7 +3855,7 @@ extern "system" fn clear_dsv(
                 register_attachment_host,
             )
         })();
-        match resolved {
+        let result = match resolved {
             Ok(resource) => with_metal(this, |producer| {
                 producer.clear_depth_stencil(
                     resource,
@@ -3369,6 +3866,11 @@ extern "system" fn clear_dsv(
                 )
             }),
             Err(error) => with_metal(this, |_| Err(error)),
+        };
+        match result {
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
         }
         return;
     }
@@ -3412,6 +3914,14 @@ extern "system" fn clear_dsv(
 /// an unmapped source page reads as zeros). Overlapping ranges move with
 /// `memmove` when both ranges are committed.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    #[cfg(windows)]
+    if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
+        // Wire v3 carries no CopyMemoryToMemoryX command, and the native
+        // backend has no host D3D12 list to defer it on: count the call as a
+        // drop rather than let it disappear.
+        census::enter(census::Method::CopyMemory, [len, 0, 0, 0]).dropped();
+        return;
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -3744,7 +4254,9 @@ pub(crate) static UPLOADS: [std::sync::atomic::AtomicU64; 2] =
 /// ([`tests::no_list_slot_is_a_silent_state_drop`]) asserts against, so a
 /// silent drop added later fails the suite.
 #[allow(dead_code)]
-extern "system" fn ignored_state(_: This) {}
+extern "system" fn ignored_state(_: This) {
+    census::sentinel("ignored_state");
+}
 
 extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
     #[cfg(windows)]
@@ -3882,7 +4394,7 @@ fn note_state_flush(this: This, value: u64) {
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, clear_vertex_strides, metal_resource, with_metal, with_state};
+    use super::{MetalRun, This, clear_vertex_strides, metal_resource, with_metal, with_state};
     use crate::backend::GpuBackend;
     use crate::draw::{IndexView, VertexView};
     use crate::native_metal::producer::{
@@ -4021,7 +4533,16 @@ mod state {
             let _ = (this, resource, region);
             return;
         }
-        with_metal(this, |producer| {
+        let entry = super::census::enter(
+            super::census::Method::Discard,
+            [
+                u64::from(!resource.is_null()),
+                u64::from(!region.is_null()),
+                0,
+                0,
+            ],
+        );
+        let result = with_metal(this, |producer| {
             use victory_metal::wire_v3::OP_BEGIN_RENDER_PASS;
             let discard_refused = |why: &'static str| {
                 ProducerError::unsupported_opcode(why, OP_BEGIN_RENDER_PASS)
@@ -4054,6 +4575,11 @@ mod state {
                     )),
             }
         });
+        match result {
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
+        }
     }
 
     /// 0x248: a pixel-shader depth-order hint. Wire v3 carries no command for
@@ -4083,6 +4609,7 @@ mod state {
     /// setters) was recorded through those calls first. Consuming it adds no
     /// Wire v3 command; [`super::state_flush`] names and counts it.
     pub(super) extern "system" fn unknown_state_flush(this: This, value: u64) {
+        super::census::sentinel("unknown_state_flush");
         if metal() {
             super::note_state_flush(this, value);
         }
@@ -4113,6 +4640,17 @@ mod state {
         clear_unordered(this, cpu, values, true, items(rects, count));
     }
     fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, rects: &[RECT]) {
+        if metal() {
+            // Wire v3 has no ClearUnorderedAccessView command: the call is
+            // counted as a drop instead of vanishing into a no-op host-state
+            // setter (which the native backend does not run).
+            super::census::enter(
+                super::census::Method::ClearUnordered,
+                [rects.len() as u64, u64::from(float), 0, 0],
+            )
+            .dropped();
+            return;
+        }
         // SAFETY: the title passes four values (null is tolerated).
         let Some(&values) = (unsafe { values.as_ref() }) else {
             return;
@@ -4261,7 +4799,9 @@ mod state {
                 }
                 // A null view is D3D12's legal unbind: clear the recorded
                 // binding (no wire command) and count it, never a refusal.
-                None => with_metal(this, |p| p.unbind_index_buffer()),
+                None => {
+                    with_metal(this, |p| p.unbind_index_buffer());
+                }
             }
             return;
         }
@@ -4381,7 +4921,20 @@ mod state {
     ) {
         super::count_draw();
         if metal() {
-            with_metal(this, |p| p.draw(vertices, instances, first, first_instance));
+            let entry = super::census::enter(
+                super::census::Method::DrawInstanced,
+                [
+                    u64::from(vertices),
+                    u64::from(instances),
+                    u64::from(first),
+                    u64::from(first_instance),
+                ],
+            );
+            match with_metal(this, |p| p.draw(vertices, instances, first, first_instance)) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         }
         with_state(this, |list, s| {
@@ -4391,7 +4944,15 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
         if metal() {
-            with_metal(this, |p| p.dispatch(x, y, z));
+            let entry = super::census::enter(
+                super::census::Method::Dispatch,
+                [u64::from(x), u64::from(y), u64::from(z), 0],
+            );
+            match with_metal(this, |p| p.dispatch(x, y, z)) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         }
         with_state(this, |list, s| s.dispatch(list, x, y, z));
@@ -4405,7 +4966,15 @@ mod state {
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
         if metal() {
-            with_metal(this, |p| p.dispatch_mesh(x, y, z));
+            let entry = super::census::enter(
+                super::census::Method::DispatchMesh,
+                [u64::from(x), u64::from(y), u64::from(z), 0],
+            );
+            match with_metal(this, |p| p.dispatch_mesh(x, y, z)) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -4422,7 +4991,11 @@ mod state {
     ) {
         super::count_draw();
         if metal() {
-            with_metal(this, |p| {
+            let entry = super::census::enter(
+                super::census::Method::DispatchMesh,
+                [u64::from(x), u64::from(indirect != 0), 0, 0],
+            );
+            match with_metal(this, |p| {
                 if indirect != 0 {
                     p.refuse(
                         "DispatchMeshX: indirect mesh dispatch",
@@ -4431,7 +5004,11 @@ mod state {
                 } else {
                     p.dispatch_mesh(x, 1, 1)
                 }
-            });
+            }) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         }
         if indirect != 0 {
@@ -4451,9 +5028,22 @@ mod state {
     ) {
         super::count_draw();
         if metal() {
-            with_metal(this, |p| {
+            let entry = super::census::enter(
+                super::census::Method::DrawIndexed,
+                [
+                    u64::from(indices),
+                    u64::from(instances),
+                    u64::from(first),
+                    u64::from(first_instance),
+                ],
+            );
+            match with_metal(this, |p| {
                 p.draw_indexed(indices, instances, first, base, first_instance)
-            });
+            }) {
+                MetalRun::Forwarded => entry.forwarded(),
+                MetalRun::Refused => entry.refused(),
+                MetalRun::NotRun => {}
+            }
             return;
         }
         with_state(this, |list, s| {
@@ -4478,7 +5068,12 @@ mod state {
     macro_rules! no_op_state {
         ($($name:ident),* $(,)?) => {
             $(
-                pub(super) extern "system" fn $name(_: super::This) {}
+                pub(super) extern "system" fn $name(_: super::This) {
+                    // A table slot that binds here is a sentinel, not a
+                    // producer: count the call so a mis-mapped console slot
+                    // shows up instead of silence.
+                    super::census::sentinel(stringify!($name));
+                }
             )*
         };
     }
@@ -4546,18 +5141,29 @@ extern "system" fn execute_indirect(
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         use crate::native_metal::producer::{ProducerError, ResourceId};
         use victory_metal::wire_v3::{IndirectArguments, IndirectCountBuffer};
-        with_metal(this, |producer| {
+        let entry = census::enter(
+            census::Method::ExecuteIndirect,
+            [
+                u64::from(max),
+                offset,
+                count_offset,
+                u64::from(!count.is_null()),
+            ],
+        );
+        match with_metal(this, |producer| {
             if max == 0 {
                 // D3D12 executes nothing; no wire command is needed.
                 return Ok(());
             }
             let Some((stride, args)) = crate::signature::layout(signature) else {
+                census::signature_miss(census::SIG_MISS_NO_LAYOUT);
                 return producer.refuse("ExecuteIndirect: signature is not one of ours", None);
             };
             // A signature that also changes root arguments or geometry is
             // not expressible: the wire command carries only the argument
             // range.
             let [[kind, ..]] = args else {
+                census::signature_miss(census::SIG_MISS_MULTI_ARGUMENT);
                 return producer.refuse(
                     "ExecuteIndirect: a multi-argument signature",
                     Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
@@ -4641,12 +5247,23 @@ extern "system" fn execute_indirect(
                     };
                     producer.execute_indirect_dispatch_mesh(pipeline, arguments)
                 }
-                _ => Err(ProducerError::unsupported_opcode(
-                    "ExecuteIndirect: argument type has no native command",
-                    victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW,
-                )),
+                _ => {
+                    census::signature_miss(*kind);
+                    Err(ProducerError::unsupported_opcode(
+                        "ExecuteIndirect: argument type has no native command",
+                        victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW,
+                    ))
+                }
             }
-        });
+        }) {
+            // A maximum count of zero is D3D12's defined "execute nothing":
+            // the producer correctly records no command, so it is neither a
+            // forwarded command nor a drop.
+            MetalRun::Forwarded if max == 0 => entry.dismissed(),
+            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Refused => entry.refused(),
+            MetalRun::NotRun => {}
+        }
         return;
     }
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -4725,6 +5342,16 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(windows)]
+    if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
+        // Enhanced barriers have no producer command yet: count them so the
+        // native path cannot silently skip a synchronisation point.
+        census::enter(
+            census::Method::BarrierGroups,
+            [u64::from(count), 0, 0, 0],
+        )
+        .dropped();
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
