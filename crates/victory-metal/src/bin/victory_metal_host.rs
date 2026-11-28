@@ -803,6 +803,9 @@ impl DaemonExecutor {
             // Cycle 25: the bounded root-argument census, read through the
             // transport accessor the device resolver writes.
             stats.root_argument_census = self.transport.root_argument_census();
+            // Cycle 26: the snapshot path's cumulative counters, published for
+            // the telemetry serialiser (which has no transport handle).
+            publish_pass_target_totals(self.transport.as_ref());
             // ADR-060: title-written vs zero-default root-argument accounting.
             let abi_bindings = victory_metal::macos::trace::abi_binding_telemetry();
             stats.abi_bound_parameters = abi_bindings.bound_parameters;
@@ -1429,6 +1432,41 @@ fn frame_probe_json_for(
     }
 }
 
+/// Cycle 26: process-wide transport totals read after every submission.
+///
+/// `telemetry.json` is written by a function that has no handle on the
+/// transport, so the submit path publishes the device counters here and the
+/// serialiser reads them. `PASS_TARGET_TOTALS_PUBLISHED` distinguishes "no
+/// producer wired" from a measured zero.
+#[cfg(target_os = "macos")]
+static PASS_TARGET_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static PASS_TARGET_SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static PASS_TARGET_SNAPSHOT_SKIPS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static PASS_TARGET_SCRATCH_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static PASS_TARGET_SCRATCH_REUSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static PASS_TARGET_TOTALS_PUBLISHED: AtomicBool = AtomicBool::new(false);
+
+/// Publishes the device's cumulative snapshot counters for the serialiser.
+#[cfg(target_os = "macos")]
+fn publish_pass_target_totals(transport: &DirectMetalTransport) {
+    let (snapshots, bytes) = transport.pass_target_snapshot_counters();
+    let (allocations, reuses) = transport.pass_target_scratch_counters();
+    PASS_TARGET_SNAPSHOTS.store(snapshots, Ordering::Relaxed);
+    PASS_TARGET_SNAPSHOT_BYTES.store(bytes, Ordering::Relaxed);
+    PASS_TARGET_SNAPSHOT_SKIPS.store(
+        transport.pass_target_snapshot_skip_count(),
+        Ordering::Relaxed,
+    );
+    PASS_TARGET_SCRATCH_ALLOCATIONS.store(allocations, Ordering::Relaxed);
+    PASS_TARGET_SCRATCH_REUSES.store(reuses, Ordering::Relaxed);
+    PASS_TARGET_TOTALS_PUBLISHED.store(true, Ordering::Relaxed);
+}
+
 /// Serialises the opt-in draw / offscreen-RT tracer report for telemetry.
 ///
 /// The object is always present, even with the trace off, so a reader can tell
@@ -1445,11 +1483,11 @@ fn draw_trace_json() -> String {
 
 /// Cycle 26: the cumulative transport totals `draw_trace` republishes.
 ///
-/// `composition_copies` comes from the present trace's own accessor. No
-/// transport accessor exposes `pass_target_snapshots` yet (a peer worker owns
-/// the producer counter in `device.rs`), so the value is published as `0` with
-/// an explicit `present: false` instead of failing to compile against a missing
-/// field.
+/// `composition_copies` comes from the present trace's own accessor. The
+/// snapshot counters have a producer in `device.rs` (`pass_target_snapshots`,
+/// `pass_target_snapshot_bytes`, `pass_target_snapshot_skips`) and are read back
+/// through the `BatchExecutor` accessors after every submission, so a boot can
+/// tell "measured zero" from "no producer".
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct TransportSnapshotTotals {
@@ -1464,8 +1502,8 @@ struct TransportSnapshotTotals {
 fn transport_snapshot_totals() -> TransportSnapshotTotals {
     let present = victory_metal::macos::present::present_trace_report();
     TransportSnapshotTotals {
-        pass_target_snapshots: 0,
-        pass_target_snapshots_present: false,
+        pass_target_snapshots: PASS_TARGET_SNAPSHOTS.load(Ordering::Relaxed),
+        pass_target_snapshots_present: PASS_TARGET_TOTALS_PUBLISHED.load(Ordering::Relaxed),
         composition_copies: present.composition_copies,
         composition_copies_present: true,
     }
@@ -1756,6 +1794,11 @@ fn write_telemetry(
             "  \"memory_space_no_map\": {memory_space_no_map},\n",
             "  \"descriptor_table_inert_acceptances\": {descriptor_table_inert},\n",
             "  \"descriptor_table_stale_refusals\": {descriptor_table_stale},\n",
+            "  \"pass_target_snapshots\": {pass_target_snapshots},\n",
+            "  \"pass_target_snapshot_bytes\": {pass_target_snapshot_bytes},\n",
+            "  \"pass_target_snapshot_skips\": {pass_target_snapshot_skips},\n",
+            "  \"pass_target_snapshot_scratch\": [{scratch_allocations}, {scratch_reuses}],\n",
+            "  \"pass_target_snapshots_present\": {snapshots_present},\n",
             "  \"abi_bound_parameters\": {abi_bound_parameters},\n",
             "  \"abi_unbound_parameters\": {abi_unbound_parameters},\n",
             "  \"abi_bound_bytes\": {abi_bound_bytes},\n",
@@ -1862,6 +1905,12 @@ fn write_telemetry(
         plan_fallbacks = stats.plan_fallbacks,
         inert_undeclared_constants = stats.inert_undeclared_constants,
         inert_undeclared_table_kind = stats.inert_undeclared_table_kind,
+        pass_target_snapshots = PASS_TARGET_SNAPSHOTS.load(Ordering::Relaxed),
+        pass_target_snapshot_bytes = PASS_TARGET_SNAPSHOT_BYTES.load(Ordering::Relaxed),
+        pass_target_snapshot_skips = PASS_TARGET_SNAPSHOT_SKIPS.load(Ordering::Relaxed),
+        scratch_allocations = PASS_TARGET_SCRATCH_ALLOCATIONS.load(Ordering::Relaxed),
+        scratch_reuses = PASS_TARGET_SCRATCH_REUSES.load(Ordering::Relaxed),
+        snapshots_present = PASS_TARGET_TOTALS_PUBLISHED.load(Ordering::Relaxed),
         render_output = render_output,
         descriptor_table_census = descriptor_table_census,
         root_argument_census = root_argument_census,
@@ -2647,6 +2696,11 @@ mod draw_trace_json_tests {
             "memory_space_no_map",
             "descriptor_table_inert_acceptances",
             "descriptor_table_stale_refusals",
+            "pass_target_snapshots",
+            "pass_target_snapshot_bytes",
+            "pass_target_snapshot_skips",
+            "pass_target_snapshot_scratch",
+            "pass_target_snapshots_present",
             "abi_bound_parameters",
             "abi_unbound_parameters",
             "abi_bound_bytes",

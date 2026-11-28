@@ -558,6 +558,32 @@ pub trait BatchExecutor {
     fn root_argument_census(&self) -> crate::macos::trace::RootArgumentCensus {
         crate::macos::trace::root_argument_census()
     }
+    /// Cycle 26: `(passes snapshotted, bytes copied)` for passes that sampled an
+    /// attachment they also wrote.
+    ///
+    /// Published as `pass_target_snapshots` / `pass_target_snapshot_bytes`; the
+    /// default reports no producer, so a reader can tell "not measured" from
+    /// "measured zero" through `pass_target_snapshots_present`.
+    fn pass_target_snapshot_counters(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// Cycle 26: self-sampled passes a snapshot could not replace.
+    fn pass_target_snapshot_skip_count(&self) -> u64 {
+        0
+    }
+    /// Cycle 26: `(new scratch textures, cache reuses)` of the snapshot path.
+    fn pass_target_scratch_counters(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// Cycle 26: descriptor tables adopted into a reflected descriptor-array
+    /// field (ADR-066), which `device.rs` counts but Boot #47 did not publish.
+    fn descriptor_table_array_adoption_count(&self) -> u64 {
+        0
+    }
+    /// Cycle 26: mixed-kind tables Metal could not represent at all (ADR-066).
+    fn descriptor_table_mixed_unrepresentable_count(&self) -> u64 {
+        0
+    }
     /// Registers a live mapping as a zero-copy Metal buffer.
     fn register_window(&self, ptr: *mut u8, len: usize) -> Result<VmBufferId, MetalError>;
     /// Releases the Metal wrapper, not the backing mapping.
@@ -787,6 +813,26 @@ impl BatchExecutor for DirectMetalTransport {
 
     fn inert_undeclared_table_kind_count(&self) -> u64 {
         DirectMetalTransport::inert_undeclared_table_kind_count(self)
+    }
+
+    fn pass_target_snapshot_counters(&self) -> (u64, u64) {
+        DirectMetalTransport::pass_target_snapshot_counters(self)
+    }
+
+    fn pass_target_snapshot_skip_count(&self) -> u64 {
+        DirectMetalTransport::pass_target_snapshot_skip_count(self)
+    }
+
+    fn pass_target_scratch_counters(&self) -> (u64, u64) {
+        DirectMetalTransport::pass_target_scratch_counters(self)
+    }
+
+    fn descriptor_table_array_adoption_count(&self) -> u64 {
+        DirectMetalTransport::descriptor_table_array_adoption_count(self)
+    }
+
+    fn descriptor_table_mixed_unrepresentable_count(&self) -> u64 {
+        DirectMetalTransport::descriptor_table_mixed_unrepresentable_count(self)
     }
 
     // The pointer is produced only from `FileMapping`, which owns the mapping
