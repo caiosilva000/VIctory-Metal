@@ -26,7 +26,7 @@
 //! history keyed by texture handle; no readback, allocation or state grows with
 //! the pass count.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::wire_v3::{CommandV3, IndexFormat, LoadOp};
@@ -113,6 +113,29 @@ pub const TEXTURE_UNREADABLE_TOO_LARGE: &str = "too-large";
 
 /// Cached arming state: `0` unread, `1` off, `2` on.
 static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Work-detail-only mode: record the bounded indexed/dispatch/clear rows from
+/// [`note_submission_work`] without arming the device-side tracer.
+///
+/// The device arms an RT readback and a synchronous `waitUntilCompleted` while
+/// [`enabled`] is true; a hardware proof that only needs the wire parameters
+/// can record them here and leave the device's traced wait path off. Test-only:
+/// never set by the host, so production tracing is unchanged.
+static WORK_DETAILS_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Arms [`note_submission_work`] without the device-side trace/readback.
+///
+/// A test-only seam. `reset` clears it so each case opts in explicitly.
+#[doc(hidden)]
+pub fn set_work_details_only(on: bool) {
+    WORK_DETAILS_ONLY.store(on, Ordering::Relaxed);
+}
+
+/// Whether the bounded work-detail log records at all: the device tracer or the
+/// work-detail-only seam.
+fn work_details_enabled() -> bool {
+    enabled() || WORK_DETAILS_ONLY.load(Ordering::Relaxed)
+}
 
 /// Environment flag that arms the tracer. Off when unset.
 ///
@@ -1376,6 +1399,7 @@ pub fn note_failure(message: &str) {
 #[doc(hidden)]
 pub fn reset() {
     ENABLED.store(0, Ordering::Relaxed);
+    WORK_DETAILS_ONLY.store(false, Ordering::Relaxed);
     with_log(|log| *log = TraceLog::default());
     reset_work_trace();
 }
@@ -2685,6 +2709,13 @@ pub struct WorkTraceEvidence {
     pub clears_traced: u64,
     /// Clears past the cap, counted but not retained.
     pub clears_dropped: u64,
+    /// Indexed draws a refused submission carried, counted even when the rows
+    /// were already retained (or dropped) by [`note_submission_work`].
+    pub refused_indexed: u64,
+    /// Traced clears whose fold word is [`CLEAR_FOLD_PASS_LOAD`].
+    pub clears_pass_load: u64,
+    /// Traced clears whose fold word is [`CLEAR_FOLD_CONTINUATION`].
+    pub clears_folded: u64,
     /// Retained indexed draws in wire order.
     pub indexed_draws: Vec<IndexedDrawDetail>,
     /// Retained dispatches in wire order.
@@ -2726,6 +2757,9 @@ impl WorkTraceEvidence {
             "\"indexed_traced\": {}, \"indexed_dropped\": {}, \
              \"dispatches_traced\": {}, \"dispatches_dropped\": {}, \
              \"clears_traced\": {}, \"clears_dropped\": {}, \
+             \"refused_indexed\": {}, \"clears_pass_load\": {}, \
+             \"clears_folded\": {}, \"clear_ops_encoded\": {}, \
+             \"clear_ops_folded\": {}, \
              \"indexed_draws\": [{}], \"dispatches\": [{}], \"clears\": [{}]",
             self.indexed_traced,
             self.indexed_dropped,
@@ -2733,6 +2767,11 @@ impl WorkTraceEvidence {
             self.dispatches_dropped,
             self.clears_traced,
             self.clears_dropped,
+            self.refused_indexed,
+            self.clears_pass_load,
+            self.clears_folded,
+            self.clears_traced,
+            self.clears_folded,
             indexed,
             dispatches,
             clears
@@ -2754,6 +2793,9 @@ struct WorkTraceLog {
     indexed_dropped: u64,
     dispatches_dropped: u64,
     clears_dropped: u64,
+    /// Indexed draws a refused submission carried. This is a single counter,
+    /// not another bounded row list: the boot only needs the count.
+    refused_indexed: u64,
 }
 
 impl WorkTraceLog {
@@ -2794,6 +2836,11 @@ impl WorkTraceLog {
     }
 
     fn evidence(&self) -> WorkTraceEvidence {
+        let clears_pass_load = self
+            .clears
+            .iter()
+            .filter(|clear| clear.folded == CLEAR_FOLD_PASS_LOAD)
+            .count() as u64;
         WorkTraceEvidence {
             indexed_traced: self.indexed.len() as u64,
             indexed_dropped: self.indexed_dropped,
@@ -2801,6 +2848,9 @@ impl WorkTraceLog {
             dispatches_dropped: self.dispatches_dropped,
             clears_traced: self.clears.len() as u64,
             clears_dropped: self.clears_dropped,
+            refused_indexed: self.refused_indexed,
+            clears_pass_load,
+            clears_folded: self.clears.len() as u64 - clears_pass_load,
             indexed_draws: self.indexed.clone(),
             dispatches: self.dispatches.clone(),
             clears: self.clears.clone(),
@@ -2996,7 +3046,7 @@ fn submission_work_drafts(commands: &[CommandV3]) -> Vec<WorkDraft> {
 /// values the executor is about to receive, so a boot can name the exact index
 /// range, threadgroup or clear value that a refusal or a black frame involved.
 pub fn note_submission_work(commands: &[CommandV3]) {
-    if commands.is_empty() || !enabled() {
+    if commands.is_empty() || !work_details_enabled() {
         return;
     }
     let drafts = submission_work_drafts(commands);
@@ -3017,9 +3067,37 @@ pub fn note_submission_work(commands: &[CommandV3]) {
     }
 }
 
+/// Records the indexed draws a *refused* submission carried.
+///
+/// The bounded detail log keeps rows in the order work was prepared; this adds
+/// only a count so the boot can say whether a refused frame contained indexed
+/// geometry even after the [`MAX_TRACED_DETAILS`] row cap. A no-op while the
+/// tracer is off and not part of the row budget, so it cannot grow memory.
+pub fn note_refused_work(commands: &[CommandV3]) {
+    if commands.is_empty() || !work_details_enabled() {
+        return;
+    }
+    let indexed = commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command,
+                CommandV3::DrawIndexed(_) | CommandV3::DrawIndexedInstanced(_)
+            )
+        })
+        .count() as u64;
+    if indexed == 0 {
+        return;
+    }
+    let mut log = work_trace()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    log.refused_indexed = log.refused_indexed.saturating_add(indexed);
+}
+
 /// The bounded indexed/dispatch/clear detail; empty while the tracer is off.
 pub fn work_trace_evidence() -> WorkTraceEvidence {
-    if !enabled() {
+    if !work_details_enabled() {
         return WorkTraceEvidence::default();
     }
     work_trace()
@@ -4008,6 +4086,51 @@ mod tests {
         }
     }
 
+    /// The work-detail-only seam records wire detail without arming the device
+    /// tracer (whose traced `commit_async` wait stalled the multi-case GPU
+    /// proof), and counts indexed draws of refused submissions.
+    #[test]
+    fn work_details_only_records_without_arming_the_device_tracer() {
+        use crate::wire_v3::{BeginRenderPass, ColorAttachment, DrawIndexedState, LoadOp, StoreOp};
+        reset();
+        assert!(!enabled(), "the device tracer stays off");
+        set_work_details_only(true);
+        assert!(!enabled(), "the seam never arms the device tracer");
+        let commands = vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    allocation_id: 1,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                }],
+                depth_stencil: None,
+            }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 6,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }),
+        ];
+        note_submission_work(&commands);
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.indexed_traced, 1, "{evidence:?}");
+        assert_eq!(evidence.clears_pass_load, 1, "{evidence:?}");
+        assert_eq!(evidence.clears_folded, 0, "{evidence:?}");
+        assert_eq!(evidence.clears_traced, 1, "{evidence:?}");
+        assert_eq!(evidence.refused_indexed, 0);
+        note_refused_work(&commands);
+        assert_eq!(work_trace_evidence().refused_indexed, 1);
+        reset();
+        assert!(!work_details_enabled());
+        assert!(work_trace_evidence().is_empty());
+    }
+
     /// Cycle 22: the pure scan names the exact parameters of an indexed draw,
     /// a 3D dispatch and both clear kinds; the published lines keep their own
     /// prefixes so the boot digest's `draw_trace` vocabulary is unchanged.
@@ -4215,6 +4338,15 @@ mod tests {
         assert!(json.starts_with("{\"indexed_traced\": 0"), "{json}");
         assert!(json.contains("\"clears_dropped\": 2"), "{json}");
         assert!(json.contains("\"folded\": \"pass-load\""), "{json}");
+        // Every retained clear is a pass-load clear here: encoded counts all of
+        // them, folded counts none.
+        assert_eq!(evidence.clears_pass_load, MAX_TRACED_DETAILS as u64);
+        assert_eq!(evidence.clears_folded, 0);
+        assert!(json.contains("\"clear_ops_folded\": 0"), "{json}");
+        assert!(
+            json.contains(&format!("\"clear_ops_encoded\": {}", MAX_TRACED_DETAILS)),
+            "{json}"
+        );
     }
 
     /// The detail lines never impersonate the encoder `draw_trace` line, so the

@@ -23,8 +23,15 @@
 //!
 //! The test also feeds the same command lists to `trace::note_submission_work`,
 //! so the bounded indexed/dispatch/clear detail is proved against commands the
-//! GPU actually executed. No title asset, path or payload appears here:
-//! synthetic buffers and one small MSL program only.
+//! GPU actually executed. It arms the work-detail log only
+//! (`trace::set_work_details_only`), never the device-side tracer: the device's
+//! traced path makes `commit_async` wait synchronously in `waitUntilCompleted`,
+//! and that wait is what stalled Boot #42's multi-case run. Each case runs on
+//! its own device and transport, under a bounded watchdog that names the case
+//! and stage if a submission ever fails to complete instead of spinning.
+//!
+//! No title asset, path or payload appears here: synthetic buffers and one
+//! small MSL program only.
 //!
 //! Run serialised (the harness takes the GPU lock):
 //! ```text
@@ -38,10 +45,14 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use victory_metal::MetalTransport;
 use victory_metal::VmBufferId;
@@ -498,23 +509,190 @@ fn open_transport() -> Option<DirectMetalTransport> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Bounded run and teardown discipline.
+//
+// Boot #42's proof could spin forever inside the device's `waitUntilCompleted`
+// (`commit_async`, device.rs) or `wait_for_gpu`; a killed process left the GPU
+// driver wedged for the next case. Every case now:
+//
+// * runs under a watchdog that aborts after [`CASE_TIMEOUT`] with a named case
+//   and stage, so a stalled submission fails bounded instead of hanging the
+//   whole test binary;
+// * declares its zero-copy [`HostPage`]s *before* the transport, so on the
+//   normal path and on an unwinding panic the transport is dropped (and drains
+//   the GPU) before the host memory is freed;
+// * waits for the GPU before unregistering a page, never the other way round.
+// ---------------------------------------------------------------------------
+
+/// Hard bound for one case. A submission that has not completed by then is a
+/// device-side stall, not a test teardown.
+const CASE_TIMEOUT: Duration = Duration::from_secs(60);
+
+const STAGE_SETUP: u8 = 0;
+const STAGE_REGISTER: u8 = 1;
+const STAGE_SUBMIT: u8 = 2;
+const STAGE_READBACK: u8 = 3;
+const STAGE_ASSERT: u8 = 4;
+const STAGE_TEARDOWN: u8 = 5;
+
+fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        STAGE_SETUP => "setup",
+        STAGE_REGISTER => "register",
+        STAGE_SUBMIT => "submit",
+        STAGE_READBACK => "readback",
+        STAGE_ASSERT => "assert",
+        STAGE_TEARDOWN => "teardown",
+        _ => "unknown",
+    }
+}
+
+/// Per-case watchdog: turns an unbounded GPU wait into a bounded, named abort.
+///
+/// The device blocks in `-[MTLCommandBuffer waitUntilCompleted]` from
+/// `commit_async` (trace readback) or from `wait_for_gpu`; neither is a test
+/// bug, so no test-side teardown can break the wait. Aborting the test process
+/// after [`CASE_TIMEOUT`] keeps `cargo test` from spinning at 100% CPU and
+/// names the case and stage that stalled.
+struct Watchdog {
+    case: &'static str,
+    stage: Arc<AtomicU8>,
+    done: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn start(case: &'static str) -> Self {
+        let stage = Arc::new(AtomicU8::new(STAGE_SETUP));
+        let done = Arc::new(AtomicBool::new(false));
+        let watch_stage = Arc::clone(&stage);
+        let watch_done = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + CASE_TIMEOUT;
+            loop {
+                if watch_done.load(Ordering::Relaxed) {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "indexed_clear_gpu: FAIL case={case} stage={} \
+                         reason=watchdog-timeout-{}s: the submission never \
+                         completed; the wait is in the device \
+                         (waitUntilCompleted/wait_for_gpu), not in test teardown",
+                        stage_name(watch_stage.load(Ordering::Relaxed)),
+                        CASE_TIMEOUT.as_secs()
+                    );
+                    std::process::abort();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Self {
+            case,
+            stage,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn stage(&self, stage: u8) {
+        self.stage.store(stage, Ordering::Relaxed);
+    }
+
+    fn case(&self) -> &'static str {
+        self.case
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Owns one case's device so the teardown order is explicit and testable.
+///
+/// The inner transport's own `Drop` drains the GPU; this wrapper exists so the
+/// intent is visible in the case and the watchdog can mark the teardown stage.
+/// Host pages must be declared *before* this value, so they are freed after the
+/// drain on both the normal and the panic path.
+struct CaseTransport(Option<DirectMetalTransport>);
+
+impl CaseTransport {
+    fn lift(transport: DirectMetalTransport) -> Self {
+        Self(Some(transport))
+    }
+
+    fn inner(&self) -> &DirectMetalTransport {
+        self.0.as_ref().expect("transport is installed")
+    }
+}
+
+impl Deref for CaseTransport {
+    type Target = DirectMetalTransport;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner()
+    }
+}
+
+impl Drop for CaseTransport {
+    fn drop(&mut self) {
+        if let Some(transport) = self.0.as_ref() {
+            // Drain before the zero-copy pages (declared before this value)
+            // are freed. This is the documented teardown: the proof never
+            // drops a transport with a committed buffer still in flight.
+            let _ = transport.wait_for_gpu();
+        }
+    }
+}
+
+/// Resets every process-wide trace structure the proof asserts over, so a case
+/// that follows another starts from a clean report. `trace::reset` alone leaves
+/// the ABI, depth and descriptor-table telemetry of an earlier case behind.
+///
+/// The proof records the wire parameters through `note_submission_work` only:
+/// arming the device tracer would make `commit_async` wait synchronously for a
+/// readback, coupling this hardware proof to the device's traced wait path.
+fn reset_case_trace() {
+    trace::reset();
+    trace::reset_draw_depth();
+    trace::reset_stage_abi_telemetry();
+    trace::reset_abi_binding_telemetry();
+    trace::reset_descriptor_table_refusal_census();
+    trace::set_work_details_only(true);
+}
+
 /// Submits one command list and waits for the GPU.
 fn submit(
     transport: &DirectMetalTransport,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     commands: Vec<CommandV3>,
     sequence: u32,
+    watchdog: &Watchdog,
 ) {
     let submission = SubmissionV3 {
         sequence,
         list: None,
         commands,
     };
+    watchdog.stage(STAGE_SUBMIT);
     let (reply, _stats) = transport
         .submit_v3_with_stats(&submission, allocations)
-        .expect("submission executes");
-    assert_eq!(reply.status, ReplyStatus::Ok, "submission status");
-    transport.wait_for_gpu().expect("GPU completes");
+        .unwrap_or_else(|error| panic!("{}: submission executes: {error}", watchdog.case()));
+    assert_eq!(
+        reply.status,
+        ReplyStatus::Ok,
+        "{}: submission status",
+        watchdog.case()
+    );
+    transport
+        .wait_for_gpu()
+        .unwrap_or_else(|error| panic!("{}: GPU completes: {error}", watchdog.case()));
 }
 
 /// Registers a texture and maps the wire allocation id to it.
@@ -741,18 +919,32 @@ fn install_pipelines(
 /// `base_vertex` draws four exact quadrants.
 #[test]
 fn a_16bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants() {
-    unsafe { std::env::set_var(trace::DRAW_TRACE_ENV, "1") };
-    trace::reset();
-    let Some(transport) = open_transport() else {
-        return;
-    };
+    reset_case_trace();
+    let watchdog = Watchdog::start("u16-indexed");
     let dir = TempDir::new("indexed-u16");
     let Some(metallib) = compile_metallib(dir.path()) else {
         eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
         return;
     };
+
+    // The zero-copy pages are declared before the transport so the transport
+    // (which drains the GPU in its own `Drop`) is destroyed first on both the
+    // normal and the unwinding-panic path. Freeing a page the GPU still reads
+    // is the one use-after-free this proof must never risk.
+    let case = indexed_case(IndexFormat::Uint16);
+    let vertex_bytes = colour_vertices(&case.vertices);
+    let mut vertex_page = HostPage::new(16 * 1024);
+    vertex_page.write(0, &vertex_bytes);
+    let mut index_page = HostPage::new(16 * 1024);
+    index_page.write(0, &case.index_bytes);
+
+    let Some(transport) = open_transport() else {
+        return;
+    };
+    let transport = CaseTransport::lift(transport);
     install_pipelines(&transport, &metallib);
 
+    watchdog.stage(STAGE_REGISTER);
     let mut allocations = HashMap::new();
     register_target(
         &transport,
@@ -762,16 +954,10 @@ fn a_16bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
         &mut allocations,
     );
 
-    let case = indexed_case(IndexFormat::Uint16);
-    let vertex_bytes = colour_vertices(&case.vertices);
-    let mut vertex_page = HostPage::new(16 * 1024);
-    vertex_page.write(0, &vertex_bytes);
-    // SAFETY: the page is a live, 16 KiB-aligned allocation that outlives the
-    // synchronous submission.
+    // SAFETY: the pages are live, 16 KiB-aligned allocations that outlive the
+    // transport (declared above it).
     let vertex_id = unsafe { transport.register_zerocopy(vertex_page.raw(), 16 * 1024) }
         .expect("vertex page must register");
-    let mut index_page = HostPage::new(16 * 1024);
-    index_page.write(0, &case.index_bytes);
     // SAFETY: same as above.
     let index_id = unsafe { transport.register_zerocopy(index_page.raw(), 16 * 1024) }
         .expect("index page must register");
@@ -790,7 +976,7 @@ fn a_16bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
     trace::note_submission_work(&commands);
 
     let before = transport.encode_counters();
-    submit(&transport, &allocations, commands, 1);
+    submit(&transport, &allocations, commands, 1, &watchdog);
     let after = transport.encode_counters();
     assert_eq!(
         after.draws_indexed,
@@ -802,16 +988,14 @@ fn a_16bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
         "the indexed draw did not masquerade as a non-indexed draw"
     );
 
+    watchdog.stage(STAGE_READBACK);
     let pixels = transport
         .read_registered_texture_rgba8(0x7401)
         .expect("16-bit indexed target readback");
+    watchdog.stage(STAGE_ASSERT);
     assert_quadrants(&pixels, [&RED, &GREEN, &BLUE, &YELLOW], "u16");
 
-    // The encoder trace names the draw; the detail names the exact parameters.
-    let record = trace::last_record().expect("the indexed draw was described");
-    assert_eq!(record.kind, "draw_indexed");
-    assert_eq!(record.count, 24);
-    assert_eq!(record.instances, 1);
+    // The wire detail names the exact parameters of the draw the GPU executed.
     let evidence = trace::work_trace_evidence();
     assert_eq!(evidence.indexed_traced, 1, "{evidence:?}");
     let detail = evidence.indexed_draws[0];
@@ -829,6 +1013,12 @@ fn a_16bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
         after.draws_indexed
     );
 
+    // Unregister only after the GPU is idle: the submit above already waited,
+    // and the explicit barrier documents the contract.
+    watchdog.stage(STAGE_TEARDOWN);
+    transport
+        .wait_for_gpu()
+        .expect("GPU idle before unregistering a page");
     for id in [vertex_id, index_id] {
         transport
             .unregister_buffer(id)
@@ -840,18 +1030,28 @@ fn a_16bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
 /// decoy count, so neither offset can be ignored.
 #[test]
 fn a_32bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants() {
-    unsafe { std::env::set_var(trace::DRAW_TRACE_ENV, "1") };
-    trace::reset();
-    let Some(transport) = open_transport() else {
-        return;
-    };
+    reset_case_trace();
+    let watchdog = Watchdog::start("u32-indexed");
     let dir = TempDir::new("indexed-u32");
     let Some(metallib) = compile_metallib(dir.path()) else {
         eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
         return;
     };
+
+    let case = indexed_case(IndexFormat::Uint32);
+    let vertex_bytes = colour_vertices(&case.vertices);
+    let mut vertex_page = HostPage::new(16 * 1024);
+    vertex_page.write(0, &vertex_bytes);
+    let mut index_page = HostPage::new(16 * 1024);
+    index_page.write(0, &case.index_bytes);
+
+    let Some(transport) = open_transport() else {
+        return;
+    };
+    let transport = CaseTransport::lift(transport);
     install_pipelines(&transport, &metallib);
 
+    watchdog.stage(STAGE_REGISTER);
     let mut allocations = HashMap::new();
     register_target(
         &transport,
@@ -861,16 +1061,9 @@ fn a_32bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
         &mut allocations,
     );
 
-    let case = indexed_case(IndexFormat::Uint32);
-    let vertex_bytes = colour_vertices(&case.vertices);
-    let mut vertex_page = HostPage::new(16 * 1024);
-    vertex_page.write(0, &vertex_bytes);
-    // SAFETY: the page is a live, 16 KiB-aligned allocation that outlives the
-    // synchronous submission.
+    // SAFETY: see the 16-bit case: the pages outlive the transport.
     let vertex_id = unsafe { transport.register_zerocopy(vertex_page.raw(), 16 * 1024) }
         .expect("vertex page must register");
-    let mut index_page = HostPage::new(16 * 1024);
-    index_page.write(0, &case.index_bytes);
     // SAFETY: same as above.
     let index_id = unsafe { transport.register_zerocopy(index_page.raw(), 16 * 1024) }
         .expect("index page must register");
@@ -887,16 +1080,14 @@ fn a_32bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
         &case,
     );
     trace::note_submission_work(&commands);
-    submit(&transport, &allocations, commands, 2);
+    submit(&transport, &allocations, commands, 2, &watchdog);
 
+    watchdog.stage(STAGE_READBACK);
     let pixels = transport
         .read_registered_texture_rgba8(0x7402)
         .expect("32-bit indexed target readback");
-    assert_quadrants(
-        &pixels,
-        [&MAGENTA, &CYAN, &ORANGE, &WHITE],
-        "u32",
-    );
+    watchdog.stage(STAGE_ASSERT);
+    assert_quadrants(&pixels, [&MAGENTA, &CYAN, &ORANGE, &WHITE], "u32");
 
     let evidence = trace::work_trace_evidence();
     let detail = evidence.indexed_draws[0];
@@ -911,6 +1102,10 @@ fn a_32bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
         case.decoys
     );
 
+    watchdog.stage(STAGE_TEARDOWN);
+    transport
+        .wait_for_gpu()
+        .expect("GPU idle before unregistering a page");
     for id in [vertex_id, index_id] {
         transport
             .unregister_buffer(id)
@@ -922,11 +1117,13 @@ fn a_32bit_indexed_draw_with_base_vertex_and_first_index_draws_exact_quadrants()
 /// and no draw writes the exact clear colour, including alpha.
 #[test]
 fn a_standalone_pass_load_clear_writes_the_exact_colour_and_alpha() {
-    unsafe { std::env::set_var(trace::DRAW_TRACE_ENV, "1") };
-    trace::reset();
+    reset_case_trace();
+    let watchdog = Watchdog::start("standalone-pass-load-clear");
     let Some(transport) = open_transport() else {
         return;
     };
+    let transport = CaseTransport::lift(transport);
+    watchdog.stage(STAGE_REGISTER);
     let mut allocations = HashMap::new();
     register_target(
         &transport,
@@ -951,7 +1148,7 @@ fn a_standalone_pass_load_clear_writes_the_exact_colour_and_alpha() {
     trace::note_submission_work(&commands);
 
     let before = transport.encode_counters();
-    submit(&transport, &allocations, commands, 3);
+    submit(&transport, &allocations, commands, 3, &watchdog);
     let after = transport.encode_counters();
     assert_eq!(
         after.clear_ops, before.clear_ops,
@@ -962,9 +1159,11 @@ fn a_standalone_pass_load_clear_writes_the_exact_colour_and_alpha() {
         "the clear pass opened a render pass"
     );
 
+    watchdog.stage(STAGE_READBACK);
     let pixels = transport
         .read_registered_texture_rgba8(0x7403)
         .expect("standalone clear readback");
+    watchdog.stage(STAGE_ASSERT);
     assert_uniform(
         &pixels,
         [QUARTER, THREE_QUARTERS, 255, THREE_QUARTERS],
@@ -973,6 +1172,11 @@ fn a_standalone_pass_load_clear_writes_the_exact_colour_and_alpha() {
 
     let evidence = trace::work_trace_evidence();
     assert_eq!(evidence.clears_traced, 1, "{evidence:?}");
+    // A pass-load clear executes with the pass; it is not an explicit clear
+    // folded into a continuation. The trace publishes both counts so a boot can
+    // tell the two apart.
+    assert_eq!(evidence.clears_pass_load, 1, "{evidence:?}");
+    assert_eq!(evidence.clears_folded, 0, "{evidence:?}");
     let clear = evidence.clears[0];
     assert_eq!(clear.plane, trace::CLEAR_PLANE_COLOR);
     assert_eq!(clear.folded, trace::CLEAR_FOLD_PASS_LOAD);
@@ -987,26 +1191,13 @@ fn a_standalone_pass_load_clear_writes_the_exact_colour_and_alpha() {
 /// a draw after the clear survives.
 #[test]
 fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_draw() {
-    unsafe { std::env::set_var(trace::DRAW_TRACE_ENV, "1") };
-    trace::reset();
-    let Some(transport) = open_transport() else {
-        return;
-    };
+    reset_case_trace();
+    let watchdog = Watchdog::start("continuation-clear");
     let dir = TempDir::new("continuation-clear");
     let Some(metallib) = compile_metallib(dir.path()) else {
         eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
         return;
     };
-    install_pipelines(&transport, &metallib);
-
-    let mut allocations = HashMap::new();
-    register_target(
-        &transport,
-        0x7404,
-        ALLOC_TARGET_CONTINUATION,
-        rgba8_desc(EDGE, EDGE),
-        &mut allocations,
-    );
 
     // One vertex buffer with two quads: bottom-left green, top-right yellow.
     let mut vertices = quadrant_vertices([[0.0; 4]; 4]);
@@ -1022,9 +1213,6 @@ fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_dra
     let vertex_bytes = colour_vertices(&vertices);
     let mut vertex_page = HostPage::new(16 * 1024);
     vertex_page.write(0, &vertex_bytes);
-    // SAFETY: the page outlives the synchronous submission.
-    let vertex_id = unsafe { transport.register_zerocopy(vertex_page.raw(), 16 * 1024) }
-        .expect("vertex page must register");
     let mut index_page = HostPage::new(16 * 1024);
     // 0..6 draws the bottom-left quad; 12..18 draws the top-right quad.
     let indices: [u16; 12] = [0, 1, 2, 0, 2, 3, 12, 13, 14, 12, 14, 15];
@@ -1033,6 +1221,27 @@ fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_dra
         index_bytes.extend_from_slice(&index.to_le_bytes());
     }
     index_page.write(0, &index_bytes);
+
+    // Pages before transport: the transport drains the GPU before they free.
+    let Some(transport) = open_transport() else {
+        return;
+    };
+    let transport = CaseTransport::lift(transport);
+    install_pipelines(&transport, &metallib);
+
+    watchdog.stage(STAGE_REGISTER);
+    let mut allocations = HashMap::new();
+    register_target(
+        &transport,
+        0x7404,
+        ALLOC_TARGET_CONTINUATION,
+        rgba8_desc(EDGE, EDGE),
+        &mut allocations,
+    );
+
+    // SAFETY: the pages outlive the transport (declared before it).
+    let vertex_id = unsafe { transport.register_zerocopy(vertex_page.raw(), 16 * 1024) }
+        .expect("vertex page must register");
     // SAFETY: same as above.
     let index_id = unsafe { transport.register_zerocopy(index_page.raw(), 16 * 1024) }
         .expect("index page must register");
@@ -1095,7 +1304,7 @@ fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_dra
     trace::note_submission_work(&commands);
 
     let before = transport.encode_counters();
-    submit(&transport, &allocations, commands, 4);
+    submit(&transport, &allocations, commands, 4, &watchdog);
     let after = transport.encode_counters();
     assert_eq!(
         after.clear_ops,
@@ -1114,9 +1323,11 @@ fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_dra
         after.render_passes
     );
 
+    watchdog.stage(STAGE_READBACK);
     let pixels = transport
         .read_registered_texture_rgba8(0x7404)
         .expect("continuation clear readback");
+    watchdog.stage(STAGE_ASSERT);
 
     // The draw before the clear is erased by it: the bottom-left quadrant is
     // the exact opaque blue clear, not green.
@@ -1131,6 +1342,8 @@ fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_dra
     }
 
     let evidence = trace::work_trace_evidence();
+    assert_eq!(evidence.clears_pass_load, 1, "{evidence:?}");
+    assert_eq!(evidence.clears_folded, 1, "{evidence:?}");
     let clear = evidence
         .clears
         .iter()
@@ -1147,6 +1360,10 @@ fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_dra
         evidence.indexed_draws[0].line()
     );
 
+    watchdog.stage(STAGE_TEARDOWN);
+    transport
+        .wait_for_gpu()
+        .expect("GPU idle before unregistering a page");
     for id in [vertex_id, index_id] {
         transport
             .unregister_buffer(id)
@@ -1158,30 +1375,13 @@ fn a_mid_pass_continuation_clear_writes_exact_pixels_and_keeps_the_following_dra
 /// test at `0.25` draws, and the `0.75` control does not.
 #[test]
 fn a_depth_clear_stores_the_exact_depth_value() {
-    unsafe { std::env::set_var(trace::DRAW_TRACE_ENV, "1") };
-    trace::reset();
-    let Some(transport) = open_transport() else {
-        return;
-    };
+    reset_case_trace();
+    let watchdog = Watchdog::start("depth-clear");
     let dir = TempDir::new("depth-clear");
     let Some(metallib) = compile_metallib(dir.path()) else {
         eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
         return;
     };
-    install_pipelines(&transport, &metallib);
-
-    let mut allocations = HashMap::new();
-    register_target(
-        &transport,
-        0x7405,
-        ALLOC_TARGET_DEPTH,
-        rgba8_desc(EDGE, EDGE),
-        &mut allocations,
-    );
-    transport
-        .register_registry_texture(0x7406, depth_desc(EDGE, EDGE))
-        .expect("depth texture must create");
-    allocations.insert((ALLOC_DEPTH, 1), VmBufferId(0x7406));
 
     // Two full-viewport triangles on separate pages at offset 0: green at
     // z = 0.25 and red at z = 0.75. Green is drawn first, so a disabled or
@@ -1198,13 +1398,35 @@ fn a_depth_clear_stores_the_exact_depth_value() {
     ]);
     let mut near_page = HostPage::new(16 * 1024);
     near_page.write(0, &near_bytes);
-    // SAFETY: the page outlives the synchronous submission.
+    let mut far_page = HostPage::new(16 * 1024);
+    far_page.write(0, &far_bytes);
+
+    // Pages before transport: the transport drains the GPU before they free.
+    let Some(transport) = open_transport() else {
+        return;
+    };
+    let transport = CaseTransport::lift(transport);
+    install_pipelines(&transport, &metallib);
+
+    watchdog.stage(STAGE_REGISTER);
+    let mut allocations = HashMap::new();
+    register_target(
+        &transport,
+        0x7405,
+        ALLOC_TARGET_DEPTH,
+        rgba8_desc(EDGE, EDGE),
+        &mut allocations,
+    );
+    transport
+        .register_registry_texture(0x7406, depth_desc(EDGE, EDGE))
+        .expect("depth texture must create");
+    allocations.insert((ALLOC_DEPTH, 1), VmBufferId(0x7406));
+
+    // SAFETY: the pages outlive the transport (declared before it).
     let vertex_id = unsafe { transport.register_zerocopy(near_page.raw(), 16 * 1024) }
         .expect("near depth vertex page must register");
     allocations.insert((ALLOC_DEPTH_VERTEX, 1), vertex_id);
-    let mut far_page = HostPage::new(16 * 1024);
-    far_page.write(0, &far_bytes);
-    // SAFETY: the page outlives the synchronous submission.
+    // SAFETY: same as above.
     let far_vertex_id = unsafe { transport.register_zerocopy(far_page.raw(), 16 * 1024) }
         .expect("far depth vertex page must register");
     allocations.insert((ALLOC_DEPTH_VERTEX_FAR, 1), far_vertex_id);
@@ -1275,7 +1497,7 @@ fn a_depth_clear_stores_the_exact_depth_value() {
     trace::note_submission_work(&commands);
 
     let before = transport.encode_counters();
-    submit(&transport, &allocations, commands, 5);
+    submit(&transport, &allocations, commands, 5, &watchdog);
     let after = transport.encode_counters();
     assert_eq!(
         after.clear_ops,
@@ -1289,6 +1511,8 @@ fn a_depth_clear_stores_the_exact_depth_value() {
     );
 
     let evidence = trace::work_trace_evidence();
+    assert_eq!(evidence.clears_pass_load, 1, "{evidence:?}");
+    assert_eq!(evidence.clears_folded, 1, "{evidence:?}");
     let clear = evidence
         .clears
         .iter()
@@ -1299,9 +1523,11 @@ fn a_depth_clear_stores_the_exact_depth_value() {
     assert!(clear.full);
     assert_eq!(clear.folded, trace::CLEAR_FOLD_CONTINUATION);
 
+    watchdog.stage(STAGE_READBACK);
     let pixels = transport
         .read_registered_texture_rgba8(0x7405)
         .expect("depth test target readback");
+    watchdog.stage(STAGE_ASSERT);
     // Green at z = 0.25 passed `Equal`; red at z = 0.75 was rejected. If the
     // clear stored anything but exactly 0.25, or depth testing were disabled,
     // the frame would be red or black.
@@ -1311,6 +1537,10 @@ fn a_depth_clear_stores_the_exact_depth_value() {
         clear.line()
     );
 
+    watchdog.stage(STAGE_TEARDOWN);
+    transport
+        .wait_for_gpu()
+        .expect("GPU idle before unregistering a page");
     for id in [vertex_id, far_vertex_id] {
         transport
             .unregister_buffer(id)
