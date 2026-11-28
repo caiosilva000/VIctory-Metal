@@ -76,8 +76,18 @@
 //! Anything the producer cannot express returns
 //! [`ProducerError::Unsupported`] without appending a command. There is no
 //! host-D3D12 or D3DMetal call on this path (ADR-008): `list.rs` forwards a
-//! refused call to [`MetalList::note_error`] and `Close` returns the failure
-//! HRESULT to the title.
+//! refused call to [`MetalList::note_error`].
+//!
+//! A refusal drops that call **and nothing else**. The refused call appended no
+//! command, so the commands the list did record are still submitted at
+//! [`MetalList::close`]; the drop is counted under
+//! [`command_drop_census`] and named once per distinct reason, and `Close`
+//! still returns the first refusal's failure HRESULT because the list did not
+//! execute exactly what the title recorded. A failure HRESULT is therefore not
+//! a promise that nothing ran: the submitted commands are bounded by the
+//! counted drops. A submission the title never executes is dropped by `Reset`
+//! and logged there. Nothing is skipped silently: every lost command has a
+//! counted class.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -334,6 +344,105 @@ pub mod root_argument_census {
     /// The counters, in [`NAMES`] order.
     pub fn counts() -> [u64; NAMES.len()] {
         std::array::from_fn(|i| COUNTS[i].load(Relaxed))
+    }
+}
+
+/// Commands the producer dropped, counted under bounded reason classes.
+///
+/// A call the producer refuses appends no command, so it is dropped on its
+/// own: the rest of the list still submits (see [`MetalList::close`]). The
+/// census keeps the session total and a small histogram by reason class, and
+/// logs both at powers of two so a title that repeats one refusal every frame
+/// does not fill the log. A dropped command is never a refused binding:
+/// [`root_argument_census`] and the named-refusal counters keep naming the
+/// binding refusals, and this census counts only the work that was lost.
+pub mod command_drop_census {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::ProducerError;
+
+    /// A call the producer cannot express ([`ProducerError::Unsupported`]).
+    pub const UNSUPPORTED: usize = 0;
+    /// A binding whose allocation the host has not registered.
+    pub const UNREGISTERED: usize = 1;
+    /// A binding whose guest range the resolver could not pin.
+    pub const UNRESOLVED: usize = 2;
+    /// A draw or dispatch with no pipeline of its stage.
+    pub const MISSING_PIPELINE: usize = 3;
+    /// A draw with no render targets bound.
+    pub const NO_RENDER_TARGETS: usize = 4;
+    /// A zero or malformed resource identity.
+    pub const INVALID_RESOURCE: usize = 5;
+    /// A bounded capacity (commands, attachments, barriers).
+    pub const CAPACITY: usize = 6;
+    /// Anything else: a wrapped sequence, a bad reply, a sink refusal.
+    pub const OTHER: usize = 7;
+
+    /// The static class names, in the order of the constants above.
+    pub const NAMES: [&str; 8] = [
+        "unsupported",
+        "unregistered",
+        "unresolved",
+        "missing_pipeline",
+        "no_render_targets",
+        "invalid_resource",
+        "capacity",
+        "other",
+    ];
+
+    /// The number of reason classes.
+    pub const KINDS: usize = NAMES.len();
+
+    static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+
+    /// The reason class `error` is counted under.
+    pub const fn class(error: &ProducerError) -> usize {
+        match error {
+            ProducerError::Unsupported { .. } => UNSUPPORTED,
+            ProducerError::Unregistered { .. } => UNREGISTERED,
+            ProducerError::Unresolved { .. } => UNRESOLVED,
+            ProducerError::MissingPipeline { .. } => MISSING_PIPELINE,
+            ProducerError::NoRenderTargets { .. } => NO_RENDER_TARGETS,
+            ProducerError::InvalidResource { .. } | ProducerError::InvalidListIdentity => {
+                INVALID_RESOURCE
+            }
+            ProducerError::TooManyColorAttachments(_)
+            | ProducerError::TooManyBarriers(_)
+            | ProducerError::TooManyCommands(_) => CAPACITY,
+            ProducerError::SequenceExhausted
+            | ProducerError::ReplySequenceMismatch { .. }
+            | ProducerError::SinkRejected { .. } => OTHER,
+        }
+    }
+
+    /// Counts `dropped` commands lost for `error`'s reason class.
+    ///
+    /// Returns the class total after the increment. The whole census is logged
+    /// when the session total reaches a power of two.
+    pub(crate) fn note(error: &ProducerError, dropped: u64) -> u64 {
+        let class = class(error);
+        let class_total = COUNTS[class].fetch_add(dropped, Relaxed) + dropped;
+        let total = TOTAL.fetch_add(dropped, Relaxed) + dropped;
+        if total.is_power_of_two() {
+            tracing::warn!(
+                commands_dropped = total,
+                reason_classes = ?NAMES,
+                counts = ?counts(),
+                "native command drop census"
+            );
+        }
+        class_total
+    }
+
+    /// The counters, in [`NAMES`] order.
+    pub fn counts() -> [u64; KINDS] {
+        std::array::from_fn(|i| COUNTS[i].load(Relaxed))
+    }
+
+    /// Every command dropped in this session.
+    pub fn total() -> u64 {
+        TOTAL.load(Relaxed)
     }
 }
 
@@ -1103,8 +1212,10 @@ impl MetalProducer {
 
     /// Clears everything recorded without producing a submission.
     ///
-    /// Used when a refused call has already poisoned the list: `Close`
-    /// returns the failure instead of submitting a partial stream.
+    /// Used when a flush cannot finish: the remaining stream cannot become a
+    /// submission, so [`MetalList::close`] counts it as dropped instead of
+    /// carrying a half-encoded list. A single refused call does not come here:
+    /// it drops on its own and the rest of the list still submits.
     pub fn abandon(&mut self) {
         self.commands.clear();
         self.pass_open = false;
@@ -2606,8 +2717,9 @@ impl MetalProducer {
     /// Records an explicit refusal without touching the stream.
     ///
     /// `list.rs` uses it for entry points the producer cannot express yet
-    /// (indirect execution, subresource copies, ...): the refusal is logged
-    /// and surfaces as a failure HRESULT at `Close`, never as a fallback.
+    /// (indirect execution, subresource copies, ...): the call is dropped on
+    /// its own, counted by [`command_drop_census`], and surfaces as the failure
+    /// HRESULT at `Close`, never as a fallback. Commands already recorded stay.
     pub fn refuse(
         &mut self,
         operation: &'static str,
@@ -3280,6 +3392,16 @@ pub struct MetalList {
     pending: Vec<RecordedSubmission>,
     failed: Option<ProducerError>,
     failures: u64,
+    /// Commands dropped since the list was created (cumulative, like
+    /// [`failures`](Self::failures)).
+    dropped: u64,
+    /// The dropped-command histogram, in [`command_drop_census::NAMES`] order.
+    dropped_kinds: [u64; command_drop_census::KINDS],
+    /// The first dropped reason per `(operation, class)`, so each distinct
+    /// refusal is named once instead of once per frame.
+    named: BTreeSet<(&'static str, usize)>,
+    /// The first dropped operation, for the per-close log line.
+    first_drop: Option<&'static str>,
 }
 
 impl MetalList {
@@ -3292,6 +3414,10 @@ impl MetalList {
             pending: Vec::new(),
             failed: None,
             failures: 0,
+            dropped: 0,
+            dropped_kinds: [0; command_drop_census::KINDS],
+            named: BTreeSet::new(),
+            first_drop: None,
         })
     }
 
@@ -3305,33 +3431,71 @@ impl MetalList {
         &self.producer
     }
 
-    /// Remembers the first refused call for `Close` to return.
+    /// Remembers a refused call and counts the command it dropped.
     ///
-    /// Every refusal is counted and logged; the first eight also carry the
-    /// operation name so a run lists what the native path cannot express.
+    /// The refused call appended no command, so this drop is the whole blast
+    /// radius: the rest of the list still submits. Every refusal is counted in
+    /// [`failures`](Self::failures) and [`commands_dropped`](Self::commands_dropped);
+    /// the first occurrence of each distinct `(operation, reason class)` is
+    /// named in the log (counts only, no addresses), and the census is logged
+    /// at powers of two, so repeating one refusal every frame stays bounded.
     pub fn note_error(&mut self, error: ProducerError) {
         self.failures += 1;
-        if self.failures <= 8 {
-            tracing::warn!(%error, "VICTORY_BACKEND=metal: the producer refused a call");
+        let class = command_drop_census::class(&error);
+        command_drop_census::note(&error, 1);
+        self.dropped += 1;
+        self.dropped_kinds[class] += 1;
+        let operation = error.operation().unwrap_or(command_drop_census::NAMES[class]);
+        if self.first_drop.is_none() {
+            self.first_drop = Some(operation);
+        }
+        if self.named.insert((operation, class)) {
+            tracing::warn!(
+                operation,
+                reason = command_drop_census::NAMES[class],
+                %error,
+                "VICTORY_BACKEND=metal: a call was dropped on its own; the rest of the list is kept"
+            );
         }
         if self.failed.is_none() {
             self.failed = Some(error);
         }
     }
 
-    /// `Close`: flushes the recorded stream into the pending batch.
+    /// `Close`: flushes the commands that survived into the pending batch.
     ///
-    /// If any call was refused, nothing is submitted and the first refusal
-    /// is returned so the guest entry point can return its failure HRESULT.
+    /// A refused call appended no command, so it is dropped on its own and the
+    /// commands the list did record are still submitted here — one refused call
+    /// no longer discards a frame's recorded GPU work. The first refusal's
+    /// error is still returned, so the title sees the failure HRESULT and knows
+    /// the list did not run exactly as recorded; the count and reason class of
+    /// what was dropped are published by [`command_drop_census`] and the
+    /// per-close log line below. No command is invented and nothing is skipped
+    /// silently.
+    ///
     /// An empty stream is not kept: it carries no commands and holds no
     /// sequence, so dropping it cannot open a hole in the host's ledger.
     pub fn close(&mut self) -> Result<(), ProducerError> {
-        if let Some(error) = self.failed.take() {
-            self.producer.abandon();
-            return Err(error);
-        }
-        let submission = self.producer.flush()?;
-        if !submission.commands.is_empty() {
+        let refusal = self.failed.take();
+        let submission = match self.producer.flush() {
+            Ok(submission) => submission,
+            Err(error) => {
+                // The flush itself could not finish, so the recorded stream
+                // cannot become a submission: count what it loses, drop it and
+                // report the failure. The first refused call still wins the
+                // HRESULT: the title was told that failure first.
+                let lost = u64::try_from(self.producer.commands().len())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                command_drop_census::note(&error, lost);
+                self.dropped += lost;
+                self.dropped_kinds[command_drop_census::class(&error)] += lost;
+                self.producer.abandon();
+                return Err(refusal.unwrap_or(error));
+            }
+        };
+        let submitted = submission.commands.len();
+        if submitted != 0 {
             debug_assert_eq!(
                 submission.sequence, UNASSIGNED_SEQUENCE,
                 "a list closes a submission before the transport assigns its sequence"
@@ -3345,7 +3509,20 @@ impl MetalList {
                 root_arguments,
             });
         }
-        Ok(())
+        if self.dropped != 0 && self.dropped.is_power_of_two() {
+            tracing::warn!(
+                commands_dropped = self.dropped,
+                commands_submitted = submitted,
+                dropped_kinds = ?self.dropped_kinds,
+                dropped_kind_names = ?command_drop_census::NAMES,
+                first_drop = self.first_drop.unwrap_or("none"),
+                "native list closed with dropped commands: the rest was submitted"
+            );
+        }
+        match refusal {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// `Reset`: starts the next list generation and drops submissions the
@@ -3401,6 +3578,20 @@ impl MetalList {
     /// Refused calls since the list was created.
     pub fn failures(&self) -> u64 {
         self.failures
+    }
+
+    /// Commands dropped since the list was created.
+    ///
+    /// One per refused call, plus the commands a failed `flush` could not
+    /// turn into a submission. The rest of each list is still submitted.
+    pub const fn commands_dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// The dropped-command histogram, in
+    /// [`command_drop_census::NAMES`] order.
+    pub const fn commands_dropped_kinds(&self) -> [u64; command_drop_census::KINDS] {
+        self.dropped_kinds
     }
 }
 
@@ -4669,7 +4860,7 @@ mod tests {
     }
 
     #[test]
-    fn a_metal_list_flushes_on_close_and_refuses_after_an_error() {
+    fn a_metal_list_flushes_on_close_and_keeps_commands_after_an_error() {
         let mut list = MetalList::new(15).expect("list");
         list.producer_mut().present(1, 0).expect("present");
         list.close().expect("close");
@@ -4681,11 +4872,26 @@ mod tests {
         list.note_error(ProducerError::unsupported("ExecuteIndirect"));
         let error = list.close().expect_err("close reports the refusal");
         assert_eq!(error.hresult(), 0x8000_4001_u32 as i32);
-        assert!(list.take().is_empty(), "a refused list submits nothing");
+        let pending = list.take();
+        assert_eq!(
+            pending.len(),
+            1,
+            "the recorded command still reaches the host"
+        );
+        assert_eq!(
+            pending[0]
+                .commands
+                .iter()
+                .map(CommandV3::opcode)
+                .collect::<Vec<_>>(),
+            vec![OP_PRESENT],
+            "the refused call is the only command lost"
+        );
         assert_eq!(list.generation(), 1);
         list.reset().expect("reset");
         assert_eq!(list.generation(), 2);
         assert_eq!(list.failures(), 1);
+        assert_eq!(list.commands_dropped(), 1);
     }
 
     #[test]
@@ -5508,16 +5714,20 @@ mod tests {
     }
 
     /// An unregistered or unresolved compute binding is `E_FAIL` with a named
-    /// reason, and a list that recorded it submits nothing.
+    /// reason, and a list that recorded nothing else submits nothing while
+    /// counting the drop.
     #[test]
     fn an_unregistered_or_unresolved_compute_binding_is_e_fail() {
         const E_FAIL: i32 = 0x8000_4005_u32 as i32;
-        for error in [
+        for (index, error) in [
             ProducerError::unregistered(
                 "a compute root view's allocation is not registered with the host",
             ),
             ProducerError::unresolved("a compute root view could not be resolved"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(error.hresult(), E_FAIL, "the title sees E_FAIL");
             assert_eq!(error.opcode(), None, "no opcode is invented");
 
@@ -5527,9 +5737,109 @@ mod tests {
             assert_eq!(closed.hresult(), E_FAIL);
             assert!(
                 list.take().is_empty(),
-                "a refused list submits nothing (exactly-once)"
+                "a list with no surviving command submits nothing"
             );
+            assert_eq!(list.commands_dropped(), 1);
+            let class = if index == 0 {
+                command_drop_census::UNREGISTERED
+            } else {
+                command_drop_census::UNRESOLVED
+            };
+            assert_eq!(list.commands_dropped_kinds()[class], 1);
         }
+    }
+
+    /// One unrepresentable call drops itself: the three commands the list did
+    /// record still reach the host, and the one drop is counted and classed.
+    #[test]
+    fn one_refused_call_drops_itself_and_the_rest_of_the_list_submits() {
+        let before = command_drop_census::counts();
+        let mut list = MetalList::new(41).expect("list");
+        list.producer_mut()
+            .copy_buffer(resource(0x1000), 0, resource(0x2000), 0, 64)
+            .expect("first copy");
+        // The unrepresentable call in the middle: a descriptor table that
+        // cannot be enumerated is a binding refusal, and it appends no command.
+        list.note_error(ProducerError::unsupported(
+            "SetComputeRootDescriptorTable: the table could not be enumerated",
+        ));
+        list.producer_mut()
+            .copy_buffer(resource(0x3000), 0, resource(0x4000), 0, 64)
+            .expect("second copy");
+        list.producer_mut()
+            .copy_buffer(resource(0x5000), 0, resource(0x6000), 0, 64)
+            .expect("third copy");
+
+        let error = list.close().expect_err("close still reports the refusal");
+        assert_eq!(error.hresult(), 0x8000_4001_u32 as i32, "E_NOTIMPL");
+
+        let pending = list.take();
+        assert_eq!(pending.len(), 1, "the survivors are one submission");
+        let opcodes: Vec<u16> = pending[0]
+            .commands
+            .iter()
+            .map(CommandV3::opcode)
+            .collect();
+        assert_eq!(
+            opcodes,
+            vec![OP_COPY_BUFFER, OP_COPY_BUFFER, OP_COPY_BUFFER],
+            "the three recorded commands submit and nothing is invented"
+        );
+        assert_eq!(list.failures(), 1, "the refusal counter is unchanged");
+        assert_eq!(list.commands_dropped(), 1, "one command dropped");
+        assert_eq!(
+            list.commands_dropped_kinds(),
+            {
+                let mut kinds = [0; command_drop_census::KINDS];
+                kinds[command_drop_census::UNSUPPORTED] = 1;
+                kinds
+            },
+            "the drop is classed as unsupported, not as a refusal"
+        );
+        let after = command_drop_census::counts();
+        assert_eq!(
+            after[command_drop_census::UNSUPPORTED] - before[command_drop_census::UNSUPPORTED],
+            1,
+            "the session census counts the same drop once"
+        );
+    }
+
+    /// A list whose every command is refused submits nothing and reports the
+    /// count under each reason class.
+    #[test]
+    fn a_list_whose_every_command_is_refused_submits_nothing_and_counts_them() {
+        let before = command_drop_census::total();
+        let mut list = MetalList::new(42).expect("list");
+        list.note_error(ProducerError::unsupported("ExecuteIndirect"));
+        list.note_error(ProducerError::unregistered(
+            "a compute root view's allocation is not registered with the host",
+        ));
+        list.note_error(ProducerError::unresolved(
+            "a compute root view could not be resolved",
+        ));
+
+        let error = list.close().expect_err("close reports the first refusal");
+        assert_eq!(error.hresult(), 0x8000_4001_u32 as i32);
+        assert!(
+            list.take().is_empty(),
+            "a list with no surviving command submits nothing"
+        );
+        assert_eq!(list.commands_dropped(), 3);
+        assert_eq!(
+            list.commands_dropped_kinds(),
+            {
+                let mut kinds = [0; command_drop_census::KINDS];
+                kinds[command_drop_census::UNSUPPORTED] = 1;
+                kinds[command_drop_census::UNREGISTERED] = 1;
+                kinds[command_drop_census::UNRESOLVED] = 1;
+                kinds
+            }
+        );
+        assert_eq!(
+            command_drop_census::total() - before,
+            3,
+            "every dropped command is in the session census"
+        );
     }
 
     /// A view or table that names no live allocation is refused before it can
