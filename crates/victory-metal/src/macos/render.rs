@@ -2087,10 +2087,11 @@ impl<'a> RenderEncoder<'a> {
 
     /// Sets the encoder's visibility-result mode for the next draws.
     ///
-    /// `mode` is an `MTLVisibilityResultMode`: `0` disables counting and `1`
-    /// (`Counting`) adds the samples that pass the depth/stencil/cull/clip
-    /// tests to the 8-byte slot at `offset` of the pass descriptor's
-    /// `visibilityResultBuffer`. The caller arms one slot per traced draw and
+    /// `mode` is an `MTLVisibilityResultMode`: `0` (`Disabled`) disables
+    /// counting, `1` (`Boolean`) only records that some sample passed, and `2`
+    /// (`Counting`) adds the exact number of samples that pass the
+    /// depth/stencil/cull/clip tests to the 8-byte slot at `offset` of the pass
+    /// descriptor's `visibilityResultBuffer`. The caller arms one slot per traced draw and
     /// disables counting immediately after it, so every slot belongs to exactly
     /// one draw. Requires no command-buffer work of its own.
     pub(crate) fn set_visibility_result_mode(&mut self, mode: usize, offset: usize) {
