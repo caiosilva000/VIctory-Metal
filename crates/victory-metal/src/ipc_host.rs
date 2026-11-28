@@ -1201,6 +1201,13 @@ pub struct SessionStats {
     pub compute: ComputeTelemetry,
     /// Every refused submission by fixed class and command family.
     pub refusals: SubmissionRefusalTelemetry,
+    /// Clear ops the host encoded into accepted v3 submissions (folded
+    /// explicit clears plus pass-load clears).
+    pub clear_ops_encoded: u64,
+    /// Explicit clear commands folded into a continuation pass.
+    pub clear_ops_folded: u64,
+    /// Pass-load clears encoded in a render pass descriptor.
+    pub clear_ops_pass_load: u64,
     /// Named classes of host pipeline-step refusals (translation, registration,
     /// stage file, reflection, vertex layout, protocol).
     pub pipeline_refusal_classes: BTreeMap<&'static str, u64>,
@@ -1313,9 +1320,8 @@ pub struct ComputeTelemetry {
     /// Compute dispatch commands the host refused (ledger, validation or
     /// executor). A nonzero value always has at least one named class.
     pub dispatch_refused: u64,
-    /// Refusals by named class (`ledger`, `pipeline`, `state`, `stage-set`,
-    /// `translation`, `registration`, `root-signature`, `stage-file`,
-    /// `reflection`).
+    /// Refusals by named compute cause family
+    /// ([`COMPUTE_REFUSAL_CLASSES`]).
     pub refusal_classes: BTreeMap<&'static str, u64>,
     /// The bounded text of the last compute refusal, when there was one.
     pub last_refusal_reason: Option<String>,
@@ -1367,6 +1373,51 @@ impl ComputeTelemetry {
 /// Fixed refusal class: a command was prepared for the wrong encoder domain.
 pub const REFUSAL_CLASS_SEGMENT: &str = "segment-domain";
 
+/// Fixed compute-cause class: the translated root signature does not declare
+/// the parameter a dispatch addressed (for example a root constant written for
+/// an index the signature never declares).
+pub const REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE: &str = "compute-root-signature";
+
+/// Fixed compute-cause class: a declared root parameter was addressed with an
+/// argument the host cannot bind (range, size, register or kind mismatch).
+pub const REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT: &str = "compute-root-argument";
+
+/// Fixed compute-cause class: a descriptor table, heap, SRV/UAV/CBV, sampler or
+/// allocation binding did not resolve.
+pub const REFUSAL_CLASS_COMPUTE_BINDING: &str = "compute-binding";
+
+/// Fixed compute-cause class: no usable compute pipeline/PSO, or the encoder
+/// state needed to dispatch it was missing.
+pub const REFUSAL_CLASS_COMPUTE_PIPELINE: &str = "compute-pipeline";
+
+/// Fixed compute-cause class: stage translation, reflection, stage file,
+/// container/threadgroup metadata or entry-point lookup failed.
+pub const REFUSAL_CLASS_COMPUTE_SHADER: &str = "compute-shader";
+
+/// Fixed refusal class: the cause could not be placed in a named family.
+///
+/// This is the one bounded fallback for the compute cause families. The
+/// pre-existing `execution` word remains the submission-path fallback for
+/// diagnostics that name no compute, root, binding, pipeline or shader cause.
+pub const REFUSAL_CLASS_UNKNOWN: &str = "unknown";
+
+/// Every fixed compute/dispatch cause family, in publication order.
+///
+/// These are the words a boot reads in `compute_refusal_classes` and in the
+/// submission path's `host_refusal_classes` rollup. The set is fixed and small
+/// on purpose: Boot #42 published 4,065 refusals as `{"pipeline": 4065}` with
+/// the reason `root constants name no declared root parameter`, which named the
+/// dispatch path instead of the cause.
+pub const COMPUTE_REFUSAL_CLASSES: [&str; 7] = [
+    REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE,
+    REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT,
+    REFUSAL_CLASS_COMPUTE_BINDING,
+    REFUSAL_CLASS_COMPUTE_PIPELINE,
+    REFUSAL_CLASS_COMPUTE_SHADER,
+    REFUSAL_CLASS_SEGMENT,
+    REFUSAL_CLASS_UNKNOWN,
+];
+
 /// Fixed refusal class: the submission names no usable pipeline.
 pub const REFUSAL_CLASS_PIPELINE: &str = "missing-pipeline";
 
@@ -1401,8 +1452,14 @@ pub const REFUSAL_CLASS_PROTOCOL: &str = "protocol";
 pub const REFUSAL_CLASS_EXECUTION: &str = "execution";
 
 /// Every fixed refusal class, in publication order.
-pub const REFUSAL_CLASSES: [&str; 10] = [
+pub const REFUSAL_CLASSES: [&str; 16] = [
     REFUSAL_CLASS_SEGMENT,
+    REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE,
+    REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT,
+    REFUSAL_CLASS_COMPUTE_BINDING,
+    REFUSAL_CLASS_COMPUTE_PIPELINE,
+    REFUSAL_CLASS_COMPUTE_SHADER,
+    REFUSAL_CLASS_UNKNOWN,
     REFUSAL_CLASS_PIPELINE,
     REFUSAL_CLASS_INVALID_ARGUMENT,
     REFUSAL_CLASS_UNSUPPORTED,
@@ -1554,13 +1611,113 @@ impl WorkFamilies {
     }
 }
 
+/// Classifies one compute/dispatch refusal into a fixed cause family.
+///
+/// The words are [`COMPUTE_REFUSAL_CLASSES`], never title text and never an
+/// unbounded key. Ordering matters: a reason that names the wrong encoder
+/// domain is attributed to `segment-domain` even when it also names a pipeline;
+/// a root parameter the signature never declares is a signature defect, not an
+/// argument defect; a binding that did not resolve is a binding defect before
+/// it is a generic pipeline defect. The final arm is the named `unknown`
+/// fallback, so a compute refusal is never published without a class.
+pub fn classify_compute_refusal(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    let contains = |needle: &str| reason.contains(needle);
+    if contains("not valid in a compute segment")
+        || contains("not valid in a render segment")
+        || contains("not valid in a blit segment")
+        || contains("inside an open render pass")
+        || contains("requires an open render pass")
+        || contains("command is not valid")
+    {
+        return REFUSAL_CLASS_SEGMENT;
+    }
+    // A root parameter the translated signature does not declare at all.
+    // Boot #42's 4,065 refusals carried exactly this reason.
+    if contains("no declared root parameter")
+        || contains("does not declare")
+        || contains("declares no ")
+        || contains("root signature")
+        || contains("root-signature")
+        || contains("root signature map")
+    {
+        return REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE;
+    }
+    // A declared root parameter addressed with an argument the host rejected.
+    if contains("root constant")
+        || contains("root argument")
+        || contains("root buffer")
+        || contains("root descriptor")
+        || contains("root view")
+        || contains("root parameter")
+    {
+        return REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT;
+    }
+    // A descriptor table, heap, view or allocation binding did not resolve.
+    if contains("descriptor table")
+        || contains("descriptor heap")
+        || contains("binding")
+        || contains("unregistered allocation")
+        || contains("unregistered texture")
+        || contains("unregistered sampler")
+        || contains("unknown handle")
+        || contains("srv")
+        || contains("uav")
+        || contains("cbv")
+        || contains("sampler")
+    {
+        return REFUSAL_CLASS_COMPUTE_BINDING;
+    }
+    // Stage translation, reflection, container or entry-point failure.
+    if contains("shader")
+        || contains("translat")
+        || contains("reflection")
+        || contains("stage-file")
+        || contains("stage file")
+        || contains("metallib")
+        || contains("compil")
+        || contains("dxil")
+        || contains("entry point")
+        || contains("threadgroup")
+        || contains("numthreads")
+    {
+        return REFUSAL_CLASS_COMPUTE_SHADER;
+    }
+    // No usable compute pipeline/PSO or dispatch state.
+    if contains("pipeline") || contains("pso") || contains("compute state") {
+        return REFUSAL_CLASS_COMPUTE_PIPELINE;
+    }
+    REFUSAL_CLASS_UNKNOWN
+}
+
+/// Maps one fixed class word into the compute cause families.
+///
+/// The submission path keeps its full class census in `refusal_classes`; this
+/// rollup gives a boot the same bounded seven-word view the compute path uses,
+/// with a class outside the set attributed to `unknown`.
+pub fn host_refusal_family(class: &str) -> &'static str {
+    match class {
+        REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE => REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE,
+        REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT => REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT,
+        REFUSAL_CLASS_COMPUTE_BINDING => REFUSAL_CLASS_COMPUTE_BINDING,
+        REFUSAL_CLASS_COMPUTE_PIPELINE => REFUSAL_CLASS_COMPUTE_PIPELINE,
+        REFUSAL_CLASS_COMPUTE_SHADER => REFUSAL_CLASS_COMPUTE_SHADER,
+        REFUSAL_CLASS_SEGMENT => REFUSAL_CLASS_SEGMENT,
+        _ => REFUSAL_CLASS_UNKNOWN,
+    }
+}
+
 /// Classifies one refusal diagnostic into a fixed, non-empty class word.
 ///
 /// The words are a fixed vocabulary, never title-supplied text: a boot can
 /// count them without an unbounded key space. Ordering matters - a reason that
 /// names the wrong encoder domain is classified by that cause even when it also
-/// mentions a pipeline. The last arm is the named `execution` fallback, so no
-/// refusal is ever published without a class.
+/// mentions a pipeline. A reason that names a compute/root/dispatch cause is
+/// classified by [`classify_compute_refusal`] first, so Boot #42's
+/// `root constants name no declared root parameter` becomes
+/// `compute-root-signature` rather than the coarse `invalid-argument`. The last
+/// arm is the named `execution` fallback, so no refusal is ever published
+/// without a class.
 pub fn classify_refusal(reason: &str) -> &'static str {
     let reason = reason.to_ascii_lowercase();
     let contains = |needle: &str| reason.contains(needle);
@@ -1572,6 +1729,23 @@ pub fn classify_refusal(reason: &str) -> &'static str {
         || contains("command is not valid")
     {
         return REFUSAL_CLASS_SEGMENT;
+    }
+    // Only reasons that name compute work are delegated; a graphics reason
+    // mentioning a pipeline stays `missing-pipeline`.
+    let names_compute = contains("compute")
+        || contains("dispatch")
+        || contains("root constant")
+        || contains("root argument")
+        || contains("root signature")
+        || contains("root-signature")
+        || contains("root parameter")
+        || contains("threadgroup")
+        || contains("numthreads");
+    if names_compute {
+        let class = classify_compute_refusal(&reason);
+        if class != REFUSAL_CLASS_UNKNOWN {
+            return class;
+        }
     }
     if contains("not supported") || contains("unsupported") {
         return REFUSAL_CLASS_UNSUPPORTED;
@@ -1672,6 +1846,13 @@ pub struct SubmissionRefusalTelemetry {
     pub unnamed: u64,
     /// Refusals per fixed class word.
     pub classes: BTreeMap<&'static str, u64>,
+    /// Indexed draws the refused submissions carried, summed.
+    ///
+    /// A refused frame that carried `n` indexed draws adds `n`, so a boot can
+    /// say whether the black swapchain had indexed geometry behind a refusal
+    /// rather than only that the frame was refused. A single bounded counter,
+    /// never a per-frame list.
+    pub refused_indexed_draws: u64,
     /// Refused frames per command family the frame carried.
     ///
     /// A mixed frame counts in every family it carried, so these counts can sum
@@ -1696,6 +1877,9 @@ impl SubmissionRefusalTelemetry {
     pub fn merge(&mut self, other: &Self) {
         self.refusals = self.refusals.saturating_add(other.refusals);
         self.unnamed = self.unnamed.saturating_add(other.unnamed);
+        self.refused_indexed_draws = self
+            .refused_indexed_draws
+            .saturating_add(other.refused_indexed_draws);
         for (class, count) in &other.classes {
             let slot = self.classes.entry(class).or_insert(0);
             *slot = slot.saturating_add(*count);
@@ -1723,7 +1907,20 @@ impl SubmissionRefusalTelemetry {
             .map(|(class, count)| format!("\"{class}\": {count}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let families = self
+        // The bounded seven-word view of the same refusals. A class outside the
+        // compute cause families is attributed to `unknown`; the full census is
+        // still published as `refusal_classes`.
+        let mut families: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for (class, count) in &self.classes {
+            let slot = families.entry(host_refusal_family(class)).or_insert(0);
+            *slot = slot.saturating_add(*count);
+        }
+        let host_classes = families
+            .iter()
+            .map(|(class, count)| format!("\"{class}\": {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let refusal_families = self
             .families
             .iter()
             .map(|(family, count)| format!("\"{family}\": {count}"))
@@ -1741,12 +1938,14 @@ impl SubmissionRefusalTelemetry {
         );
         format!(
             "\"refusals_classified\": {},\n  \"unnamed_refusals\": {},\n  \
+             \"refused_indexed_draws\": {},\n  \
              \"refusal_classes\": {{{classes}}},\n  \
-             \"refusal_families\": {{{families}}},\n  \
+             \"host_refusal_classes\": {{{host_classes}}},\n  \
+             \"refusal_families\": {{{refusal_families}}},\n  \
              \"last_refusal_class\": {class},\n  \
              \"last_refusal_family\": {family},\n  \
              \"last_refusal_reason\": {reason}",
-            self.refusals, self.unnamed
+            self.refusals, self.unnamed, self.refused_indexed_draws
         )
     }
 }
@@ -1840,8 +2039,7 @@ pub struct IpcHost<E: BatchExecutor> {
     host_compute_dispatch_encoded: u64,
     /// Those commands in a submission the executor refused.
     host_compute_dispatch_refused: u64,
-    /// Named compute refusal classes (`state`, `stage-set`, `translation`,
-    /// `registration`, `root-signature`).
+    /// Named compute refusal classes ([`COMPUTE_REFUSAL_CLASSES`]).
     host_compute_refusal_classes: BTreeMap<&'static str, u64>,
     /// The bounded text of the last compute refusal.
     host_compute_refusal_reason: Option<String>,
@@ -1851,6 +2049,17 @@ pub struct IpcHost<E: BatchExecutor> {
     host_refusal_families: BTreeMap<&'static str, u64>,
     /// Refusals that had no class. Always zero.
     host_refusal_unnamed: u64,
+    /// Indexed draws carried by refused submissions, summed.
+    host_refusal_indexed_draws: u64,
+    /// Clear ops on accepted v3 submissions: explicit clears folded into a
+    /// continuation pass plus pass-load clears encoded in the pass descriptor.
+    host_clear_ops_encoded: u64,
+    /// Explicit `Clear*View` commands on accepted submissions (folded into a
+    /// continuation pass by the planner).
+    host_clear_ops_folded: u64,
+    /// `BeginRenderPass` load actions equal to `Clear` on accepted submissions
+    /// (executed by the pass itself, not folded into a separate clear).
+    host_clear_ops_pass_load: u64,
     /// Class of the last refusal.
     host_refusal_last_class: Option<&'static str>,
     /// Primary family of the last refusal.
@@ -1959,6 +2168,10 @@ impl<E: BatchExecutor> IpcHost<E> {
             host_refusal_classes: BTreeMap::new(),
             host_refusal_families: BTreeMap::new(),
             host_refusal_unnamed: 0,
+            host_refusal_indexed_draws: 0,
+            host_clear_ops_encoded: 0,
+            host_clear_ops_folded: 0,
+            host_clear_ops_pass_load: 0,
             host_refusal_last_class: None,
             host_refusal_last_family: None,
             host_refusal_reason: None,
@@ -2076,6 +2289,9 @@ impl<E: BatchExecutor> IpcHost<E> {
             host_pipeline_cache_hits: self.host_pipeline_cache_hits,
             compute: self.compute_telemetry(),
             refusals: self.refusal_telemetry(),
+            clear_ops_encoded: self.host_clear_ops_encoded,
+            clear_ops_folded: self.host_clear_ops_folded,
+            clear_ops_pass_load: self.host_clear_ops_pass_load,
             pipeline_refusal_classes: self.host_pipeline_refusal_classes.clone(),
             vertex_layout_guest: self.vertex_layout_guest,
             vertex_layout_signature: self.vertex_layout_signature,
@@ -2241,6 +2457,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             refusals: self.host_refusal_classes.values().copied().sum(),
             unnamed: self.host_refusal_unnamed,
             classes: self.host_refusal_classes.clone(),
+            refused_indexed_draws: self.host_refusal_indexed_draws,
             families: self.host_refusal_families.clone(),
             last_class: self.host_refusal_last_class,
             last_family: self.host_refusal_last_family,
@@ -2275,6 +2492,9 @@ impl<E: BatchExecutor> IpcHost<E> {
             reason
         };
         self.refused_submissions = self.refused_submissions.saturating_add(1);
+        self.host_refusal_indexed_draws = self
+            .host_refusal_indexed_draws
+            .saturating_add(families.draw_indexed);
         self.last_error = Some(reason.clone());
         let class = if class.is_empty() {
             // Unreachable through the debug assertion, but a release build must
@@ -2304,6 +2524,49 @@ impl<E: BatchExecutor> IpcHost<E> {
         self.host_refusal_last_class = Some(class);
         self.host_refusal_last_family = Some(families.primary());
         self.host_refusal_reason = Some(reason);
+    }
+
+    /// Counts the clear work one accepted v3 submission encoded.
+    ///
+    /// `folded` counts explicit `Clear*View` commands the planner folded into a
+    /// continuation pass; `pass_load` counts `BeginRenderPass` attachments whose
+    /// load action is `Clear`. `encoded` is their sum, so a boot can tell
+    /// "clears execute as load actions" (`encoded > folded`) from "clears are
+    /// explicit and folded" (`encoded == folded`) or "no clear reached the
+    /// host" (`encoded == 0`). Only accepted submissions are counted: a refused
+    /// frame encoded nothing.
+    fn note_executed_clears(&mut self, commands: &[CommandV3]) {
+        let mut folded = 0u64;
+        let mut pass_load = 0u64;
+        for command in commands {
+            match command {
+                CommandV3::ClearRenderTargetView(_) | CommandV3::ClearDepthStencilView(_) => {
+                    folded = folded.saturating_add(1);
+                }
+                CommandV3::BeginRenderPass(pass) => {
+                    pass_load = pass_load.saturating_add(
+                        pass.colors
+                            .iter()
+                            .filter(|color| color.load == crate::wire_v3::LoadOp::Clear)
+                            .count() as u64,
+                    );
+                    if let Some(depth) = &pass.depth_stencil {
+                        if depth.depth_load == crate::wire_v3::LoadOp::Clear {
+                            pass_load = pass_load.saturating_add(1);
+                        }
+                        if depth.stencil_load == crate::wire_v3::LoadOp::Clear {
+                            pass_load = pass_load.saturating_add(1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.host_clear_ops_folded = self.host_clear_ops_folded.saturating_add(folded);
+        self.host_clear_ops_pass_load = self.host_clear_ops_pass_load.saturating_add(pass_load);
+        self.host_clear_ops_encoded = self
+            .host_clear_ops_encoded
+            .saturating_add(folded.saturating_add(pass_load));
     }
 
     /// Counts one named host pipeline-step refusal class.
@@ -3057,7 +3320,8 @@ impl<E: BatchExecutor> IpcHost<E> {
             }
             let reason =
                 "version 3 submission references an unregistered allocation, texture or sampler";
-            self.note_compute_dispatch_refusal("registration", dispatches, reason);
+            crate::macos::trace::note_refused_work(&submission.commands);
+            self.note_compute_dispatch_refusal(REFUSAL_CLASS_COMPUTE_BINDING, dispatches, reason);
             self.note_refusal(
                 ReplyStatus::UnknownHandle,
                 REFUSAL_CLASS_UNKNOWN_HANDLE,
@@ -3093,7 +3357,8 @@ impl<E: BatchExecutor> IpcHost<E> {
                     "list {} generation {} was already executed",
                     identity.list_id, identity.list_generation
                 );
-                self.note_compute_dispatch_refusal("ledger", dispatches, &reason);
+                crate::macos::trace::note_refused_work(&submission.commands);
+                self.note_compute_dispatch_refusal(REFUSAL_CLASS_UNKNOWN, dispatches, &reason);
                 self.note_refusal(
                     ReplyStatus::AlreadyExecuted,
                     REFUSAL_CLASS_LEDGER,
@@ -3104,7 +3369,8 @@ impl<E: BatchExecutor> IpcHost<E> {
             }
             Err(_) => {
                 let reason = "the list ledger refused a claim (capacity)";
-                self.note_compute_dispatch_refusal("ledger", dispatches, reason);
+                crate::macos::trace::note_refused_work(&submission.commands);
+                self.note_compute_dispatch_refusal(REFUSAL_CLASS_UNKNOWN, dispatches, reason);
                 self.note_refusal(
                     ReplyStatus::ExecutionFailed,
                     REFUSAL_CLASS_LEDGER,
@@ -3164,6 +3430,7 @@ impl<E: BatchExecutor> IpcHost<E> {
         // `attempted > 0` and `encoded == 0` therefore names the executor, not
         // the guest registration path.
         let dispatches = Self::v3_dispatch_count(submission);
+        let families = WorkFamilies::from_v3(&submission.commands);
         let (reply, refusal_reason) = match self.executor.submit_v3_with_root_plan(
             submission,
             allocations,
@@ -3173,12 +3440,10 @@ impl<E: BatchExecutor> IpcHost<E> {
                 let reason = (reply.status != ReplyStatus::Ok)
                     .then(|| format!("the executor answered {:?}", reply.status));
                 if let Some(reason) = &reason {
-                    self.note_refusal(
-                        reply.status,
-                        classify_refusal(reason),
-                        WorkFamilies::from_v3(&submission.commands),
-                        reason,
-                    );
+                    crate::macos::trace::note_refused_work(&submission.commands);
+                    self.note_refusal(reply.status, classify_refusal(reason), families, reason);
+                } else {
+                    self.note_executed_clears(&submission.commands);
                 }
                 (reply, reason)
             }
@@ -3188,10 +3453,11 @@ impl<E: BatchExecutor> IpcHost<E> {
                 // kept for telemetry; the guest status stays ExecutionFailed.
                 let reason = format!("Metal execution failed: {error}");
                 tracing::error!(sequence = submission.sequence, reason = %reason, "Metal submission failed");
+                crate::macos::trace::note_refused_work(&submission.commands);
                 self.note_refusal(
                     ReplyStatus::ExecutionFailed,
                     classify_refusal(&reason),
-                    WorkFamilies::from_v3(&submission.commands),
+                    families,
                     &reason,
                 );
                 (
@@ -3218,7 +3484,8 @@ impl<E: BatchExecutor> IpcHost<E> {
                 let reason = refusal_reason
                     .as_deref()
                     .unwrap_or("the executor refused the compute dispatch");
-                self.note_compute_dispatch_refusal("pipeline", dispatches, reason);
+                let class = classify_compute_refusal(reason);
+                self.note_compute_dispatch_refusal(class, dispatches, reason);
             }
         }
         reply
@@ -3802,14 +4069,11 @@ impl<E: BatchExecutor> IpcHost<E> {
         let compute = request.kind == PIPELINE_KIND_COMPUTE;
         if let Err(reason) = validate_pipeline_v3(request) {
             if compute {
-                let class = if reason.contains("threadgroup") {
+                if reason.contains("threadgroup") {
                     self.host_compute_threadgroup_invalid =
                         self.host_compute_threadgroup_invalid.saturating_add(1);
-                    "state"
-                } else {
-                    "stage-set"
-                };
-                self.note_compute_refusal(class, reason);
+                }
+                self.note_compute_refusal(REFUSAL_CLASS_COMPUTE_SHADER, reason);
             }
             return self.reject_host_translation(reason);
         }
@@ -3822,7 +4086,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                 Err(_) => {
                     if compute {
                         self.note_compute_refusal(
-                            "root-signature",
+                            REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE,
                             "the root-signature file is missing or unreadable",
                         );
                     }
@@ -3843,7 +4107,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                         pipeline_stage_label(stage.stage)
                     );
                     if compute {
-                        self.note_compute_refusal("stage-file", &reason);
+                        self.note_compute_refusal(REFUSAL_CLASS_COMPUTE_SHADER, &reason);
                     }
                     return self.reject_host_translation(reason);
                 }
@@ -3895,7 +4159,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                 pool_error_category(error)
             );
             if compute {
-                self.note_compute_refusal("translation", &reason);
+                self.note_compute_refusal(REFUSAL_CLASS_COMPUTE_SHADER, &reason);
             }
             return self.reject_host_translation(reason);
         }
@@ -3925,7 +4189,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             Ok(abi) => abi,
             Err(reason) => {
                 if compute {
-                    self.note_compute_refusal("reflection", &reason);
+                    self.note_compute_refusal(REFUSAL_CLASS_COMPUTE_SHADER, &reason);
                 }
                 return self.reject_host_translation(reason);
             }
@@ -4086,7 +4350,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                 pipeline_kind_label(request.kind)
             );
             if compute {
-                self.note_compute_refusal("registration", &reason);
+                self.note_compute_refusal(REFUSAL_CLASS_COMPUTE_PIPELINE, &reason);
             }
             return self.reject_host_translation(reason);
         }
@@ -8947,7 +9211,13 @@ exit 0
         assert_eq!(stats.host_pipeline_translations_refused, 1);
         assert_eq!(stats.compute.pipelines_registered, 0);
         assert_eq!(stats.compute.threadgroup_invalid, 1);
-        assert_eq!(stats.compute.refusal_classes.get("state"), Some(&1));
+        assert_eq!(
+            stats
+                .compute
+                .refusal_classes
+                .get(REFUSAL_CLASS_COMPUTE_SHADER),
+            Some(&1)
+        );
         assert_eq!(
             stats.compute.last_refusal_reason.as_deref(),
             Some(reason.as_str())
@@ -9039,6 +9309,60 @@ exit 0
         ] {
             assert!(REFUSAL_CLASSES.contains(&class), "{class} is published");
         }
+    }
+
+    /// The Boot #42 reason is a signature defect, not a generic invalid
+    /// argument: the coarse class could not separate a missing declaration from
+    /// a binding or PSO failure.
+    #[test]
+    fn the_refusal_classifier_names_boot_42_by_compute_cause() {
+        let reason = "root constants name no declared root parameter";
+        assert_eq!(
+            classify_compute_refusal(reason),
+            REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE
+        );
+        assert_eq!(
+            classify_refusal(&format!("Metal execution failed: {reason}")),
+            REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE
+        );
+        assert_eq!(
+            classify_compute_refusal("root constants slot 3 range 4..8 is outside the signature"),
+            REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT
+        );
+        assert_eq!(
+            classify_compute_refusal("compute descriptor table set 0 did not resolve"),
+            REFUSAL_CLASS_COMPUTE_BINDING
+        );
+        assert_eq!(
+            classify_compute_refusal("compute pipeline 9 is not registered"),
+            REFUSAL_CLASS_COMPUTE_PIPELINE
+        );
+        assert_eq!(
+            classify_compute_refusal("compute stage translation failed: irconverter"),
+            REFUSAL_CLASS_COMPUTE_SHADER
+        );
+        assert_eq!(
+            classify_compute_refusal("command is not valid in a compute segment"),
+            REFUSAL_CLASS_SEGMENT
+        );
+        assert_eq!(
+            classify_compute_refusal("a diagnostic nobody has seen before"),
+            REFUSAL_CLASS_UNKNOWN
+        );
+        // Every compute class is published in the fixed vocabulary.
+        for class in COMPUTE_REFUSAL_CLASSES {
+            assert!(REFUSAL_CLASSES.contains(&class), "{class} is published");
+        }
+        // The submission-path rollup keeps the cause and maps anything else to
+        // the bounded `unknown` word.
+        assert_eq!(
+            host_refusal_family(REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE),
+            REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE
+        );
+        assert_eq!(
+            host_refusal_family(REFUSAL_CLASS_LEDGER),
+            REFUSAL_CLASS_UNKNOWN
+        );
     }
 
     /// Host pipeline-step refusals are classified too, so a translation failure
@@ -9143,6 +9467,10 @@ exit 0
         assert_eq!(refusals.refusals, 1, "{refusals:?}");
         assert_eq!(refusals.unnamed, 0, "{refusals:?}");
         assert_eq!(
+            refusals.refused_indexed_draws, 1,
+            "the refused frame carried exactly one indexed draw: {refusals:?}"
+        );
+        assert_eq!(
             refusals.classes.get(REFUSAL_CLASS_SEGMENT),
             Some(&1),
             "the cause, not the dispatch path, names the class: {refusals:?}"
@@ -9181,7 +9509,9 @@ exit 0
         for key in [
             "\"refusals_classified\": 1",
             "\"unnamed_refusals\": 0",
+            "\"refused_indexed_draws\": 1",
             "\"refusal_classes\": {\"segment-domain\": 1}",
+            "\"host_refusal_classes\": {\"segment-domain\": 1}",
             "\"refusal_families\":",
             "\"last_refusal_class\": \"segment-domain\"",
             "\"last_refusal_family\": \"draw_indexed\"",
@@ -9297,7 +9627,7 @@ exit 0
         assert_eq!(stats.compute.dispatch_encoded, 0);
         assert_eq!(stats.compute.dispatch_refused, 1);
         assert_eq!(
-            stats.compute.refusal_classes.get("pipeline"),
+            stats.compute.refusal_classes.get(REFUSAL_CLASS_UNKNOWN),
             Some(&1),
             "a refused dispatch must name its class"
         );
@@ -9378,7 +9708,7 @@ exit 0
         );
         assert_eq!(stats.compute.dispatch_encoded, 1);
         assert_eq!(
-            stats.compute.refusal_classes.get("pipeline"),
+            stats.compute.refusal_classes.get(REFUSAL_CLASS_UNKNOWN),
             Some(&(LEDGER_INFLIGHT_CAPACITY as u64))
         );
         assert_eq!(host.executor.state().v3_executions, 1);

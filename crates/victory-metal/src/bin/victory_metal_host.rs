@@ -564,7 +564,8 @@ struct Stats {
     mesh_dispatches_encoded: u64,
     indirect_encoded: u64,
     render_passes_encoded: u64,
-    clear_ops_encoded: u64,
+    clear_ops_folded: u64,
+    clear_ops_pass_load: u64,
     /// ADR-052: handle class of the last `UnknownHandle` refusal.
     unknown_handle_site: Option<String>,
     /// ADR-052: wire allocation id the last texture refusal named.
@@ -630,7 +631,8 @@ impl Default for Stats {
             mesh_dispatches_encoded: 0,
             indirect_encoded: 0,
             render_passes_encoded: 0,
-            clear_ops_encoded: 0,
+            clear_ops_folded: 0,
+            clear_ops_pass_load: 0,
             unknown_handle_site: None,
             unknown_handle_id: 0,
             memory_space_bound: 0,
@@ -914,7 +916,7 @@ impl BatchExecutor for DaemonExecutor {
             stats.mesh_dispatches_encoded = counters.mesh_dispatches;
             stats.indirect_encoded = counters.indirect;
             stats.render_passes_encoded = counters.render_passes;
-            stats.clear_ops_encoded = counters.clear_ops;
+            stats.clear_ops_folded = counters.clear_ops;
             let (memory_bound, memory_bytes) = self.transport.memory_space_counters();
             stats.memory_space_bound = memory_bound;
             stats.memory_space_bytes = memory_bytes;
@@ -1148,6 +1150,9 @@ fn publish_session_stats(stats: &Arc<Mutex<Stats>>, session: &SessionStats) {
     stats.pool_status = session.pool_status;
     stats.pool = session.pool;
     stats.refusals.merge(&session.refusals);
+    stats.clear_ops_pass_load = stats
+        .clear_ops_pass_load
+        .saturating_add(session.clear_ops_pass_load);
     for (class, count) in &session.pipeline_refusal_classes {
         let slot = stats.pipeline_refusal_classes.entry(class).or_insert(0);
         *slot = slot.saturating_add(*count);
@@ -1494,6 +1499,12 @@ fn write_telemetry(
         .collect::<Vec<_>>()
         .join(", ");
     let host_translated_total: u64 = stats.host_translated_stages.iter().sum();
+    // A clear reaches the boot table either as a pass-load action (executes with
+    // the pass) or as an explicit clear folded into a continuation pass. The two
+    // are published separately so Boot #43 can say which happened.
+    let clear_ops_folded = stats.clear_ops_folded;
+    let clear_ops_pass_load = stats.clear_ops_pass_load;
+    let clear_ops_encoded = clear_ops_folded.saturating_add(clear_ops_pass_load);
     let frame_probe = frame_probe_json();
     let draw_trace = draw_trace_json();
     let state_trace = victory_metal::macos::render::state_trace::report().json_value();
@@ -1559,6 +1570,8 @@ fn write_telemetry(
             "  \"indirect_encoded\": {indirect_encoded},\n",
             "  \"render_passes_encoded\": {render_passes_encoded},\n",
             "  \"clear_ops_encoded\": {clear_ops_encoded},\n",
+            "  \"clear_ops_folded\": {clear_ops_folded},\n",
+            "  \"clear_ops_pass_load\": {clear_ops_pass_load},\n",
             "  \"unknown_handle_site\": {unknown_handle_site},\n",
             "  \"unknown_handle_id\": {unknown_handle_id},\n",
             "  \"memory_space_bound\": {memory_space_bound},\n",
@@ -1645,7 +1658,9 @@ fn write_telemetry(
         mesh_dispatches_encoded = stats.mesh_dispatches_encoded,
         indirect_encoded = stats.indirect_encoded,
         render_passes_encoded = stats.render_passes_encoded,
-        clear_ops_encoded = stats.clear_ops_encoded,
+        clear_ops_encoded = clear_ops_encoded,
+        clear_ops_folded = clear_ops_folded,
+        clear_ops_pass_load = clear_ops_pass_load,
         unknown_handle_site = stats
             .unknown_handle_site
             .as_deref()
@@ -2008,7 +2023,8 @@ impl Clone for Stats {
             mesh_dispatches_encoded: self.mesh_dispatches_encoded,
             indirect_encoded: self.indirect_encoded,
             render_passes_encoded: self.render_passes_encoded,
-            clear_ops_encoded: self.clear_ops_encoded,
+            clear_ops_folded: self.clear_ops_folded,
+            clear_ops_pass_load: self.clear_ops_pass_load,
             unknown_handle_site: self.unknown_handle_site.clone(),
             unknown_handle_id: self.unknown_handle_id,
             memory_space_bound: self.memory_space_bound,
@@ -2328,7 +2344,9 @@ mod draw_trace_json_tests {
             "refused_submissions",
             "refusals_classified",
             "unnamed_refusals",
+            "refused_indexed_draws",
             "refusal_classes",
+            "host_refusal_classes",
             "refusal_families",
             "last_refusal_class",
             "last_refusal_family",
@@ -2388,6 +2406,8 @@ mod draw_trace_json_tests {
             "indirect_encoded",
             "render_passes_encoded",
             "clear_ops_encoded",
+            "clear_ops_folded",
+            "clear_ops_pass_load",
             "unknown_handle_site",
             "unknown_handle_id",
             "memory_space_bound",
