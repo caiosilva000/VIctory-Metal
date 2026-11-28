@@ -540,17 +540,37 @@ fn surface_descriptor_of(texture: objc::Id) -> Option<SurfaceDescriptor> {
     })
 }
 
-/// The pass targets the draw tracer observed, when it is armed.
+/// The pass target the draw tracer observed for the final pass, when armed.
 ///
-/// The sampled pass and the most recent described draw are both real traced
-/// pass targets, and the surface may be either one depending on which pass the
-/// bounded tracer happened to sample. Both are `None` with the tracer off, which
-/// the present trace records as "unarmed" rather than as "no pass".
+/// The most recent *record* is the last draw that was described, so its target
+/// is the final pass target. [`trace::last_sample`] is older: the sampled pass
+/// is selected once per process and can belong to an earlier offscreen pass
+/// that this frame never wrote. Treating that stale sample as a target for every
+/// present made an offscreen attachment look like this frame's final pass, so
+/// the identity census reports a foreign pass target even when the presented
+/// surface was the object the final draw wrote.
+///
+/// The sample is therefore only used when no draw record exists at all. Both
+/// are `None` with the tracer off, which the present trace records as "unarmed"
+/// rather than as "no pass".
 fn observed_pass_targets() -> [Option<trace::TraceTarget>; 2] {
-    [
-        trace::last_sample().and_then(|sample| sample.target),
+    select_final_pass_target(
         trace::last_record().and_then(|record| record.target),
-    ]
+        trace::last_sample().and_then(|sample| sample.target),
+    )
+}
+
+/// Chooses the targets the present identity census may consider: the final draw
+/// record alone when one exists, otherwise the last sampled pass.
+fn select_final_pass_target(
+    record: Option<trace::TraceTarget>,
+    sample: Option<trace::TraceTarget>,
+) -> [Option<trace::TraceTarget>; 2] {
+    if record.is_some() {
+        [record, None]
+    } else {
+        [None, sample]
+    }
 }
 
 /// Records one live `MTLTexture` in the bounded object identity census.
@@ -4624,6 +4644,42 @@ mod tests {
         let mut sorted = samples.to_vec();
         sorted.sort_unstable();
         sorted[sorted.len() / 2].as_secs_f64() * 1_000.0
+    }
+
+    fn target(texture: usize, swapchain: bool) -> trace::TraceTarget {
+        trace::TraceTarget {
+            texture,
+            width: 64,
+            height: 64,
+            format: "rgba8unorm",
+            swapchain,
+        }
+    }
+
+    /// The final draw record is the pass this frame presented; an older sampled
+    /// pass must never be treated as a second target for every present. Without
+    /// this rule a single sampled offscreen pass made every frame look like it
+    /// also wrote a foreign attachment (`surface_pass_targets_not_surface`).
+    #[test]
+    fn the_final_draw_record_wins_over_a_stale_sampled_pass() {
+        let surface = target(0x7000, true);
+        let stale_offscreen = target(0x6000, false);
+
+        assert_eq!(
+            select_final_pass_target(Some(surface), Some(stale_offscreen)),
+            [Some(surface), None],
+            "a draw record exists, so the stale sample is not a target"
+        );
+        assert_eq!(
+            select_final_pass_target(None, Some(stale_offscreen)),
+            [None, Some(stale_offscreen)],
+            "with no record the sampled pass is the only target"
+        );
+        assert_eq!(
+            select_final_pass_target(None, None),
+            [None, None],
+            "an unarmed tracer reports no target"
+        );
     }
 
     #[test]

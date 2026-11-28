@@ -483,7 +483,6 @@ pub(crate) unsafe fn apply_rasterizer(
 /// # Safety
 ///
 /// `enc` must be a live `MTLRenderCommandEncoder`.
-#[allow(dead_code)] // wired into the device render path separately from this module.
 pub(crate) unsafe fn apply_pipeline_rasterizer(
     enc: objc::Id,
     state: &RasterizerState,

@@ -1388,6 +1388,208 @@ const FOUR_K_HEIGHT: u32 = 2160;
 const ALLOC_4K_COLOUR: u64 = 0x4A;
 const ALLOC_4K_DEPTH: u64 = 0x4B;
 
+/// ADR-070 fullscreen cull proof: two three-vertex fullscreen triangles ordered
+/// in opposite NDC winding. The pipeline carries cull `Back` and clockwise
+/// front faces, so only the clockwise copy may reach the rasterizer.
+const CULL_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VOut {
+    float4 position [[position]];
+};
+
+vertex VOut cull_vertex(uint vid [[vertex_id]],
+                        constant float4 *positions [[buffer(0)]]) {
+    VOut out;
+    out.position = positions[vid];
+    return out;
+}
+
+fragment float4 cull_fragment() {
+    return float4(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+fn cull_commands(handle: u64, target: u64, vertex_offset: u64) -> Vec<CommandV3> {
+    vec![
+        CommandV3::BeginRenderPass(BeginRenderPass {
+            colors: vec![colour_attachment(
+                target,
+                LoadOp::Clear,
+                [0.0, 0.0, 0.0, 0.0],
+            )],
+            depth_stencil: None,
+        }),
+        CommandV3::SetGraphicsPipeline(PipelineRef {
+            pipeline_id: handle,
+        }),
+        CommandV3::SetViewport(full_viewport()),
+        CommandV3::SetScissor(scissor(0, 0, EDGE, EDGE)),
+        CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
+        vertex_buffer(vertex_offset, 3 * 16),
+        CommandV3::Draw(DrawState {
+            vertex_count: 3,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        }),
+        CommandV3::EndRenderPass,
+    ]
+}
+
+/// ADR-070: a converted (content-hashed) pipeline's carried rasterizer state
+/// must reach the live encoder for the draws that run with it.
+///
+/// The pipeline carries `CullMode::Back` / `FrontFaceWinding::Clockwise` and the
+/// wire never sends `SetRasterizerState`. Two fullscreen triangles share one
+/// pipeline: the first is counter-clockwise in NDC (back-facing, must be
+/// culled), the second is clockwise (front-facing, must cover every pixel).
+/// The readbacks prove the GPU result and the state trace names the pipeline as
+/// the source: `cull=back/pipeline`, `winding=clockwise/pipeline`.
+#[test]
+fn content_hashed_carried_rasterizer_culls_back_and_draws_front() {
+    let dir = TempDir::new("content-hashed-cull");
+    let Some(library) = compile_metallib(dir.path(), "content_cull", CULL_MSL) else {
+        eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
+        return;
+    };
+
+    // SAFETY: the GPU proofs run with `--test-threads=1`.
+    unsafe {
+        std::env::set_var(
+            victory_metal::macos::render::state_trace::STATE_TRACE_ENV,
+            "1",
+        )
+    };
+    victory_metal::macos::render::state_trace::reset();
+
+    let transport = DirectMetalTransport::new().expect("Metal device should open");
+    let targets = create_targets(&transport);
+    let mut allocations = register_targets(&transport, &targets);
+
+    const HANDLE: u64 = 0x4C00;
+    let state = PipelineState {
+        color_formats: vec![TextureFormat::Rgba8Unorm],
+        depth_format: None,
+        fragment_entry: Some("cull_fragment".to_string()),
+        blend: Some(disabled_blend()),
+        depth_stencil: None,
+        // The carried state under test: cull back faces with clockwise front
+        // faces. Nothing on the wire sets a rasterizer state.
+        rasterizer: Some(RasterizerState {
+            fill: FillMode::Solid,
+            cull: CullMode::Back,
+            front_face: FrontFaceWinding::Clockwise,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_clip: true,
+        }),
+        ..PipelineState::default()
+    }
+    .encode(PipelineStage::Graphics);
+    transport
+        .register_content_hashed_graphics_pipeline(
+            HANDLE,
+            &library,
+            "cull_vertex",
+            &state,
+            PipelineAbi::default(),
+        )
+        .expect("the content-hashed cull pipeline must register");
+
+    // Six vertices, two fullscreen triangles over the same clip-space area.
+    // 0..3 is CCW in NDC -> back-facing under clockwise front faces.
+    // 3..6 is CW in NDC  -> front-facing.
+    let mut positions = Vec::new();
+    for position in [
+        [-1.0f32, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+        [-1.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+    ] {
+        positions.push(position);
+    }
+    let vertex_data = position_bytes(&positions);
+    let mut page = HostPage::new(16 * 1024);
+    page.write(0, &vertex_data);
+    // SAFETY: the page is 16 KiB aligned and outlives both submissions.
+    let vertex_handle = unsafe { transport.register_zerocopy(page.raw(), 16 * 1024) }
+        .expect("the cull vertex page must register");
+    allocations.insert((ALLOC_VERTICES, 1), vertex_handle);
+
+    for (sequence, list_id, target, offset) in [
+        (501, 51, ALLOC_COLOUR0, 0),
+        (502, 52, ALLOC_COLOUR1, 3 * 16),
+    ] {
+        let (reply, _) = transport
+            .submit_v3_with_stats(
+                &SubmissionV3 {
+                    sequence,
+                    list: Some(list(list_id)),
+                    commands: cull_commands(HANDLE, target, offset),
+                },
+                &allocations,
+            )
+            .expect("the cull submission must execute");
+        assert_eq!(reply.status, ReplyStatus::Ok, "sequence {sequence} status");
+        transport.wait_for_gpu().expect("the cull pass completes");
+    }
+
+    let culled = transport
+        .read_render_target_rgba8(&targets.colour0)
+        .expect("culled target readback");
+    assert_eq!(culled.len(), (EDGE * EDGE) as usize);
+    let culled_mismatch = culled.iter().position(|pixel| *pixel != [0, 0, 0, 0]);
+    assert_eq!(
+        culled_mismatch, None,
+        "a back-facing triangle must leave every pixel untouched (first mismatch {culled_mismatch:?})"
+    );
+
+    let drawn = transport
+        .read_render_target_rgba8(&targets.colour1)
+        .expect("front target readback");
+    assert_eq!(drawn.len(), (EDGE * EDGE) as usize);
+    let drawn_mismatch = drawn.iter().position(|pixel| *pixel != [255, 0, 0, 255]);
+    assert_eq!(
+        drawn_mismatch, None,
+        "a front-facing fullscreen triangle must write every pixel (first mismatch {drawn_mismatch:?})"
+    );
+    let drawn_nonzero = drawn.iter().filter(|pixel| **pixel != [0, 0, 0, 0]).count();
+    assert_eq!(drawn_nonzero, (EDGE * EDGE) as usize);
+
+    let report = victory_metal::macos::render::state_trace::report();
+    assert!(report.enabled, "{report:?}");
+    assert_eq!(report.passes, 2, "{report:?}");
+    assert_eq!(report.draws, 2, "{report:?}");
+    assert_eq!(
+        report.rasterizer_applied, 2,
+        "both encoders received the carried rasterizer: {report:?}"
+    );
+    assert_eq!(report.cull, [0, 0, 2], "both draws ran cull back: {report:?}");
+    assert_eq!(
+        report.winding, [2, 0],
+        "both draws ran clockwise front faces: {report:?}"
+    );
+    let pass = report.last_pass.expect("the pass summary is published");
+    assert_eq!(pass.cull, "back/pipeline", "{pass:?}");
+    assert_eq!(pass.winding, "clockwise/pipeline", "{pass:?}");
+    assert_eq!(pass.draws, 1, "{pass:?}");
+    eprintln!(
+        "content_hashed_carried_rasterizer: culled_pixels=0 drawn_pixels={drawn_nonzero} \
+         nonzero_bytes={} line={}",
+        drawn_nonzero * 2,
+        pass.line()
+    );
+
+    transport
+        .unregister_buffer(vertex_handle)
+        .expect("unregister the cull page");
+}
+
 /// Builds and registers one content-hashed, vertex-buffer-free fullscreen PSO.
 fn fullscreen_4k_pipeline(
     transport: &DirectMetalTransport,

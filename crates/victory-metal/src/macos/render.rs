@@ -1507,12 +1507,11 @@ impl<'a> RenderEncoder<'a> {
     /// Applies cull, winding, fill and depth bias carried by a content-hashed
     /// pipeline's `PipelineState`.
     ///
-    /// The contact point for the device render path: a pipeline-selected draw
-    /// that carries [`crate::macos::registry::PipelineState::rasterizer`] should
-    /// call this once per pass that runs with it. Until it does, the encoder
-    /// keeps Metal's default (cull `None`), which the state trace now labels
-    /// `default` rather than `unset`.
-    #[allow(dead_code)] // the device render path calls it in a follow-up change.
+    /// The device render path calls this after binding the pipeline and before
+    /// the draw whenever the content key carries a
+    /// [`crate::macos::registry::PipelineState::rasterizer`]. A pipeline that
+    /// carries none keeps Metal's default (cull `None`), which the state trace
+    /// labels `default` rather than `unset`.
     pub(crate) fn apply_pipeline_rasterizer_state(
         &mut self,
         state: &crate::wire_v3::RasterizerState,
@@ -4436,7 +4435,6 @@ pub mod state_trace {
         }
 
         /// Records the rasterizer state a content-hashed pipeline carries.
-        #[allow(dead_code)] // the device render path does not call it yet; see apply_pipeline_rasterizer_state.
         pub(crate) fn note_pipeline_rasterizer(&mut self, state: &RasterizerState) {
             self.note_rasterizer_source(state, RasterizerSource::Pipeline);
         }
