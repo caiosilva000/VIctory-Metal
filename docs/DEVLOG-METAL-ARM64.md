@@ -2810,3 +2810,168 @@ process; GPU lock free; every worker `target/` pruned. The gate harness invokes
 the launcher with `--keep` and never removes its own `mktemp` directories, so a
 `--runs 2` gate leaves a ~800 MB session behind; the orchestrator pruned it and
 this is a Cycle 24 hygiene item for `aaa-preboot-gate.sh`.
+
+---
+
+# Cycle 24 — the two refusal classes no shader can read
+
+Tag `cycle-24`, head `67542e72` on `integrate/metal-arm64` (base `8ed803a3`,
+tag `cycle-23`). Cycle 23 ended with 587 refused submissions holding 9,624
+indexed draws: 539 were *graphics root constants plan names a non-constant root
+argument* and 48 were *descriptor table plan names a non-table root argument*.
+Both are the same defect: a per-list plan records one identity per wire slot for
+the whole list, so a slot written as one kind under one pipeline is replayed
+against a pipeline whose translated signature declares **no parameter of that
+kind at all**. Refusing those submissions aborts every draw behind them, while
+no shader of the bound pipeline can read the write.
+
+This cycle also had a lawful-input gate that no code change can clear (24.7),
+so all Cycle 24 engineering is proven by clean-room suite, synthetic hardware
+proofs and the pre-boot gate. No external binary was executed.
+
+### 24.1 Inert acceptance, fail-closed (ADR-084, ADR-085)
+
+`DirectMetalTransport` gained one gate,
+`declared_root_kind_count(abi, kind)`: distinct `(space, register, kind)`
+identities counted across the authoritative root-parameter map **and** every
+stage layout. It is the only condition under which a write is accepted inertly.
+
+* `SetRootConstants`, graphics and compute arms: when the bound pipeline's
+  translated signature declares zero `Constants` parameters, the write is
+  accepted, counted in `inert_undeclared_constants`, and a bounded stderr line
+  says `root argument accepted inertly ... declared=0` — deliberately distinct
+  from the refusal vocabulary. `abi_refusals` does not move and the following
+  `Draw`/`DrawIndexed`/`Dispatch` encodes.
+* A signature that declares one or more `Constants` parameters keeps the old
+  path unchanged: resolution, the named refusal, the overrun refusal and
+  `abi_refusals` all still apply. A shader that can read the block is never
+  starved by this change.
+* `SetDescriptorTable` with a non-table plan entry now runs the deterministic
+  `descriptor_table_ladder` instead of refusing immediately: `Declared(slot)`
+  binds and counts `plan_fallbacks` (the Cycle 23 `9145583c` precedent),
+  `NoTable` is the named inert acceptance
+  `inert_undeclared_table_kind` with census `outcome: "inert"`, and
+  `Ambiguous`/`Missing` still refuse by name and count an ABI refusal.
+* Root views were left untouched: the census contains no view-refusal class and
+  no symmetric unreachable case was found, so the conditional scope did not
+  apply.
+
+Safety is a declaration-set argument, not an intent argument: a pipeline
+registers exactly the translated signature it binds against, so zero
+declarations of a kind means no stage of that pipeline has an address to read.
+The residual risk is a pipeline registered with an empty ABI while its shader
+really reads constants; that case is now a counted acceptance rather than a
+refusal, and a nonzero `inert_undeclared_constants` on a pipeline expected to
+declare constants is a defect signal.
+
+### 24.2 Telemetry that can answer the next boot
+
+`telemetry.json` now publishes `inert_undeclared_constants`,
+`inert_undeclared_table_kind` beside `plan_fallbacks`, through the host `Stats`
+snapshot path, and mirrors them in the `ipc_host` aggregate. A flat
+`render_output` object repeats `draws_encoded`, `draw_indexed_encoded`,
+`rt_nonzero_bytes`, `sampled_textures_zero`, `unique_luma_buckets`,
+`frame_crc` without removing or renaming any existing key. `frame_crc` is
+published as a decimal integer so the value survives JSON without a precision
+loss.
+
+`VICTORY_METAL_DRAW_TRACE=1` gains a bounded `indexed_probe`: the pass RT shape,
+and for the first eight real indexed draws the pipeline, index count/format/
+stride, first index and base vertex, the resolved vertex and index allocation
+(id, offset, length, stride), a 256-byte nonzero probe of each, booleans
+`vertex_bytes_nonzero` / `index_bytes_nonzero`, and a fixed-vocabulary
+`zero_source` (`none`, `zero_vertices`, `zero_indices`, `no_rt`, `unknown`).
+That turns "the frame is still uniform" into one named cause instead of a
+bisect.
+
+### 24.3 The gate stopped leaking a session per run
+
+`aaa-preboot-gate.sh` invokes the launcher with `--keep` so it can copy
+`report.txt`, `frames.csv` and `pipelines/` out, and never removed the session it
+had thus preserved: about 800 MB per `--runs 2`. The gate now records every
+session it caused to be kept, copies the artifacts into `--out`, and removes
+exactly those recorded paths after reaping, before work removal. Removal is
+bounded by four checks (absolute, non-empty, `victory-title.*` basename,
+canonical direct child of `$TMPDIR`, not `--out`); a copy failure is now a loud
+exit 3. `--keep-artifacts` (alias `--keep`) preserves the sessions and prints
+their paths. Verdict, checksum, lock restore, process hygiene and exit codes are
+unchanged.
+
+### 24.4 The last known hardware failure was the proof, not the host
+
+`vrab_host_binding_gpu::translated_compute_reads_user_data_and_memory_space`
+asserted 10.0 and measured 0.0 at three bases. The host line on the failing run
+said `plan_present=false plan_entries=0`. The proof submitted **without** the
+root-argument plan the production guest sends, so the plan-less lookup resolved
+wire slot 1 (the UAV) by translated *register* and bound the memory-space SRV
+`s2r1` instead; the shader wrote 10.0 into an unbound UAV address. The proof now
+builds the versioned `VRAB` plan from the same authoritative map the pipeline is
+registered with and submits it: compute 10.0 from `USER_DATA` + `MEMORY_SPACE`
+with the `(1,8)` default counted, graphics still 4 exact pixels, 2/2 ignored
+proofs pass in 0.35 s. It also asserts the converter's declared
+`(space, register, size)` order so a silent misregistration fails loudly.
+
+Two production findings are recorded and **not** landed in this cycle, because
+they change plan-less binding semantics for every guest and need a boot to
+validate: (1) `resolve_wire_root_argument` searches by `register == wire_slot`
+before the flattened slot, so a plan-less view whose register differs from its
+root-parameter index binds the wrong buffer with no refusal and no counter;
+(2) `unique_declared_root_kind` also applies to `Constants`, so a constants write
+at an undeclared slot is silently bound to the signature's only constants block.
+Both are candidates for the adaptive wave; the inert acceptance added here is
+the counted, honest alternative to (2) only when the signature declares nothing.
+
+### 24.5 Regression at `67542e72`
+
+30/30 steps exit 0 (`victory-metal --lib` never wrapped in the GPU lock):
+Win64 `diag` build; Win64 all-targets checks for `victory-metal`, `victory-gpu`
+(diagnostics), `victory-hle`; Win64 and local x86_64 `victory-irconverter`;
+ARM64 `victory_metal_host`; `victory-metal` ARM64 all-targets;
+`victory-metal --lib` **594/0/10**; `victory-shader` **260/0/2** plus 3
+integration; `victory-gpu --lib` **499/0/1** and `root_argument_plan` 11/0;
+`victory` bin 20/0; Wine `victory-hle` **198/0/1** plus ancillary binaries
+(1/0, 1/0, 1 ignored); hardware: `root_constants_gpu` 5/0 (3 new paired cases),
+`fragment_table_binding_gpu` 2/0, `compute_threadgroup_prod_gpu` 2/0,
+`draw_trace_gpu` 1/0/5, `descriptor_table_plan_gpu` 2/0,
+`srv_texture_table_gpu` 7/0, `mixed_segment_gpu` 2/0, `indexed_clear_gpu` 5/0,
+`descriptor_table_kind_gpu` 6/0, `descriptor_table_pipeline2_gpu` 1/0,
+`vrab_host_binding_gpu` 2/0 (both ignored proofs executed); launcher hygiene
+self-test PASS; `git diff --check` clean.
+
+A measurement-integrity note for future cycles: `descriptor_table_kind_gpu`
+acquires `/tmp/victory-gpu.lock` itself. Wrapping it in the external
+`gpu-lock` makes each of its six cases wait 300 s for its own lock and take the
+PARTIAL skip path — the first Cycle 24 pass reported "6 passed in 1803.81 s"
+without executing a single proof. Run unlocked (it self-serialises) and assert
+no `PARTIAL: another GPU run holds` line; the honest numbers are 6 passed in
+0.52 s.
+
+### 24.6 Gate
+
+`aaa-preboot-gate.sh --runs 2 --out ../.swarm/logs/c24-gate-out`: PASS both
+runs, checksum `11527919792119713699` identical to Cycles 21–23, p50/p95/p99
+`0.726/0.812/0.834` and `0.712/0.806/0.850` ms, 1360.75 and 1385.18 FPS, blend
+and texture-table probes exact, fallback 0, session leftovers 0. Run 2's
+launcher swept run 1's session (`session_sweep removed=1`) and the trap removed
+run 2's, so the recorded cleanup count is 1 with 0 leftovers.
+
+### 24.7 The boot gate is blocked on lawful input, not on code
+
+Boot #46/#47 were **not** executed. Cycle 23 closed with an open human gate on
+the local title package's provenance, and the Boot #45b launcher log names the
+guest's virtual drive root as a scene release. Under `AGENTS.md` that is not an
+authorized test asset, so ADR-086 stands: no code change in Cycle 24 can clear
+that gate, and the honest outcome is an unmeasured boot. The wave delivered
+every instrument the next boot needs (`inert_undeclared_constants`,
+`inert_undeclared_table_kind`, `plan_fallbacks`, `render_output`,
+`indexed_probe`) and the boot remains a single human-authorized action.
+
+### 24.8 Hygiene
+
+SSD free 120 GB; zero `victory-title.*`, `victory-aaa-*` and test scratch
+entries under `$TMPDIR` (1,565 host-stage, pool/stdout fixture and indexed
+scratch entries, 6.6 MB, were pruned; the tests still create them per PID and
+should move to guarded temporary directories, a Cycle 25 hygiene item); no
+surviving host, converter, Wine or guest process; GPU lock free; every Wave 24A
+worker `target/` pruned. Frozen state: `integrate/metal-arm64` at `67542e72`,
+tag `cycle-24` annotated.
