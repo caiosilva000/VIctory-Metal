@@ -750,3 +750,190 @@ fn two_title_root_constant_slots_feed_one_block_and_draw_exact_pixels() {
         .unregister_buffer(vertex_id)
         .expect("unregister the test page");
 }
+
+/// Cycle 23B hardware proof: a plan entry whose translated identity the bound
+/// signature does not declare is rerouted through the deterministic ladder and
+/// counted, instead of refusing the whole submission.
+///
+/// Boot #44b refused 633 submissions at `graphics root argument names a
+/// parameter the render signature does not declare`: the plan named a root view
+/// at `(space 1, register 0)`, but the translated render signature lowers title
+/// root views to heap access and declares no parameter of that identity. Here
+/// the render signature declares one root `SRV` at `(space 3, register 7)`; the
+/// plan names an undeclared identity, so the unique-declared-view arm must bind
+/// the declared SRV, count exactly one `plan_fallbacks`, leave `abi_refusals`
+/// at zero, and let the draw encode with the constants block still exact.
+#[test]
+fn an_undeclared_planned_root_view_is_rerouted_and_counted() {
+    let watchdog = Watchdog::start();
+    let dir = TempDir::new("plan-fallback");
+    let Some(metallib) = compile_metallib(dir.path()) else {
+        eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
+        return;
+    };
+
+    let mut vertex_page = HostPage::new(16 * 1024);
+    vertex_page.write(0, &vertex_bytes());
+    vertex_page.write(64, &index_bytes());
+
+    let Some(transport) = open_transport() else {
+        return;
+    };
+    let transport = CaseTransport::lift(transport);
+
+    watchdog.stage(STAGE_REGISTER);
+    // The fragment stage declares the same 24-byte constants block as the
+    // packed-slot test plus one root SRV at an identity the plan will not name.
+    let fragment = RootSignatureLayout::from_parameters(
+        ReflectedStage::Fragment,
+        &[
+            RootParameterSpec {
+                kind: RootParameterKind::Constants,
+                size: 24,
+                register: 0,
+                space: 0,
+            },
+            RootParameterSpec {
+                kind: RootParameterKind::ShaderResourceView,
+                size: 8,
+                register: 7,
+                space: 3,
+            },
+        ],
+    )
+    .expect("a constants block and one root view");
+    let abi = PipelineAbi::graphics(
+        Some(constants_layout(ReflectedStage::Vertex, 8)),
+        Some(fragment),
+    );
+    transport
+        .register_content_hashed_graphics_pipeline(
+            HANDLE_PIPELINE,
+            &metallib,
+            "root_vertex",
+            &encoded_state(&position_layout()),
+            abi,
+        )
+        .expect("the root-view pipeline registers");
+    transport
+        .register_registry_texture(HANDLE_TARGET, rgba8_desc(EDGE, EDGE))
+        .expect("the colour target creates");
+
+    // SAFETY: the page is a live, 16 KiB-aligned allocation that outlives the
+    // transport (declared above it).
+    let vertex_id = unsafe { transport.register_zerocopy(vertex_page.raw(), 16 * 1024) }
+        .expect("the vertex page registers");
+    let mut allocations = HashMap::new();
+    allocations.insert((ALLOC_TARGET, 1), VmBufferId(HANDLE_TARGET));
+    allocations.insert((ALLOC_VERTICES, 1), vertex_id);
+
+    // The two constants entries resolve by their declared identity; title slot
+    // 3 names a root view at `(space 1, register 0)`, which no parameter of the
+    // signature declares.
+    let plan = RootParameterPlan::from_entries(vec![
+        RootPlanEntry {
+            root_parameter: 0,
+            space: 0,
+            kind: PlanArgumentKind::Constants,
+            register: 0,
+            offset: 0,
+            size: 8,
+        },
+        RootPlanEntry {
+            root_parameter: 1,
+            space: 0,
+            kind: PlanArgumentKind::Constants,
+            register: 0,
+            offset: 2,
+            size: 16,
+        },
+        RootPlanEntry {
+            root_parameter: 3,
+            space: 1,
+            kind: PlanArgumentKind::RootView,
+            register: 0,
+            offset: 0,
+            size: 8,
+        },
+    ])
+    .expect("the fallback plan is valid");
+
+    let commands = with_root_constants(
+        draw_commands(),
+        vec![
+            CommandV3::SetRootConstants(RootConstantsV3 {
+                slot: 0,
+                bytes: float_bytes(&[-0.5, 0.0]),
+            }),
+            CommandV3::SetRootConstants(RootConstantsV3 {
+                slot: 1,
+                bytes: float_bytes(&[0.25, 0.6, 0.75, 1.0]),
+            }),
+            CommandV3::SetRootBufferView(victory_metal::wire_v3::RootBufferView {
+                slot: 3,
+                allocation_id: ALLOC_VERTICES,
+                generation: 1,
+                offset: 0,
+                length: 16,
+            }),
+        ],
+    );
+
+    let refusals_before = transport.abi_refusal_count();
+    let fallbacks_before = transport.plan_fallback_count();
+    let counters_before = transport.encode_counters();
+    watchdog.stage(STAGE_SUBMIT);
+    let (reply, _stats) = transport
+        .submit_v3_with_stats_and_plan(
+            &SubmissionV3 {
+                sequence: 1,
+                list: None,
+                commands,
+            },
+            &allocations,
+            Some(&plan),
+        )
+        .expect("a rerouted plan entry must not refuse the submission");
+    transport.wait_for_gpu().expect("the GPU drains");
+
+    watchdog.stage(STAGE_ASSERT);
+    assert_eq!(reply.status, ReplyStatus::Ok, "the list is not refused");
+    assert_eq!(
+        transport.abi_refusal_count(),
+        refusals_before,
+        "a reroute is never an ABI refusal"
+    );
+    assert_eq!(
+        transport.plan_fallback_count() - fallbacks_before,
+        1,
+        "the undeclared view entry was rerouted and counted exactly once"
+    );
+    let counters = transport.encode_counters();
+    assert_eq!(
+        counters.draws_indexed - counters_before.draws_indexed,
+        1,
+        "the indexed draw reached Metal"
+    );
+
+    watchdog.stage(STAGE_READBACK);
+    let pixels = transport
+        .read_registered_texture_rgba8(HANDLE_TARGET)
+        .expect("the colour target reads back");
+    assert_eq!(pixels.len(), PIXELS, "readback size");
+    // The constants still land exactly: the rerouted view did not displace the
+    // packed block.
+    assert_pixel(&pixels, 12, 28, EXACT_PIXEL, "shifted quad, first triangle");
+    assert_pixel(&pixels, 32, 32, CLEAR, "centre is outside the shifted quad");
+    eprintln!(
+        "root_constants_gpu: plan-fallback view slot=3 plan=(1,0) bound=(3,7) \
+         fallbacks=1 refusals=0"
+    );
+
+    watchdog.stage(STAGE_TEARDOWN);
+    transport
+        .wait_for_gpu()
+        .expect("GPU idle before unregistering a page");
+    transport
+        .unregister_buffer(vertex_id)
+        .expect("unregister the test page");
+}

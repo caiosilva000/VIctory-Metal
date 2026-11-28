@@ -1189,6 +1189,16 @@ pub struct DirectMetalTransport {
     /// translated identity" from "the guest sent no plan and the old lookup
     /// still happened to agree".
     legacy_root_bindings: std::sync::atomic::AtomicU64,
+    /// Plan entries whose translated `(space, register, kind)` identity the
+    /// bound pipeline's signature does not declare, rerouted through the
+    /// deterministic ladder instead of refusing the whole submission.
+    ///
+    /// A reroute is neither a refusal (so [`Self::abi_refusal_count`] does not
+    /// move) nor a plan-less binding (so
+    /// [`Self::legacy_root_binding_count`] does not move): the submission did
+    /// carry a plan entry, and the bound signature lowered that argument to
+    /// heap/memory access with no root parameter of its own identity.
+    plan_fallbacks: std::sync::atomic::AtomicU64,
     /// MEMORY_SPACE parameters bound to a default zero-filled buffer.
     memory_space_bound: std::sync::atomic::AtomicU64,
     /// Bytes allocated for those default MEMORY_SPACE buffers.
@@ -1293,6 +1303,7 @@ impl DirectMetalTransport {
             encode_counters: crate::macos::trace::EncodeCounters::default(),
             abi_refusals: std::sync::atomic::AtomicU64::new(0),
             legacy_root_bindings: std::sync::atomic::AtomicU64::new(0),
+            plan_fallbacks: std::sync::atomic::AtomicU64::new(0),
             memory_space_bound: std::sync::atomic::AtomicU64::new(0),
             memory_space_bytes: std::sync::atomic::AtomicU64::new(0),
             descriptor_table_inert_acceptances: std::sync::atomic::AtomicU64::new(0),
@@ -1445,6 +1456,23 @@ impl DirectMetalTransport {
 
     fn count_legacy_root_binding(&self) {
         self.legacy_root_bindings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Plan entries the bound signature did not declare and the deterministic
+    /// ladder rerouted onto a kind-matching parameter.
+    ///
+    /// Published with the other transport counters (`plan_fallbacks`): a boot
+    /// can tell "every planned entry resolved by its translated identity" from
+    /// "the bound signature lowered that argument, and the ladder placed it".
+    /// A reroute is never an `abi_refusal`, so the batch still encodes.
+    pub fn plan_fallback_count(&self) -> u64 {
+        self.plan_fallbacks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count_plan_fallback(&self) {
+        self.plan_fallbacks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -6285,15 +6313,24 @@ fn root_slot_declares_argument(
 /// Resolves one planned wire root argument to the translated parameter it
 /// names, or refuses it by name.
 ///
-/// The plan entry is authoritative: a guest that recorded it named a translated
-/// register identity, so a layout that does not declare that identity is a
-/// counted ABI refusal instead of a binding at the wrong parameter. The entry's
-/// kind must also match the command (a `SetRootBufferView` cannot consume a
-/// root-constants record).
+/// The plan entry is authoritative when the bound signature declares its
+/// translated `(space, register, kind)` identity: the entry resolves through
+/// the plan and no fallback is counted. The entry's kind must match the command
+/// (a `SetRootBufferView` cannot consume a root-constants record); a kind
+/// mismatch is a named refusal, unchanged.
+///
+/// A translated signature that does not declare the identity is not a reason to
+/// refuse the whole submission: the boot signature `[0:s0r0/constants/48]`
+/// lowers every title root view to heap access, so a title slot that named a
+/// root view has no declared parameter of its own. Such an entry falls back to
+/// [`fallback_root_argument`] (the deterministic ladder) and is counted in
+/// [`DirectMetalTransport::plan_fallback_count`]. Only a signature that cannot
+/// express the argument at all is refused by name.
 fn planned_root_parameter(
     transport: &DirectMetalTransport,
     abi: &PipelineAbi,
     entry: &RootPlanEntry,
+    pipeline_id: u64,
     wire_slot: u16,
     site: RootArgumentSite,
 ) -> Result<RootParameterSlot, PrepareAbort> {
@@ -6308,19 +6345,102 @@ fn planned_root_parameter(
         );
         return Err(MetalError::InvalidArg(site.mismatched).into());
     }
-    if let Some(slot) = declared_root_argument(abi, entry.space, entry.register, site.kind) {
-        return Ok(slot);
+    match resolve_planned_argument(abi, entry, wire_slot, site.kind) {
+        PlannedArgument::Declared(slot) => Ok(slot),
+        PlannedArgument::Fallback(slot) => {
+            transport.count_plan_fallback();
+            note_plan_fallback(pipeline_id, site.domain, wire_slot, entry, slot);
+            Ok(slot)
+        }
+        PlannedArgument::Unresolved => {
+            transport.count_abi_refusal();
+            let reason = undeclared_plan_refusal(site.domain);
+            root_refusal_census::note(
+                site.domain,
+                wire_slot,
+                Some(entry.space),
+                Some(entry.register),
+                reason,
+            );
+            Err(MetalError::InvalidArg(reason).into())
+        }
     }
-    transport.count_abi_refusal();
-    let reason = undeclared_plan_refusal(site.domain);
-    root_refusal_census::note(
-        site.domain,
-        wire_slot,
-        Some(entry.space),
-        Some(entry.register),
-        reason,
-    );
-    Err(MetalError::InvalidArg(reason).into())
+}
+
+/// How one plan entry resolves against the bound pipeline's root signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlannedArgument {
+    /// The plan's translated `(space, register, kind)` is declared: the entry
+    /// resolved through the plan itself.
+    Declared(RootParameterSlot),
+    /// The identity is absent; a kind-matching ladder step rerouted the entry.
+    Fallback(RootParameterSlot),
+    /// No declared parameter of the command's kind can express the argument.
+    Unresolved,
+}
+
+/// Resolves a planned root argument, falling back to the deterministic ladder.
+///
+/// The plan's translated identity is tried first. When the bound signature does
+/// not declare it, [`fallback_root_argument`] may still name a parameter of the
+/// command's kind; that reroute is reported as
+/// [`PlannedArgument::Fallback`] so the caller counts it instead of refusing.
+/// Nothing in the signature can express the argument otherwise.
+fn resolve_planned_argument(
+    abi: &PipelineAbi,
+    entry: &RootPlanEntry,
+    wire_slot: u16,
+    kind: PlanArgumentKind,
+) -> PlannedArgument {
+    if let Some(slot) = declared_root_argument(abi, entry.space, entry.register, kind) {
+        return PlannedArgument::Declared(slot);
+    }
+    fallback_root_argument(abi, wire_slot, kind).map_or(
+        PlannedArgument::Unresolved,
+        PlannedArgument::Fallback,
+    )
+}
+
+/// The deterministic ladder a plan entry falls back to when the bound signature
+/// does not declare its translated identity.
+///
+/// The rule is deliberately narrow so a fallback never stands in for a
+/// different argument: **every step returns a parameter whose kind carries the
+/// command** ([`root_kind_matches`]), and only these steps are allowed:
+///
+/// 1. the first stage parameter whose register equals the wire slot — the
+///    title's root-parameter index, which is the identity the plan was derived
+///    from — and whose kind carries the command;
+/// 2. the unique declared parameter of the command's kind
+///    ([`unique_declared_root_kind`]): one identity only, so binding it is
+///    unambiguous; two distinct declarations skip this step instead of guessing;
+/// 3. the legacy flattened wire slot ([`PipelineAbi::root_parameter`]), kept
+///    only when its kind carries the command.
+///
+/// `None` means the signature declares nothing the command's kind can bind: the
+/// caller refuses by name, because no fallback can express the argument.
+fn fallback_root_argument(
+    abi: &PipelineAbi,
+    wire_slot: u16,
+    kind: PlanArgumentKind,
+) -> Option<RootParameterSlot> {
+    if let Some(slot) = abi.layouts().find_map(|layout| {
+        layout
+            .parameters()
+            .iter()
+            .find(|parameter| {
+                parameter.register() == u32::from(wire_slot)
+                    && root_kind_matches(parameter.kind(), kind)
+            })
+            .map(parameter_slot)
+    }) {
+        return Some(slot);
+    }
+    if let Some(slot) = unique_declared_root_kind(abi, kind) {
+        return Some(slot);
+    }
+    abi.root_parameter(usize::from(wire_slot))
+        .filter(|slot| root_kind_matches(slot.kind(), kind))
 }
 
 /// The declaration a translated `(space, register, kind)` identity names,
@@ -6695,9 +6815,12 @@ pub fn root_argument_refusals() -> root_refusal_census::RootArgumentRefusals {
 /// selected pipeline.
 ///
 /// A plan entry for the slot is resolved by its translated `(space, register,
-/// kind)`; a plan entry that names no declared parameter is a counted ABI
-/// refusal. Without a plan entry the legacy wire-slot lookup is kept, exactly as
-/// a guest that predates the plan expects, and counted separately through
+/// kind)`, and a plan entry whose identity the bound signature does not declare
+/// falls back to the deterministic ladder (counted in
+/// [`DirectMetalTransport::plan_fallback_count`]); only a signature that cannot
+/// express the argument is a counted ABI refusal. Without a plan entry the
+/// legacy wire-slot lookup is kept, exactly as a guest that predates the plan
+/// expects, and counted separately through
 /// [`DirectMetalTransport::count_legacy_root_binding`]. `pipeline_id` is the
 /// bound pipeline of the active encoder domain; it is named, with the first
 /// [`ROOT_REFUSAL_DECLARED_SLOTS`] declared slots of that pipeline's signature,
@@ -6712,7 +6835,7 @@ fn resolve_wire_root_argument(
     site: RootArgumentSite,
 ) -> Result<RootParameterSlot, PrepareAbort> {
     if let Some(entry) = plan.and_then(|plan| plan.entry(wire_slot)) {
-        return planned_root_parameter(transport, abi, entry, wire_slot, site);
+        return planned_root_parameter(transport, abi, entry, pipeline_id, wire_slot, site);
     }
     // Without a plan entry, a translated parameter is still derivable from the
     // converter's own reflection: its register numbers follow the shader's
@@ -6741,11 +6864,53 @@ fn resolve_wire_root_argument(
     // that declare the same `(space, register)` identity are one declaration;
     // the widest declared size is kept, so the resolved block is never narrower
     // than a stage's own declaration.
+    if let Some(slot) = unique_declared_root_kind(abi, site.kind) {
+        return Ok(slot);
+    }
+    transport.count_legacy_root_binding();
+    // Bounded stderr (the daemon installs no tracing subscriber): the pipeline,
+    // the domain, the wire slot and the first declared slots of the bound
+    // signature are what an operator needs; no title text and no signature
+    // bytes are reproduced. `fallback=no` says the slot was not rerouted through
+    // the plan ladder.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: legacy root binding pipeline={pipeline_id} domain={} wire_slot={wire_slot} plan_present={} plan_entries={} fallback=no declared=[{}]",
+            site.domain.noun(),
+            plan.is_some(),
+            plan.map_or(0, |plan| plan.len()),
+            declared_slot_summary(abi),
+        );
+    }
+    abi.root_parameter(usize::from(wire_slot)).ok_or_else(|| {
+        transport.count_abi_refusal();
+        // The wire carries no register space: without a plan entry the space
+        // of the refused argument is unknown, and the census says so instead
+        // of inventing one.
+        root_refusal_census::note(site.domain, wire_slot, None, None, site.undeclared);
+        MetalError::InvalidArg(site.undeclared).into()
+    })
+}
+
+/// The unique declared parameter of `kind`, or `None` when the signature
+/// declares none or more than one identity.
+///
+/// Stages that declare the same `(space, register, kind)` identity are one
+/// declaration and the widest declared size is kept, so a resolved block is
+/// never narrower than a stage's own declaration. Two *different* identities of
+/// the kind make the answer ambiguous, and the caller keeps its named refusal
+/// instead of guessing between them.
+fn unique_declared_root_kind(
+    abi: &PipelineAbi,
+    kind: PlanArgumentKind,
+) -> Option<RootParameterSlot> {
     let mut only: Option<RootParameterSlot> = None;
     let mut several = false;
     for layout in abi.layouts() {
         for parameter in layout.parameters() {
-            if !root_kind_matches(parameter.kind(), site.kind) {
+            if !root_kind_matches(parameter.kind(), kind) {
                 continue;
             }
             let slot = parameter_slot(parameter);
@@ -6769,33 +6934,36 @@ fn resolve_wire_root_argument(
             }
         }
     }
-    if !several && let Some(slot) = only {
-        return Ok(slot);
-    }
-    transport.count_legacy_root_binding();
-    // Bounded stderr (the daemon installs no tracing subscriber): the pipeline,
-    // the domain, the wire slot and the first declared slots of the bound
-    // signature are what an operator needs; no title text and no signature
-    // bytes are reproduced.
+    if several { None } else { only }
+}
+
+/// Bounded stderr evidence that a plan entry was rerouted.
+///
+/// The daemon installs no tracing subscriber, so one line per rerouted entry
+/// (at most eight) names the pipeline, the domain, the wire slot, the plan's
+/// own identity and the parameter the ladder bound. A boot log therefore shows
+/// which entries were rerouted and onto what; no title text is reproduced.
+fn note_plan_fallback(
+    pipeline_id: u64,
+    domain: RootDomain,
+    wire_slot: u16,
+    entry: &RootPlanEntry,
+    bound: RootParameterSlot,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NOTES: AtomicU64 = AtomicU64::new(0);
     if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
         eprintln!(
-            "victory-metal-host: legacy root binding pipeline={pipeline_id} domain={} wire_slot={wire_slot} plan_present={} plan_entries={} declared=[{}]",
-            site.domain.noun(),
-            plan.is_some(),
-            plan.map_or(0, |plan| plan.len()),
-            declared_slot_summary(abi),
+            "victory-metal-host: legacy root binding pipeline={pipeline_id} domain={} wire_slot={wire_slot} plan_present=true plan_kind={} plan_space={} plan_register={} fallback=yes bound_space={} bound_register={} bound_kind={}",
+            domain.noun(),
+            entry.kind.name(),
+            entry.space,
+            entry.register,
+            bound.space(),
+            bound.register(),
+            root_parameter_kind_name(bound.kind()),
         );
     }
-    abi.root_parameter(usize::from(wire_slot)).ok_or_else(|| {
-        transport.count_abi_refusal();
-        // The wire carries no register space: without a plan entry the space
-        // of the refused argument is unknown, and the census says so instead
-        // of inventing one.
-        root_refusal_census::note(site.domain, wire_slot, None, None, site.undeclared);
-        MetalError::InvalidArg(site.undeclared).into()
-    })
 }
 
 /// Declared root-parameter slots named in one bounded refusal line.
@@ -6918,13 +7086,16 @@ fn unique_stage_table_candidate(
 ///
 /// The rule is total and identical for the compute and graphics arms:
 ///
-/// 1. a plan entry for the set wins; a plan entry naming a non-table argument is
-///    a counted ABI refusal (and a census key, because it explains the miss);
-/// 2. a plan entry naming a table the bound pipeline declares none of is a
-///    genuine stale/correlated set: a NEW named refusal
-///    (`descriptor table set names a table the bound pipeline does not declare`)
-///    counted in [`DirectMetalTransport::descriptor_table_stale_refusal_count`],
-///    never confused with "no declared root parameter";
+/// 1. a plan entry for the set is tried first; a plan entry naming a non-table
+///    argument is a counted ABI refusal (and a census key, because it explains
+///    the miss);
+/// 2. a plan entry naming no declared table is **not** a refusal by itself: the
+///    bound signature may have lowered that table to directly indexed heap
+///    access, so the set falls through to steps 3–5 (counted in
+///    [`DirectMetalTransport::plan_fallback_count`]) and only a set that truly
+///    resolves nowhere is refused as stale/correlated (counted in
+///    [`DirectMetalTransport::descriptor_table_stale_refusal_count`]). The plan
+///    entry never prevents a table the ladder can place;
 /// 3. without a plan entry, the kind-compatible ordinal rule of
 ///    [`PipelineAbi::descriptor_table_for_set_kind`]: a shape-incompatible
 ///    ordinal is rerouted to the unique declared table whose range accepts the
@@ -6965,50 +7136,68 @@ fn resolve_descriptor_table_set(
             )
             .into());
         }
-        if let Some(slot) = abi.root_parameter_for_argument(
-            entry.space,
-            entry.register,
-            PlanArgumentKind::DescriptorTable,
-        ) {
-            return Ok(Some(slot));
+        match resolve_planned_table(abi, entry, table) {
+            PlannedTable::Declared(slot) => return Ok(Some(slot)),
+            PlannedTable::Fallback(slot) => {
+                // The plan named no declared identity, but the ladder placed
+                // the set on a declared table: reroute and count instead of
+                // refusing the whole submission.
+                transport.count_plan_fallback();
+                note_descriptor_table_event(abi, plan, pipeline_id, set, OUTCOME_PLAN_FALLBACK);
+                note_plan_table_fallback(pipeline_id, set, entry, &slot);
+                return Ok(Some(slot));
+            }
+            PlannedTable::Ambiguous => {
+                note_descriptor_table_event(
+                    abi,
+                    plan,
+                    pipeline_id,
+                    set,
+                    crate::macos::trace::OUTCOME_REFUSED,
+                );
+                transport.count_abi_refusal();
+                return Err(MetalError::InvalidArg(
+                    "descriptor table set is ambiguous across shader stages",
+                )
+                .into());
+            }
+            PlannedTable::NoTable => {
+                // The bound signature expresses no table at all: a named,
+                // counted inert acceptance, exactly as for a plan-less set.
+                note_descriptor_table_event(
+                    abi,
+                    plan,
+                    pipeline_id,
+                    set,
+                    crate::macos::trace::OUTCOME_INERT,
+                );
+                transport.count_descriptor_table_inert_acceptance();
+                return Ok(None);
+            }
+            PlannedTable::Unresolved => {
+                // The plan named a table, the signature declares tables, and no
+                // ordinal/shape rule can place the set: a genuinely
+                // stale/correlated set.
+                note_descriptor_table_event(
+                    abi,
+                    plan,
+                    pipeline_id,
+                    set,
+                    crate::macos::trace::OUTCOME_STALE,
+                );
+                transport.count_descriptor_table_stale_refusal();
+                transport.count_abi_refusal();
+                return Err(MetalError::InvalidArg(
+                    "descriptor table set names a table the bound pipeline does not declare",
+                )
+                .into());
+            }
         }
-        if abi.declared_descriptor_table_count() == 0 {
-            // The guest's plan says this is a table of the bound pipeline, but
-            // that pipeline declares no table at all. This is the stale /
-            // wrong-pipeline correlation class, not a missing ordinal.
-            note_descriptor_table_event(
-                abi,
-                plan,
-                pipeline_id,
-                set,
-                crate::macos::trace::OUTCOME_STALE,
-            );
-            transport.count_descriptor_table_stale_refusal();
-            transport.count_abi_refusal();
-            return Err(MetalError::InvalidArg(
-                "descriptor table set names a table the bound pipeline does not declare",
-            )
-            .into());
-        }
-        note_descriptor_table_event(
-            abi,
-            plan,
-            pipeline_id,
-            set,
-            crate::macos::trace::OUTCOME_REFUSED,
-        );
-        transport.count_abi_refusal();
-        return Err(MetalError::InvalidArg(
-            "a wire root argument names a translated parameter the root signature does not declare",
-        )
-        .into());
     }
 
-    let index = usize::from(set);
     transport.count_legacy_root_binding();
-    match abi.descriptor_table_for_set_kind(index, wire_kind) {
-        DescriptorTableSet::Declared(slot) => return Ok(Some(slot)),
-        DescriptorTableSet::Ambiguous => {
+    match descriptor_table_ladder(abi, table) {        DescriptorTableLadder::Declared(slot) => Ok(Some(slot)),
+        DescriptorTableLadder::Ambiguous => {
             note_descriptor_table_event(
                 abi,
                 plan,
@@ -7017,11 +7206,75 @@ fn resolve_descriptor_table_set(
                 crate::macos::trace::OUTCOME_REFUSED,
             );
             transport.count_abi_refusal();
-            return Err(MetalError::InvalidArg(
+            Err(MetalError::InvalidArg(
                 "descriptor table set is ambiguous across shader stages",
             )
-            .into());
+            .into())
         }
+        DescriptorTableLadder::NoTable => {
+            // A translated signature expresses no table at all: there is no
+            // root parameter a plan-less set could name, so the binding is
+            // inert. This is a named acceptance, not an ABI refusal, so the
+            // batch encodes.
+            note_descriptor_table_event(
+                abi,
+                plan,
+                pipeline_id,
+                set,
+                crate::macos::trace::OUTCOME_INERT,
+            );
+            transport.count_descriptor_table_inert_acceptance();
+            Ok(None)
+        }
+        DescriptorTableLadder::Missing => {
+            note_descriptor_table_event(
+                abi,
+                plan,
+                pipeline_id,
+                set,
+                crate::macos::trace::OUTCOME_REFUSED,
+            );
+            transport.count_abi_refusal();
+            Err(MetalError::InvalidArg("descriptor table names no declared root parameter").into())
+        }
+    }
+}
+
+/// Census outcome word for a plan entry the ladder rerouted onto a declared
+/// table.
+///
+/// A reroute is not a refusal, so it is neither `refused`, `stale` nor `inert`;
+/// the bounded census key carries this fixed word beside them.
+const OUTCOME_PLAN_FALLBACK: &str = "fallback";
+
+/// What the descriptor-table ladder names for one wire set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DescriptorTableLadder {
+    /// A declared table parameter the set can bind.
+    Declared(RootParameterSlot),
+    /// Two shader stages describe the set's ordinal differently.
+    Ambiguous,
+    /// The signature declares no table at all.
+    NoTable,
+    /// The signature declares tables, but none this set can name.
+    Missing,
+}
+
+/// The deterministic ladder steps 3–5 of [`resolve_descriptor_table_set`].
+///
+/// It is shared by the plan-less path and by a plan entry whose identity the
+/// bound signature does not declare, so a plan entry never prevents a table the
+/// ladder can place. The order is the documented one: kind-compatible ordinal,
+/// flattened root-parameter index, unique stage-layout candidate, and only then
+/// the "no table at all" inert acceptance or the missing-table refusal.
+fn descriptor_table_ladder(
+    abi: &PipelineAbi,
+    table: &crate::wire_v3::DescriptorTableV3,
+) -> DescriptorTableLadder {
+    let index = usize::from(table.set);
+    match abi.descriptor_table_for_set_kind(index, table.kind) {
+        DescriptorTableSet::Declared(slot) => return DescriptorTableLadder::Declared(slot),
+        DescriptorTableSet::Ambiguous => return DescriptorTableLadder::Ambiguous,
         DescriptorTableSet::Missing => {}
     }
 
@@ -7031,7 +7284,7 @@ fn resolve_descriptor_table_set(
     if let Some(slot) = abi.root_parameter(index)
         && matches!(slot.kind(), RootParameterKind::DescriptorTable(_))
     {
-        return Ok(Some(slot));
+        return DescriptorTableLadder::Declared(slot);
     }
 
     // A table parameter a *stage layout* declares at this set (flattened index
@@ -7040,33 +7293,83 @@ fn resolve_descriptor_table_set(
     // is bound: two different declarations stay the named refusal below instead
     // of a guess.
     if let Some(slot) = unique_stage_table_candidate(abi, index, table) {
-        return Ok(Some(slot));
+        return DescriptorTableLadder::Declared(slot);
     }
 
     if abi.declared_descriptor_table_count() == 0 {
-        // A translated signature expresses no table at all: there is no root
-        // parameter a plan-less set could name, so the binding is inert. This
-        // is a named acceptance, not an ABI refusal, so the batch encodes.
-        note_descriptor_table_event(
-            abi,
-            plan,
-            pipeline_id,
-            set,
-            crate::macos::trace::OUTCOME_INERT,
-        );
-        transport.count_descriptor_table_inert_acceptance();
-        return Ok(None);
+        return DescriptorTableLadder::NoTable;
     }
+    DescriptorTableLadder::Missing
+}
 
-    note_descriptor_table_event(
-        abi,
-        plan,
-        pipeline_id,
-        set,
-        crate::macos::trace::OUTCOME_REFUSED,
-    );
-    transport.count_abi_refusal();
-    Err(MetalError::InvalidArg("descriptor table names no declared root parameter").into())
+/// How one planned descriptor-table set resolves against the bound signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlannedTable {
+    /// The plan's translated `(space, register)` names a declared table.
+    Declared(RootParameterSlot),
+    /// The plan names no declared table; the ladder placed the set.
+    Fallback(RootParameterSlot),
+    /// Two shader stages describe the set's ordinal differently.
+    Ambiguous,
+    /// The signature declares no table at all: the named inert acceptance.
+    NoTable,
+    /// The signature declares tables, but none this set can name.
+    Unresolved,
+}
+
+/// Resolves a planned descriptor-table set, falling back to the ladder.
+///
+/// The plan's translated `(space, register)` identity is tried first. When the
+/// bound signature does not declare it — the translated signature lowers title
+/// tables to directly indexed heap access — the set is routed through
+/// [`descriptor_table_ladder`], the same deterministic rule a plan-less set
+/// uses, and a placed table is reported as [`PlannedTable::Fallback`] so the
+/// caller counts the reroute. A placement is always a declared table parameter
+/// of the bound pipeline, so a fallback never invents one.
+fn resolve_planned_table(
+    abi: &PipelineAbi,
+    entry: &RootPlanEntry,
+    table: &crate::wire_v3::DescriptorTableV3,
+) -> PlannedTable {
+    if let Some(slot) = abi.root_parameter_for_argument(
+        entry.space,
+        entry.register,
+        PlanArgumentKind::DescriptorTable,
+    ) {
+        return PlannedTable::Declared(slot);
+    }
+    match descriptor_table_ladder(abi, table) {
+        DescriptorTableLadder::Declared(slot) => PlannedTable::Fallback(slot),
+        DescriptorTableLadder::Ambiguous => PlannedTable::Ambiguous,
+        DescriptorTableLadder::NoTable => PlannedTable::NoTable,
+        DescriptorTableLadder::Missing => PlannedTable::Unresolved,
+    }
+}
+
+/// Bounded stderr evidence that a planned descriptor table was rerouted.
+///
+/// At most eight lines name the pipeline, the wire set, the plan's own
+/// identity and the declared table the ladder bound. No title text and no
+/// descriptor entries are reproduced.
+fn note_plan_table_fallback(
+    pipeline_id: u64,
+    set: u16,
+    entry: &RootPlanEntry,
+    bound: &RootParameterSlot,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: legacy root binding pipeline={pipeline_id} domain=descriptor_table wire_slot={set} plan_present=true plan_kind={} plan_space={} plan_register={} fallback=yes bound_space={} bound_register={} bound_kind={}",
+            entry.kind.name(),
+            entry.space,
+            entry.register,
+            bound.space(),
+            bound.register(),
+            root_parameter_kind_name(bound.kind()),
+        );
+    }
 }
 
 /// Records one descriptor-table census event under the bounded key.
@@ -15887,5 +16190,296 @@ mod descriptor_table_kind_tests {
                 "the refusal names the offending entry: {error}"
             );
         }
+    }
+}
+
+/// CPU-only proof of the Cycle 23B plan-fallback rule.
+///
+/// These tests exercise the resolution layer without a Metal device: what the
+/// ladder picks, when the plan's own identity wins, and when nothing in the
+/// signature can express the argument. The transport counter
+/// (`plan_fallback_count`) is proven end-to-end by the GPU test in
+/// `tests/root_constants_gpu.rs`.
+#[cfg(test)]
+mod plan_fallback_tests {
+    use super::{
+        DescriptorTableLadder, PipelineAbi, PlannedArgument, PlannedTable, descriptor_table_ladder,
+        resolve_planned_argument, resolve_planned_table,
+    };
+    use crate::macos::bindings::{
+        DescriptorTableKind, ReflectedStage, RootParameterKind, RootParameterSpec,
+        RootSignatureLayout,
+    };
+    use crate::root_arguments::{PlanArgumentKind, RootPlanEntry};
+    use crate::wire::BufferBinding;
+    use crate::wire_v3::{DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3};
+
+    fn layout(stage: ReflectedStage, specs: &[RootParameterSpec]) -> RootSignatureLayout {
+        RootSignatureLayout::from_parameters(stage, specs).expect("a legal layout")
+    }
+
+    fn constants(size: usize, register: u32, space: u32) -> RootParameterSpec {
+        RootParameterSpec {
+            kind: RootParameterKind::Constants,
+            size,
+            register,
+            space,
+        }
+    }
+
+    fn view(kind: RootParameterKind, register: u32, space: u32) -> RootParameterSpec {
+        RootParameterSpec {
+            kind,
+            size: 8,
+            register,
+            space,
+        }
+    }
+
+    fn table_spec(kind: DescriptorTableKind, register: u32, space: u32) -> RootParameterSpec {
+        RootParameterSpec {
+            kind: RootParameterKind::DescriptorTable(kind),
+            size: 8,
+            register,
+            space,
+        }
+    }
+
+    fn entry(
+        root_parameter: u16,
+        space: u16,
+        kind: PlanArgumentKind,
+        register: u16,
+    ) -> RootPlanEntry {
+        RootPlanEntry {
+            root_parameter,
+            space,
+            kind,
+            register,
+            offset: 0,
+            size: 8,
+        }
+    }
+
+    fn buffer_table(set: u16, kind: DescriptorKind) -> DescriptorTableV3 {
+        DescriptorTableV3 {
+            set,
+            base_register: 0,
+            kind,
+            bindings: vec![DescriptorTableEntryV3::Buffer(BufferBinding {
+                allocation_id: 1,
+                generation: 1,
+                offset: 0,
+                length: 16,
+            })],
+        }
+    }
+
+    fn texture_table(set: u16, kind: DescriptorKind) -> DescriptorTableV3 {
+        DescriptorTableV3 {
+            set,
+            base_register: 0,
+            kind,
+            bindings: vec![DescriptorTableEntryV3::Texture(0x1000)],
+        }
+    }
+
+    /// A planned root view whose translated identity the bound signature does
+    /// not declare falls back to the unique declared view of that kind.
+    #[test]
+    fn an_undeclared_planned_view_falls_back_to_the_unique_declared_view() {
+        // The render signature of Boot #44b: one constants block plus a lowered
+        // view at an identity the plan did not name.
+        let abi = PipelineAbi::graphics(
+            Some(layout(ReflectedStage::Vertex, &[constants(48, 0, 0)])),
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[
+                    constants(48, 0, 0),
+                    view(RootParameterKind::ShaderResourceView, 5, 3),
+                ],
+            )),
+        );
+        // Title slot 7 names a view in space 1 register 0; the signature has no
+        // such parameter, but exactly one view exists.
+        let plan = entry(7, 1, PlanArgumentKind::RootView, 0);
+        match resolve_planned_argument(&abi, &plan, 7, PlanArgumentKind::RootView) {
+            PlannedArgument::Fallback(slot) => {
+                assert_eq!(slot.kind(), RootParameterKind::ShaderResourceView);
+                assert_eq!((slot.space(), slot.register()), (3, 5));
+            }
+            other => panic!("the view must be rerouted onto the declared view: {other:?}"),
+        }
+    }
+
+    /// The register step of the ladder comes first: a declared view whose
+    /// register is the wire slot is the reroute target even when another view of
+    /// the same kind exists.
+    #[test]
+    fn the_register_step_wins_over_the_unique_view() {
+        let abi = PipelineAbi::graphics(
+            None,
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[
+                    view(RootParameterKind::ShaderResourceView, 2, 1),
+                    view(RootParameterKind::UnorderedAccessView, 0, 4),
+                ],
+            )),
+        );
+        let plan = entry(0, 1, PlanArgumentKind::RootView, 9);
+        match resolve_planned_argument(&abi, &plan, 0, PlanArgumentKind::RootView) {
+            PlannedArgument::Fallback(slot) => {
+                assert_eq!(slot.kind(), RootParameterKind::UnorderedAccessView);
+                assert_eq!((slot.space(), slot.register()), (4, 0));
+            }
+            other => panic!("the register step must bind the wire slot's view: {other:?}"),
+        }
+    }
+
+    /// A signature with no parameter of the command's kind cannot express the
+    /// argument: the plan entry stays a named refusal.
+    #[test]
+    fn a_signature_without_a_view_cannot_express_a_root_view() {
+        let abi = PipelineAbi::graphics(
+            None,
+            Some(layout(ReflectedStage::Fragment, &[constants(48, 0, 0)])),
+        );
+        let plan = entry(0, 1, PlanArgumentKind::RootView, 0);
+        assert_eq!(
+            resolve_planned_argument(&abi, &plan, 0, PlanArgumentKind::RootView),
+            PlannedArgument::Unresolved,
+            "a constants-only signature declares no view to bind"
+        );
+    }
+
+    /// A planned table whose identity is undeclared resolves through the
+    /// ordinal rule when the signature declares exactly one compatible table.
+    #[test]
+    fn an_undeclared_planned_table_falls_back_to_the_ordinal() {
+        let abi = PipelineAbi::graphics(
+            Some(layout(
+                ReflectedStage::Vertex,
+                &[constants(16, 0, 0), table_spec(DescriptorTableKind::Texture, 0, 1)],
+            )),
+            None,
+        );
+        let plan = entry(0, 7, PlanArgumentKind::DescriptorTable, 4);
+        let wire = texture_table(0, DescriptorKind::Srv);
+        match resolve_planned_table(&abi, &plan, &wire) {
+            PlannedTable::Fallback(slot) => {
+                assert_eq!(
+                    slot.kind(),
+                    RootParameterKind::DescriptorTable(DescriptorTableKind::Texture)
+                );
+                assert_eq!((slot.space(), slot.register()), (1, 0));
+            }
+            other => panic!("the ordinal must place the table: {other:?}"),
+        }
+        assert!(matches!(
+            descriptor_table_ladder(&abi, &wire),
+            DescriptorTableLadder::Declared(_)
+        ));
+    }
+
+    /// A signature that declares no table at all still yields the named inert
+    /// acceptance, even when the plan named a table.
+    #[test]
+    fn a_signature_with_no_table_keeps_the_inert_acceptance() {
+        let abi = PipelineAbi::graphics(
+            None,
+            Some(layout(ReflectedStage::Fragment, &[constants(48, 0, 0)])),
+        );
+        let plan = entry(0, 1, PlanArgumentKind::DescriptorTable, 0);
+        let wire = buffer_table(0, DescriptorKind::Cbv);
+        assert_eq!(
+            resolve_planned_table(&abi, &plan, &wire),
+            PlannedTable::NoTable,
+            "no declared table means nothing to bind, so the set is inert"
+        );
+        assert_eq!(
+            descriptor_table_ladder(&abi, &wire),
+            DescriptorTableLadder::NoTable
+        );
+    }
+
+    /// A signature whose only table is shape-incompatible for the wire entries
+    /// still refuses by name at the kind gate: the ladder never pretends the
+    /// table can carry them.
+    #[test]
+    fn shape_incompatible_tables_still_refuse_by_name() {
+        let abi = PipelineAbi::graphics(
+            None,
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[constants(16, 0, 0), table_spec(DescriptorTableKind::Sampler, 0, 0)],
+            )),
+        );
+        let plan = entry(0, 9, PlanArgumentKind::DescriptorTable, 3);
+        let wire = texture_table(0, DescriptorKind::Srv);
+        // The ordinal rule returns the declared ordinal unchanged when no
+        // declared table accepts the wire kind; the binding gate then refuses.
+        match resolve_planned_table(&abi, &plan, &wire) {
+            PlannedTable::Fallback(slot) => assert_eq!(
+                slot.kind(),
+                RootParameterKind::DescriptorTable(DescriptorTableKind::Sampler)
+            ),
+            other => panic!("the ordinal candidate stays the only placement: {other:?}"),
+        }
+        let error = super::check_table_kind(1, &wire, DescriptorTableKind::Sampler)
+            .expect_err("a texture table cannot fill a sampler range");
+        assert!(
+            matches!(&error, crate::transport::MetalError::InvalidArg(reason) if reason.to_ascii_lowercase().contains("sampler")),
+            "the refusal names the shape mismatch: {error:?}"
+        );
+    }
+
+    /// A plan entry that names a declared identity resolves through the plan and
+    /// never counts a fallback.
+    #[test]
+    fn a_declared_identity_resolves_through_the_plan_without_a_fallback() {
+        let view_abi = PipelineAbi::graphics(
+            Some(layout(
+                ReflectedStage::Vertex,
+                &[
+                    constants(48, 0, 0),
+                    view(RootParameterKind::ConstantBufferView, 2, 1),
+                ],
+            )),
+            None,
+        );
+        let declared_view = entry(0, 1, PlanArgumentKind::RootView, 2);
+        match resolve_planned_argument(&view_abi, &declared_view, 0, PlanArgumentKind::RootView) {
+            PlannedArgument::Declared(slot) => {
+                assert_eq!((slot.space(), slot.register()), (1, 2));
+            }
+            other => panic!("the declared identity resolves through the plan: {other:?}"),
+        }
+
+        // The same table is declared by the signature and named by the plan:
+        // the plan arm answers, so the ladder is never consulted.
+        let table_abi = PipelineAbi::graphics(
+            None,
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[table_spec(DescriptorTableKind::Texture, 3, 1)],
+            )),
+        );
+        let wire = texture_table(0, DescriptorKind::Srv);
+        match resolve_planned_table(
+            &table_abi,
+            &entry(0, 1, PlanArgumentKind::DescriptorTable, 3),
+            &wire,
+        ) {
+            PlannedTable::Declared(slot) => {
+                assert_eq!((slot.space(), slot.register()), (1, 3));
+            }
+            other => panic!("the declared table resolves through the plan: {other:?}"),
+        }
+        // A plan-less set of the same table also resolves, through the ordinal.
+        assert!(matches!(
+            descriptor_table_ladder(&table_abi, &wire),
+            DescriptorTableLadder::Declared(_)
+        ));
     }
 }
