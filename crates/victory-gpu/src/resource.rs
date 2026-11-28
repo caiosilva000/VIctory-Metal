@@ -3664,6 +3664,7 @@ impl Drop for Resource {
             life::note(h.texture.as_raw() as usize, life::RELEASED, 0, life::holders(&h.texture));
         }
         crate::bindless::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        forget_dirty_texture_upload(self.data() as u64);
         if self.desc.dimension != BUFFER {
             let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
             let at = self.data() as u64;
@@ -4323,28 +4324,511 @@ static HEAP_FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-/// `WriteToSubresource` (slot 12): the CPU writes a resource's memory
-/// directly. It returns void, so no HRESULT can carry a refusal; the call is
-/// counted as a drop in the guest command census instead of disappearing into
-/// the generic `missing` stub (which would only log once).
-extern "system" fn write_to_subresource(
-    _: This,
+/// One CPU-written texture range waiting for the first bind that samples or
+/// copies it (ADR-069, the guest half).
+///
+/// `handle` is the texture's guest memory base, the same identity kind 8
+/// registers, and `guest_address` is the first scattered-free source row
+/// inside it. The destination is the subresource (`mip_level`, `slice`) the
+/// write named; the extent and origin are in texels, exactly as the wire
+/// `CopyBufferToTexture` carries them.
+#[cfg(any(windows, test, target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingTextureUpload {
+    /// Guest memory base, the kind 8 registration handle.
+    pub(crate) handle: u64,
+    /// Guest GPU virtual address of the first source row.
+    pub(crate) guest_address: u64,
+    /// Byte length of the pitched source rows.
+    pub(crate) guest_len: u64,
+    /// Source row pitch in bytes.
+    pub(crate) bytes_per_row: u32,
+    /// Destination box size in texels.
+    pub(crate) extent: [u32; 3],
+    /// Destination box origin in texels.
+    pub(crate) origin: [u32; 3],
+    /// Destination mip level.
+    pub(crate) mip_level: u16,
+    /// Destination array slice (0 for a 3D texture).
+    pub(crate) slice: u16,
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+impl PendingTextureUpload {
+    /// The wire upload request for the list this bind records under.
+    pub(crate) fn request(
+        &self,
+        identity: victory_metal::wire::ListIdentity,
+    ) -> crate::native_metal::copy::GuestTextureUpload {
+        crate::native_metal::copy::GuestTextureUpload {
+            guest_address: self.guest_address,
+            guest_len: self.guest_len,
+            list_id: identity.list_id,
+            list_generation: identity.list_generation,
+            destination: victory_metal::wire_v3::TextureSubresource {
+                allocation_id: self.handle,
+                // A resource has one identity for its life; kind 8 keys the
+                // handle's registration by generation 1.
+                generation: 1,
+                mip_level: self.mip_level,
+                slice: self.slice,
+            },
+            bytes_per_row: self.bytes_per_row,
+            extent: self.extent,
+            origin: self.origin,
+        }
+    }
+}
+
+/// One bind's worth of pending uploads: what was taken, and how many dirty
+/// resources the per-submission cap left behind (counted, never silent).
+#[cfg(any(windows, test, target_os = "macos"))]
+#[derive(Debug, Default)]
+pub(crate) struct PendingTextureUploadBatch {
+    /// Pending uploads removed from the registry for this bind.
+    pub(crate) uploads: Vec<PendingTextureUpload>,
+    /// Dirty resources the cap left for a later submission.
+    pub(crate) dropped: u64,
+}
+
+/// Distinct textures whose CPU-written subresource is waiting for a bind.
+///
+/// One entry per texture (the newest write wins; a superseded write is
+/// counted as dropped). Bounded, so a title cannot grow it without limit.
+#[cfg(any(windows, test, target_os = "macos"))]
+const MAX_PENDING_TEXTURE_UPLOADS: usize = 1024;
+
+#[cfg(any(windows, test, target_os = "macos"))]
+static PENDING_TEXTURE_UPLOADS: std::sync::Mutex<
+    Option<std::collections::BTreeMap<u64, PendingTextureUpload>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn pending_texture_uploads() -> std::sync::MutexGuard<
+    'static,
+    Option<std::collections::BTreeMap<u64, PendingTextureUpload>>,
+> {
+    PENDING_TEXTURE_UPLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records (or supersedes) the pending upload of one texture.
+///
+/// Returns `false` when the bounded registry is full: the write still reached
+/// guest memory, but no later bind can carry it, so the caller names the
+/// refusal. A write that replaces an earlier one before a bind is counted as a
+/// dropped upload: the newest range is what guest memory holds, and the
+/// earlier one is no longer a separate command.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn note_pending_texture_upload(upload: PendingTextureUpload) -> bool {
+    let mut map = pending_texture_uploads();
+    let map = map.get_or_insert_with(std::collections::BTreeMap::new);
+    if !map.contains_key(&upload.handle) && map.len() >= MAX_PENDING_TEXTURE_UPLOADS {
+        crate::list::census::note_texture_upload_dropped(1);
+        return false;
+    }
+    if map.insert(upload.handle, upload).is_some() {
+        crate::list::census::note_texture_upload_dropped(1);
+    }
+    true
+}
+
+/// Takes up to `limit` pending uploads for `handles`, counting the rest as
+/// dropped for this submission. The cap leaves them pending, so a later
+/// submission retries rather than losing the write.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn take_dirty_texture_uploads(
+    handles: &[u64],
+    limit: usize,
+) -> PendingTextureUploadBatch {
+    let mut batch = PendingTextureUploadBatch::default();
+    let mut map = pending_texture_uploads();
+    let Some(map) = map.as_mut() else {
+        return batch;
+    };
+    for &handle in handles {
+        if !map.contains_key(&handle) {
+            continue;
+        }
+        if batch.uploads.len() >= limit {
+            batch.dropped += 1;
+            continue;
+        }
+        if let Some(upload) = map.remove(&handle) {
+            batch.uploads.push(upload);
+        }
+    }
+    if batch.dropped > 0 {
+        crate::list::census::note_texture_upload_dropped(batch.dropped);
+    }
+    batch
+}
+
+/// Puts an upload back after its command was refused, unless a newer write
+/// already superseded it.
+#[cfg(any(windows, test, target_os = "macos"))]
+#[allow(dead_code)] // used by the Windows list bind path only
+pub(crate) fn restore_dirty_texture_upload(upload: PendingTextureUpload) {
+    let mut map = pending_texture_uploads();
+    let map = map.get_or_insert_with(std::collections::BTreeMap::new);
+    if map.len() < MAX_PENDING_TEXTURE_UPLOADS {
+        map.entry(upload.handle).or_insert(upload);
+    }
+}
+
+/// Forgets a texture's pending upload when the resource goes (a reused guest
+/// address must not inherit another resource's write).
+#[cfg(any(windows, test, target_os = "macos"))]
+#[allow(dead_code)] // `Resource::drop` is the Windows object path
+fn forget_dirty_texture_upload(handle: u64) {
+    if let Some(map) = pending_texture_uploads().as_mut() {
+        map.remove(&handle);
+    }
+}
+
+/// The registry size (tests).
+#[cfg(all(test, any(windows, test, target_os = "macos")))]
+pub(crate) fn pending_texture_upload_count() -> usize {
+    pending_texture_uploads().as_ref().map_or(0, std::collections::BTreeMap::len)
+}
+
+/// Clears the registry (tests).
+#[cfg(all(test, any(windows, test, target_os = "macos")))]
+pub(crate) fn reset_dirty_texture_uploads() {
+    *pending_texture_uploads() = None;
+}
+
+/// Inserts a synthetic pending upload (tests).
+#[cfg(all(test, any(windows, test, target_os = "macos")))]
+pub(crate) fn note_pending_texture_upload_for_test(handle: u64) {
+    let _ = note_pending_texture_upload(PendingTextureUpload {
+        handle,
+        guest_address: handle.saturating_add(64),
+        guest_len: 4,
+        bytes_per_row: 4,
+        extent: [1, 1, 1],
+        origin: [0, 0, 0],
+        mip_level: 0,
+        slice: 0,
+    });
+}
+
+/// The formats the xmem -> host texture seam can carry (ADR-069): RGBA8,
+/// RGBA16F and BC1/BC3, in their typed, typeless and sRGB spellings. Every
+/// other DXGI format is a named refusal, never a guessed byte layout.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn upload_texel_layout(format: u32) -> Option<(u64, u64)> {
+    match format {
+        10 | 28 | 29 | 87 | 88 | 70..=72 | 76..=78 => element(format),
+        _ => None,
+    }
+}
+
+/// Why one CPU write could not become a host texture upload.
+#[cfg(any(windows, test, target_os = "macos"))]
+enum TextureWriteRefusal {
+    /// The format has no CPU texel layout in the seam.
+    Format(u32),
+    /// A shape or layout the one-pitched-range seam cannot express.
+    Named(&'static str),
+}
+
+/// Counts and (once per named reason or format) logs one refused CPU write.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn refuse_texture_write(refusal: TextureWriteRefusal) {
+    crate::list::census::note_texture_upload_refused();
+    match refusal {
+        TextureWriteRefusal::Format(format) => {
+            static SEEN: std::sync::Mutex<Option<std::collections::BTreeSet<u32>>> =
+                std::sync::Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.get_or_insert_with(std::collections::BTreeSet::new).insert(format) {
+                tracing::warn!(
+                    format,
+                    "VICTORY_BACKEND=metal: WriteToSubresource names a format the CPU texture \
+                     upload seam cannot express; the write is a counted refusal"
+                );
+            }
+        }
+        TextureWriteRefusal::Named(reason) => {
+            static SEEN: std::sync::Mutex<Option<std::collections::BTreeSet<&'static str>>> =
+                std::sync::Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.get_or_insert_with(std::collections::BTreeSet::new).insert(reason) {
+                tracing::warn!(
+                    reason,
+                    "VICTORY_BACKEND=metal: WriteToSubresource is a counted refusal"
+                );
+            }
+        }
+    }
+}
+
+/// Writes one subresource box from CPU memory into the texture's guest range
+/// and records the linear upload a later bind can carry.
+///
+/// The destination is the console layout the texture was created with, so a
+/// swizzled texture gets its texels at the addresses its GPU expects. The host
+/// seam carries one pitched range of linear rows, so a non-linear console
+/// layout and a box deeper than one slice are named refusals: the bytes still
+/// land in guest memory, but no linear copy can reach the host texture.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn write_texture_subresource(
+    this: This,
     subresource: u32,
     box_: *const u8,
-    _data: *const u8,
+    data: *const u8,
+    row_pitch: u32,
+    depth_pitch: u32,
+) -> Result<(), TextureWriteRefusal> {
+    use victory_formats::texture::Swizzle;
+
+    let (base, desc) = texture_memory(this)
+        .ok_or(TextureWriteRefusal::Named("the object is not a texture"))?;
+    let Some((element, block)) = upload_texel_layout(desc.format) else {
+        return Err(TextureWriteRefusal::Format(desc.format));
+    };
+    let Ok(block) = u32::try_from(block) else {
+        return Err(TextureWriteRefusal::Format(desc.format));
+    };
+    if data.is_null() {
+        return Err(TextureWriteRefusal::Named(
+            "the CPU source pointer is null",
+        ));
+    }
+    let (handle, mip, slice, extent) = texture_subresource(this, subresource)
+        .ok_or(TextureWriteRefusal::Named(
+            "the subresource index names no texel range",
+        ))?;
+    if base.is_null() || handle == 0 {
+        return Err(TextureWriteRefusal::Named(
+            "the texture has no guest memory range",
+        ));
+    }
+    let texture = texture_layout(&desc).ok_or(TextureWriteRefusal::Named(
+        "the texture description has no console layout",
+    ))?;
+    let plane = &texture.planes[0];
+    let layout = &plane.layout;
+    let linear = layout.desc.swizzle == Swizzle::LINEAR;
+
+    // A null box is the whole subresource. A title box is
+    // [left, top, front, right, bottom, back] in texels.
+    let whole = [0, 0, 0, extent[0], extent[1], extent[2]];
+    // SAFETY: the title passes a box or null; a `D3D12_BOX` is six `u32`s.
+    let [left, top, front, right, bottom, back] = if box_.is_null() {
+        whole
+    } else {
+        unsafe { box_.cast::<[u32; 6]>().read_unaligned() }
+    };
+    if right <= left || bottom <= top || back <= front {
+        return Err(TextureWriteRefusal::Named("the CPU write box is empty"));
+    }
+    if right > extent[0] || bottom > extent[1] || back > extent[2] {
+        return Err(TextureWriteRefusal::Named(
+            "the CPU write box leaves its subresource",
+        ));
+    }
+    if block == 4
+        && (left % 4 != 0 || top % 4 != 0 || right % 4 != 0 || bottom % 4 != 0)
+    {
+        return Err(TextureWriteRefusal::Named(
+            "a block-compressed CPU write must cover whole 4x4 blocks",
+        ));
+    }
+    let blocks_x = (right - left).div_ceil(block);
+    let blocks_y = (bottom - top).div_ceil(block);
+    let box_row_bytes = u64::from(blocks_x) * element;
+    if u64::from(row_pitch) < box_row_bytes {
+        return Err(TextureWriteRefusal::Named(
+            "the CPU row pitch is smaller than one box row",
+        ));
+    }
+    if back - front > 1
+        && u64::from(depth_pitch)
+            < u64::from(row_pitch) * u64::from(bottom - top)
+    {
+        return Err(TextureWriteRefusal::Named(
+            "the CPU depth pitch is smaller than one box",
+        ));
+    }
+
+    // Copy every texel to the address the console layout gives it. For a
+    // linear layout this is one pitched block of rows; for a swizzled one it
+    // is the scatter the GPU itself reads.
+    for z in front..back {
+        let z_index = if desc.dimension == TEXTURE_3D {
+            z
+        } else {
+            u32::from(slice)
+        };
+        for row in 0..blocks_y {
+            for column in 0..blocks_x {
+                let destination = layout
+                    .offset(mip.into(), left / block + column, top / block + row, z_index)
+                    .map_err(|_| {
+                        TextureWriteRefusal::Named(
+                            "a box texel has no address in the console layout",
+                        )
+                    })?;
+                let destination = plane
+                    .offset
+                    .checked_add(destination)
+                    .filter(|end| (*end).saturating_add(element) <= texture.size)
+                    .ok_or(TextureWriteRefusal::Named(
+                        "a box texel leaves the texture's guest memory",
+                    ))?;
+                let source = u64::from(z - front) * u64::from(depth_pitch)
+                    + u64::from(row) * u64::from(row_pitch)
+                    + u64::from(column) * element;
+                let (Ok(destination), Ok(source)) =
+                    (usize::try_from(destination), usize::try_from(source))
+                else {
+                    return Err(TextureWriteRefusal::Named(
+                        "a box texel offset does not fit the host address size",
+                    ));
+                };
+                // SAFETY: the destination was checked against the texture's
+                // layout size and the source against the caller's pitches;
+                // the title's `pSrcData` names readable memory (D3D12 contract).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.add(source),
+                        base.cast_mut().add(destination),
+                        element as usize,
+                    );
+                }
+            }
+        }
+    }
+
+    if !linear {
+        return Err(TextureWriteRefusal::Named(
+            "the texture's console layout is not linear; the upload seam carries \
+             linear pitched rows only (the write reached guest memory)",
+        ));
+    }
+    if back - front != 1 {
+        return Err(TextureWriteRefusal::Named(
+            "a guest upload covers exactly one destination depth slice",
+        ));
+    }
+
+    let pitch = u64::from(
+        layout
+            .mips
+            .get(mip as usize)
+            .ok_or(TextureWriteRefusal::Named(
+                "the mip level has no console layout",
+            ))?
+            .pitch,
+    ) * element;
+    let pitch = u32::try_from(pitch).map_err(|_| {
+        TextureWriteRefusal::Named("the source row pitch does not fit the wire")
+    })?;
+    let z_index = if desc.dimension == TEXTURE_3D {
+        front
+    } else {
+        u32::from(slice)
+    };
+    let first_row = layout
+        .offset(mip.into(), left / block, top / block, z_index)
+        .map_err(|_| {
+            TextureWriteRefusal::Named("the box origin has no address in the console layout")
+        })?;
+    let guest_address = handle
+        .checked_add(plane.offset)
+        .and_then(|address| address.checked_add(first_row))
+        .ok_or(TextureWriteRefusal::Named("the upload address overflows"))?;
+    let rows = u64::from(blocks_y);
+    let guest_len = u64::from(pitch)
+        .checked_mul(rows - 1)
+        .and_then(|pitched| pitched.checked_add(box_row_bytes))
+        .ok_or(TextureWriteRefusal::Named("the upload byte range overflows"))?;
+    let origin = [
+        left,
+        top,
+        if desc.dimension == TEXTURE_3D { front } else { 0 },
+    ];
+    let upload = PendingTextureUpload {
+        handle,
+        guest_address,
+        guest_len,
+        bytes_per_row: pitch,
+        extent: [right - left, bottom - top, 1],
+        origin,
+        mip_level: mip,
+        slice,
+    };
+    if !note_pending_texture_upload(upload) {
+        return Err(TextureWriteRefusal::Named(
+            "the pending upload registry is full",
+        ));
+    }
+    Ok(())
+}
+
+/// `WriteToSubresource` (slot 12): the CPU writes a resource's memory
+/// directly.
+///
+/// The call returns void, so no HRESULT can carry a refusal. The bytes are
+/// copied into the texture's guest range at the address the console layout
+/// gives each texel, and a linear subresource is recorded as a pending upload
+/// for the first bind that samples or copies it (ADR-069). A format, layout or
+/// box the one-pitched-range seam cannot express is a named, counted refusal:
+/// `guest_texture_upload_refused` in the command census, logged once per
+/// format or reason, never a silent no-op.
+extern "system" fn write_to_subresource(
+    this: This,
+    subresource: u32,
+    box_: *const u8,
+    data: *const u8,
     row_pitch: u32,
     depth_pitch: u32,
 ) {
-    crate::list::census::enter(
-        crate::list::census::Method::WriteSubresource,
-        [
-            u64::from(subresource),
-            u64::from(row_pitch),
-            u64::from(depth_pitch),
-            u64::from(!box_.is_null()),
-        ],
-    )
-    .dropped();
+    #[cfg(any(windows, test, target_os = "macos"))]
+    {
+        let entry = crate::list::census::enter(
+            crate::list::census::Method::WriteSubresource,
+            [
+                u64::from(subresource),
+                u64::from(row_pitch),
+                u64::from(depth_pitch),
+                u64::from(!box_.is_null()),
+            ],
+        );
+        if this.is_null() {
+            refuse_texture_write(TextureWriteRefusal::Named(
+                "WriteToSubresource has no resource",
+            ));
+            entry.refused();
+            return;
+        }
+        match write_texture_subresource(this, subresource, box_, data, row_pitch, depth_pitch) {
+            // A CPU write is not a wire command: it is handled without one,
+            // and the bind that samples the texture records the copy.
+            Ok(()) => entry.dismissed(),
+            Err(refusal) => {
+                refuse_texture_write(refusal);
+                entry.refused();
+            }
+        }
+    }
+    #[cfg(not(any(windows, test, target_os = "macos")))]
+    {
+        let _ = (this, subresource, box_, data, row_pitch, depth_pitch);
+        crate::list::census::enter(
+            crate::list::census::Method::WriteSubresource,
+            [
+                u64::from(subresource),
+                u64::from(row_pitch),
+                u64::from(depth_pitch),
+                u64::from(!box_.is_null()),
+            ],
+        )
+        .dropped();
+    }
 }
 
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
@@ -6111,5 +6595,227 @@ mod tests {
             assert!(line.contains(expected), "{line}");
         }
         reset_composition_rebind_for_test();
+    }
+}
+
+/// ADR-069 (guest half): `WriteToSubresource` writes into the texture's
+/// guest range and leaves one linear upload for the first sampling bind.
+#[cfg(all(test, any(windows, test, target_os = "macos")))]
+mod texture_upload_tests {
+    use super::*;
+    use crate::native_metal::bindings::GuestRange;
+    use crate::native_metal::copy::plan_guest_texture_upload;
+    use victory_metal::wire::ListIdentity;
+
+    const PAGE: u64 = 64 * 1024;
+
+    fn guest_memory(size: usize) -> (*mut u8, std::alloc::Layout) {
+        let layout = std::alloc::Layout::from_size_align(size, PAGE as usize).unwrap();
+        // SAFETY: a nonzero layout the size of one guest page.
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!memory.is_null());
+        (memory, layout)
+    }
+
+    /// A linear RGBA8 texture, the layout the CPU upload seam carries.
+    fn linear_rgba8(width: u64, height: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1, // linear
+            flags: 0,
+        }
+    }
+
+    fn release(this: This) {
+        resource_release(this);
+    }
+
+    /// A 2x2 box at (1, 1) of an 8x8 linear RGBA8 texture: the first bind
+    /// plans exactly one upload with the right extent, pitch and origin, and
+    /// a second bind with no new write plans none. A clean texture plans none.
+    #[test]
+    fn a_cpu_write_plans_one_upload_and_a_clean_texture_plans_none() {
+        reset_dirty_texture_uploads();
+        crate::list::census::reset_texture_uploads_for_test();
+
+        let (memory, layout) = guest_memory(PAGE as usize);
+        let address = memory as u64;
+        let resource = test_texture_at_address(linear_rgba8(8, 8), address);
+
+        let source = [0xA5u8; 32];
+        let box6 = [1u32, 1, 0, 3, 3, 1];
+        // Two RGBA8 rows, 8 bytes each.
+        write_to_subresource(
+            resource,
+            0,
+            box6.as_ptr().cast(),
+            source.as_ptr(),
+            8,
+            0,
+        );
+        assert_eq!(
+            crate::list::census::texture_upload_counts()[2],
+            0,
+            "a supported write is not a refusal"
+        );
+        assert_eq!(pending_texture_upload_count(), 1);
+
+        // The bytes reached the texture's guest memory at the linear place.
+        // SAFETY: the box was checked inside the layout, and the allocation
+        // is a full page.
+        let stored = unsafe { std::slice::from_raw_parts(memory.add(256 + 4), 8) };
+        assert_eq!(stored, &source[..8]);
+
+        let batch = take_dirty_texture_uploads(&[address], 64);
+        assert_eq!(batch.uploads.len(), 1, "one upload, not one per texel");
+        assert_eq!(batch.dropped, 0);
+        let upload = &batch.uploads[0];
+        assert_eq!(upload.extent, [2, 2, 1]);
+        assert_eq!(upload.origin, [1, 1, 0]);
+        // Linear 8-texel rows are padded to 256 bytes by the console layout;
+        // the box starts one row and one RGBA8 texel in.
+        assert_eq!(upload.bytes_per_row, 256);
+        assert_eq!(upload.guest_address, address + 256 + 4);
+        assert_eq!(upload.guest_len, 256 + 8);
+
+        // The producer's plan is the same copy: one command-sized range.
+        let range = GuestRange {
+            allocation_id: 9,
+            generation: 1,
+            byte_offset: 0,
+            size: PAGE,
+        };
+        let request = upload.request(ListIdentity {
+            list_id: 7,
+            list_generation: 1,
+        });
+        let plan = plan_guest_texture_upload(Some(&range), &request)
+            .expect("the write must be expressible as one pitched copy");
+        assert_eq!(plan.extent, [2, 2, 1]);
+        assert_eq!(plan.origin, [1, 1, 0]);
+        assert_eq!(plan.bytes_per_row, 256);
+        assert_eq!(plan.source_offset, 256 + 4);
+        assert_eq!(plan.destination.allocation_id, address);
+        assert_eq!(plan.destination.mip_level, 0);
+
+        // The dirty flag cleared with the upload: a second bind plans none.
+        assert!(
+            take_dirty_texture_uploads(&[address], 64).uploads.is_empty(),
+            "one upload per dirty range"
+        );
+        assert_eq!(pending_texture_upload_count(), 0);
+
+        // A texture nobody wrote from the CPU plans no upload.
+        let (other_memory, other_layout) = guest_memory(PAGE as usize);
+        let clean = test_texture_at_address(linear_rgba8(8, 8), other_memory as u64);
+        assert!(
+            take_dirty_texture_uploads(&[other_memory as u64], 64)
+                .uploads
+                .is_empty()
+        );
+
+        release(resource);
+        release(clean);
+        // SAFETY: each allocation is freed once, after its resource is gone.
+        unsafe {
+            std::alloc::dealloc(memory, layout);
+            std::alloc::dealloc(other_memory, other_layout);
+        }
+        reset_dirty_texture_uploads();
+    }
+
+    /// A format the seam cannot express is a named, counted refusal; the call
+    /// stays void and leaves no pending upload behind.
+    #[test]
+    fn an_unsupported_format_is_refused_and_counted_once_per_call() {
+        reset_dirty_texture_uploads();
+        crate::list::census::reset_texture_uploads_for_test();
+
+        let (memory, layout) = guest_memory(PAGE as usize);
+        let mut desc = linear_rgba8(8, 8);
+        desc.format = 1; // DXGI_FORMAT_R32G32B32A32_FLOAT: no seam layout
+        let resource = test_texture_at_address(desc, memory as u64);
+        let source = [0u8; 64];
+        let box6 = [0u32, 0, 0, 2, 2, 1];
+        for _ in 0..2 {
+            write_to_subresource(
+                resource,
+                0,
+                box6.as_ptr().cast(),
+                source.as_ptr(),
+                32,
+                0,
+            );
+        }
+        assert_eq!(
+            crate::list::census::texture_upload_counts()[2],
+            2,
+            "each refused write is counted"
+        );
+        assert_eq!(pending_texture_upload_count(), 0, "no silent upload");
+
+        release(resource);
+        // SAFETY: freed once, after the resource is gone.
+        unsafe { std::alloc::dealloc(memory, layout) };
+        reset_dirty_texture_uploads();
+    }
+
+    /// The per-submission cap takes 64 and counts the rest as dropped, leaving
+    /// them pending so a later submission retries.
+    #[test]
+    fn the_upload_cap_drops_and_counts_but_leaves_the_write_pending() {
+        reset_dirty_texture_uploads();
+        crate::list::census::reset_texture_uploads_for_test();
+
+        let handles: Vec<u64> = (0..65).map(|index| 0x10_0000 + index * PAGE).collect();
+        for &handle in &handles {
+            note_pending_texture_upload_for_test(handle);
+        }
+        let batch = take_dirty_texture_uploads(&handles, 64);
+        assert_eq!(batch.uploads.len(), 64);
+        assert_eq!(batch.dropped, 1);
+        assert_eq!(crate::list::census::texture_upload_counts()[3], 1);
+        assert_eq!(pending_texture_upload_count(), 1);
+
+        reset_dirty_texture_uploads();
+    }
+
+    /// A swizzled console layout still receives the texels (the GPU reads
+    /// them there) but cannot be one pitched linear range, so the host upload
+    /// is a named refusal rather than a wrong copy.
+    #[test]
+    fn a_swizzled_layout_writes_guest_memory_but_refuses_the_linear_upload() {
+        reset_dirty_texture_uploads();
+        crate::list::census::reset_texture_uploads_for_test();
+
+        let (memory, layout) = guest_memory(PAGE as usize);
+        let mut desc = linear_rgba8(16, 16);
+        desc.layout = 0; // the console's library pick: swizzled
+        let resource = test_texture_at_address(desc, memory as u64);
+        let source = [0x5Au8; 128];
+        let box6 = [0u32, 0, 0, 16, 16, 1];
+        write_to_subresource(
+            resource,
+            0,
+            box6.as_ptr().cast(),
+            source.as_ptr(),
+            64,
+            0,
+        );
+        assert_eq!(crate::list::census::texture_upload_counts()[2], 1);
+        assert_eq!(pending_texture_upload_count(), 0);
+
+        release(resource);
+        // SAFETY: freed once, after the resource is gone.
+        unsafe { std::alloc::dealloc(memory, layout) };
+        reset_dirty_texture_uploads();
     }
 }

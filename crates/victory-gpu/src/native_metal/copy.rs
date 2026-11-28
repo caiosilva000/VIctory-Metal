@@ -202,6 +202,33 @@ pub fn plan_guest_texture_upload(
     })
 }
 
+/// Plans one upload and records it on a producer that is already recording a
+/// list's commands (ADR-069, the command-list bind path).
+///
+/// Unlike [`upload_guest_texture_range`], which owns a producer and submits it
+/// immediately, this appends the `CopyBufferToTexture` to `producer`'s stream:
+/// a texture bind must upload before the draw or copy that samples it, inside
+/// the same list submission. The source range is registered first (idempotent
+/// for a range another bind already registered), exactly as the standalone
+/// upload does.
+pub fn record_guest_texture_upload(
+    producer: &mut MetalProducer,
+    request: &GuestTextureUpload,
+) -> Result<GuestTextureUploadPlan, GuestTextureUploadError> {
+    let range = register_guest_buffer(request.guest_address, request.guest_len)?;
+    let plan = plan_guest_texture_upload(Some(&range), request)?;
+    let source = ResourceId::new(plan.allocation_id, plan.generation)?;
+    producer.copy_buffer_to_texture(
+        source,
+        plan.destination,
+        plan.source_offset,
+        plan.bytes_per_row,
+        plan.extent,
+        plan.origin,
+    )?;
+    Ok(plan)
+}
+
 /// Records and submits one upload for an already registered range.
 ///
 /// This is the seam the tests drive directly: it does no resolution, so a
