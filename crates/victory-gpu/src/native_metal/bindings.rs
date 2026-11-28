@@ -196,12 +196,172 @@ pub const VIEW_DESCRIPTOR_INCREMENT: u64 = 32;
 pub const SAMPLER_DESCRIPTOR_INCREMENT: u64 = 16;
 
 /// The guest stride of one descriptor of `kind`.
+///
+/// `kind` must already be known: a field whose kind is not yet classified goes
+/// through [`classify_table_field`], and a field whose declared kind and
+/// descriptors disagree is [`TableFieldKind::Ambiguous`], which has no
+/// increment ([`TableFieldKind::increment`] returns `None`). Nothing in this
+/// module picks a kind by default and then asks this function for its stride.
 pub fn descriptor_increment(kind: DescriptorKind) -> u64 {
     match kind {
         DescriptorKind::Sampler => SAMPLER_DESCRIPTOR_INCREMENT,
         DescriptorKind::Cbv | DescriptorKind::Srv | DescriptorKind::Uav => {
             VIEW_DESCRIPTOR_INCREMENT
         }
+    }
+}
+
+/// The fixed word a descriptor-table field publishes when the kind its
+/// converter reflection declares and the descriptors the field actually holds
+/// disagree.
+///
+/// The word is part of the census vocabulary: `kind-ambiguous` says the field
+/// was *not* classified rather than classified by guessing.
+pub const KIND_AMBIGUOUS: &str = "kind-ambiguous";
+
+/// The fixed word for a field no live descriptor names (an all-null table).
+pub const NO_LIVE_DESCRIPTOR: &str = "no-live-descriptor";
+
+/// What one converted descriptor-table field's descriptors actually are.
+///
+/// A converted field has two independent descriptions of its kind:
+///
+/// * the **declared** kind, which the converter's reflection names for the
+///   field (`Sampler`, a CBV/SRV/UAV range kind, or the kind-less `Table` the
+///   reflection reports when it has no range kind); and
+/// * the **descriptors** in the guest heap, whose bytes distinguish exactly one
+///   thing: a sampler descriptor is 16 bytes and a view descriptor is 32, so
+///   [`rdna2_sampler_descriptor_slot`] and [`rdna2_view_descriptor_slot`] name
+///   a sampler or a view (`crate::descriptor::View` does the same for the
+///   registry). The heap bytes cannot tell CBV from SRV from UAV; only the
+///   registry record can.
+///
+/// A field the reflection calls `Sampler` whose slots name texture or buffer
+/// views is *not* a sampler table, and stepping it at the sampler increment
+/// would read every second descriptor's bytes as a sampler (and the reverse
+/// reads two samplers as one view). The two descriptions must agree on the
+/// sampler/view distinction, and where they do not the field is
+/// [`Ambiguous`](Self::Ambiguous) with [`KIND_AMBIGUOUS`] as its word: the
+/// typed path refuses it, and only a path that knows the entry shapes (the
+/// adopted resource array) may bind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableFieldKind {
+    /// View descriptors (CBV/SRV/UAV), one per [`VIEW_DESCRIPTOR_INCREMENT`].
+    View(DescriptorKind),
+    /// Sampler descriptors, one per [`SAMPLER_DESCRIPTOR_INCREMENT`].
+    Sampler,
+    /// The declared kind and the slot's descriptor disagree; the field is
+    /// [`KIND_AMBIGUOUS`] and has no typed increment.
+    Ambiguous {
+        /// The declared kind's fixed word (`Sampler`, `Cbv`, `Srv`, `Uav` or
+        /// `Unspecified`).
+        declared: &'static str,
+        /// What the first live descriptor is (`sampler` or `view`).
+        evidence: &'static str,
+    },
+    /// No live descriptor names the field.
+    NoDescriptor,
+}
+
+impl TableFieldKind {
+    /// The kind's fixed word for counters, refusals and the census.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::View(kind) => descriptor_kind_name(kind),
+            Self::Sampler => "Sampler",
+            Self::Ambiguous { .. } => KIND_AMBIGUOUS,
+            Self::NoDescriptor => NO_LIVE_DESCRIPTOR,
+        }
+    }
+
+    /// The concrete wire kind, when the field is classified.
+    pub fn kind(self) -> Option<DescriptorKind> {
+        match self {
+            Self::View(kind) => Some(kind),
+            Self::Sampler => Some(DescriptorKind::Sampler),
+            Self::Ambiguous { .. } | Self::NoDescriptor => None,
+        }
+    }
+
+    /// How far apart consecutive descriptors of this field are, in guest bytes.
+    ///
+    /// `None` for an ambiguous or unnamed field: there is no honest stride to
+    /// step by, so no run is enumerated.
+    pub fn increment(self) -> Option<u64> {
+        self.kind().map(descriptor_increment)
+    }
+}
+
+/// The fixed word of one concrete kind.
+fn descriptor_kind_name(kind: DescriptorKind) -> &'static str {
+    match kind {
+        DescriptorKind::Cbv => "Cbv",
+        DescriptorKind::Srv => "Srv",
+        DescriptorKind::Uav => "Uav",
+        DescriptorKind::Sampler => "Sampler",
+    }
+}
+
+/// Whether one slot's descriptors are views or samplers, as the bytes say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotClass {
+    View(DescriptorKind),
+    Sampler,
+}
+
+/// The class one resolved slot's descriptor belongs to, if it names anything.
+fn slot_class(slot: DescriptorSlot) -> Option<SlotClass> {
+    match slot {
+        DescriptorSlot::Live(kind, _) | DescriptorSlot::Texture(kind, _) => {
+            Some(SlotClass::View(kind))
+        }
+        DescriptorSlot::Sampler(_) => Some(SlotClass::Sampler),
+        DescriptorSlot::Empty | DescriptorSlot::Unresolvable(_) => None,
+    }
+}
+
+/// Classifies one converted descriptor-table field from its declared kind and
+/// the descriptor its first live slot holds.
+///
+/// `declared` is the range kind the converter reflection names for the field
+/// (`None` when the reflection reported its kind-less `Table`). The result is
+/// the *only* source of the field's increment: a field whose declared kind and
+/// descriptor disagree is [`TableFieldKind::Ambiguous`] and has none, so the
+/// typed path refuses it instead of stepping at half or double the real stride.
+///
+/// Within the view family the descriptor's own kind wins: the raw heap bytes
+/// cannot distinguish CBV/SRV/UAV, so a registry record (or a raw image read,
+/// which is always `Srv`) is the only discriminator there is, and the declared
+/// range kind is never used to relabel a live view's kind.
+pub fn classify_table_field(
+    declared: Option<DescriptorKind>,
+    first: DescriptorSlot,
+) -> TableFieldKind {
+    match (declared, slot_class(first)) {
+        (None, Some(SlotClass::View(kind))) => TableFieldKind::View(kind),
+        (None, Some(SlotClass::Sampler)) => TableFieldKind::Sampler,
+        (None, None) => TableFieldKind::NoDescriptor,
+        (Some(declared), Some(SlotClass::Sampler)) => {
+            if declared == DescriptorKind::Sampler {
+                TableFieldKind::Sampler
+            } else {
+                TableFieldKind::Ambiguous {
+                    declared: descriptor_kind_name(declared),
+                    evidence: "sampler",
+                }
+            }
+        }
+        (Some(declared), Some(SlotClass::View(kind))) => {
+            if declared == DescriptorKind::Sampler {
+                TableFieldKind::Ambiguous {
+                    declared: descriptor_kind_name(declared),
+                    evidence: "view",
+                }
+            } else {
+                TableFieldKind::View(kind)
+            }
+        }
+        (Some(_), None) => TableFieldKind::NoDescriptor,
     }
 }
 
@@ -379,6 +539,16 @@ pub enum TableRunError {
         /// Kind of the slot that ended the run.
         next_kind: DescriptorKind,
     },
+    /// The field's declared kind and its descriptors disagree on the one
+    /// distinction the heap bytes make (sampler against view). The field is
+    /// [`KIND_AMBIGUOUS`]: no honest increment exists, so the typed path
+    /// refuses it instead of stepping at half or double the real stride.
+    KindAmbiguous {
+        /// The declared kind's fixed word.
+        declared: &'static str,
+        /// What the first live descriptor is.
+        evidence: &'static str,
+    },
     /// The table's base handle does not fall on a descriptor of an active
     /// heap. ADR-064: once a list bound `SetDescriptorHeaps`, a table outside
     /// those heaps is a named refusal, never the registry fallback.
@@ -418,6 +588,11 @@ impl std::fmt::Display for TableRunError {
                 f,
                 "the descriptor table mixes {run_kind:?} and {next_kind:?} entries; \
                  bind each range as its own root descriptor table"
+            ),
+            Self::KindAmbiguous { declared, evidence } => write!(
+                f,
+                "the descriptor table field is {KIND_AMBIGUOUS}: the reflection declares \
+                 {declared} but its descriptors are {evidence}"
             ),
             Self::OutsideHeap { handle } => write!(
                 f,
@@ -661,6 +836,10 @@ where
 pub struct TypedDescriptorTableRun {
     /// The kind every entry carries.
     pub kind: DescriptorKind,
+    /// What the field is, as [`classify_table_field`] decided it. The
+    /// classification is what produced `kind` and the run's increment; it is
+    /// never re-derived from `kind` by a caller.
+    pub field: TableFieldKind,
     /// The entries (buffer, texture or sampler), in register order.
     pub entries: Vec<DescriptorEntry>,
     /// Why the run stopped.
@@ -686,6 +865,23 @@ impl TypedDescriptorTableRun {
     pub fn require_homogeneous(&self) -> Result<(), TableRunError> {
         self.boundary.require_homogeneous(self.kind)
     }
+
+    /// Refuses a field whose declared kind and descriptors disagree
+    /// ([`TableFieldKind::Ambiguous`]).
+    ///
+    /// A caller that needs the field's own increment (the typed encoder) calls
+    /// this first: an ambiguous field has no honest stride, so a path that must
+    /// step it refuses instead of binding entries read at the wrong stride.
+    pub fn require_unambiguous(&self) -> Result<(), TableRunError> {
+        match self.field {
+            TableFieldKind::Ambiguous { declared, evidence } => {
+                Err(TableRunError::KindAmbiguous { declared, evidence })
+            }
+            TableFieldKind::View(_) | TableFieldKind::Sampler | TableFieldKind::NoDescriptor => {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The widest leading index a [`enumerate_descriptor_table_typed`] scan walks
@@ -700,6 +896,11 @@ const MAX_LEADING_NULL_BYTES: u64 =
 
 /// Enumerates the consecutive same-kind descriptors of one table, keeping each
 /// entry's shape (buffer range, registered texture handle or sampler handle).
+///
+/// This is the evidence-only form: the field's kind comes from its descriptors
+/// alone. A caller that holds the converter reflection's declared kind for the
+/// field uses [`enumerate_descriptor_table_typed_with`], which classifies the
+/// two together (see [`classify_table_field`]) and refuses a disagreement.
 ///
 /// Sampler tables advance at the 16-byte sampler increment and view tables at
 /// the 32-byte view increment. A *leading* run of empty slots is a legal run of
@@ -720,6 +921,35 @@ const MAX_LEADING_NULL_BYTES: u64 =
 /// (`crate::descriptor::tracked_descriptor` rejects a misaligned handle).
 pub fn enumerate_descriptor_table_typed<F>(
     base_handle: u64,
+    read: F,
+) -> Result<TypedDescriptorTableRun, TableRunError>
+where
+    F: FnMut(u64) -> DescriptorSlot,
+{
+    enumerate_descriptor_table_typed_with(None, base_handle, read)
+}
+
+/// [`enumerate_descriptor_table_typed`] with the field's declared kind.
+///
+/// `declared` is the range kind the converter reflection names for the field
+/// (`None` for the reflection's kind-less `Table`). The run's kind and
+/// increment come from [`classify_table_field(declared, first_live_slot)`]:
+///
+/// * the declared kind and the descriptors agree (both sampler, or both views)
+///   — the run anchors and steps at that class's increment;
+/// * they disagree — the field is [`TableFieldKind::Ambiguous`] and the call is
+///   [`TableRunError::KindAmbiguous`]: nothing is anchored and no entry is read
+///   at half or double its real stride. A path that knows each entry's shape
+///   (the adopted resource array) may still bind the table; a path that only
+///   has an increment must not.
+///
+/// The leading-null scan still steps on the 16-byte lattice the two increments
+/// share, and the anchor must land on the classified increment's boundary;
+/// otherwise the table is the named "not on its kind's descriptor boundary"
+/// refusal.
+pub fn enumerate_descriptor_table_typed_with<F>(
+    declared: Option<DescriptorKind>,
+    base_handle: u64,
     mut read: F,
 ) -> Result<TypedDescriptorTableRun, TableRunError>
 where
@@ -729,7 +959,7 @@ where
         return Err(TableRunError::HandleZero);
     }
     let mut offset = 0u64;
-    let (kind, first) = loop {
+    let (anchor_slot, first) = loop {
         let handle =
             base_handle
                 .checked_add(offset)
@@ -738,10 +968,19 @@ where
                     why: "the descriptor table base overflows the guest address space",
                 })?;
         match read(handle) {
-            DescriptorSlot::Live(kind, binding) => break (kind, DescriptorEntry::Buffer(binding)),
-            DescriptorSlot::Texture(kind, handle) => break (kind, DescriptorEntry::Texture(handle)),
-            DescriptorSlot::Sampler(handle) => {
-                break (DescriptorKind::Sampler, DescriptorEntry::Sampler(handle));
+            slot @ (DescriptorSlot::Live(..) | DescriptorSlot::Texture(..)) => {
+                let first = match slot {
+                    DescriptorSlot::Live(_, binding) => DescriptorEntry::Buffer(binding),
+                    DescriptorSlot::Texture(_, handle) => DescriptorEntry::Texture(handle),
+                    _ => unreachable!("the arm matched a live view slot"),
+                };
+                break (slot, first);
+            }
+            slot @ DescriptorSlot::Sampler(_) => {
+                let DescriptorSlot::Sampler(handle) = slot else {
+                    unreachable!("the arm matched a sampler slot")
+                };
+                break (slot, DescriptorEntry::Sampler(handle));
             }
             DescriptorSlot::Unresolvable(why) => {
                 return Err(TableRunError::UnsupportedAt { index: 0, why });
@@ -759,7 +998,24 @@ where
             }
         }
     };
-    let increment = descriptor_increment(kind);
+    // The one classification that names the field, and so the only source of
+    // the run's kind and increment.
+    let field = classify_table_field(declared, anchor_slot);
+    let Some(kind) = field.kind() else {
+        return match field {
+            TableFieldKind::Ambiguous { declared, evidence } => {
+                Err(TableRunError::KindAmbiguous { declared, evidence })
+            }
+            // The anchor loop only breaks on a live slot, so an unnamed field
+            // cannot reach here; keep the honest refusal if it ever does.
+            _ => Err(TableRunError::Unsupported(
+                "the descriptor table's first live descriptor names no kind",
+            )),
+        };
+    };
+    let increment = field
+        .increment()
+        .expect("a classified field's kind has an increment");
     if !offset.is_multiple_of(increment) {
         return Err(TableRunError::UnsupportedAt {
             index: 0,
@@ -838,6 +1094,7 @@ where
     note_table_outcome(outcome);
     Ok(TypedDescriptorTableRun {
         kind,
+        field,
         entries,
         boundary,
         outcome,
@@ -1009,6 +1266,39 @@ pub fn enumerate_descriptor_table_in_heap<F>(
     heap: &DescriptorHeapRefV3,
     samplers: bool,
     table_size: Option<usize>,
+    read: F,
+) -> Result<TypedDescriptorTableRun, TableRunError>
+where
+    F: FnMut(u64) -> DescriptorSlot,
+{
+    enumerate_descriptor_table_in_heap_with(base_handle, heap, samplers, None, table_size, read)
+}
+
+/// [`enumerate_descriptor_table_in_heap`] with the field's declared kind.
+///
+/// `declared` is the range kind the converter reflection names for the field
+/// (`None` for the reflection's kind-less `Table`), and `samplers` is the heap
+/// the handle was bound in. The run's kind comes from
+/// [`classify_table_field(declared, first_live_slot)`], never from a default:
+///
+/// * the declared kind and the descriptors agree — the run's kind is the
+///   descriptors' kind and its `field` records that class;
+/// * they disagree (a `Sampler` field whose heap holds views, or the reverse) —
+///   the run's `kind` is the kind its own entries carry (a v3 table's entries
+///   must match its kind) and its `field` is [`TableFieldKind::Ambiguous`];
+///   [`TypedDescriptorTableRun::require_unambiguous`] refuses the typed path,
+///   and a caller that knows each entry's shape may still bind the entries (the
+///   heap stride, not the field's increment, placed them);
+/// * no slot is live — the kind is the declared kind when there is one, and
+///   only otherwise the kind of the heap the handle was bound in; the `field`
+///   is [`TableFieldKind::NoDescriptor`], so the census can tell an all-null
+///   field from a classified one.
+pub fn enumerate_descriptor_table_in_heap_with<F>(
+    base_handle: u64,
+    heap: &DescriptorHeapRefV3,
+    samplers: bool,
+    declared: Option<DescriptorKind>,
+    table_size: Option<usize>,
     mut read: F,
 ) -> Result<TypedDescriptorTableRun, TableRunError>
 where
@@ -1068,6 +1358,7 @@ where
     let mut boundary = TableRunBoundary::HeapEnd;
     let mut entries = Vec::with_capacity(count);
     let mut run_kind: Option<DescriptorKind> = None;
+    let mut first_live: Option<DescriptorSlot> = None;
     let mut leading_nulls = 0usize;
     for index in 0..count {
         let handle = heap.gpu_base + (first + index as u64) * stride;
@@ -1146,6 +1437,7 @@ where
             }
         } else {
             run_kind = Some(kind);
+            first_live = Some(slot);
         }
         entries.push(entry);
     }
@@ -1159,15 +1451,26 @@ where
         None => TableRunOutcome::AllNull,
     };
     note_table_outcome(outcome);
-    // An all-null table carries no kind of its own; the heap's declared kind is
-    // the one its registers would have bound.
-    let kind = run_kind.unwrap_or(if samplers {
-        DescriptorKind::Sampler
-    } else {
-        DescriptorKind::Srv
-    });
+    // The field's kind comes from its declaration and its descriptors, never
+    // from a default: `classify_table_field` names the class and the mismatch
+    // when the two disagree. The run's `kind` is always the kind its own
+    // entries carry (the heap stride placed them, and a v3 table's entries must
+    // match its kind); the `field` member names the disagreement, and
+    // `require_unambiguous` refuses the typed path. Only an all-null field with
+    // no declared kind falls back to the heap it was bound in, and the
+    // `NoDescriptor` field word says that is what happened.
+    let field = classify_table_field(declared, first_live.unwrap_or(DescriptorSlot::Empty));
+    let kind = run_kind
+        .or_else(|| field.kind())
+        .or(declared)
+        .unwrap_or(if samplers {
+            DescriptorKind::Sampler
+        } else {
+            DescriptorKind::Srv
+        });
     Ok(TypedDescriptorTableRun {
         kind,
+        field,
         entries,
         boundary,
         outcome,
@@ -2922,6 +3225,278 @@ mod tests {
             enumerate_descriptor_table(TABLE_BASE, |_| DescriptorSlot::Sampler(HANDLE)),
             Err(TableRunError::Unsupported(_))
         ));
+    }
+
+    /// A reflected `SRV`/texture descriptor array is a view field: it is never
+    /// classified `Sampler`, and its entries advance at the view increment.
+    ///
+    /// This is the measured shape of the fragment field the adoption path
+    /// binds: a 24-byte converted element per descriptor, read in guest memory
+    /// 32 bytes apart. Reading it at the 16-byte sampler increment would take
+    /// the second descriptor's bytes as a sampler, which is the type confusion
+    /// the classification exists to prevent.
+    #[test]
+    fn a_texture_array_field_is_never_classified_sampler() {
+        const FIRST: u64 = 0x3000;
+        const SECOND: u64 = 0x3001;
+        let run = enumerate_descriptor_table_typed_with(
+            Some(DescriptorKind::Srv),
+            TABLE_BASE,
+            |handle| match ((handle - TABLE_BASE) / VIEW_DESCRIPTOR_INCREMENT) as usize {
+                0 => DescriptorSlot::Texture(DescriptorKind::Srv, FIRST),
+                1 => DescriptorSlot::Texture(DescriptorKind::Srv, SECOND),
+                _ => DescriptorSlot::Empty,
+            },
+        )
+        .expect("a two-entry texture array");
+        assert_eq!(run.kind, DescriptorKind::Srv);
+        assert_eq!(run.field, TableFieldKind::View(DescriptorKind::Srv));
+        assert_eq!(
+            run.field.increment(),
+            Some(VIEW_DESCRIPTOR_INCREMENT),
+            "a view field advances at the view increment"
+        );
+        assert_ne!(
+            run.field.increment(),
+            Some(SAMPLER_DESCRIPTOR_INCREMENT),
+            "a view field never advances at the sampler increment"
+        );
+        assert_eq!(
+            run.entries,
+            vec![
+                DescriptorEntry::Texture(FIRST),
+                DescriptorEntry::Texture(SECOND),
+            ],
+            "both entries are read at the view increment, not half of it"
+        );
+        assert_eq!(run.boundary, TableRunBoundary::Empty);
+        run.require_unambiguous().expect("a view field is classified");
+
+        // The classification itself: a declared `Sampler` over view
+        // descriptors is the ambiguity, never a sampler field.
+        assert_eq!(
+            classify_table_field(
+                Some(DescriptorKind::Sampler),
+                DescriptorSlot::Texture(DescriptorKind::Srv, FIRST)
+            ),
+            TableFieldKind::Ambiguous {
+                declared: "Sampler",
+                evidence: "view",
+            }
+        );
+        // A plain reflection `Table` (no declared kind) takes the descriptors'
+        // class, not a default.
+        assert_eq!(
+            classify_table_field(None, DescriptorSlot::Live(DescriptorKind::Srv, binding_for(0))),
+            TableFieldKind::View(DescriptorKind::Srv)
+        );
+    }
+
+    /// A genuine sampler table advances at the sampler increment, and a buffer
+    /// field is never classified `Sampler` either.
+    #[test]
+    fn a_genuine_sampler_table_advances_at_the_sampler_increment() {
+        const HANDLES: [u64; 3] = [
+            0x5300_0000_0000_0001,
+            0x5300_0000_0000_0002,
+            0x5300_0000_0000_0003,
+        ];
+        let run = enumerate_descriptor_table_typed_with(
+            Some(DescriptorKind::Sampler),
+            TABLE_BASE,
+            |handle| match ((handle - TABLE_BASE) / SAMPLER_DESCRIPTOR_INCREMENT) as usize {
+                0 => DescriptorSlot::Sampler(HANDLES[0]),
+                1 => DescriptorSlot::Sampler(HANDLES[1]),
+                2 => DescriptorSlot::Sampler(HANDLES[2]),
+                _ => DescriptorSlot::Empty,
+            },
+        )
+        .expect("a three-entry sampler table");
+        assert_eq!(run.kind, DescriptorKind::Sampler);
+        assert_eq!(run.field, TableFieldKind::Sampler);
+        assert_eq!(run.field.increment(), Some(SAMPLER_DESCRIPTOR_INCREMENT));
+        assert_eq!(
+            run.entries,
+            vec![
+                DescriptorEntry::Sampler(HANDLES[0]),
+                DescriptorEntry::Sampler(HANDLES[1]),
+                DescriptorEntry::Sampler(HANDLES[2]),
+            ],
+            "every sampler is read at the 16-byte increment"
+        );
+        run.require_unambiguous()
+            .expect("a sampler field is classified");
+        // The evidence-only path keeps the same answer with no declaration.
+        assert_eq!(
+            classify_table_field(None, DescriptorSlot::Sampler(HANDLES[0])),
+            TableFieldKind::Sampler
+        );
+        // A buffer field is a view, never a sampler.
+        assert_eq!(
+            classify_table_field(None, DescriptorSlot::Live(DescriptorKind::Srv, binding_for(0))),
+            TableFieldKind::View(DescriptorKind::Srv)
+        );
+    }
+
+    /// The ambiguous field publishes its fixed word and refuses the typed path
+    /// instead of stepping it at either increment.
+    #[test]
+    fn the_ambiguous_field_publishes_its_word_and_refuses_the_typed_path() {
+        let error = enumerate_descriptor_table_typed_with(
+            Some(DescriptorKind::Sampler),
+            TABLE_BASE,
+            |handle| match ((handle - TABLE_BASE) / VIEW_DESCRIPTOR_INCREMENT) as usize {
+                0 => DescriptorSlot::Texture(DescriptorKind::Srv, 0x3000),
+                1 => DescriptorSlot::Texture(DescriptorKind::Srv, 0x3001),
+                _ => DescriptorSlot::Empty,
+            },
+        )
+        .expect_err("a sampler declaration over view descriptors is ambiguous");
+        assert_eq!(
+            error,
+            TableRunError::KindAmbiguous {
+                declared: "Sampler",
+                evidence: "view",
+            },
+            "the field is refused, not anchored at the sampler increment"
+        );
+        let message = error.to_string();
+        assert!(message.contains(KIND_AMBIGUOUS), "{message}");
+        assert!(message.contains("Sampler") && message.contains("view"), "{message}");
+
+        // The declared kind is a `Sampler` field's own word, so the reverse
+        // ambiguity (a view declaration over sampler descriptors) is named too.
+        assert_eq!(
+            classify_table_field(
+                Some(DescriptorKind::Srv),
+                DescriptorSlot::Sampler(0x5300_0000_0000_0001)
+            ),
+            TableFieldKind::Ambiguous {
+                declared: "Srv",
+                evidence: "sampler",
+            }
+        );
+
+        // From an active heap the run publishes the same fixed word, keeps the
+        // declared kind and refuses the typed path; the entries are placed by
+        // the heap's stride, so a caller that knows each shape may still bind
+        // them.
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 11,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x4000,
+            stride: 32,
+            count: 4,
+            active: true,
+        };
+        let run = enumerate_descriptor_table_in_heap_with(
+            0x4000,
+            &heap,
+            false,
+            Some(DescriptorKind::Sampler),
+            Some(2),
+            |handle| match ((handle - heap.gpu_base) / 32) as usize {
+                0 => DescriptorSlot::Texture(DescriptorKind::Srv, 0x3000),
+                1 => DescriptorSlot::Live(DescriptorKind::Srv, binding_for(1)),
+                _ => DescriptorSlot::Empty,
+            },
+        )
+        .expect("the heap run enumerates by heap stride");
+        assert_eq!(run.field.name(), KIND_AMBIGUOUS);
+        assert_eq!(
+            run.kind,
+            DescriptorKind::Srv,
+            "the run keeps the kind its own entries carry; the field word names the conflict"
+        );
+        assert_eq!(run.entries.len(), 2, "the entries keep their heap slots");
+        assert_eq!(
+            run.require_unambiguous(),
+            Err(TableRunError::KindAmbiguous {
+                declared: "Sampler",
+                evidence: "view",
+            })
+        );
+
+        // The typed encoder refuses the shapes the declared kind cannot carry,
+        // so an ambiguous field can never be recorded as a sampler table.
+        let resolver = FakeResolver::new();
+        assert!(matches!(
+            descriptor_table_typed(
+                &resolver,
+                0x500,
+                0,
+                0,
+                DescriptorKind::Sampler,
+                &[
+                    DescriptorEntry::Texture(0x3000),
+                    DescriptorEntry::Buffer(GuestBinding {
+                        address: resolver.page_address(0),
+                        len: 16,
+                    }),
+                ]
+            ),
+            Err(ResolveError::Unsupported(_))
+        ));
+    }
+
+    /// An all-null field takes the declared kind when there is one; only a
+    /// field with no declaration and no descriptor falls back to the heap it
+    /// was bound in, and the `NoDescriptor` word says so.
+    #[test]
+    fn an_all_null_field_takes_its_declared_kind_not_the_heaps() {
+        let sampler_heap = DescriptorHeapRefV3 {
+            allocation_id: 12,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x6000,
+            stride: 16,
+            count: 4,
+            active: true,
+        };
+        let declared = enumerate_descriptor_table_in_heap_with(
+            0x6000,
+            &sampler_heap,
+            true,
+            Some(DescriptorKind::Srv),
+            Some(2),
+            |_| DescriptorSlot::Empty,
+        )
+        .expect("an all-null field with a declared kind");
+        assert_eq!(
+            declared.kind,
+            DescriptorKind::Srv,
+            "the declaration wins over the heap's kind"
+        );
+        assert_eq!(declared.field, TableFieldKind::NoDescriptor);
+        assert_eq!(declared.field.name(), NO_LIVE_DESCRIPTOR);
+        assert_eq!(declared.outcome, TableRunOutcome::AllNull);
+
+        // With no declaration the heap the handle was bound in is the only
+        // evidence there is, and that is exactly what the field word reports.
+        let heap_kind =
+            enumerate_descriptor_table_in_heap(0x6000, &sampler_heap, true, Some(2), |_| {
+                DescriptorSlot::Empty
+            })
+            .expect("an all-null field in a sampler heap");
+        assert_eq!(heap_kind.kind, DescriptorKind::Sampler);
+        assert_eq!(heap_kind.field, TableFieldKind::NoDescriptor);
+
+        // A leading null run in a view field still anchors on the view
+        // increment and is named, not slid down.
+        let run = enumerate_descriptor_table_typed_with(
+            Some(DescriptorKind::Srv),
+            TABLE_BASE,
+            |handle| match ((handle - TABLE_BASE) / VIEW_DESCRIPTOR_INCREMENT) as usize {
+                0 => DescriptorSlot::Empty,
+                1 => DescriptorSlot::Texture(DescriptorKind::Srv, 0x3000),
+                _ => DescriptorSlot::Empty,
+            },
+        )
+        .expect("one leading null descriptor");
+        assert_eq!(run.field, TableFieldKind::View(DescriptorKind::Srv));
+        assert_eq!(run.entries, vec![DescriptorEntry::Texture(0x3000)]);
+        assert_eq!(run.outcome, TableRunOutcome::NullLeading { nulls: 1 });
     }
 
     #[test]
