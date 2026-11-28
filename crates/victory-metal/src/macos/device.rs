@@ -1237,6 +1237,23 @@ pub struct DirectMetalTransport {
     /// Persisted root arguments dropped when a pipeline change produced a
     /// layout that does not declare their `(space, register, kind)`.
     abi_stale_parameters_dropped: std::sync::atomic::AtomicU64,
+    /// ADR-084: root-constants writes accepted inertly because the bound
+    /// pipeline's translated signature declares **no** `Constants` parameter at
+    /// all, so no shader of that pipeline can read a user-data block.
+    ///
+    /// A named acceptance, never an `abi_refusal`: the submission encodes and
+    /// the following draws execute. Incremented only when the signature
+    /// declares zero constants parameters; a signature that declares one keeps
+    /// refusing a write it cannot resolve (fail-closed).
+    inert_undeclared_constants: std::sync::atomic::AtomicU64,
+    /// ADR-085: descriptor-table sets (or plan entries of another kind) accepted
+    /// inertly because the bound pipeline's translated signature declares **no**
+    /// `DescriptorTable` parameter of the wire kind at all.
+    ///
+    /// Same rule as [`Self::inert_undeclared_constants`]: never an
+    /// `abi_refusal`, and never used when the signature declares a compatible
+    /// table that fails to bind.
+    inert_undeclared_table_kind: std::sync::atomic::AtomicU64,
 }
 
 impl DirectMetalTransport {
@@ -1313,6 +1330,8 @@ impl DirectMetalTransport {
             descriptor_table_partition_residue_entries: std::sync::atomic::AtomicU64::new(0),
             descriptor_table_array_adoptions: std::sync::atomic::AtomicU64::new(0),
             abi_stale_parameters_dropped: std::sync::atomic::AtomicU64::new(0),
+            inert_undeclared_constants: std::sync::atomic::AtomicU64::new(0),
+            inert_undeclared_table_kind: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1473,6 +1492,40 @@ impl DirectMetalTransport {
 
     fn count_plan_fallback(&self) {
         self.plan_fallbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// ADR-084: root-constants writes accepted inertly because the bound
+    /// pipeline declares no constants parameter at all.
+    ///
+    /// Published as `inert_undeclared_constants` in `telemetry.json`. A boot
+    /// can tell "the title wrote constants the translated signature does not
+    /// have" from "the write was refused", and the draws behind it still encode.
+    pub fn inert_undeclared_constants_count(&self) -> u64 {
+        self.inert_undeclared_constants
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one inert root-constants acceptance. Only a signature that
+    /// declares **zero** `Constants` parameters may call this (ADR-084).
+    pub(crate) fn count_inert_undeclared_constants(&self) {
+        self.inert_undeclared_constants
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// ADR-085: descriptor-table sets accepted inertly because the bound
+    /// pipeline declares no table parameter of the wire kind at all.
+    ///
+    /// Published as `inert_undeclared_table_kind` in `telemetry.json`.
+    pub fn inert_undeclared_table_kind_count(&self) -> u64 {
+        self.inert_undeclared_table_kind
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one inert table-kind acceptance. Only a signature that declares
+    /// **no** compatible table may call this (ADR-085).
+    pub(crate) fn count_inert_undeclared_table_kind(&self) {
+        self.inert_undeclared_table_kind
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
