@@ -578,6 +578,12 @@ struct Stats {
     /// Cycle 23B: plan entries whose declared identity the bound signature did
     /// not declare, rerouted through the deterministic root ladder.
     plan_fallbacks: u64,
+    /// ADR-084: root-constants writes accepted inertly because the bound
+    /// pipeline declares no constants parameter at all.
+    inert_undeclared_constants: u64,
+    /// ADR-085: descriptor-table sets accepted inertly because the bound
+    /// pipeline declares no table parameter of the wire kind at all.
+    inert_undeclared_table_kind: u64,
     /// ADR-057: plan-less descriptor-table sets accepted inertly (heap-lowered).
     descriptor_table_inert: u64,
     /// ADR-057: descriptor-table sets naming a table the bound pipeline lacks.
@@ -642,6 +648,8 @@ impl Default for Stats {
             memory_space_bytes: 0,
             abi_refusals: 0,
             plan_fallbacks: 0,
+            inert_undeclared_constants: 0,
+            inert_undeclared_table_kind: 0,
             descriptor_table_inert: 0,
             descriptor_table_stale: 0,
             abi_bound_parameters: 0,
@@ -781,6 +789,9 @@ impl DaemonExecutor {
             stats.memory_space_bytes = memory_bytes;
             stats.abi_refusals = self.transport.abi_refusal_count();
             stats.plan_fallbacks = self.transport.plan_fallback_count();
+            stats.inert_undeclared_constants = self.transport.inert_undeclared_constants_count();
+            stats.inert_undeclared_table_kind =
+                self.transport.inert_undeclared_table_kind_count();
             stats.descriptor_table_inert =
                 self.transport.descriptor_table_inert_acceptance_count();
             stats.descriptor_table_stale =
@@ -1469,6 +1480,65 @@ fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> Str
     )
 }
 
+/// The flat, bounded `render_output` object.
+///
+/// Boot #46 reads one object instead of chasing `frame_probe` and `draw_trace`:
+/// the exact draw counts plus the six output values that decide whether a
+/// uniform frame executed, was sampled, and hashed the same as a previous boot.
+/// `rt_nonzero_bytes` and `sampled_textures_zero` repeat `draw_trace` (the
+/// offscreen attachment and its fragment textures); `unique_luma_buckets` and
+/// `frame_crc` repeat `frame_probe` (the presented frame). Existing keys keep
+/// their names and places; this object only repeats them. A missing probe or a
+/// tracer that was off publishes zeros with the matching flag false rather than
+/// inventing a sample.
+#[cfg(target_os = "macos")]
+fn render_output_json_for(
+    stats: &Stats,
+    probe: Option<&victory_metal::macos::present::FrameProbeReport>,
+    rt_nonzero_bytes: u64,
+    sampled_textures_zero: u64,
+    trace_enabled: bool,
+) -> String {
+    let (unique_luma_buckets, frame_crc) =
+        probe.map_or((0, 0), |probe| (probe.unique_luma_buckets, probe.frame_crc));
+    format!(
+        concat!(
+            "{{",
+            "\"draws_encoded\": {}, ",
+            "\"draw_indexed_encoded\": {}, ",
+            "\"rt_nonzero_bytes\": {}, ",
+            "\"sampled_textures_zero\": {}, ",
+            "\"unique_luma_buckets\": {}, ",
+            "\"frame_crc\": {}, ",
+            "\"frame_probe_sampled\": {}, ",
+            "\"draw_trace_enabled\": {}",
+            "}}"
+        ),
+        stats.draws_encoded,
+        stats.draws_indexed_encoded,
+        rt_nonzero_bytes,
+        sampled_textures_zero,
+        unique_luma_buckets,
+        frame_crc,
+        probe.is_some(),
+        trace_enabled,
+    )
+}
+
+/// [`render_output_json_for`] with the process's live probe and tracer state.
+#[cfg(target_os = "macos")]
+fn render_output_json(stats: &Stats) -> String {
+    let probe = victory_metal::macos::present::frame_probe_report();
+    let trace = victory_metal::macos::trace::work_trace_evidence();
+    render_output_json_for(
+        stats,
+        probe.as_ref(),
+        trace.rt_nonzero_bytes,
+        trace.sampled_textures_zero,
+        victory_metal::macos::trace::enabled(),
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn write_telemetry(
     path: &Path,
@@ -1550,6 +1620,7 @@ fn write_telemetry(
         victory_metal::macos::trace::descriptor_table_refusal_census().json_value();
     let present_trace = victory_metal::macos::present::present_trace_report().json_value();
     let memory_space = victory_metal::macos::memory_space_bind::telemetry();
+    let render_output = render_output_json(stats);
 
     let json = format!(
         concat!(
@@ -1633,6 +1704,9 @@ fn write_telemetry(
             "  \"abi_stale_parameters_dropped\": {abi_stale_parameters_dropped},\n",
             "  \"abi_refusals\": {abi_refusals},\n",
             "  \"plan_fallbacks\": {plan_fallbacks},\n",
+            "  \"inert_undeclared_constants\": {inert_undeclared_constants},\n",
+            "  \"inert_undeclared_table_kind\": {inert_undeclared_table_kind},\n",
+            "  \"render_output\": {render_output},\n",
             "  \"descriptor_table_refusal_census\": {descriptor_table_census},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
@@ -1726,6 +1800,9 @@ fn write_telemetry(
         abi_stale_parameters_dropped = stats.abi_stale_parameters_dropped,
         abi_refusals = stats.abi_refusals,
         plan_fallbacks = stats.plan_fallbacks,
+        inert_undeclared_constants = stats.inert_undeclared_constants,
+        inert_undeclared_table_kind = stats.inert_undeclared_table_kind,
+        render_output = render_output,
         descriptor_table_census = descriptor_table_census,
         present_trace = present_trace,
         images = images,
@@ -2077,6 +2154,8 @@ impl Clone for Stats {
             abi_stale_parameters_dropped: self.abi_stale_parameters_dropped,
             abi_refusals: self.abi_refusals,
             plan_fallbacks: self.plan_fallbacks,
+            inert_undeclared_constants: self.inert_undeclared_constants,
+            inert_undeclared_table_kind: self.inert_undeclared_table_kind,
         }
     }
 }
@@ -2471,6 +2550,10 @@ mod draw_trace_json_tests {
             "abi_bound_bytes",
             "abi_stale_parameters_dropped",
             "abi_refusals",
+            "plan_fallbacks",
+            "inert_undeclared_constants",
+            "inert_undeclared_table_kind",
+            "render_output",
             "descriptor_table_refusal_census",
             "present_trace",
             "draw_trace",
@@ -2550,6 +2633,129 @@ mod draw_trace_json_tests {
             "\"depth_state_invented_suppressed\":",
             "\"blend_write_mask_zero\":",
             "\"topology_triangle\":",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+    }
+}
+
+/// Hermetic proofs for the Cycle 24 telemetry additions.
+///
+/// Boot #46 reads `telemetry.json` alone, so these tests pin the two inert
+/// acceptance counters and the flat `render_output` object. They build stats and
+/// a probe report directly and never touch a Metal device, the environment or
+/// the process-wide probe cell.
+#[cfg(all(test, target_os = "macos"))]
+mod cycle_24_telemetry_tests {
+    use super::*;
+    use victory_metal::macos::present::FrameProbeReport;
+
+    fn read_telemetry(label: &str, stats: &Stats) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "victory-telemetry-cycle24-{}-{label}.json",
+            std::process::id(),
+        ));
+        write_telemetry(&path, 1, stats, &[]).expect("telemetry writes");
+        let json = std::fs::read_to_string(&path).expect("telemetry reads");
+        let _ = std::fs::remove_file(&path);
+        json
+    }
+
+    /// The two inert-acceptance counters reach `telemetry.json` beside
+    /// `plan_fallbacks`, with the values the transport counted.
+    #[test]
+    fn telemetry_publishes_the_inert_acceptance_counters() {
+        let stats = Stats {
+            inert_undeclared_constants: 587,
+            inert_undeclared_table_kind: 3,
+            ..Stats::default()
+        };
+        let json = read_telemetry("inert", &stats);
+        for line in json.lines().filter(|line| {
+            line.contains("inert_undeclared") || line.trim_start().starts_with("\"render_output\"")
+        }) {
+            println!("{line}");
+        }
+        for expected in [
+            "\"inert_undeclared_constants\": 587",
+            "\"inert_undeclared_table_kind\": 3",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+    }
+
+    /// The flat `render_output` object repeats the six values with the marker
+    /// numbers, so a reader never has to join `draw_trace` and `frame_probe`.
+    #[test]
+    fn render_output_repeats_the_six_values() {
+        let stats = Stats {
+            draws_encoded: 11,
+            draws_indexed_encoded: 9624,
+            ..Stats::default()
+        };
+        let report = FrameProbeReport {
+            sampled_frames: 1,
+            nonzero_bytes: 123,
+            unique_luma_buckets: 1,
+            frame_crc: 0x0123_4567_89AB_CDEF,
+            ..Default::default()
+        };
+        let json = render_output_json_for(&stats, Some(&report), 28671, 5, true);
+        println!("render_output={json}");
+        assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
+        assert_eq!(
+            json.matches('{').count(),
+            json.matches('}').count(),
+            "balanced braces: {json}"
+        );
+        for expected in [
+            "\"draws_encoded\": 11",
+            "\"draw_indexed_encoded\": 9624",
+            "\"rt_nonzero_bytes\": 28671",
+            "\"sampled_textures_zero\": 5",
+            "\"unique_luma_buckets\": 1",
+            "\"frame_crc\": 81985529216486895",
+            "\"frame_probe_sampled\": true",
+            "\"draw_trace_enabled\": true",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+    }
+
+    /// Without a sampled probe the six values are explicit zeros and the object
+    /// says so; no sample is invented.
+    #[test]
+    fn render_output_without_a_probe_publishes_flagged_zeros() {
+        let json = render_output_json_for(&Stats::default(), None, 0, 0, false);
+        for expected in [
+            "\"draws_encoded\": 0",
+            "\"draw_indexed_encoded\": 0",
+            "\"rt_nonzero_bytes\": 0",
+            "\"sampled_textures_zero\": 0",
+            "\"unique_luma_buckets\": 0",
+            "\"frame_crc\": 0",
+            "\"frame_probe_sampled\": false",
+            "\"draw_trace_enabled\": false",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+    }
+
+    /// `write_telemetry` emits `render_output` as a nested object at top level.
+    #[test]
+    fn telemetry_publishes_the_flat_render_output_object() {
+        let json = read_telemetry("render-output", &Stats::default());
+        assert!(
+            json.contains("  \"render_output\": {"),
+            "render_output is a nested object: {json}"
+        );
+        for expected in [
+            "\"draws_encoded\": 0",
+            "\"draw_indexed_encoded\": 0",
+            "\"rt_nonzero_bytes\": 0",
+            "\"sampled_textures_zero\": 0",
+            "\"unique_luma_buckets\": 0",
+            "\"frame_crc\": 0",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }

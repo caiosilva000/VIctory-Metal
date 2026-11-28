@@ -29,7 +29,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::wire_v3::{CommandV3, IndexFormat, LoadOp};
+use crate::wire_v3::{CommandV3, IndexBufferBinding, IndexFormat, LoadOp, VertexBuffer};
 
 /// Environment flag that arms the tracer. Off when unset.
 pub const DRAW_TRACE_ENV: &str = "VICTORY_METAL_DRAW_TRACE";
@@ -1378,6 +1378,19 @@ pub fn last_sample() -> Option<PixelStats> {
         .last_sample
 }
 
+/// The attachment of the most recently sampled pass, if the trace is on.
+///
+/// The indexed-draw probe stamps this pass-level shape (width, height, format)
+/// onto its rows: the device samples a pass after its draws execute, so a
+/// truly per-draw attachment shape would be invented. `None` means no pass has
+/// been sampled yet, which the probe publishes as `rt_known: false`.
+pub fn last_target() -> Option<TraceTarget> {
+    if !enabled() {
+        return None;
+    }
+    with_log(|log| log.sample_context.and_then(|context| context.target))
+}
+
 /// Records the first bounded tracer failure.
 ///
 /// The device readback path currently prints `draw_trace_rt failure=...`
@@ -2451,6 +2464,166 @@ pub const INDEX_FORMAT_UINT16: &str = "u16";
 /// Fixed index-element-width word: 32-bit indices.
 pub const INDEX_FORMAT_UINT32: &str = "u32";
 
+/// Indexed draws the "why is this uniform" probe describes at most.
+///
+/// The first [`MAX_INDEXED_PROBE_DRAWS`] real indexed draws of a process are
+/// retained with their pipeline, index range and buffer bindings. One uniform
+/// frame almost always comes from the first few draws of a pass, and a fixed
+/// cap keeps the object bounded on a pathological submission.
+pub const MAX_INDEXED_PROBE_DRAWS: usize = 8;
+
+/// Bytes read from one bound vertex/index buffer at most.
+///
+/// The probe answers "is this range all zero" and nothing else: it derives a
+/// nonzero count, never the bytes themselves, so no resource contents can reach
+/// telemetry or a log.
+pub const MAX_BUFFER_PROBE_BYTES: u64 = 256;
+
+/// Hard cap on the serialised `indexed_probe` object.
+pub const MAX_INDEXED_PROBE_JSON_BYTES: usize = 16 * 1024;
+
+/// `zero_source` word: probes ran and named no zero buffer, and an RT was
+/// sampled.
+pub const ZERO_SOURCE_NONE: &str = "none";
+
+/// `zero_source` word: the probed vertex window is entirely zero.
+pub const ZERO_SOURCE_ZERO_VERTICES: &str = "zero_vertices";
+
+/// `zero_source` word: the probed index window is entirely zero.
+pub const ZERO_SOURCE_ZERO_INDICES: &str = "zero_indices";
+
+/// `zero_source` word: the process sampled no render target at all.
+pub const ZERO_SOURCE_NO_RT: &str = "no_rt";
+
+/// `zero_source` word: a bound buffer could not be resolved, so no source can
+/// be named.
+pub const ZERO_SOURCE_UNKNOWN: &str = "unknown";
+
+/// One bounded byte-window probe of a bound buffer.
+///
+/// `probed_bytes` is the window the host actually read (<=
+/// [`MAX_BUFFER_PROBE_BYTES`]); `nonzero_bytes` is how many of those bytes were
+/// nonzero. The bytes themselves are never retained or published.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BufferByteProbe {
+    /// Bytes the probe read.
+    pub probed_bytes: u32,
+    /// Bytes in that window that were nonzero.
+    pub nonzero_bytes: u32,
+}
+
+/// One vertex or index buffer binding as the indexed-draw probe publishes it.
+///
+/// The ids, offset, length and stride are the wire values the executor received;
+/// they are not resource contents. `probe` is `None` when the allocation was not
+/// in the session map or the range was not readable, which is a named "not
+/// probed" value rather than an invented zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexedBufferDetail {
+    /// Whether a buffer of this kind was bound before the draw.
+    pub present: bool,
+    /// Input slot (vertex buffers) or `0` (the index buffer).
+    pub slot: u16,
+    /// Wire allocation id; `0` when nothing was bound.
+    pub allocation_id: u64,
+    /// Wire allocation generation; `0` when nothing was bound.
+    pub generation: u32,
+    /// Byte offset of the first element the draw reads.
+    pub offset: u64,
+    /// Byte length visible to the shader.
+    pub length: u64,
+    /// Element stride in bytes.
+    pub stride: u32,
+    /// Bounded nonzero-byte probe of the range, when it could be read.
+    pub probe: Option<BufferByteProbe>,
+}
+
+impl IndexedBufferDetail {
+    /// Whether the probe read a non-empty window that contained no nonzero byte.
+    pub fn bytes_are_zero(&self) -> bool {
+        matches!(
+            self.probe,
+            Some(probe) if probe.probed_bytes > 0 && probe.nonzero_bytes == 0
+        )
+    }
+
+    /// Whether the probe read a nonzero byte in its window.
+    pub fn bytes_nonzero(&self) -> bool {
+        matches!(self.probe, Some(probe) if probe.nonzero_bytes > 0)
+    }
+
+    /// Whether a nonzero-byte probe ran at all.
+    pub fn was_probed(&self) -> bool {
+        matches!(self.probe, Some(probe) if probe.probed_bytes > 0)
+    }
+
+    /// The binding as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        let probe = self.probe.unwrap_or_default();
+        format!(
+            "\"present\": {}, \"slot\": {}, \"allocation_id\": {}, \
+             \"generation\": {}, \"offset\": {}, \"length\": {}, \
+             \"stride\": {}, \"probe_available\": {}, \"probed_bytes\": {}, \
+             \"nonzero_bytes\": {}, \"bytes_nonzero\": {}",
+            self.present,
+            self.slot,
+            self.allocation_id,
+            self.generation,
+            self.offset,
+            self.length,
+            self.stride,
+            self.was_probed(),
+            probe.probed_bytes,
+            probe.nonzero_bytes,
+            self.bytes_nonzero()
+        )
+    }
+}
+
+/// Pass-level render-target evidence stamped beside the indexed-draw rows.
+///
+/// Width, height, format, nonzero bytes and distinct pixels describe the last
+/// sampled attachment of the process, not an incremental value per draw: the
+/// device tracer samples a pass after its draws execute, so a per-draw value
+/// would be invented. `known` is `false` until a pass was sampled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexedRtEvidence {
+    /// Whether a pass was sampled, so the fields below are real.
+    pub known: bool,
+    /// Attachment width in texels.
+    pub width: u32,
+    /// Attachment height in texels.
+    pub height: u32,
+    /// Attachment pixel format name.
+    pub format: &'static str,
+    /// Non-zero bytes of the sampled attachment.
+    pub nonzero_bytes: u64,
+    /// Distinct RGBA texels of the sampled attachment.
+    pub distinct_pixels_after_draws: u32,
+}
+
+impl IndexedRtEvidence {
+    /// The evidence as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        if !self.known {
+            return "\"rt_known\": false, \"rt_width\": null, \"rt_height\": null, \
+                    \"rt_format\": null, \"rt_nonzero_bytes\": null, \
+                    \"distinct_pixels_after_draws\": null"
+                .to_string();
+        }
+        format!(
+            "\"rt_known\": true, \"rt_width\": {}, \"rt_height\": {}, \
+             \"rt_format\": \"{}\", \"rt_nonzero_bytes\": {}, \
+             \"distinct_pixels_after_draws\": {}",
+            self.width,
+            self.height,
+            self.format,
+            self.nonzero_bytes,
+            self.distinct_pixels_after_draws
+        )
+    }
+}
+
 /// Fixed dispatch word: the call names a total thread count (`Dispatch1d`).
 pub const DISPATCH_MODE_THREADS: &str = "threads";
 
@@ -2498,6 +2671,15 @@ pub struct IndexedDrawDetail {
     pub index_format: &'static str,
     /// Element width in bytes (`2`, `4`, or `0` when no buffer was bound).
     pub index_element_bytes: u32,
+    /// Selected pipeline id; `0` when the submission named none.
+    pub pipeline_id: u64,
+    /// Index stride in bytes: the same value as `index_element_bytes`, published
+    /// under the name the uniform-frame question uses.
+    pub index_stride: u32,
+    /// First bound vertex buffer of the draw.
+    pub vertex_buffer: IndexedBufferDetail,
+    /// Bound index buffer of the draw.
+    pub index_buffer: IndexedBufferDetail,
 }
 
 impl IndexedDrawDetail {
@@ -2506,7 +2688,8 @@ impl IndexedDrawDetail {
         format!(
             "draw_trace_indexed ordinal={} index_count={} instance_count={} \
              first_index={} base_vertex={} first_instance={} index_format={} \
-             index_bytes={}",
+             index_bytes={} pipeline={} vertex_bytes_nonzero={} \
+             index_bytes_nonzero={} vertex_probed={} index_probed={}",
             self.ordinal,
             self.index_count,
             self.instance_count,
@@ -2514,16 +2697,55 @@ impl IndexedDrawDetail {
             self.base_vertex,
             self.first_instance,
             self.index_format,
-            self.index_element_bytes
+            self.index_element_bytes,
+            self.pipeline_id,
+            self.vertex_buffer.bytes_nonzero(),
+            self.index_buffer.bytes_nonzero(),
+            self.vertex_buffer.was_probed(),
+            self.index_buffer.was_probed()
         )
     }
 
-    /// The detail as JSON members (no surrounding braces).
+    /// The bounded `zero_source` word for this draw.
+    ///
+    /// A zero vertex or index window explains a uniform frame before the pass is
+    /// sampled, so it wins. A process that sampled no RT names `no_rt`, and a
+    /// bound buffer the host could not read names `unknown` instead of claiming
+    /// a measurement it does not have.
+    pub fn zero_source(&self, rt: &IndexedRtEvidence) -> &'static str {
+        if self.vertex_buffer.bytes_are_zero() {
+            return ZERO_SOURCE_ZERO_VERTICES;
+        }
+        if self.index_buffer.bytes_are_zero() {
+            return ZERO_SOURCE_ZERO_INDICES;
+        }
+        if !rt.known {
+            return ZERO_SOURCE_NO_RT;
+        }
+        let unresolved = (self.vertex_buffer.present && !self.vertex_buffer.was_probed())
+            || (self.index_buffer.present && !self.index_buffer.was_probed());
+        if unresolved {
+            return ZERO_SOURCE_UNKNOWN;
+        }
+        ZERO_SOURCE_NONE
+    }
+
+    /// The detail as JSON members (no surrounding braces), without pass
+    /// evidence. Kept for callers that only hold a row.
     pub fn json_members(&self) -> String {
+        self.json_members_with_rt(&IndexedRtEvidence::default())
+    }
+
+    /// The detail as JSON members with the pass-level RT evidence stamped in.
+    pub fn json_members_with_rt(&self, rt: &IndexedRtEvidence) -> String {
         format!(
             "\"ordinal\": {}, \"index_count\": {}, \"instance_count\": {}, \
              \"first_index\": {}, \"base_vertex\": {}, \"first_instance\": {}, \
-             \"index_format\": \"{}\", \"index_bytes\": {}",
+             \"index_format\": \"{}\", \"index_bytes\": {}, \"index_stride\": {}, \
+             \"pipeline\": {}, \
+             \"vertex_bytes_nonzero\": {}, \"index_bytes_nonzero\": {}, \
+             \"vertex_buffer\": {{{}}}, \"index_buffer\": {{{}}}, \
+             {}, \"zero_source\": \"{}\"",
             self.ordinal,
             self.index_count,
             self.instance_count,
@@ -2531,7 +2753,15 @@ impl IndexedDrawDetail {
             self.base_vertex,
             self.first_instance,
             self.index_format,
-            self.index_element_bytes
+            self.index_element_bytes,
+            self.index_stride,
+            self.pipeline_id,
+            self.vertex_buffer.bytes_nonzero(),
+            self.index_buffer.bytes_nonzero(),
+            self.vertex_buffer.json_members(),
+            self.index_buffer.json_members(),
+            rt.json_members(),
+            self.zero_source(rt)
         )
     }
 }
@@ -2702,6 +2932,51 @@ enum WorkDraft {
     Clear(ClearDetail),
 }
 
+/// The bounded indexed-draw "why is this uniform" probe.
+///
+/// It pairs the last sampled render-target evidence with the first
+/// [`MAX_INDEXED_PROBE_DRAWS`] indexed draws and their buffer bindings, so one
+/// object answers: did the draw run, what range did it read, and was the source
+/// geometry or index data zero.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IndexedProbeEvidence {
+    /// Pass-level RT evidence; `known: false` until a pass was sampled.
+    pub rt: IndexedRtEvidence,
+    /// Retained rows, at most [`MAX_INDEXED_PROBE_DRAWS`].
+    pub draws: Vec<IndexedDrawDetail>,
+}
+
+impl IndexedProbeEvidence {
+    /// The evidence as JSON members (no surrounding braces).
+    ///
+    /// Rows are dropped from the end if the object would exceed
+    /// [`MAX_INDEXED_PROBE_JSON_BYTES`], so the cap holds even if a caller
+    /// builds an oversized vector. In practice [`MAX_INDEXED_PROBE_DRAWS`]
+    /// already keeps the bound.
+    pub fn json_members(&self) -> String {
+        let rt = self.rt.json_members();
+        let mut rows = self
+            .draws
+            .iter()
+            .take(MAX_INDEXED_PROBE_DRAWS)
+            .map(|detail| format!("{{{}}}", detail.json_members_with_rt(&self.rt)))
+            .collect::<Vec<_>>();
+        loop {
+            let draws = rows.join(", ");
+            let json = format!("{rt}, \"draws\": [{draws}]");
+            if json.len() <= MAX_INDEXED_PROBE_JSON_BYTES || rows.is_empty() {
+                return json;
+            }
+            rows.pop();
+        }
+    }
+
+    /// The evidence as one JSON object.
+    pub fn json_value(&self) -> String {
+        format!("{{{}}}", self.json_members())
+    }
+}
+
 /// The bounded indexed/dispatch/clear detail as one telemetry value.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkTraceEvidence {
@@ -2753,6 +3028,9 @@ pub struct WorkTraceEvidence {
     pub sampled_textures_zero: u64,
     /// Retained indexed draws in wire order.
     pub indexed_draws: Vec<IndexedDrawDetail>,
+    /// Bounded "why is this uniform" probe: pass RT evidence plus the first
+    /// [`MAX_INDEXED_PROBE_DRAWS`] indexed draws with their buffer bindings.
+    pub indexed_probe: IndexedProbeEvidence,
     /// Retained dispatches in wire order.
     pub dispatches: Vec<DispatchDetail>,
     /// Retained clears in wire order.
@@ -2772,12 +3050,15 @@ impl WorkTraceEvidence {
     /// readiness counters (`draws_encoded`, `draw_indexed_encoded`,
     /// `unique_pipelines_drawn`, `rt_nonzero_bytes`,
     /// `distinct_pixels_after_draws`, `sampled_textures_zero`) are always
-    /// present, including on a pass with zero draws.
+    /// present, including on a pass with zero draws. Cycle 24 appends
+    /// `indexed_probe`: the bounded pass RT evidence plus the first
+    /// [`MAX_INDEXED_PROBE_DRAWS`] indexed draws with their buffer bindings and
+    /// a `zero_source` word.
     pub fn json_members(&self) -> String {
         let indexed = self
             .indexed_draws
             .iter()
-            .map(|detail| format!("{{{}}}", detail.json_members()))
+            .map(|detail| format!("{{{}}}", detail.json_members_with_rt(&self.indexed_probe.rt)))
             .collect::<Vec<_>>()
             .join(", ");
         let dispatches = self
@@ -2806,7 +3087,8 @@ impl WorkTraceEvidence {
              \"draws_pipeline_not_retained\": {}, \
              \"rt_nonzero_bytes\": {}, \"distinct_pixels_after_draws\": {}, \
              \"sampled_textures_zero\": {}, \
-             \"indexed_draws\": [{}], \"dispatches\": [{}], \"clears\": [{}]",
+             \"indexed_draws\": [{}], \"dispatches\": [{}], \"clears\": [{}], \
+             \"indexed_probe\": {{{}}}",
             self.indexed_traced,
             self.indexed_dropped,
             self.dispatches_traced,
@@ -2831,7 +3113,8 @@ impl WorkTraceEvidence {
             self.sampled_textures_zero,
             indexed,
             dispatches,
-            clears
+            clears,
+            self.indexed_probe.json_members()
         )
     }
 
@@ -2993,6 +3276,15 @@ impl WorkTraceLog {
             distinct_pixels_after_draws: 0,
             sampled_textures_zero: 0,
             indexed_draws: self.indexed.clone(),
+            indexed_probe: IndexedProbeEvidence {
+                rt: IndexedRtEvidence::default(),
+                draws: self
+                    .indexed
+                    .iter()
+                    .take(MAX_INDEXED_PROBE_DRAWS)
+                    .copied()
+                    .collect(),
+            },
             dispatches: self.dispatches.clone(),
             clears: self.clears.clone(),
         }
@@ -3031,6 +3323,90 @@ fn visit_draws(commands: &[CommandV3], mut visit: impl FnMut(Option<u64>, bool))
     }
 }
 
+/// Builds one indexed-draw row from the scan's current bindings.
+///
+/// The probe reads at most [`MAX_BUFFER_PROBE_BYTES`] of the vertex window at
+/// the binding offset, and of the index window at `offset + first_index *
+/// stride` so an all-zero index range is named at the location the draw reads.
+#[allow(clippy::too_many_arguments)]
+fn indexed_draw_detail(
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    index_format: Option<(&'static str, u32)>,
+    index_binding: Option<&IndexBufferBinding>,
+    vertex_binding: Option<(u16, VertexBuffer)>,
+    pipeline_id: u64,
+    probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
+) -> IndexedDrawDetail {
+    let element_bytes = index_format.map_or(0, |format| format.1);
+    let vertex_buffer = match vertex_binding {
+        Some((slot, binding)) => {
+            let probed = probe(
+                binding.allocation_id,
+                binding.generation,
+                binding.offset,
+                binding.length.min(MAX_BUFFER_PROBE_BYTES),
+            );
+            IndexedBufferDetail {
+                present: true,
+                slot,
+                allocation_id: binding.allocation_id,
+                generation: binding.generation,
+                offset: binding.offset,
+                length: binding.length,
+                stride: binding.stride,
+                probe: probed,
+            }
+        }
+        None => IndexedBufferDetail::default(),
+    };
+    let index_buffer = match index_binding {
+        Some(binding) => {
+            let delta = u64::from(first_index).saturating_mul(u64::from(element_bytes));
+            let probe_offset = binding.offset.saturating_add(delta);
+            let remaining = binding.length.saturating_sub(delta);
+            let probed = if remaining == 0 {
+                None
+            } else {
+                probe(
+                    binding.allocation_id,
+                    binding.generation,
+                    probe_offset,
+                    remaining.min(MAX_BUFFER_PROBE_BYTES),
+                )
+            };
+            IndexedBufferDetail {
+                present: true,
+                slot: 0,
+                allocation_id: binding.allocation_id,
+                generation: binding.generation,
+                offset: binding.offset,
+                length: binding.length,
+                stride: element_bytes,
+                probe: probed,
+            }
+        }
+        None => IndexedBufferDetail::default(),
+    };
+    IndexedDrawDetail {
+        ordinal: 0,
+        index_count,
+        instance_count,
+        first_index,
+        base_vertex,
+        first_instance,
+        index_format: index_format.map_or(INDEX_FORMAT_NONE, |format| format.0),
+        index_element_bytes: element_bytes,
+        pipeline_id,
+        index_stride: element_bytes,
+        vertex_buffer,
+        index_buffer,
+    }
+}
+
 /// The pure scan of one submission's wire commands into detail drafts.
 ///
 /// It mirrors the planner's documented clear contract: a `BeginRenderPass`
@@ -3039,40 +3415,83 @@ fn visit_draws(commands: &[CommandV3], mut visit: impl FnMut(Option<u64>, bool))
 /// into a continuation sub-pass. Adjacent clears merge into one continuation,
 /// so only the first one of a group starts it. The scan allocates one draft per
 /// recognised work command; the published log is what is bounded.
+///
+/// `probe` is the bounded nonzero-byte probe for a bound buffer range. It may be
+/// called only for an indexed draw's first bound vertex buffer and its index
+/// buffer, and only with a window of at most [`MAX_BUFFER_PROBE_BYTES`]. The
+/// host passes a probe over its session mappings; a pure caller passes a
+/// closure returning `None`, and the rows then publish `probe_available: false`.
 fn submission_work_drafts(commands: &[CommandV3]) -> Vec<WorkDraft> {
+    submission_work_drafts_probed(commands, &mut |_, _, _, _| None)
+}
+
+/// [`submission_work_drafts`] with a per-buffer nonzero-byte probe.
+fn submission_work_drafts_probed(
+    commands: &[CommandV3],
+    probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
+) -> Vec<WorkDraft> {
     let mut drafts = Vec::new();
     let mut index_format: Option<(&'static str, u32)> = None;
+    let mut index_binding: Option<crate::wire_v3::IndexBufferBinding> = None;
+    let mut vertex_binding: Option<(u16, VertexBuffer)> = None;
+    let mut pipeline_id: u64 = 0;
     let mut clear_group_open = false;
     for command in commands {
         match command {
+            CommandV3::SetGraphicsPipeline(selected) => {
+                pipeline_id = selected.pipeline_id;
+                clear_group_open = false;
+            }
+            CommandV3::SetPipeline(selected) => {
+                pipeline_id = selected.pipeline_id;
+                clear_group_open = false;
+            }
+            CommandV3::SetMeshPipeline(_) => {
+                pipeline_id = 0;
+                clear_group_open = false;
+            }
+            CommandV3::SetVertexBuffers(set) => {
+                vertex_binding = set
+                    .buffers
+                    .first()
+                    .map(|buffer| (set.start_slot, *buffer));
+                clear_group_open = false;
+            }
             CommandV3::SetIndexBuffer(binding) => {
                 index_format = Some(match binding.format {
                     IndexFormat::Uint16 => (INDEX_FORMAT_UINT16, 2),
                     IndexFormat::Uint32 => (INDEX_FORMAT_UINT32, 4),
                 });
+                index_binding = Some(*binding);
                 clear_group_open = false;
             }
-            CommandV3::DrawIndexed(draw) => drafts.push(WorkDraft::Indexed(IndexedDrawDetail {
-                ordinal: 0,
-                index_count: draw.index_count,
-                instance_count: draw.instance_count,
-                first_index: draw.start_index,
-                base_vertex: draw.base_vertex,
-                first_instance: draw.start_instance,
-                index_format: index_format.map_or(INDEX_FORMAT_NONE, |format| format.0),
-                index_element_bytes: index_format.map_or(0, |format| format.1),
-            })),
+            CommandV3::DrawIndexed(draw) => {
+                drafts.push(WorkDraft::Indexed(indexed_draw_detail(
+                    draw.index_count,
+                    draw.instance_count,
+                    draw.start_index,
+                    draw.base_vertex,
+                    draw.start_instance,
+                    index_format,
+                    index_binding.as_ref(),
+                    vertex_binding,
+                    pipeline_id,
+                    probe,
+                )))
+            }
             CommandV3::DrawIndexedInstanced(draw) => {
-                drafts.push(WorkDraft::Indexed(IndexedDrawDetail {
-                    ordinal: 0,
-                    index_count: draw.index_count_per_instance,
-                    instance_count: draw.instance_count,
-                    first_index: draw.start_index,
-                    base_vertex: draw.base_vertex,
-                    first_instance: draw.start_instance,
-                    index_format: index_format.map_or(INDEX_FORMAT_NONE, |format| format.0),
-                    index_element_bytes: index_format.map_or(0, |format| format.1),
-                }))
+                drafts.push(WorkDraft::Indexed(indexed_draw_detail(
+                    draw.index_count_per_instance,
+                    draw.instance_count,
+                    draw.start_index,
+                    draw.base_vertex,
+                    draw.start_instance,
+                    index_format,
+                    index_binding.as_ref(),
+                    vertex_binding,
+                    pipeline_id,
+                    probe,
+                )))
             }
             CommandV3::Dispatch1d(dispatch) => drafts.push(WorkDraft::Dispatch(DispatchDetail {
                 ordinal: 0,
@@ -3222,6 +3641,30 @@ pub fn note_submission_work(commands: &[CommandV3]) {
         return;
     }
     let drafts = submission_work_drafts(commands);
+    record_work_drafts(commands, drafts);
+}
+
+/// [`note_submission_work`] with a bounded nonzero-byte probe for the first
+/// vertex buffer and the index buffer of each indexed draw.
+///
+/// The host passes its session-mapping probe so a uniform frame can name
+/// `zero_vertices`/`zero_indices`; a caller without mappings passes a closure
+/// returning `None` and the rows publish `probe_available: false`. The probe is
+/// called at most twice per indexed draw and never receives a window larger than
+/// [`MAX_BUFFER_PROBE_BYTES`]. Only a nonzero count is derived, never contents.
+pub fn note_submission_work_with_probe(
+    commands: &[CommandV3],
+    probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
+) {
+    if commands.is_empty() || !work_details_enabled() {
+        return;
+    }
+    let drafts = submission_work_drafts_probed(commands, probe);
+    record_work_drafts(commands, drafts);
+}
+
+/// Retains and prints one submission's drafts under the bounded log.
+fn record_work_drafts(commands: &[CommandV3], drafts: Vec<WorkDraft>) {
     let lines = {
         let mut log = work_trace()
             .lock()
@@ -3275,6 +3718,17 @@ pub fn work_trace_evidence() -> WorkTraceEvidence {
     evidence.rt_nonzero_bytes = report.last_offscreen_nonzero_bytes;
     evidence.distinct_pixels_after_draws = report.last_offscreen_distinct_pixels;
     evidence.sampled_textures_zero = sampled_texture_evidence().class_zero;
+    evidence.indexed_probe.rt = match last_target() {
+        Some(target) => IndexedRtEvidence {
+            known: true,
+            width: target.width,
+            height: target.height,
+            format: target.format,
+            nonzero_bytes: evidence.rt_nonzero_bytes,
+            distinct_pixels_after_draws: evidence.distinct_pixels_after_draws,
+        },
+        None => IndexedRtEvidence::default(),
+    };
     evidence
 }
 
@@ -4707,6 +5161,10 @@ mod tests {
             first_instance: 0,
             index_format: INDEX_FORMAT_UINT32,
             index_element_bytes: 4,
+            pipeline_id: 0,
+            index_stride: 4,
+            vertex_buffer: IndexedBufferDetail::default(),
+            index_buffer: IndexedBufferDetail::default(),
         };
         let dispatch = DispatchDetail {
             ordinal: 1,
@@ -5843,5 +6301,302 @@ mod tests {
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
+    }
+}
+
+/// Cycle 24: the bounded "why is this uniform" indexed-draw probe.
+///
+/// These proofs are synthetic: they build rows and pass a closure instead of a
+/// device, so they never arm the tracer, map memory or read asset bytes.
+#[cfg(test)]
+mod indexed_probe_tests {
+    use super::*;
+
+    fn buffer(
+        allocation_id: u64,
+        offset: u64,
+        length: u64,
+        stride: u32,
+        probe: Option<BufferByteProbe>,
+    ) -> IndexedBufferDetail {
+        IndexedBufferDetail {
+            present: true,
+            slot: 0,
+            allocation_id,
+            generation: BASE_GENERATION_FOR_TEST,
+            offset,
+            length,
+            stride,
+            probe,
+        }
+    }
+
+    /// The wire generation a test allocation uses; the real constant lives in
+    /// `ipc_host` and is `1`.
+    const BASE_GENERATION_FOR_TEST: u32 = 1;
+
+    fn row(vertex: IndexedBufferDetail, index: IndexedBufferDetail) -> IndexedDrawDetail {
+        IndexedDrawDetail {
+            ordinal: 1,
+            index_count: 9624,
+            instance_count: 1,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+            index_format: INDEX_FORMAT_UINT16,
+            index_element_bytes: 2,
+            pipeline_id: 77,
+            index_stride: 2,
+            vertex_buffer: vertex,
+            index_buffer: index,
+        }
+    }
+
+    fn probed(probed_bytes: u32, nonzero_bytes: u32) -> Option<BufferByteProbe> {
+        Some(BufferByteProbe {
+            probed_bytes,
+            nonzero_bytes,
+        })
+    }
+
+    /// A known RT with a zero vertex window: the row carries every new field
+    /// and names `zero_vertices`.
+    #[test]
+    fn a_probed_indexed_draw_carries_the_uniform_frame_evidence() {
+        let rt = IndexedRtEvidence {
+            known: true,
+            width: 1280,
+            height: 720,
+            format: "rgba8unorm",
+            nonzero_bytes: 0,
+            distinct_pixels_after_draws: 1,
+        };
+        let detail = row(
+            buffer(900, 64, 1024, 32, probed(256, 0)),
+            buffer(901, 0, 4096, 2, probed(256, 3)),
+        );
+        let evidence = IndexedProbeEvidence {
+            rt,
+            draws: vec![detail],
+        };
+        let json = evidence.json_value();
+        println!("indexed_probe={json}");
+        assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
+        assert_eq!(
+            json.matches('{').count(),
+            json.matches('}').count(),
+            "balanced braces: {json}"
+        );
+        assert!(json.len() <= MAX_INDEXED_PROBE_JSON_BYTES, "{json}");
+        for expected in [
+            "\"rt_known\": true",
+            "\"rt_width\": 1280",
+            "\"rt_height\": 720",
+            "\"rt_format\": \"rgba8unorm\"",
+            "\"rt_nonzero_bytes\": 0",
+            "\"distinct_pixels_after_draws\": 1",
+            "\"pipeline\": 77",
+            "\"index_count\": 9624",
+            "\"first_index\": 0",
+            "\"base_vertex\": 0",
+            "\"index_format\": \"u16\"",
+            "\"index_stride\": 2",
+            "\"allocation_id\": 900",
+            "\"offset\": 64",
+            "\"length\": 1024",
+            "\"stride\": 32",
+            "\"probed_bytes\": 256",
+            "\"nonzero_bytes\": 0",
+            "\"vertex_bytes_nonzero\": false",
+            "\"index_bytes_nonzero\": true",
+            "\"zero_source\": \"zero_vertices\"",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+    }
+
+    /// Every `zero_source` branch names one of the five fixed words.
+    #[test]
+    fn zero_source_uses_only_the_fixed_vocabulary() {
+        let sampled = IndexedRtEvidence {
+            known: true,
+            width: 8,
+            height: 8,
+            format: "bgra8unorm",
+            nonzero_bytes: 4,
+            distinct_pixels_after_draws: 2,
+        };
+        let unsampled = IndexedRtEvidence::default();
+        let zero = probed(64, 0);
+        let nonzero = probed(64, 5);
+
+        let cases = [
+            (
+                row(buffer(1, 0, 64, 4, zero), buffer(2, 0, 64, 2, nonzero)),
+                &sampled,
+                ZERO_SOURCE_ZERO_VERTICES,
+            ),
+            (
+                row(buffer(1, 0, 64, 4, nonzero), buffer(2, 0, 64, 2, zero)),
+                &sampled,
+                ZERO_SOURCE_ZERO_INDICES,
+            ),
+            (
+                row(buffer(1, 0, 64, 4, nonzero), buffer(2, 0, 64, 2, nonzero)),
+                &unsampled,
+                ZERO_SOURCE_NO_RT,
+            ),
+            (
+                row(buffer(1, 0, 64, 4, None), buffer(2, 0, 64, 2, nonzero)),
+                &sampled,
+                ZERO_SOURCE_UNKNOWN,
+            ),
+            (
+                row(buffer(1, 0, 64, 4, nonzero), buffer(2, 0, 64, 2, nonzero)),
+                &sampled,
+                ZERO_SOURCE_NONE,
+            ),
+        ];
+        let vocabulary = [
+            ZERO_SOURCE_NONE,
+            ZERO_SOURCE_ZERO_VERTICES,
+            ZERO_SOURCE_ZERO_INDICES,
+            ZERO_SOURCE_NO_RT,
+            ZERO_SOURCE_UNKNOWN,
+        ];
+        for (detail, rt, expected) in cases {
+            let word = detail.zero_source(rt);
+            assert_eq!(word, expected, "{detail:?}");
+            assert!(vocabulary.contains(&word), "{word}");
+        }
+    }
+
+    /// Eight maximal rows still serialise under the hard cap.
+    #[test]
+    fn the_probe_json_stays_bounded() {
+        let rt = IndexedRtEvidence {
+            known: true,
+            width: u32::MAX,
+            height: u32::MAX,
+            format: "rgba16float",
+            nonzero_bytes: u64::MAX,
+            distinct_pixels_after_draws: u32::MAX,
+        };
+        let draws = (0..MAX_INDEXED_PROBE_DRAWS)
+            .map(|index| IndexedDrawDetail {
+                ordinal: index as u32 + 1,
+                index_count: u32::MAX,
+                instance_count: u32::MAX,
+                first_index: u32::MAX,
+                base_vertex: i32::MIN,
+                first_instance: u32::MAX,
+                index_format: INDEX_FORMAT_UINT32,
+                index_element_bytes: 4,
+                pipeline_id: u64::MAX,
+                index_stride: 4,
+                vertex_buffer: buffer(
+                    u64::MAX,
+                    u64::MAX,
+                    u64::MAX,
+                    u32::MAX,
+                    probed(u32::MAX, u32::MAX),
+                ),
+                index_buffer: buffer(u64::MAX, u64::MAX, u64::MAX, 4, probed(u32::MAX, u32::MAX)),
+            })
+            .collect();
+        let evidence = IndexedProbeEvidence { rt, draws };
+        let json = evidence.json_value();
+        assert!(json.len() <= MAX_INDEXED_PROBE_JSON_BYTES, "{} bytes", json.len());
+        assert_eq!(json.matches("\"zero_source\"").count(), MAX_INDEXED_PROBE_DRAWS);
+    }
+
+    /// The scan wires the current pipeline, vertex binding and index binding
+    /// into each row, and the host probe result becomes `bytes_nonzero`.
+    #[test]
+    fn the_scan_captures_bindings_and_probe_results() {
+        use crate::wire_v3::{
+            BeginRenderPass, ColorAttachment, DrawIndexedState, IndexBufferBinding, IndexFormat,
+            LoadOp, PipelineRef, StoreOp, VertexBuffer, VertexBufferSet,
+        };
+        reset();
+        set_work_details_only(true);
+        let commands = vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    allocation_id: 1,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                }],
+                depth_stencil: None,
+            }),
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 77 }),
+            CommandV3::SetVertexBuffers(VertexBufferSet {
+                start_slot: 3,
+                buffers: vec![VertexBuffer {
+                    allocation_id: 900,
+                    generation: 1,
+                    offset: 64,
+                    stride: 32,
+                    length: 1024,
+                }],
+            }),
+            CommandV3::SetIndexBuffer(IndexBufferBinding {
+                allocation_id: 901,
+                generation: 1,
+                offset: 128,
+                length: 4096,
+                format: IndexFormat::Uint16,
+            }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 9624,
+                instance_count: 1,
+                start_index: 3,
+                base_vertex: 2,
+                start_instance: 0,
+            }),
+        ];
+        let mut probed_ids = Vec::new();
+        note_submission_work_with_probe(&commands, &mut |id, _generation, offset, length| {
+            probed_ids.push((id, offset, length));
+            Some(BufferByteProbe {
+                probed_bytes: length as u32,
+                nonzero_bytes: 7,
+            })
+        });
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.indexed_probe.draws.len(), 1);
+        let detail = &evidence.indexed_probe.draws[0];
+        assert_eq!(detail.pipeline_id, 77);
+        assert_eq!(detail.index_count, 9624);
+        assert_eq!(detail.first_index, 3);
+        assert_eq!(detail.base_vertex, 2);
+        assert_eq!(detail.index_format, INDEX_FORMAT_UINT16);
+        assert_eq!(detail.index_stride, 2);
+        assert_eq!(detail.vertex_buffer.allocation_id, 900);
+        assert_eq!(detail.vertex_buffer.slot, 3);
+        assert_eq!(detail.vertex_buffer.offset, 64);
+        assert_eq!(detail.vertex_buffer.length, 1024);
+        assert_eq!(detail.vertex_buffer.stride, 32);
+        assert!(detail.vertex_buffer.bytes_nonzero());
+        assert_eq!(detail.index_buffer.allocation_id, 901);
+        assert_eq!(detail.index_buffer.offset, 128);
+        // The index probe starts at offset + first_index * stride.
+        assert_eq!(detail.index_buffer.length, 4096);
+        assert!(detail.index_buffer.bytes_nonzero());
+        assert_eq!(
+            probed_ids,
+            vec![(900, 64, MAX_BUFFER_PROBE_BYTES), (901, 134, MAX_BUFFER_PROBE_BYTES)]
+        );
+        // No sampled pass in a pure scan: the row names `no_rt`, never a guess.
+        assert_eq!(evidence.indexed_probe.rt.known, false);
+        assert_eq!(
+            detail.zero_source(&evidence.indexed_probe.rt),
+            ZERO_SOURCE_NO_RT
+        );
+        reset();
     }
 }
