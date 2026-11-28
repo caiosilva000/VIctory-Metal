@@ -6592,6 +6592,13 @@ struct RootArgumentSite {
 }
 
 impl RootArgumentSite {
+    /// The root-constants site of `domain`.
+    ///
+    /// A signature that declares **zero** constants parameters is intercepted
+    /// before resolution by [`accept_inert_undeclared_constants`] (ADR-084), so
+    /// these names describe only the fail-closed case: the signature declares a
+    /// constants parameter a shader could read and the write still does not
+    /// resolve.
     fn constants(domain: RootDomain) -> Self {
         let (undeclared, mismatched) = match domain {
             RootDomain::Graphics => (
@@ -7006,6 +7013,100 @@ fn unique_declared_root_kind(
     if several { None } else { only }
 }
 
+/// How many distinct translated root parameters of `kind` the bound signature
+/// declares, counted across the authoritative root-parameter map **and** every
+/// stage layout.
+///
+/// Distinct `(space, register, kind)` identities are one declaration, the same
+/// rule [`declared_root_argument`] and [`unique_declared_root_kind`] apply to an
+/// identity several stages share, so a map entry repeated in a stage layout is
+/// not two declarations.
+///
+/// This is the **safety gate of inert acceptance** (ADR-084/ADR-085): a root
+/// argument may be accepted inertly *only* when this count is zero, because then
+/// no shader of the bound pipeline declares — and therefore none can read — a
+/// parameter of that kind. A nonzero count keeps every refusal fail-closed: a
+/// shader that declares the block could read it, so an unresolved, ambiguous or
+/// overrunning write must never be swallowed.
+fn declared_root_kind_count(abi: &PipelineAbi, kind: PlanArgumentKind) -> usize {
+    let mut identities: Vec<(u32, u32, RootParameterKind)> = Vec::new();
+    let declared = abi
+        .root_parameters
+        .as_ref()
+        .into_iter()
+        .flat_map(|map| map.slots().iter().copied())
+        .chain(
+            abi.layouts()
+                .flat_map(|layout| layout.parameters().iter().map(parameter_slot)),
+        );
+    for slot in declared {
+        if !root_kind_matches(slot.kind(), kind) {
+            continue;
+        }
+        let identity = (slot.space(), slot.register(), slot.kind());
+        if !identities.contains(&identity) {
+            identities.push(identity);
+        }
+    }
+    identities.len()
+}
+
+/// Accepts one wire root-constants write inertly when, and only when, the bound
+/// pipeline's translated signature declares **no** constants parameter at all.
+///
+/// Returns `true` when the write was accepted inertly, `false` when the caller
+/// must keep its existing resolution and fail-closed refusal.
+///
+/// ADR-084: the guest records one plan identity per wire slot for a whole list,
+/// so a slot it wrote as constants under one pipeline is replayed under a
+/// pipeline whose translated signature declares no user-data block. No shader of
+/// that pipeline can read the write, yet refusing it aborts every draw behind
+/// it. The acceptance is named and counted
+/// ([`DirectMetalTransport::count_inert_undeclared_constants`]); it is never an
+/// `abi_refusal`, and the following `Draw`/`DrawIndexed`/`Dispatch` encodes.
+///
+/// The invariant is [`declared_root_kind_count`] `== 0`. A signature that
+/// declares one or more constants parameters returns `false` here, so the
+/// existing named refusal (and the overrun refusal on a declared block) still
+/// applies: a write a shader can actually read is never accepted inertly.
+fn accept_inert_undeclared_constants(
+    transport: &DirectMetalTransport,
+    abi: &PipelineAbi,
+    pipeline_id: u64,
+    wire_slot: u16,
+    domain: RootDomain,
+) -> bool {
+    if declared_root_kind_count(abi, PlanArgumentKind::Constants) != 0 {
+        return false;
+    }
+    transport.count_inert_undeclared_constants();
+    note_inert_root_argument(pipeline_id, domain, wire_slot, PlanArgumentKind::Constants);
+    true
+}
+
+/// Bounded stderr evidence that a root argument was accepted inertly.
+///
+/// The vocabulary mirrors the `root argument refused` lines: same daemon prefix,
+/// same pipeline/domain/wire-slot fields, but `accepted inertly` and
+/// `declared=0`, so an inert acceptance is distinguishable from a refusal in a
+/// boot log without a telemetry read. At most eight lines; no title text.
+fn note_inert_root_argument(
+    pipeline_id: u64,
+    domain: RootDomain,
+    wire_slot: u16,
+    kind: PlanArgumentKind,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: root argument accepted inertly pipeline={pipeline_id} domain={} wire_slot={wire_slot} kind={} declared=0 reason=the bound signature declares no parameter of this kind",
+            domain.noun(),
+            kind.name(),
+        );
+    }
+}
+
 /// Bounded stderr evidence that a plan entry was rerouted.
 ///
 /// The daemon installs no tracing subscriber, so one line per rerouted entry
@@ -7156,8 +7257,13 @@ fn unique_stage_table_candidate(
 /// The rule is total and identical for the compute and graphics arms:
 ///
 /// 1. a plan entry for the set is tried first; a plan entry naming a non-table
-///    argument is a counted ABI refusal (and a census key, because it explains
-///    the miss);
+///    argument is **rerouted through the ladder** rather than refused outright
+///    (ADR-085): a declared table it places is bound and counted in
+///    [`DirectMetalTransport::plan_fallback_count`], a signature that declares
+///    no table at all is the named inert acceptance
+///    ([`DirectMetalTransport::inert_undeclared_table_kind_count`]), and only an
+///    ambiguous or missing placement on a signature that does declare tables is
+///    the counted ABI refusal (and census key, because it explains the miss);
 /// 2. a plan entry naming no declared table is **not** a refusal by itself: the
 ///    bound signature may have lowered that table to directly indexed heap
 ///    access, so the set falls through to steps 3–5 (counted in
@@ -7192,18 +7298,63 @@ fn resolve_descriptor_table_set(
     let entry = plan.and_then(|plan| plan.entry(set));
     if let Some(entry) = entry {
         if entry.kind != PlanArgumentKind::DescriptorTable {
-            note_descriptor_table_event(
-                abi,
-                plan,
-                pipeline_id,
-                set,
-                crate::macos::trace::OUTCOME_REFUSED,
-            );
-            transport.count_abi_refusal();
-            return Err(MetalError::InvalidArg(
-                "descriptor table plan names a non-table root argument",
-            )
-            .into());
+            // ADR-085: the plan records one identity per wire slot for a whole
+            // list, so a slot the guest bound as constants (or a view) under one
+            // pipeline is replayed as a table under another. Run the same
+            // deterministic ladder a plan-less set uses instead of refusing
+            // outright:
+            //
+            // * a declared table the ladder places -> bind it and count the
+            //   reroute (`plan_fallback_count`), exactly the 9145583c precedent;
+            // * a signature that declares **no** table at all -> named inert
+            //   acceptance (`inert_undeclared_table_kind`), census
+            //   `outcome: "inert"`; no shader can address a table, so the batch
+            //   still encodes;
+            // * an ambiguous or missing placement on a signature that *does*
+            //   declare tables -> keep the named refusal and `abi_refusals`.
+            return match descriptor_table_ladder(abi, table) {
+                DescriptorTableLadder::Declared(slot) => {
+                    transport.count_plan_fallback();
+                    note_descriptor_table_event(
+                        abi,
+                        plan,
+                        pipeline_id,
+                        set,
+                        OUTCOME_PLAN_FALLBACK,
+                    );
+                    note_plan_table_fallback(pipeline_id, set, entry, &slot);
+                    Ok(Some(slot))
+                }
+                DescriptorTableLadder::NoTable => {
+                    // Counted by name as an inert *table-kind* acceptance. The
+                    // pre-existing `descriptor_table_inert_acceptances` counter
+                    // keeps its own meaning (a plan-less set); the census
+                    // outcome is the same `inert` word.
+                    note_descriptor_table_event(
+                        abi,
+                        plan,
+                        pipeline_id,
+                        set,
+                        crate::macos::trace::OUTCOME_INERT,
+                    );
+                    transport.count_inert_undeclared_table_kind();
+                    Ok(None)
+                }
+                DescriptorTableLadder::Ambiguous | DescriptorTableLadder::Missing => {
+                    note_descriptor_table_event(
+                        abi,
+                        plan,
+                        pipeline_id,
+                        set,
+                        crate::macos::trace::OUTCOME_REFUSED,
+                    );
+                    transport.count_abi_refusal();
+                    Err(MetalError::InvalidArg(
+                        "descriptor table plan names a non-table root argument",
+                    )
+                    .into())
+                }
+            };
         }
         match resolve_planned_table(abi, entry, table) {
             PlannedTable::Declared(slot) => return Ok(Some(slot)),
@@ -8598,6 +8749,21 @@ fn prepare_compute_segment(
                     );
                 }
                 if let Some(active) = abi.as_ref() {
+                    // ADR-084: same rule as the graphics arm. A compute
+                    // signature that declares no constants parameter cannot let
+                    // the kernel read this write, so it is accepted inertly and
+                    // the following dispatch still encodes; a declaring
+                    // signature keeps the resolution and the fail-closed
+                    // refusal below.
+                    if accept_inert_undeclared_constants(
+                        transport,
+                        active,
+                        current_pipeline_id,
+                        constants.slot,
+                        RootDomain::Compute,
+                    ) {
+                        continue;
+                    }
                     let slot = resolve_wire_root_argument(
                         transport,
                         active,
@@ -9697,6 +9863,21 @@ fn build_render_ops(
                     );
                 }
                 if let Some(active) = abi.as_ref() {
+                    // ADR-084: a translated signature that declares no
+                    // constants parameter at all has no shader that can read
+                    // this write, so accept it inertly instead of refusing the
+                    // whole submission. The safety gate is the declared count:
+                    // a signature that declares one keeps the resolution and
+                    // fail-closed refusal below.
+                    if accept_inert_undeclared_constants(
+                        transport,
+                        active,
+                        current_pipeline_id,
+                        constants.slot,
+                        RootDomain::Graphics,
+                    ) {
+                        continue;
+                    }
                     // Converted ABI: resolve the wire slot through the
                     // translated root signature (by the plan's register
                     // identity when the guest sent one), then write the bytes
