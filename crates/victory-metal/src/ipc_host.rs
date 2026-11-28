@@ -1394,6 +1394,21 @@ pub const REFUSAL_CLASS_COMPUTE_PIPELINE: &str = "compute-pipeline";
 /// container/threadgroup metadata or entry-point lookup failed.
 pub const REFUSAL_CLASS_COMPUTE_SHADER: &str = "compute-shader";
 
+/// Fixed graphics-cause class: the translated *render* root signature does not
+/// declare the parameter a render command addressed.
+///
+/// Boot #43 published 4,071 refusals as `compute-root-signature` even though
+/// every one carried `domain=graphics slot=1` and the reason
+/// `graphics root constants name no declared parameter in the render root
+/// signature`: the classifier routed any root reason into the compute family,
+/// so a render-pass failure was counted as a compute defect. A graphics reason
+/// keeps its own word.
+pub const REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE: &str = "graphics-root-signature";
+
+/// Fixed graphics-cause class: a declared render root parameter was addressed
+/// with an argument the host cannot bind (kind, size or offset mismatch).
+pub const REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT: &str = "graphics-root-argument";
+
 /// Fixed refusal class: the cause could not be placed in a named family.
 ///
 /// This is the one bounded fallback for the compute cause families. The
@@ -1452,13 +1467,15 @@ pub const REFUSAL_CLASS_PROTOCOL: &str = "protocol";
 pub const REFUSAL_CLASS_EXECUTION: &str = "execution";
 
 /// Every fixed refusal class, in publication order.
-pub const REFUSAL_CLASSES: [&str; 16] = [
+pub const REFUSAL_CLASSES: [&str; 18] = [
     REFUSAL_CLASS_SEGMENT,
     REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE,
     REFUSAL_CLASS_COMPUTE_ROOT_ARGUMENT,
     REFUSAL_CLASS_COMPUTE_BINDING,
     REFUSAL_CLASS_COMPUTE_PIPELINE,
     REFUSAL_CLASS_COMPUTE_SHADER,
+    REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE,
+    REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT,
     REFUSAL_CLASS_UNKNOWN,
     REFUSAL_CLASS_PIPELINE,
     REFUSAL_CLASS_INVALID_ARGUMENT,
@@ -1611,6 +1628,57 @@ impl WorkFamilies {
     }
 }
 
+/// Whether a refusal diagnostic names the graphics (render) root domain.
+///
+/// The executor prefixes its diagnostics with transport context
+/// (`Metal execution failed: invalid argument: ...`), so the domain is read
+/// from any `": "`-separated segment as well as from the start of the reason.
+/// A render-signature or render-encoder phrase names the domain even when no
+/// leading `graphics ` word survived the prefix.
+fn names_graphics_root_domain(reason: &str) -> bool {
+    reason.starts_with("graphics ")
+        || reason
+            .split(": ")
+            .any(|segment| segment.starts_with("graphics "))
+        || reason.contains("render root signature")
+        || reason.contains("render signature")
+        || reason.contains("render encoder")
+}
+
+/// Classifies one root-signature/root-argument reason that names the render
+/// domain into the graphics cause families.
+///
+/// Only the two families whose word carries the domain are returned; every
+/// other graphics-domain cause keeps the domain-neutral word the generic
+/// classifier already names (`unsupported`, `registration`, `invalid-argument`,
+/// ...). `None` means the reason is not a render root-parameter defect.
+pub fn classify_graphics_root_refusal(reason: &str) -> Option<&'static str> {
+    let reason = reason.to_ascii_lowercase();
+    let contains = |needle: &str| reason.contains(needle);
+    // A render parameter the translated signature does not declare at all.
+    // Boot #43's 4,071 refusals carried exactly this reason.
+    if contains("no declared root parameter")
+        || contains("does not declare")
+        || contains("declares no ")
+        || contains("root signature")
+        || contains("root-signature")
+        || contains("root signature map")
+    {
+        return Some(REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE);
+    }
+    // A declared render root parameter addressed with a rejected argument.
+    if contains("root constant")
+        || contains("root argument")
+        || contains("root buffer")
+        || contains("root descriptor")
+        || contains("root view")
+        || contains("root parameter")
+    {
+        return Some(REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT);
+    }
+    None
+}
+
 /// Classifies one compute/dispatch refusal into a fixed cause family.
 ///
 /// The words are [`COMPUTE_REFUSAL_CLASSES`], never title text and never an
@@ -1702,6 +1770,8 @@ pub fn host_refusal_family(class: &str) -> &'static str {
         REFUSAL_CLASS_COMPUTE_BINDING => REFUSAL_CLASS_COMPUTE_BINDING,
         REFUSAL_CLASS_COMPUTE_PIPELINE => REFUSAL_CLASS_COMPUTE_PIPELINE,
         REFUSAL_CLASS_COMPUTE_SHADER => REFUSAL_CLASS_COMPUTE_SHADER,
+        REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE => REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE,
+        REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT => REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT,
         REFUSAL_CLASS_SEGMENT => REFUSAL_CLASS_SEGMENT,
         _ => REFUSAL_CLASS_UNKNOWN,
     }
@@ -1712,12 +1782,15 @@ pub fn host_refusal_family(class: &str) -> &'static str {
 /// The words are a fixed vocabulary, never title-supplied text: a boot can
 /// count them without an unbounded key space. Ordering matters - a reason that
 /// names the wrong encoder domain is classified by that cause even when it also
-/// mentions a pipeline. A reason that names a compute/root/dispatch cause is
-/// classified by [`classify_compute_refusal`] first, so Boot #42's
-/// `root constants name no declared root parameter` becomes
-/// `compute-root-signature` rather than the coarse `invalid-argument`. The last
-/// arm is the named `execution` fallback, so no refusal is ever published
-/// without a class.
+/// mentions a pipeline. A reason that names the *render* root domain is
+/// classified by [`classify_graphics_root_refusal`] first, so Boot #43's
+/// `graphics root constants name no declared parameter in the render root
+/// signature` becomes `graphics-root-signature`, never the compute family. A
+/// reason that names a compute/root/dispatch cause is then classified by
+/// [`classify_compute_refusal`], so Boot #42's `root constants name no declared
+/// root parameter` becomes `compute-root-signature` rather than the coarse
+/// `invalid-argument`. The last arm is the named `execution` fallback, so no
+/// refusal is ever published without a class.
 pub fn classify_refusal(reason: &str) -> &'static str {
     let reason = reason.to_ascii_lowercase();
     let contains = |needle: &str| reason.contains(needle);
@@ -1729,6 +1802,13 @@ pub fn classify_refusal(reason: &str) -> &'static str {
         || contains("command is not valid")
     {
         return REFUSAL_CLASS_SEGMENT;
+    }
+    // The domain decides the family: a render-domain root reason is never
+    // published as a compute defect.
+    if names_graphics_root_domain(&reason)
+        && let Some(class) = classify_graphics_root_refusal(&reason)
+    {
+        return class;
     }
     // Only reasons that name compute work are delegated; a graphics reason
     // mentioning a pipeline stays `missing-pipeline`.
@@ -3484,8 +3564,20 @@ impl<E: BatchExecutor> IpcHost<E> {
                 let reason = refusal_reason
                     .as_deref()
                     .unwrap_or("the executor refused the compute dispatch");
-                let class = classify_compute_refusal(reason);
-                self.note_compute_dispatch_refusal(class, dispatches, reason);
+                // A render-pass failure is a graphics-domain refusal. Boot #43
+                // carried a dispatch on every refused list, so counting those
+                // lists as refused compute dispatches published 4,071 compute
+                // refusals for a render root-signature defect. The graphics
+                // class belongs to the submission census only: no compute
+                // dispatch received a verdict, so neither the attempted nor
+                // the refused dispatch counter advances.
+                let submission_class = classify_refusal(reason);
+                if submission_class != REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE
+                    && submission_class != REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT
+                {
+                    let class = classify_compute_refusal(reason);
+                    self.note_compute_dispatch_refusal(class, dispatches, reason);
+                }
             }
         }
         reply
@@ -9365,11 +9457,162 @@ exit 0
         );
     }
 
+    /// Boot #43's 4,071 refusals named `domain=graphics slot=1` with the reason
+    /// `graphics root constants name no declared parameter in the render root
+    /// signature`, yet were published as `compute-root-signature`: the family is
+    /// the domain's, and a render-domain reason never inherits a compute class.
+    #[test]
+    fn the_refusal_classifier_names_boot_43_by_its_actual_domain() {
+        let boot_43 = "Metal execution failed: invalid argument: graphics root \
+                       constants name no declared parameter in the render root signature";
+        assert_eq!(
+            classify_refusal(boot_43),
+            REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE
+        );
+        // The bare reason (no transport prefix) is the same graphics class.
+        assert_eq!(
+            classify_refusal(
+                "graphics root constants name no declared parameter in the render root signature"
+            ),
+            REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE
+        );
+        // A graphics root-argument defect of the same domain is the argument
+        // class, not the signature class and not a compute class.
+        assert_eq!(
+            classify_graphics_root_refusal(
+                "graphics root constants plan names a non-constant root argument"
+            ),
+            Some(REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT)
+        );
+        // A compute reason keeps the compute family.
+        assert_eq!(
+            classify_refusal("compute root constants name no declared parameter in the compute root signature"),
+            REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE
+        );
+        // A neutral root reason keeps the compute family it had before the
+        // domain split (Boot #42's shape), so no published class disappears.
+        assert_eq!(
+            classify_refusal("root constants name no declared root parameter"),
+            REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE
+        );
+        assert_ne!(
+            classify_refusal("root constants name no declared root parameter"),
+            REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE,
+            "a reason naming no render domain keeps the compute family"
+        );
+        // Both graphics words are published and keep their domain in the
+        // bounded rollup instead of folding into `unknown`.
+        for class in [
+            REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE,
+            REFUSAL_CLASS_GRAPHICS_ROOT_ARGUMENT,
+        ] {
+            assert!(REFUSAL_CLASSES.contains(&class), "{class} is published");
+            assert_eq!(host_refusal_family(class), class);
+        }
+    }
+
+    /// A list refused for a render root-signature cause carried a dispatch as
+    /// well; that must not become a compute dispatch refusal.
+    #[test]
+    fn a_render_root_signature_refusal_does_not_inflate_the_compute_census() {
+        use crate::wire::Dispatch1d;
+        use crate::wire_v3::{
+            BeginRenderPass, ColorAttachment, DrawIndexedState, IndexBufferBinding, IndexFormat,
+            LoadOp, StoreOp,
+        };
+
+        let dir = TestDir::new();
+        dir.write_allocation(ALLOCATION_ID, &vec![0u8; BYTES]);
+        let executor = StubExecutor::new(4096);
+        executor.state().v3_failure_reasons.push(
+            "invalid argument: graphics root constants name no declared parameter in the render root signature".to_string(),
+        );
+        let server = start(host(&dir, executor));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
+        expect_ack(&mut client, true);
+
+        let refused = SubmissionV3 {
+            sequence: 1,
+            list: None,
+            commands: vec![
+                CommandV3::BeginRenderPass(BeginRenderPass {
+                    colors: vec![ColorAttachment {
+                        allocation_id: ALLOCATION_ID,
+                        generation: 1,
+                        mip_level: 0,
+                        slice: 0,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                        clear_color: [0.0; 4],
+                    }],
+                    depth_stencil: None,
+                }),
+                CommandV3::SetIndexBuffer(IndexBufferBinding {
+                    allocation_id: ALLOCATION_ID,
+                    generation: 1,
+                    offset: 0,
+                    length: 1024,
+                    format: IndexFormat::Uint16,
+                }),
+                CommandV3::DrawIndexed(DrawIndexedState {
+                    index_count: 6,
+                    instance_count: 1,
+                    start_index: 0,
+                    base_vertex: 0,
+                    start_instance: 0,
+                }),
+                // The same list carries compute work, as every Boot #43 list did.
+                CommandV3::Dispatch1d(Dispatch1d {
+                    pipeline_id: PIPELINE_ID,
+                    threads: 64,
+                    threads_per_group: 64,
+                    bindings: vec![full_binding(BYTES as u64)],
+                }),
+                CommandV3::EndRenderPass,
+            ],
+        };
+        assert_eq!(
+            roundtrip_v3(&mut client, &refused),
+            Reply {
+                sequence: 1,
+                status: ReplyStatus::ExecutionFailed,
+            }
+        );
+
+        drop(client);
+        let (result, host) = server.handle.join().expect("server thread");
+        result.expect("session succeeds");
+        let stats = host.session_stats();
+        assert_eq!(
+            stats.refusals.classes.get(REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE),
+            Some(&1),
+            "{:?}",
+            stats.refusals
+        );
+        assert_eq!(
+            stats.compute.dispatch_refused, 0,
+            "a render-pass failure is not a compute dispatch refusal: {:?}",
+            stats.compute
+        );
+        assert_eq!(
+            stats.compute.dispatch_attempted, 0,
+            "no compute dispatch received a verdict: {:?}",
+            stats.compute
+        );
+        assert!(stats.compute.refusals_are_classified());
+    }
+
     /// Host pipeline-step refusals are classified too, so a translation failure
     /// is not an unnamed count beside the submission census.
     #[test]
-    fn pipeline_step_refusals_are_classified() {
-        assert_eq!(
+    fn pipeline_step_refusals_are_classified() {        assert_eq!(
             classify_pipeline_refusal("a graphics pipeline needs a vertex stage"),
             REFUSAL_CLASS_REGISTRATION
         );
