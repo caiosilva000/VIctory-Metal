@@ -34,12 +34,12 @@ use victory_metal::macos::blit::create_multisample_render_target;
 use victory_metal::macos::device::DirectMetalTransport;
 use victory_metal::macos::render::PixelFormat;
 use victory_metal::wire::Dispatch1d;
+use victory_metal::wire_v3;
 use victory_metal::wire_v3::{
     BeginRenderPass, ColorAttachment, CommandV3, CopyTextureRegion, ExecuteIndirectDrawIndexed,
-    IndirectArguments, LoadOp, PipelineRef, ResolveSubresource, ScissorRect, StoreOp,
-    SubmissionV3, TextureSubresource, VertexBuffer, Viewport,
+    IndirectArguments, LoadOp, PipelineRef, ResolveSubresource, ScissorRect, StoreOp, SubmissionV3,
+    TextureSubresource, VertexBuffer, Viewport,
 };
-use victory_metal::wire_v3;
 
 const ALLOCATION_GEOMETRY: u64 = 1;
 const ALLOCATION_ARGUMENTS: u64 = 2;
@@ -157,10 +157,7 @@ unsafe extern "C" {
     fn free(ptr: *mut c_void);
 }
 
-fn allocation_map(
-    geometry: VmBufferId,
-    arguments: VmBufferId,
-) -> HashMap<(u64, u32), VmBufferId> {
+fn allocation_map(geometry: VmBufferId, arguments: VmBufferId) -> HashMap<(u64, u32), VmBufferId> {
     HashMap::from([
         ((ALLOCATION_GEOMETRY, GENERATION), geometry),
         ((ALLOCATION_ARGUMENTS, GENERATION), arguments),
@@ -271,13 +268,19 @@ fn submit(
 }
 
 fn checksum(pixels: &[[u8; 4]]) -> u64 {
-    pixels.iter().flat_map(|pixel| *pixel).fold(0xcbf2_9ce4_8422_2325, |state, byte| {
-        (state ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    pixels
+        .iter()
+        .flat_map(|pixel| *pixel)
+        .fold(0xcbf2_9ce4_8422_2325, |state, byte| {
+            (state ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
 }
 
 fn pixels_equal(left: &[[u8; 4]], right: &[[u8; 4]]) -> usize {
-    left.iter().zip(right).filter(|(left, right)| left != right).count()
+    left.iter()
+        .zip(right)
+        .filter(|(left, right)| left != right)
+        .count()
 }
 
 #[test]
@@ -583,14 +586,9 @@ fn resolve_subresource_matches_a_direct_clear() {
     geometry.write_geometry();
     let allocations = geometry_map(register_buffer(&transport, &geometry));
 
-    let multisample = create_multisample_render_target(
-        &transport,
-        EDGE,
-        EDGE,
-        PixelFormat::Rgba8Unorm,
-        4,
-    )
-    .expect("4x multisample target");
+    let multisample =
+        create_multisample_render_target(&transport, EDGE, EDGE, PixelFormat::Rgba8Unorm, 4)
+            .expect("4x multisample target");
     let resolved = transport
         .create_render_target_2d(EDGE, EDGE, PixelFormat::Rgba8Unorm)
         .expect("resolved target");

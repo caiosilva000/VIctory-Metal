@@ -173,8 +173,7 @@ fn converter() -> Result<(PathBuf, PathBuf), String> {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| {
-            let p = workspace_root()?
-                .join("target/x86_64-apple-darwin/debug/victory-irconverter");
+            let p = workspace_root()?.join("target/x86_64-apple-darwin/debug/victory-irconverter");
             p.is_file().then_some(p)
         })
         .ok_or_else(|| {
@@ -393,7 +392,13 @@ unsafe fn send_set_buffer(encoder: Id, buffer: Id, offset: usize, index: usize) 
     // SAFETY: caller supplies a live compute encoder and buffer.
     unsafe {
         let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(encoder, sel(c"setBuffer:offset:atIndex:"), buffer, offset, index);
+        f(
+            encoder,
+            sel(c"setBuffer:offset:atIndex:"),
+            buffer,
+            offset,
+            index,
+        );
     }
 }
 
@@ -402,7 +407,12 @@ unsafe fn send_dispatch(encoder: Id, grid: MTLSize, group: MTLSize) {
     // SAFETY: caller supplies a live compute encoder and positive sizes.
     unsafe {
         let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(encoder, sel(c"dispatchThreads:threadsPerThreadgroup:"), grid, group);
+        f(
+            encoder,
+            sel(c"dispatchThreads:threadsPerThreadgroup:"),
+            grid,
+            group,
+        );
     }
 }
 
@@ -489,7 +499,9 @@ fn nserror_message(error: Id) -> String {
         return "unknown Metal error".to_string();
     }
     // SAFETY: `UTF8String` returns a NUL-terminated C string.
-    unsafe { CStr::from_ptr(utf8) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(utf8) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// A Metal device and command queue created for one dispatch.
@@ -563,7 +575,12 @@ fn new_library(gpu: &Gpu, metallib: &[u8]) -> Id {
     // SAFETY: `gpu.device` is live, `data` is a dispatch data object and
     // `error` receives an `NSError *`.
     let library = unsafe {
-        send_id_err(gpu.device, sel(c"newLibraryWithData:error:"), data, &mut error)
+        send_id_err(
+            gpu.device,
+            sel(c"newLibraryWithData:error:"),
+            data,
+            &mut error,
+        )
     };
     assert!(
         !library.is_null(),
@@ -717,7 +734,12 @@ fn dispatch(converted: &Converted, threads: u32) -> Vec<u32> {
 }
 
 /// Per-lane console semantics for the reduction fixture.
-fn console_reduction(threads: u32, l: u32, f: impl Fn(u32, u32) -> u32, input: impl Fn(u32) -> u32) -> u32 {
+fn console_reduction(
+    threads: u32,
+    l: u32,
+    f: impl Fn(u32, u32) -> u32,
+    input: impl Fn(u32) -> u32,
+) -> u32 {
     let wave = l & !63;
     (wave + 1..(wave + 64).min(threads)).fold(input(wave), |a, t| f(a, input(t)))
 }
@@ -727,7 +749,10 @@ fn console_reduction(threads: u32, l: u32, f: impl Fn(u32, u32) -> u32, input: i
 /// The fixtures write at `l * 32` bytes, so lane `l`'s dwords start at
 /// `l * 8` in the UAV and `want` packs `width` dwords per lane.
 fn assert_lanes(fixture: &str, got: &[u32], want: &[u32], width: usize) {
-    assert!(width > 0 && want.len() % width == 0, "{fixture}: want width");
+    assert!(
+        width > 0 && want.len() % width == 0,
+        "{fixture}: want width"
+    );
     let lanes = want.len() / width;
     assert!(
         got.len() >= lanes * 8,
@@ -948,16 +973,16 @@ fn cmp_below(k: u32) -> u32 {
 fn mask_after_a_per_wave_loop() -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
-        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
-        0x2C04_0086, // v_lshrrev_b32 v2, 6, v0
-        0x7E2A_0502, // v_readfirstlane_b32 s21, v2
-        0xBE94_0380, // s_mov_b32 s20, 0
+        0x3420_0085,   // v_lshlrev_b32 v16, 5, v0
+        0x2C04_0086,   // v_lshrrev_b32 v2, 6, v0
+        0x7E2A_0502,   // v_readfirstlane_b32 s21, v2
+        0xBE94_0380,   // s_mov_b32 s20, 0
         cmp_below(40), // header: v_cmp_gt_u32 vcc, 40, v0 (the mask)
-        0x8014_8114, // s_add_u32 s20, s20, 1
-        0xBF0A_1514, // s_cmp_lt_u32 s20, s21
-        0xBF85_FFFC, // s_cbranch_scc1 (back to the compare)
-        0xBE8C_106A, // s_bcnt1_i32_b64 s12, vcc
-        0x7E02_020C, // v_mov_b32 v1, s12
+        0x8014_8114,   // s_add_u32 s20, s20, 1
+        0xBF0A_1514,   // s_cmp_lt_u32 s20, s21
+        0xBF85_FFFC,   // s_cbranch_scc1 (back to the compare)
+        0xBE8C_106A,   // s_bcnt1_i32_b64 s12, vcc
+        0x7E02_020C,   // v_mov_b32 v1, s12
     ]);
     w.extend(store(1, 0));
     w.push(S_ENDPGM);
@@ -1099,7 +1124,10 @@ fn lane_read_of_a_uniform_value() -> Vec<u32> {
 fn lowered_wave_fixtures_emit_dxil() {
     let c = empty_container();
     assert_eq!(
-        dxbc::Container::parse(&c).expect("empty container").parts.len(),
+        dxbc::Container::parse(&c)
+            .expect("empty container")
+            .parts
+            .len(),
         0
     );
     for (name, words, threads, lds) in [
@@ -1179,7 +1207,9 @@ fn lowered_wave_patterns_run_like_the_console_on_metal() {
     );
 
     // Two lane reads of the first console wave.
-    let want: Vec<u32> = (0..threads).flat_map(|l| [(l & !63) + 40, (l & !63) + 33]).collect();
+    let want: Vec<u32> = (0..threads)
+        .flat_map(|l| [(l & !63) + 40, (l & !63) + 33])
+        .collect();
     assert_lanes(
         "lane reads",
         &run(&lane_reads(40, 33), threads, 0, false),
@@ -1195,7 +1225,11 @@ fn lowered_wave_patterns_run_like_the_console_on_metal() {
             let high = below(wave + 64).saturating_sub(32);
             [
                 below(wave + 64),
-                if high == 32 { u32::MAX } else { (1 << high) - 1 },
+                if high == 32 {
+                    u32::MAX
+                } else {
+                    (1 << high) - 1
+                },
                 below(l),
             ]
         })
@@ -1239,9 +1273,7 @@ fn lowered_wave_patterns_run_like_the_console_on_metal() {
     // wave's mask as a count. Wave 0 (threads 0-63) has the lanes below 40;
     // wave 1 (64-127) none.
     let threads = 128;
-    let want: Vec<u32> = (0..threads)
-        .map(|l| if l < 64 { 40 } else { 0 })
-        .collect();
+    let want: Vec<u32> = (0..threads).map(|l| if l < 64 { 40 } else { 0 }).collect();
     assert_lanes(
         "mask after loop",
         &run(&mask_after_a_per_wave_loop(), threads, 0, false),
@@ -1381,7 +1413,13 @@ fn reductions_across_halves_run_like_the_console_on_metal() {
 
     // The bit operations: or of 0..63, and of their complement, xor of 1..64.
     for (name, op, ident, input, f) in [
-        ("or", V_OR_B32, 0x80, V_MOV_V3_V0, (|a, b| a | b) as fn(u32, u32) -> u32),
+        (
+            "or",
+            V_OR_B32,
+            0x80,
+            V_MOV_V3_V0,
+            (|a, b| a | b) as fn(u32, u32) -> u32,
+        ),
         ("and", V_AND_B32, 0xC1, V_NOT_V3_V0, |a, b| a & b),
         ("xor", V_XOR_B32, 0x80, V_ADD_V3_1_V0, |a, b| a ^ b),
     ] {

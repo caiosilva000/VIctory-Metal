@@ -37,7 +37,8 @@ use crate::wire_v3::{
 };
 
 /// `MTLPixelFormatRGBA8Unorm`.
-const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;/// `MTLPixelFormatBGRA8Unorm`.
+const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
+/// `MTLPixelFormatBGRA8Unorm`.
 const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
 /// `MTLPixelFormatDepth32Float`.
 const MTL_PIXEL_FORMAT_DEPTH32_FLOAT: usize = 252;
@@ -1540,6 +1541,10 @@ pub struct RenderEncoder<'a> {
     depth_attachment: bool,
     /// Colour attachment 0 of this pass, for per-RT depth evidence.
     trace_target: Option<usize>,
+    /// Class of the pass's first colour attachment: `swapchain` or `offscreen`.
+    trace_attachment: &'static str,
+    /// Wire pipeline selected for the pass's last draw-family work.
+    trace_pipeline_id: u64,
     /// Synthesized rect-list vertex/index buffers kept alive until the render
     /// encoder ends. Metal's command buffer retains resources named by encoded
     /// draws, so they can be released after `endEncoding`.
@@ -1582,6 +1587,8 @@ impl<'a> RenderEncoder<'a> {
             depth_test: None,
             depth_attachment: pass.depth.is_some(),
             trace_target: Some(pass.color.target.as_raw() as usize),
+            trace_attachment: "offscreen",
+            trace_pipeline_id: 0,
             rect_list_scratch: Vec::new(),
         })
     }
@@ -1600,6 +1607,7 @@ impl<'a> RenderEncoder<'a> {
         descriptor: objc::Id,
         width: u32,
         height: u32,
+        trace_attachment: &'static str,
     ) -> Self {
         Self {
             transport,
@@ -1618,6 +1626,8 @@ impl<'a> RenderEncoder<'a> {
             // shape is not otherwise carried on this path.
             depth_attachment: false,
             trace_target: None,
+            trace_attachment,
+            trace_pipeline_id: 0,
             rect_list_scratch: Vec::new(),
         }
     }
@@ -1647,12 +1657,13 @@ impl<'a> RenderEncoder<'a> {
     /// commits.
     fn finish_state_trace(&mut self) {
         if let Some(pass) = self.state_trace.take() {
-            let sample = if pass.draws() > 0 && state_trace::should_sample() {
-                self.encode_state_sample(pass.sample())
+            let pipeline_id = self.trace_pipeline_id;
+            let sample = if pass.draws() > 0 && state_trace::should_sample_pipeline(pipeline_id) {
+                self.encode_state_sample(pass.sample(), pipeline_id)
             } else {
                 None
             };
-            state_trace::finish(pass, sample);
+            state_trace::finish(pass, sample, pipeline_id);
         }
     }
 
@@ -1662,6 +1673,7 @@ impl<'a> RenderEncoder<'a> {
     fn encode_state_sample(
         &mut self,
         target: Option<state_trace::SampleTarget>,
+        pipeline_id: u64,
     ) -> Option<state_trace::PendingSample> {
         let target = target?;
         let Some(row) = state_trace::sample_row_bytes(&target) else {
@@ -1726,6 +1738,7 @@ impl<'a> RenderEncoder<'a> {
             buffer: buffer as usize,
             len,
             block,
+            pipeline_id,
         })
     }
 
@@ -1747,8 +1760,10 @@ impl<'a> RenderEncoder<'a> {
         &mut self,
         state: objc::Id,
         depth_state: Option<objc::Id>,
+        pipeline_id: u64,
     ) -> Result<(), MetalError> {
         self.ensure_encoder()?;
+        self.trace_pipeline_id = pipeline_id;
         let suppressed = depth_state.is_some_and(|depth_state| {
             state_trace::depth_class(depth_state) == Some(state_trace::DepthClass::Invented)
         });
@@ -1799,15 +1814,13 @@ impl<'a> RenderEncoder<'a> {
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_depth(state_trace::DepthBind::Wire);
         }
-        self.depth_test = Some(
-            crate::macos::state::depth_test_state(state).unwrap_or(
-                crate::macos::state::DepthTestParams {
-                    enabled: true,
-                    write: false,
-                    func: "unknown",
-                },
-            ),
-        );
+        self.depth_test = Some(crate::macos::state::depth_test_state(state).unwrap_or(
+            crate::macos::state::DepthTestParams {
+                enabled: true,
+                write: false,
+                func: "unknown",
+            },
+        ));
         Ok(())
     }
 
@@ -2583,7 +2596,9 @@ impl<'a> RenderEncoder<'a> {
             rects
                 .checked_mul(4)
                 .and_then(|vertices| vertices.checked_mul(stride)),
-            rects.checked_mul(6).and_then(|indices| indices.checked_mul(2)),
+            rects
+                .checked_mul(6)
+                .and_then(|indices| indices.checked_mul(2)),
         ) else {
             return Ok(self.refuse_rect_list(RectListRefusal::ScratchLimit));
         };
@@ -2604,10 +2619,7 @@ impl<'a> RenderEncoder<'a> {
             let p0 = read_rect_list_position(&three[..stride]);
             let p1 = read_rect_list_position(&three[stride..2 * stride]);
             let p2 = read_rect_list_position(&three[2 * stride..3 * stride]);
-            let p3 = [
-                p0[0] + p2[0] - p1[0],
-                p0[1] + p2[1] - p1[1],
-            ];
+            let p3 = [p0[0] + p2[0] - p1[0], p0[1] + p2[1] - p1[1]];
             let fourth = dest_at + 3 * stride;
             expanded[fourth..fourth + stride].copy_from_slice(&three[..stride]);
             let position = fourth + RECT_LIST_POSITION_OFFSET;
@@ -2643,11 +2655,7 @@ impl<'a> RenderEncoder<'a> {
                 vertex_contents.cast::<u8>(),
                 expanded_len,
             );
-            std::ptr::copy_nonoverlapping(
-                indices.as_ptr(),
-                index_contents.cast::<u8>(),
-                index_len,
-            );
+            std::ptr::copy_nonoverlapping(indices.as_ptr(), index_contents.cast::<u8>(), index_len);
         }
 
         let vertex_raw = vertex_buffer.as_raw();
@@ -2689,7 +2697,9 @@ impl<'a> RenderEncoder<'a> {
         // `len` is nonzero, and the result is retained (+1).
         let raw = unsafe { objc::msg_send_new_buffer(self.transport.device_raw(), len, 0) };
         ObjcObject::from_retained(raw).ok_or_else(|| {
-            MetalError::InternalError("rect-list scratch MTLBuffer allocation returned null".to_string())
+            MetalError::InternalError(
+                "rect-list scratch MTLBuffer allocation returned null".to_string(),
+            )
         })
     }
 
@@ -2827,7 +2837,8 @@ impl<'a> RenderEncoder<'a> {
         if state_trace::enabled() {
             // The descriptor is the only place a v3 pass's load/store and
             // attachment formats are visible to the encoder.
-            self.state_trace = read_pass_info(descriptor).and_then(state_trace::begin);
+            self.state_trace = read_pass_info(descriptor)
+                .and_then(|info| state_trace::begin_with_attachment(info, self.trace_attachment));
             if let Some(pass) = self.state_trace.as_mut()
                 && let Some(pipeline) = self.pipeline
                 && pipeline.depth_state_raw().is_some()
@@ -2967,8 +2978,7 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
             let load = objc::msg_send_usize_0(attachment, objc::sel(c"loadAction"));
             let store = objc::msg_send_usize_0(attachment, objc::sel(c"storeAction"));
             if index == 0 {
-                let format =
-                    objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat"));
+                let format = objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat"));
                 let parsed = PixelFormat::from_mtl_pixel_format(format);
                 color_format = parsed;
                 color_load = load;
@@ -3781,13 +3791,9 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     return Err(plan_error("compute dispatch inside an open render pass"));
                 }
                 if dispatch.pipeline_id == 0 {
-                    return Err(plan_error(
-                        "dispatch pipeline handle must be nonzero",
-                    ));
+                    return Err(plan_error("dispatch pipeline handle must be nonzero"));
                 }
-                if dispatch.arguments.max_count == 0
-                    || dispatch.threads_per_group.contains(&0)
-                {
+                if dispatch.arguments.max_count == 0 || dispatch.threads_per_group.contains(&0) {
                     return Err(plan_error(
                         "indirect dispatch handle, count and threadgroup must be nonzero",
                     ));
@@ -3811,15 +3817,15 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     return Err(plan_error("mesh dispatch pipeline handle must be nonzero"));
                 }
                 if mesh.group_counts.contains(&0) {
-                    return Err(plan_error(
-                        "mesh dispatch group counts must be nonzero",
-                    ));
+                    return Err(plan_error("mesh dispatch group counts must be nonzero"));
                 }
                 if mesh.checked_group_count().is_none() {
                     return Err(plan_error("mesh dispatch group counts overflow u64"));
                 }
                 if !mesh_pipeline_selected {
-                    return Err(plan_error("mesh dispatch requires a preceding SetMeshPipeline"));
+                    return Err(plan_error(
+                        "mesh dispatch requires a preceding SetMeshPipeline",
+                    ));
                 }
                 if let Some((WorkKind::Render, segment_index)) = current {
                     if let SegmentKind::Render { body, .. } = &mut segments[segment_index].kind
@@ -3845,7 +3851,9 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     ));
                 }
                 if !mesh_pipeline_selected {
-                    return Err(plan_error("mesh dispatch requires a preceding SetMeshPipeline"));
+                    return Err(plan_error(
+                        "mesh dispatch requires a preceding SetMeshPipeline",
+                    ));
                 }
                 if let Some((WorkKind::Render, segment_index)) = current {
                     if let SegmentKind::Render { body, .. } = &mut segments[segment_index].kind
@@ -3865,12 +3873,7 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 if copy.length == 0 {
                     return Err(plan_error("buffer copy length must be nonzero"));
                 }
-                open_blit_segment(
-                    &mut segments,
-                    &mut current,
-                    &mut barrier_run,
-                    index,
-                );
+                open_blit_segment(&mut segments, &mut current, &mut barrier_run, index);
                 pending_work_state = 0;
             }
             CommandV3::CopyTexture(copy) => {
@@ -3882,12 +3885,7 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "texture copy width, height and depth must be nonzero",
                     ));
                 }
-                open_blit_segment(
-                    &mut segments,
-                    &mut current,
-                    &mut barrier_run,
-                    index,
-                );
+                open_blit_segment(&mut segments, &mut current, &mut barrier_run, index);
                 pending_work_state = 0;
             }
             CommandV3::CopyTextureRegion(copy) => {
@@ -3899,41 +3897,28 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "texture copy width, height and depth must be nonzero",
                     ));
                 }
-                open_blit_segment(
-                    &mut segments,
-                    &mut current,
-                    &mut barrier_run,
-                    index,
-                );
+                open_blit_segment(&mut segments, &mut current, &mut barrier_run, index);
                 pending_work_state = 0;
             }
             CommandV3::CopyBufferToTexture(copy) => {
                 if pass_open.is_some() {
-                    return Err(plan_error("buffer-to-texture copy inside an open render pass"));
+                    return Err(plan_error(
+                        "buffer-to-texture copy inside an open render pass",
+                    ));
                 }
                 if copy.extent.contains(&0) {
                     return Err(plan_error(
                         "texture copy width, height and depth must be nonzero",
                     ));
                 }
-                open_blit_segment(
-                    &mut segments,
-                    &mut current,
-                    &mut barrier_run,
-                    index,
-                );
+                open_blit_segment(&mut segments, &mut current, &mut barrier_run, index);
                 pending_work_state = 0;
             }
             CommandV3::ResolveSubresource(_) => {
                 if pass_open.is_some() {
                     return Err(plan_error("texture resolve inside an open render pass"));
                 }
-                open_blit_segment(
-                    &mut segments,
-                    &mut current,
-                    &mut barrier_run,
-                    index,
-                );
+                open_blit_segment(&mut segments, &mut current, &mut barrier_run, index);
                 pending_work_state = 0;
             }
             CommandV3::BeginRenderPass(pass) => {
@@ -4120,9 +4105,7 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     // compute encoder at its exact position, as before. The
                     // encoder boundary provides the fence for the other classes.
                     if let Some((WorkKind::Compute, segment_index)) = current {
-                        if let SegmentKind::Compute(indexes) =
-                            &mut segments[segment_index].kind
-                        {
+                        if let SegmentKind::Compute(indexes) = &mut segments[segment_index].kind {
                             indexes.push(index);
                             pending_work_state = 0;
                             continue;
@@ -4591,7 +4574,7 @@ pub mod state_trace {
 
     use crate::macos::objc;
     use crate::macos::render::{LoadAction, PixelFormat, PrimitiveType};
-    use crate::macos::state::{RasterizerSource, METAL_DEFAULT_RASTERIZER};
+    use crate::macos::state::{METAL_DEFAULT_RASTERIZER, RasterizerSource};
     use crate::wire_v3::{BlendAttachment, CullMode, FrontFaceWinding, RasterizerState};
 
     /// Environment flag that arms the encoder-state trace. Off when unset.
@@ -4603,6 +4586,18 @@ pub mod state_trace {
     /// Pass attachments sampled per process.
     pub const MAX_SAMPLED_PASSES: u64 = 4;
 
+    /// Extra per-pipeline attachment samples per process.
+    ///
+    /// After the first [`MAX_SAMPLED_PASSES`] passes (the composition chain is
+    /// always covered), the first sampled pass of each distinct pipeline is
+    /// read back too, up to this many. This is what lets the census name the
+    /// geometry pipeline whose draws produce pixels instead of re-sampling the
+    /// composition chain. Bounded at eight extra readbacks per process.
+    pub const MAX_PIPELINE_RT_SAMPLES: u64 = 8;
+
+    /// Distinct pipeline ids the per-pipeline sample ledger remembers.
+    const MAX_PIPELINE_RT_SAMPLED: usize = 32;
+
     /// Edge, in texels, of each bounded attachment sample block.
     pub const SAMPLE_EDGE: u32 = 4;
 
@@ -4610,7 +4605,11 @@ pub mod state_trace {
     pub(crate) const SAMPLE_BLOCKS: usize = 2;
 
     /// Samples kept in flight before the oldest is dropped.
-    const MAX_PENDING_SAMPLES: usize = MAX_SAMPLED_PASSES as usize;
+    const MAX_PENDING_SAMPLES: usize =
+        MAX_SAMPLED_PASSES as usize + MAX_PIPELINE_RT_SAMPLES as usize;
+
+    /// Pipeline/attachment class rows the pass-class ledger retains.
+    const MAX_PASS_CLASSES: usize = 32;
 
     /// Depth-state classifications kept for exact bind-time attribution.
     ///
@@ -4724,6 +4723,8 @@ pub mod state_trace {
         depth: DepthBind,
         cull: Option<CullMode>,
         winding: Option<FrontFaceWinding>,
+        /// Class of the pass's first colour attachment.
+        attachment: &'static str,
         /// Source of the encoder's current rasterizer state. [`RasterizerSource::Default`]
         /// until a wire or pipeline state is applied.
         raster_source: RasterizerSource,
@@ -4742,6 +4743,8 @@ pub mod state_trace {
         pub(crate) len: usize,
         /// Bytes of one block.
         pub(crate) block: usize,
+        /// Wire pipeline handle the sampled pass encoded with.
+        pub(crate) pipeline_id: u64,
     }
 
     impl PendingSample {
@@ -5027,6 +5030,12 @@ pub mod state_trace {
         pass_sample_failures: u64,
         failure: Option<String>,
         last_pass: Option<PassLine>,
+        /// Distinct pipeline ids whose pass was sampled (bounded).
+        sampled_pipelines: Vec<u64>,
+        /// Per-pipeline samples taken beyond [`MAX_SAMPLED_PASSES`].
+        pipeline_sample_requests: u64,
+        /// Bounded `(pipeline, attachment class, passes, draws)` rows.
+        pass_classes: Vec<(u64, &'static str, u64, u64)>,
         depth_classes: Vec<(usize, DepthClass)>,
         /// Attachment handles a command has written, oldest first.
         defined_attachments: Vec<usize>,
@@ -5239,10 +5248,7 @@ pub mod state_trace {
     }
 
     /// Names a winding and the source that decided it.
-    fn winding_label(
-        winding: Option<FrontFaceWinding>,
-        source: RasterizerSource,
-    ) -> &'static str {
+    fn winding_label(winding: Option<FrontFaceWinding>, source: RasterizerSource) -> &'static str {
         match winding {
             Some(FrontFaceWinding::Clockwise) => match source {
                 RasterizerSource::Default => "clockwise/default",
@@ -5311,7 +5317,16 @@ pub mod state_trace {
     }
 
     /// Starts recording one pass, or `None` when the trace is off.
+    #[cfg(test)]
     pub(crate) fn begin(info: PassInfo) -> Option<PassState> {
+        begin_with_attachment(info, "offscreen")
+    }
+
+    /// [`begin`] carrying the attachment class the pass writes.
+    pub(crate) fn begin_with_attachment(
+        info: PassInfo,
+        attachment: &'static str,
+    ) -> Option<PassState> {
         enabled().then_some(PassState {
             info,
             draws: 0,
@@ -5322,6 +5337,7 @@ pub mod state_trace {
             cull: None,
             winding: None,
             raster_source: RasterizerSource::Default,
+            attachment,
         })
     }
 
@@ -5340,12 +5356,8 @@ pub mod state_trace {
             if let Some(slot) = self.topology.get_mut(index) {
                 *slot += 1;
             }
-            let cull = self
-                .cull
-                .unwrap_or(METAL_DEFAULT_RASTERIZER.cull);
-            let winding = self
-                .winding
-                .unwrap_or(METAL_DEFAULT_RASTERIZER.front_face);
+            let cull = self.cull.unwrap_or(METAL_DEFAULT_RASTERIZER.cull);
+            let winding = self.winding.unwrap_or(METAL_DEFAULT_RASTERIZER.front_face);
             // Publish the effective decision so `finish` can name its source.
             self.cull = Some(cull);
             self.winding = Some(winding);
@@ -5388,8 +5400,25 @@ pub mod state_trace {
     }
 
     /// Whether this process may encode one more attachment sample.
-    pub(crate) fn should_sample() -> bool {
-        enabled() && with_global(|global| global.sample_requests < MAX_SAMPLED_PASSES)
+    ///
+    /// The first [`MAX_SAMPLED_PASSES`] drawn passes are always sampled, then
+    /// the first drawn pass of each distinct pipeline (up to
+    /// [`MAX_PIPELINE_RT_SAMPLES`] extra samples). That names the geometry
+    /// pipeline's output, not only the composition chain. A pass with no draw
+    /// is never selected.
+    pub(crate) fn should_sample_pipeline(pipeline_id: u64) -> bool {
+        if !enabled() {
+            return false;
+        }
+        with_global(|global| {
+            if global.sample_requests < MAX_SAMPLED_PASSES {
+                return true;
+            }
+            if global.pipeline_sample_requests >= MAX_PIPELINE_RT_SAMPLES {
+                return false;
+            }
+            pipeline_id == 0 || !global.sampled_pipelines.contains(&pipeline_id)
+        })
     }
 
     /// Destination row pitch, in bytes, of one sample block for `target`.
@@ -5411,7 +5440,18 @@ pub mod state_trace {
     /// Registers a retained sample for later, non-blocking readback.
     pub(crate) fn record_sample(sample: PendingSample) {
         with_global(|global| {
+            if global.sample_requests >= MAX_SAMPLED_PASSES {
+                // This sample went beyond the composition budget and is one of
+                // the bounded per-pipeline extras.
+                global.pipeline_sample_requests = global.pipeline_sample_requests.saturating_add(1);
+            }
             global.sample_requests += 1;
+            if sample.pipeline_id != 0
+                && !global.sampled_pipelines.contains(&sample.pipeline_id)
+                && global.sampled_pipelines.len() < MAX_PIPELINE_RT_SAMPLED
+            {
+                global.sampled_pipelines.push(sample.pipeline_id);
+            }
             if global.pending.len() >= MAX_PENDING_SAMPLES {
                 if let Some(oldest) = global.pending.first() {
                     oldest.release();
@@ -5452,21 +5492,32 @@ pub mod state_trace {
                 let ptr = unsafe { objc::msg_send_ptr_0(buffer, objc::sel(c"contents")) };
                 if !ptr.is_null() {
                     // SAFETY: the buffer holds exactly `len` bytes.
-                    let bytes =
-                        unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), sample.len) };
+                    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), sample.len) };
                     let (nonzero, distinct) = count_bytes(bytes);
-                    let corner = bytes
-                        .get(..sample.block)
-                        .map_or(0, |block| block.iter().filter(|byte| **byte != 0).count() as u64);
-                    let centre = bytes
-                        .get(sample.block..)
-                        .map_or(0, |block| block.iter().filter(|byte| **byte != 0).count() as u64);
+                    let corner = bytes.get(..sample.block).map_or(0, |block| {
+                        block.iter().filter(|byte| **byte != 0).count() as u64
+                    });
+                    let centre = bytes.get(sample.block..).map_or(0, |block| {
+                        block.iter().filter(|byte| **byte != 0).count() as u64
+                    });
                     global.pass_sampled_passes += 1;
                     global.pass_nonzero_after_draw = nonzero;
                     global.pass_sample_bytes = sample.len as u64;
                     global.pass_sample_distinct_values = distinct;
                     global.pass_corner_nonzero = corner;
                     global.pass_centre_nonzero = centre;
+                    // Per-pipeline RT evidence: name the pipeline whose pass was
+                    // sampled and what its post-draw pixels actually are. The
+                    // ledger is bounded (32 pipelines) and updates a cumulative
+                    // maximum, so it names a geometry pipeline once per boot.
+                    if sample.pipeline_id != 0 {
+                        let distinct_pixels = count_pixels(bytes);
+                        crate::macos::trace::note_pipeline_rt_sample(
+                            sample.pipeline_id,
+                            nonzero,
+                            distinct_pixels,
+                        );
+                    }
                 } else {
                     global.pass_sample_failures += 1;
                 }
@@ -5493,8 +5544,48 @@ pub mod state_trace {
         (nonzero, distinct)
     }
 
+    /// Distinct RGBA texels in a bounded sample, without allocating.
+    ///
+    /// The sample is at most [`SAMPLE_BLOCKS`] blocks of
+    /// [`SAMPLE_EDGE`]² texels, so a fixed array holds every texel.
+    fn count_pixels(bytes: &[u8]) -> u32 {
+        let mut seen = [[0u8; 4]; SAMPLE_BLOCKS * (SAMPLE_EDGE * SAMPLE_EDGE) as usize];
+        let mut count = 0usize;
+        for texel in bytes.chunks_exact(4) {
+            let pixel = [texel[0], texel[1], texel[2], texel[3]];
+            if seen[..count].contains(&pixel) {
+                continue;
+            }
+            if count < seen.len() {
+                seen[count] = pixel;
+                count += 1;
+            }
+        }
+        count as u32
+    }
+
+    impl Global {
+        /// Adds one drawn pass to the bounded pipeline/attachment ledger.
+        fn note_pass_class(&mut self, pipeline_id: u64, attachment: &'static str, draws: u32) {
+            if let Some(row) = self
+                .pass_classes
+                .iter_mut()
+                .find(|(id, class, _, _)| *id == pipeline_id && *class == attachment)
+            {
+                row.2 = row.2.saturating_add(1);
+                row.3 = row.3.saturating_add(u64::from(draws));
+                return;
+            }
+            if self.pass_classes.len() >= MAX_PASS_CLASSES {
+                return;
+            }
+            self.pass_classes
+                .push((pipeline_id, attachment, 1, u64::from(draws)));
+        }
+    }
+
     /// Publishes one finished pass into the aggregate counters.
-    pub(crate) fn finish(pass: PassState, sample: Option<PendingSample>) {
+    pub(crate) fn finish(pass: PassState, sample: Option<PendingSample>, pipeline_id: u64) {
         // A `PassState` only exists when the trace was armed at `begin`, so the
         // sample it carries is never dropped here.
         let dominant = {
@@ -5509,11 +5600,7 @@ pub mod state_trace {
                     }
                 }
             }
-            if mixed {
-                "mixed"
-            } else {
-                topology_name(best)
-            }
+            if mixed { "mixed" } else { topology_name(best) }
         };
         let line = PassLine {
             draws: pass.draws,
@@ -5557,9 +5644,18 @@ pub mod state_trace {
             // a clear-only continuation pass cannot hide the drawn pass.
             if pass.draws > 0 {
                 global.last_pass = Some(line);
+                if pipeline_id != 0 {
+                    global.note_pass_class(pipeline_id, pass.attachment, pass.draws);
+                }
             }
             if global.logged < MAX_LOGGED_PASSES {
                 global.logged += 1;
+                if pass.draws > 0 {
+                    eprintln!(
+                        "state_trace_pass_class pipeline={} attachment={} draws={}",
+                        pipeline_id, pass.attachment, pass.draws
+                    );
+                }
                 Some(line)
             } else {
                 None
@@ -5611,6 +5707,39 @@ pub mod state_trace {
                 failure: global.failure.clone(),
             }
         })
+    }
+
+    /// Bounded per-pipeline pass attribution: `(pipeline_id, attachment class,
+    /// passes, draws)` rows, one per distinct pair, sorted by pipeline id.
+    ///
+    /// This is the "which pipeline rendered into a swapchain/offscreen
+    /// attachment" half of the RT evidence. It never carries a handle, path or
+    /// shader bytes.
+    pub fn pass_class_report() -> Vec<(u64, &'static str, u64, u64)> {
+        if !enabled() {
+            return Vec::new();
+        }
+        with_global(|global| {
+            let mut rows = global.pass_classes.clone();
+            rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+            rows
+        })
+    }
+
+    /// [`pass_class_report`] as one bounded JSON array.
+    pub fn pass_classes_json() -> String {
+        let rows = pass_class_report();
+        let body = rows
+            .iter()
+            .map(|(pipeline_id, attachment, passes, draws)| {
+                format!(
+                    "{{\"pipeline_id\": {pipeline_id}, \"attachment\": \"{attachment}\", \
+                     \"passes\": {passes}, \"draws\": {draws}}}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[{body}]")
     }
 
     /// Drops every counter, classification and pending sample.
@@ -5689,7 +5818,7 @@ pub mod state_trace {
             arm();
             let mut pass = begin(info()).expect("the trace is armed");
             pass.note_draw(PrimitiveType::Triangle);
-            finish(pass, None);
+            finish(pass, None, 0);
 
             let report = report();
             assert_eq!(report.draws, 1);
@@ -5718,7 +5847,7 @@ pub mod state_trace {
             pass.note_rasterizer(&wire);
             note_rasterizer_source(&wire, RasterizerSource::Wire);
             pass.note_draw(PrimitiveType::Triangle);
-            finish(pass, None);
+            finish(pass, None, 0);
             let report_wire = report();
             assert_eq!(report_wire.cull, [0, 0, 1], "one back-culled draw");
             assert_eq!(report_wire.winding, [0, 1], "one counter-clockwise draw");
@@ -5734,7 +5863,7 @@ pub mod state_trace {
             pass.note_pipeline_rasterizer(&pipeline);
             note_rasterizer_source(&pipeline, RasterizerSource::Pipeline);
             pass.note_draw(PrimitiveType::Triangle);
-            finish(pass, None);
+            finish(pass, None, 0);
             let report_pipeline = report();
             assert_eq!(report_pipeline.cull, [0, 1, 0], "one front-culled draw");
             assert_eq!(report_pipeline.winding, [1, 0], "one clockwise draw");
@@ -5747,7 +5876,7 @@ pub mod state_trace {
             arm();
             let mut pass = begin(info()).expect("the trace is armed");
             pass.note_draw(PrimitiveType::Triangle);
-            finish(pass, None);
+            finish(pass, None, 0);
             let line = report().last_pass.expect("the pass summary").line();
             assert!(line.contains("cull=none/default"), "{line}");
             assert!(!line.contains("/wire"), "{line}");
@@ -5768,7 +5897,7 @@ pub mod state_trace {
             // Two applications from two executors, one draw.
             note_rasterizer_source(&state, RasterizerSource::Wire);
             pass.note_draw(PrimitiveType::Triangle);
-            finish(pass, None);
+            finish(pass, None, 0);
             let report = report();
             assert_eq!(report.cull[2], 1, "one draw, not two applications");
             assert_eq!(report.winding[0], 1);
@@ -5803,7 +5932,10 @@ pub mod state_trace {
 
             let raw = 0x1234usize as objc::Id;
             forget_attachment(raw);
-            assert_eq!(resolve_depth_load(raw, LoadAction::Load), (LoadAction::Clear, true));
+            assert_eq!(
+                resolve_depth_load(raw, LoadAction::Load),
+                (LoadAction::Clear, true)
+            );
             assert_eq!(
                 report().depth_load_promoted_to_clear,
                 1,
@@ -5811,7 +5943,10 @@ pub mod state_trace {
             );
             // Still undefined until a command stores to it, so a second Load is
             // promoted again.
-            assert_eq!(resolve_depth_load(raw, LoadAction::Load), (LoadAction::Clear, true));
+            assert_eq!(
+                resolve_depth_load(raw, LoadAction::Load),
+                (LoadAction::Clear, true)
+            );
             note_attachment_defined(raw);
             assert_eq!(
                 resolve_depth_load(raw, LoadAction::Load),
@@ -5844,7 +5979,10 @@ mod tests {
             (PrimitiveType::Line, MTL_PRIMITIVE_TYPE_LINE),
             (PrimitiveType::LineStrip, MTL_PRIMITIVE_TYPE_LINE_STRIP),
             (PrimitiveType::Triangle, MTL_PRIMITIVE_TYPE_TRIANGLE),
-            (PrimitiveType::TriangleStrip, MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP),
+            (
+                PrimitiveType::TriangleStrip,
+                MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP,
+            ),
         ];
         let mut seen = std::collections::HashSet::new();
         for (primitive, mtl) in expected {
@@ -6785,8 +6923,8 @@ mod tests {
 
     use crate::wire::{BarrierEntry, Dispatch1d, Dispatch3d, DispatchMesh, ResourceBarrier};
     use crate::wire_v3::{
-        BeginRenderPass, ClearRenderTargetView, ColorAttachment, CommandV3, CopyBuffer, CopyTexture,
-        DescriptorHeapsV3, DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3,
+        BeginRenderPass, ClearRenderTargetView, ColorAttachment, CommandV3, CopyBuffer,
+        CopyTexture, DescriptorHeapsV3, DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3,
         DrawIndexedState, DrawState, IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, Present,
         RootConstantsV3, ScissorRect as WireScissor, StoreOp, VertexBuffer, VertexBufferSet,
         Viewport as WireViewport,
@@ -6817,14 +6955,12 @@ mod tests {
             set,
             base_register: 0,
             kind: DescriptorKind::Srv,
-            bindings: vec![DescriptorTableEntryV3::Buffer(
-                crate::wire::BufferBinding {
-                    allocation_id: 3,
-                    generation: 1,
-                    offset: 0,
-                    length: 16,
-                },
-            )],
+            bindings: vec![DescriptorTableEntryV3::Buffer(crate::wire::BufferBinding {
+                allocation_id: 3,
+                generation: 1,
+                offset: 0,
+                length: 16,
+            })],
         })
     }
 
@@ -7051,10 +7187,7 @@ mod tests {
         )
     }
 
-    fn assert_no_compute_segment_holds_graphics_state(
-        plan: &[Segment],
-        commands: &[CommandV3],
-    ) {
+    fn assert_no_compute_segment_holds_graphics_state(plan: &[Segment], commands: &[CommandV3]) {
         for segment in plan {
             if let SegmentKind::Compute(indexes) = &segment.kind {
                 for &index in indexes {
@@ -7457,7 +7590,11 @@ mod tests {
             },
             "the pass replays the viewport before the draw"
         );
-        assert_eq!(plan.len(), 2, "one compute and one render segment: {plan:?}");
+        assert_eq!(
+            plan.len(),
+            2,
+            "one compute and one render segment: {plan:?}"
+        );
     }
 
     /// Graphics state recorded before a compute dispatch is replayed by the
@@ -7509,10 +7646,13 @@ mod tests {
             "the compute segment holds only the dispatch"
         );
         assert_eq!(
-            compute_domain_roots(&commands, match &plan[0].kind {
-                SegmentKind::Compute(indexes) => indexes,
-                other => panic!("expected a compute segment: {other:?}"),
-            }),
+            compute_domain_roots(
+                &commands,
+                match &plan[0].kind {
+                    SegmentKind::Compute(indexes) => indexes,
+                    other => panic!("expected a compute segment: {other:?}"),
+                }
+            ),
             Vec::<usize>::new(),
             "no graphics root argument may reach the compute encoder"
         );
@@ -7565,9 +7705,12 @@ mod tests {
     fn an_unattributed_root_argument_joins_the_next_segment() {
         let compute = vec![segment_root_constants(0), segment_dispatch(5)];
         let plan = plan_encoder_segments(&compute).expect("a dispatch defines the domain");
-        assert_eq!(plan, vec![Segment {
-            kind: SegmentKind::Compute(vec![0, 1]),
-        }]);
+        assert_eq!(
+            plan,
+            vec![Segment {
+                kind: SegmentKind::Compute(vec![0, 1]),
+            }]
+        );
 
         let render = vec![
             segment_root_constants(0),
@@ -7638,11 +7781,9 @@ mod tests {
             matches!(graphics, MetalError::InvalidArg(message) if message.contains("not followed")),
             "unexpected error: {graphics:?}"
         );
-        let compute = plan_encoder_segments(&[
-            segment_compute_pipeline(5),
-            segment_root_constants(0),
-        ])
-        .expect_err("a compute root constant with no dispatch must be named");
+        let compute =
+            plan_encoder_segments(&[segment_compute_pipeline(5), segment_root_constants(0)])
+                .expect_err("a compute root constant with no dispatch must be named");
         assert!(
             matches!(compute, MetalError::InvalidArg(message) if message.contains("not followed")),
             "unexpected error: {compute:?}"

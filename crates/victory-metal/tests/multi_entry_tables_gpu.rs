@@ -45,9 +45,8 @@ use victory_metal::macos::registry::{
 use victory_metal::wire::BufferBinding;
 use victory_metal::wire_v3::{
     BeginRenderPass, ColorAttachment, CommandV3, DescriptorKind, DescriptorTableEntryV3,
-    DescriptorTableV3, DrawState,
-    LoadOp, PipelineRef, PrimitiveTopology, RootConstantsV3, ScissorRect, StoreOp, SubmissionV3,
-    Viewport,
+    DescriptorTableV3, DrawState, LoadOp, PipelineRef, PrimitiveTopology, RootConstantsV3,
+    ScissorRect, StoreOp, SubmissionV3, Viewport,
 };
 
 const EDGE: u32 = 16;
@@ -233,17 +232,13 @@ fn multi_entry_abi() -> PipelineAbi {
                 space: 0,
             },
             RootParameterSpec {
-                kind: RootParameterKind::DescriptorTable(
-                    DescriptorTableKind::ConstantBufferView,
-                ),
+                kind: RootParameterKind::DescriptorTable(DescriptorTableKind::ConstantBufferView),
                 size: 8,
                 register: 0,
                 space: 0,
             },
             RootParameterSpec {
-                kind: RootParameterKind::DescriptorTable(
-                    DescriptorTableKind::UnorderedAccessView,
-                ),
+                kind: RootParameterKind::DescriptorTable(DescriptorTableKind::UnorderedAccessView),
                 size: 8,
                 register: 0,
                 space: 0,
@@ -340,14 +335,26 @@ impl HostPage {
     fn word(&self, offset: usize) -> u32 {
         assert!(offset + 4 <= self.len, "host page read out of bounds");
         // SAFETY: the offset is inside the allocation and 4-byte aligned.
-        unsafe { self.ptr.cast::<u8>().add(offset).cast::<u32>().read_unaligned() }
+        unsafe {
+            self.ptr
+                .cast::<u8>()
+                .add(offset)
+                .cast::<u32>()
+                .read_unaligned()
+        }
     }
 
     /// The `f32` word at `offset`, after the GPU wrote it.
     fn float(&self, offset: usize) -> f32 {
         assert!(offset + 4 <= self.len, "host page read out of bounds");
         // SAFETY: the offset is inside the allocation and 4-byte aligned.
-        unsafe { self.ptr.cast::<u8>().add(offset).cast::<f32>().read_unaligned() }
+        unsafe {
+            self.ptr
+                .cast::<u8>()
+                .add(offset)
+                .cast::<f32>()
+                .read_unaligned()
+        }
     }
 }
 
@@ -380,7 +387,10 @@ fn register_textures(transport: &DirectMetalTransport) {
             .expect("SRV texture must create");
     }
     transport
-        .register_registry_texture(TARGET, rgba8_desc(EDGE, EDGE, TextureUsage::color_attachment()))
+        .register_registry_texture(
+            TARGET,
+            rgba8_desc(EDGE, EDGE, TextureUsage::color_attachment()),
+        )
         .expect("target texture must create");
 }
 
@@ -448,7 +458,12 @@ fn multi_entry_cbv_srv_uav_tables_are_exact() {
         // Multiples of 1/255 so `round(value * 255)` is exact in the shader.
         cbv_page.write(
             index * 16,
-            &float4_bytes([10.0 * base / 255.0, 20.0 * base / 255.0, 30.0 * base / 255.0, 0.25]),
+            &float4_bytes([
+                10.0 * base / 255.0,
+                20.0 * base / 255.0,
+                30.0 * base / 255.0,
+                0.25,
+            ]),
         );
     }
     // UAV page: four zeroed float4 slots the fragment stage overwrites.
@@ -496,7 +511,9 @@ fn multi_entry_cbv_srv_uav_tables_are_exact() {
         .submit_v3_with_stats(&clear_submission, &allocations)
         .expect("the clear pass must execute");
     assert_eq!(reply.status, victory_metal::wire::ReplyStatus::Ok);
-    transport.wait_for_gpu().expect("the clear pass should complete");
+    transport
+        .wait_for_gpu()
+        .expect("the clear pass should complete");
 
     let pipeline_state = PipelineState {
         color_formats: vec![TextureFormat::Rgba8Unorm],

@@ -43,7 +43,7 @@ use crate::abi::VmBufferId;
 use crate::macos::device::{DirectMetalTransport, RegisteredBuffer};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::registry::{FormatKind, TextureDimension, TextureFormat, canonical_texture_type};
-use crate::macos::texture::{VmTextureId, MAX_TEXTURE_DIMENSION_2D};
+use crate::macos::texture::{MAX_TEXTURE_DIMENSION_2D, VmTextureId};
 use crate::transport::{MetalError, MetalTransport};
 
 /// `MTLStorageModePrivate`.
@@ -265,12 +265,7 @@ pub struct TextureDesc {
 
 impl TextureDesc {
     /// A sampled colour texture at level 0.
-    pub const fn colour(
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-        usage: TextureUsage,
-    ) -> Self {
+    pub const fn colour(width: u32, height: u32, format: PixelFormat, usage: TextureUsage) -> Self {
         Self {
             width,
             height,
@@ -284,12 +279,7 @@ impl TextureDesc {
     }
 
     /// A depth/stencil target at level 0, sampled and renderable.
-    pub const fn depth(
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-        plane: DepthPlane,
-    ) -> Self {
+    pub const fn depth(width: u32, height: u32, format: PixelFormat, plane: DepthPlane) -> Self {
         Self {
             width,
             height,
@@ -696,9 +686,8 @@ impl DirectMetalTransport {
         let device = self.device_raw();
         // SAFETY: `self.device_raw()` is a live `MTLDevice`; both selectors are
         // declared by Metal to return `BOOL`.
-        let bc = unsafe {
-            objc::msg_send_u8_0(device, objc::sel(c"supportsBCTextureCompression"))
-        } != 0;
+        let bc =
+            unsafe { objc::msg_send_u8_0(device, objc::sel(c"supportsBCTextureCompression")) } != 0;
         // SAFETY: See above. The property's getter is
         // `isDepth24Stencil8PixelFormatSupported`; the plain name is not a
         // selector and messaging it raises an Objective-C exception.
@@ -729,11 +718,7 @@ impl DirectMetalTransport {
             validated.mip_levels > 1,
         )?;
 
-        set_descriptor_usize(
-            descriptor,
-            c"setStorageMode:",
-            MTL_STORAGE_MODE_PRIVATE,
-        );
+        set_descriptor_usize(descriptor, c"setStorageMode:", MTL_STORAGE_MODE_PRIVATE);
         set_descriptor_usize(descriptor, c"setUsage:", validated.usage_bits);
         set_descriptor_usize(
             descriptor,
@@ -1054,16 +1039,18 @@ impl DirectMetalTransport {
         let pitch = row_bytes
             .max(BLIT_ALIGNMENT)
             .next_multiple_of(STAGING_ROW_ALIGNMENT);
-        let staging_len = pitch
-            .checked_mul(u64::from(upload.height))
-            .ok_or_else(|| ResourceError::InvalidUpload("staging size overflows u64".to_string()))?;
-        let staging_len = usize::try_from(staging_len)
-            .map_err(|_| ResourceError::InvalidUpload("staging size exceeds host usize".to_string()))?;
+        let staging_len = pitch.checked_mul(u64::from(upload.height)).ok_or_else(|| {
+            ResourceError::InvalidUpload("staging size overflows u64".to_string())
+        })?;
+        let staging_len = usize::try_from(staging_len).map_err(|_| {
+            ResourceError::InvalidUpload("staging size exceeds host usize".to_string())
+        })?;
         let source_pitch = usize::try_from(upload.bytes_per_row).map_err(|_| {
             ResourceError::InvalidUpload("source row pitch exceeds host usize".to_string())
         })?;
-        let pitch = usize::try_from(pitch)
-            .map_err(|_| ResourceError::InvalidUpload("staging pitch exceeds host usize".to_string()))?;
+        let pitch = usize::try_from(pitch).map_err(|_| {
+            ResourceError::InvalidUpload("staging pitch exceeds host usize".to_string())
+        })?;
         let row_bytes = usize::try_from(row_bytes)
             .map_err(|_| ResourceError::InvalidUpload("row size exceeds host usize".to_string()))?;
 
@@ -1500,7 +1487,8 @@ mod tests {
     const PAGE_SIZE: usize = 16 * 1024;
 
     unsafe extern "C" {
-        fn posix_memalign(memptr: *mut *mut std::ffi::c_void, alignment: usize, size: usize) -> i32;
+        fn posix_memalign(memptr: *mut *mut std::ffi::c_void, alignment: usize, size: usize)
+        -> i32;
         fn free(ptr: *mut std::ffi::c_void);
     }
 
@@ -1664,7 +1652,12 @@ mod tests {
                 expected,
                 "DXGI format {dxgi}"
             );
-            assert_eq!(expected.dxgi(), Some(dxgi), "{} DXGI value", expected.name());
+            assert_eq!(
+                expected.dxgi(),
+                Some(dxgi),
+                "{} DXGI value",
+                expected.name()
+            );
             assert_eq!(
                 expected.mtl_pixel_format(),
                 mtl,
@@ -1687,7 +1680,10 @@ mod tests {
             assert!(codes.insert(format.code()), "duplicate code for {format:?}");
             assert_eq!(PixelFormat::from_code(format.code()), Some(format));
             assert!(wires.insert(format.wire_code()), "duplicate wire code");
-            assert_eq!(PixelFormat::from_wire_code(format.wire_code()), Some(format));
+            assert_eq!(
+                PixelFormat::from_wire_code(format.wire_code()),
+                Some(format)
+            );
         }
         assert_eq!(PixelFormat::ALL.len(), 93, "mapped format table size");
         assert_eq!(
@@ -1704,7 +1700,10 @@ mod tests {
             error.to_string().contains("65535"),
             "the error must name the rejected value: {error}"
         );
-        assert!(PixelFormat::from_dxgi(0).is_err(), "DXGI_FORMAT_UNKNOWN is unmapped");
+        assert!(
+            PixelFormat::from_dxgi(0).is_err(),
+            "DXGI_FORMAT_UNKNOWN is unmapped"
+        );
         assert_eq!(PixelFormat::from_mtl_pixel_format(9999), None);
 
         assert!(PixelFormat::Depth32Float.is_depth_stencil());
@@ -1837,7 +1836,12 @@ mod tests {
                 .with_usage(TextureUsage::SHADER_READ),
             TextureDesc::depth(16, 16, PixelFormat::Depth32Float, DepthPlane::Combined)
                 .with_usage(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET),
-            TextureDesc::depth(16, 16, PixelFormat::Depth24UnormStencil8, DepthPlane::Stencil),
+            TextureDesc::depth(
+                16,
+                16,
+                PixelFormat::Depth24UnormStencil8,
+                DepthPlane::Stencil,
+            ),
         ];
         for (index, desc) in rejected.iter().enumerate() {
             assert!(
@@ -1847,9 +1851,11 @@ mod tests {
             );
         }
 
-        let bc_rejected = TextureDesc::colour(6, 4, PixelFormat::Bc3Unorm, TextureUsage::SHADER_READ);
+        let bc_rejected =
+            TextureDesc::colour(6, 4, PixelFormat::Bc3Unorm, TextureUsage::SHADER_READ);
         assert!(validate_texture_desc(&bc_rejected, legacy).is_err());
-        let bc_unsupported = TextureDesc::colour(8, 8, PixelFormat::Bc7Unorm, TextureUsage::SHADER_READ);
+        let bc_unsupported =
+            TextureDesc::colour(8, 8, PixelFormat::Bc7Unorm, TextureUsage::SHADER_READ);
         assert!(
             validate_texture_desc(
                 &bc_unsupported,
@@ -1861,11 +1867,20 @@ mod tests {
             .is_err()
         );
 
-        let depth24 = TextureDesc::depth(8, 8, PixelFormat::Depth24UnormStencil8, DepthPlane::Combined);
+        let depth24 = TextureDesc::depth(
+            8,
+            8,
+            PixelFormat::Depth24UnormStencil8,
+            DepthPlane::Combined,
+        );
         let validated = validate_texture_desc(&depth24, legacy).expect("D24 has a fallback");
-        assert_eq!(validated.mtl_format, MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8);
-        let stencil = TextureDesc::depth(8, 8, PixelFormat::Depth24UnormStencil8, DepthPlane::Stencil)
-            .with_usage(TextureUsage::RENDER_TARGET);
+        assert_eq!(
+            validated.mtl_format,
+            MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+        );
+        let stencil =
+            TextureDesc::depth(8, 8, PixelFormat::Depth24UnormStencil8, DepthPlane::Stencil)
+                .with_usage(TextureUsage::RENDER_TARGET);
         let validated = validate_texture_desc(&stencil, legacy).expect("D24 stencil plane");
         assert_eq!(validated.mtl_format, MTL_PIXEL_FORMAT_X32_STENCIL8);
         assert_eq!(validated.usage_bits, MTL_TEXTURE_USAGE_RENDER_TARGET);
@@ -1874,7 +1889,9 @@ mod tests {
     #[test]
     fn creates_every_mapped_colour_and_depth_format_with_expected_metal_properties() {
         let transport = DirectMetalTransport::new().expect("Metal device should open");
-        let device = transport.device_info().expect("device info should be available");
+        let device = transport
+            .device_info()
+            .expect("device info should be available");
         let support = transport.format_support();
         println!(
             "device: {} (unified {}, page {} bytes); BC {}, 24-bit depth {}",
@@ -1935,7 +1952,8 @@ mod tests {
                 format.name()
             );
             assert_eq!(
-                properties.storage_mode, MTL_STORAGE_MODE_PRIVATE,
+                properties.storage_mode,
+                MTL_STORAGE_MODE_PRIVATE,
                 "{} must be a private texture",
                 format.name()
             );
@@ -1972,7 +1990,8 @@ mod tests {
                     .texture_properties(plane)
                     .expect("stencil plane properties");
                 assert_eq!(
-                    properties.pixel_format, plane_format,
+                    properties.pixel_format,
+                    plane_format,
                     "{} stencil plane Metal format",
                     format.name()
                 );
@@ -2069,24 +2088,31 @@ mod tests {
             )
             .expect("view test texture creation should succeed");
 
-        let good = ResourceView::new(ViewKind::Srv, PixelFormat::Rgba8Unorm, ViewDimension::Texture2d)
-            .with_mips(2, 2);
+        let good = ResourceView::new(
+            ViewKind::Srv,
+            PixelFormat::Rgba8Unorm,
+            ViewDimension::Texture2d,
+        )
+        .with_mips(2, 2);
         let resolved = transport
             .resolve_view(texture, &good)
             .expect("mips 2..4 of a 4-mip texture are in range");
         assert_eq!((resolved.width, resolved.height, resolved.depth), (4, 4, 1));
-        assert_eq!(resolved.metal_format, PixelFormat::Rgba8Unorm.mtl_pixel_format());
+        assert_eq!(
+            resolved.metal_format,
+            PixelFormat::Rgba8Unorm.mtl_pixel_format()
+        );
 
-        let rtv = ResourceView::new(ViewKind::Rtv, PixelFormat::Rgba8UnormSrgb, ViewDimension::Texture2d);
+        let rtv = ResourceView::new(
+            ViewKind::Rtv,
+            PixelFormat::Rgba8UnormSrgb,
+            ViewDimension::Texture2d,
+        );
         transport
             .resolve_view(texture, &rtv)
             .expect("an sRGB RTV cast on a linear RGBA8 texture is legal");
 
-        let before = transport
-            .lock_state()
-            .expect("state lock")
-            .textures
-            .len();
+        let before = transport.lock_state().expect("state lock").textures.len();
 
         let past_last_mip = ResourceView::new(
             ViewKind::Srv,
@@ -2139,12 +2165,14 @@ mod tests {
             .expect_err("zero-height creation must be rejected");
         assert!(zero_height.to_string().contains("nonzero"), "{zero_height}");
 
-        let after = transport
-            .lock_state()
-            .expect("state lock")
-            .textures
-            .len();
-        assert_eq!(before, after, "rejected views and descriptors allocated nothing");
-        println!("rejected view/descriptor paths allocated no texture ({} live)", after);
+        let after = transport.lock_state().expect("state lock").textures.len();
+        assert_eq!(
+            before, after,
+            "rejected views and descriptors allocated nothing"
+        );
+        println!(
+            "rejected view/descriptor paths allocated no texture ({} live)",
+            after
+        );
     }
 }

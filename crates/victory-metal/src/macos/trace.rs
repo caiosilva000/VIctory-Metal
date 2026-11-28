@@ -590,10 +590,7 @@ impl DescriptorTableRefusalCensus {
     /// The caller appends this after a comma; it is exactly
     /// `"descriptor_table_refusal_census": <json_value>`.
     pub fn json_fields(&self) -> String {
-        format!(
-            "\"descriptor_table_refusal_census\": {}",
-            self.json_value()
-        )
+        format!("\"descriptor_table_refusal_census\": {}", self.json_value())
     }
 
     /// The census as the `descriptor_table_refusal_census` telemetry object.
@@ -1686,10 +1683,14 @@ pub fn note_abi_binding(summary: AbiBindingSummary) {
     if summary.stage_mask & 0b10 != 0 {
         LAST_STAGE_MASK.store(u64::from(summary.stage_mask), Ordering::Relaxed);
         LAST_PS_ABI_PARAMETERS.store(u64::from(summary.ps_abi_parameters), Ordering::Relaxed);
-        LAST_FRAGMENT_BOUND_PARAMETERS
-            .store(u64::from(summary.fragment_bound_parameters), Ordering::Relaxed);
-        LAST_FRAGMENT_BOUND_CONSTANTS
-            .store(u64::from(summary.fragment_bound_constants), Ordering::Relaxed);
+        LAST_FRAGMENT_BOUND_PARAMETERS.store(
+            u64::from(summary.fragment_bound_parameters),
+            Ordering::Relaxed,
+        );
+        LAST_FRAGMENT_BOUND_CONSTANTS.store(
+            u64::from(summary.fragment_bound_constants),
+            Ordering::Relaxed,
+        );
         LAST_FRAGMENT_BOUND_VIEWS.store(u64::from(summary.fragment_bound_views), Ordering::Relaxed);
         LAST_FRAGMENT_BOUND_TABLES
             .store(u64::from(summary.fragment_bound_tables), Ordering::Relaxed);
@@ -1714,8 +1715,10 @@ pub fn note_abi_binding(summary: AbiBindingSummary) {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = reason;
         LAST_TABLES_DROPPED_INERT.store(u64::from(summary.tables_dropped_inert), Ordering::Relaxed);
-        LAST_PS_TABLES_DROPPED_INERT
-            .store(u64::from(summary.ps_tables_dropped_inert), Ordering::Relaxed);
+        LAST_PS_TABLES_DROPPED_INERT.store(
+            u64::from(summary.ps_tables_dropped_inert),
+            Ordering::Relaxed,
+        );
     }
     ABI_BOUND_PARAMETERS.fetch_add(u64::from(summary.bound_parameters), Ordering::Relaxed);
     ABI_UNBOUND_PARAMETERS.fetch_add(u64::from(summary.unbound_parameters), Ordering::Relaxed);
@@ -1850,7 +1853,15 @@ pub fn last_target() -> Option<TraceTarget> {
     if !enabled() {
         return None;
     }
-    with_log(|log| log.sample_context.and_then(|context| context.target))
+    with_log(|log| {
+        // The sample context is consumed when its readback is summarized, so
+        // fall back to the target the last completed summary names. Without
+        // this, a sampled geometry pass reported `rt_known = false` after its
+        // readback even though `last_offscreen_nonzero_bytes` was non-zero.
+        log.sample_context
+            .and_then(|context| context.target)
+            .or_else(|| log.last_sample.and_then(|sample| sample.target))
+    })
 }
 
 /// Records the first bounded tracer failure.
@@ -2466,8 +2477,7 @@ impl SampledTextureLog {
         };
         for entry in &self.bindings {
             if entry.sampled_is_pass_target {
-                evidence.sampled_is_pass_target =
-                    evidence.sampled_is_pass_target.saturating_add(1);
+                evidence.sampled_is_pass_target = evidence.sampled_is_pass_target.saturating_add(1);
             }
             if !entry.sampled {
                 continue;
@@ -2583,11 +2593,7 @@ impl DrawDepthEvidence {
             .iter()
             .enumerate()
             .map(|(index, depth)| {
-                format!(
-                    "{{\"ordinal\": {}, {}}}",
-                    index + 1,
-                    depth.json_members()
-                )
+                format!("{{\"ordinal\": {}, {}}}", index + 1, depth.json_members())
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -2784,7 +2790,9 @@ impl DrawRecord {
         ));
         out.push_str(&format!(
             " abi_bound_parameters={} abi_unbound_parameters={} abi_bound_bytes={} bound={}",
-            self.abi_bound_parameters, self.abi_unbound_parameters, self.abi_bound_bytes,
+            self.abi_bound_parameters,
+            self.abi_unbound_parameters,
+            self.abi_bound_bytes,
             self.abi_bound
         ));
         // Per-stage ABI observability (gate G5/G11): what each active stage
@@ -2959,6 +2967,13 @@ pub const MAX_INDEXED_PROBE_JSON_BYTES: usize = 32 * 1024;
 /// with room to spare. Pipelines past the cap are counted in
 /// [`PipelineCensus::omitted`] instead of growing host memory.
 pub const MAX_PIPELINE_CENSUS: usize = 32;
+
+/// Pipelines whose post-draw RT sample the census ledger retains.
+///
+/// A fixed array of 32 slots, so one sampled pass never allocates on the encode
+/// path; samples for a pipeline past the cap are counted and simply not
+/// reported.
+pub const MAX_PIPELINE_RT_SAMPLE_PIPELINES: usize = 32;
 
 /// Hard cap on the serialised `pipeline_census` object.
 pub const MAX_PIPELINE_CENSUS_JSON_BYTES: usize = 32 * 1024;
@@ -3335,14 +3350,14 @@ impl IndexedDrawDetail {
     /// are unchanged; the new fields sit beside them.
     pub fn json_members_with_rt(&self, rt: &IndexedRtEvidence) -> String {
         let declared = self.root.declared.unwrap_or_default();
-        let vb_nonzero = self
-            .vertex_buffer
-            .probe
-            .map_or_else(|| "null".to_string(), |probe| probe.nonzero_bytes.to_string());
-        let ib_nonzero = self
-            .index_buffer
-            .probe
-            .map_or_else(|| "null".to_string(), |probe| probe.nonzero_bytes.to_string());
+        let vb_nonzero = self.vertex_buffer.probe.map_or_else(
+            || "null".to_string(),
+            |probe| probe.nonzero_bytes.to_string(),
+        );
+        let ib_nonzero = self.index_buffer.probe.map_or_else(
+            || "null".to_string(),
+            |probe| probe.nonzero_bytes.to_string(),
+        );
         let rt_nonzero_after_draw = if rt.known {
             rt.nonzero_bytes.to_string()
         } else {
@@ -3778,7 +3793,12 @@ impl WorkTraceEvidence {
         let indexed = self
             .indexed_draws
             .iter()
-            .map(|detail| format!("{{{}}}", detail.json_members_with_rt(&self.indexed_probe.rt)))
+            .map(|detail| {
+                format!(
+                    "{{{}}}",
+                    detail.json_members_with_rt(&self.indexed_probe.rt)
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let dispatches = self
@@ -3959,9 +3979,9 @@ impl PipelineCensus {
             .take(MAX_PIPELINE_CENSUS)
             .map(PipelineCensusEntry::json_value)
             .collect();
-        let mut omitted = self.omitted.saturating_add(
-            self.entries.len().saturating_sub(rows.len()) as u64,
-        );
+        let mut omitted = self
+            .omitted
+            .saturating_add(self.entries.len().saturating_sub(rows.len()) as u64);
         loop {
             let body = rows.join(", ");
             let json = format!(
@@ -4037,6 +4057,22 @@ struct PipelineCensusLog {
     /// Absorbs deltas of pipelines past the cap so the arithmetic never
     /// reaches a retained row.
     overflow: PipelineDelta,
+    /// Cumulative RT samples per pipeline, bounded to
+    /// [`MAX_PIPELINE_RT_SAMPLE_PIPELINES`]. A fixed array so a per-pass sample
+    /// never allocates.
+    rt_samples: [Option<PipelineRtSample>; MAX_PIPELINE_RT_SAMPLE_PIPELINES],
+    /// Occupied `rt_samples` slots.
+    rt_sample_count: usize,
+    /// Samples for pipelines past the RT ledger cap, counted not retained.
+    rt_omitted: u64,
+}
+
+/// Bounded post-draw outcome of one pipeline's first sampled pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PipelineRtSample {
+    pipeline_id: u64,
+    nonzero_bytes_max: u64,
+    distinct_pixels_max: u32,
 }
 
 impl PipelineCensusLog {
@@ -4070,6 +4106,37 @@ impl PipelineCensusLog {
             entry.add(delta);
         }
     }
+
+    /// Folds one post-draw RT sample into the bounded per-pipeline ledger.
+    ///
+    /// The ledger keeps a cumulative maximum, so several samples of one
+    /// pipeline can never lower the reported maximum. No heap allocation: the
+    /// row store is a fixed array.
+    fn note_rt_sample(&mut self, pipeline_id: u64, nonzero_bytes: u64, distinct_pixels: u32) {
+        if pipeline_id == 0 {
+            return;
+        }
+        for slot in self.rt_samples[..self.rt_sample_count].iter_mut() {
+            let Some(sample) = slot.as_mut() else {
+                continue;
+            };
+            if sample.pipeline_id == pipeline_id {
+                sample.nonzero_bytes_max = sample.nonzero_bytes_max.max(nonzero_bytes);
+                sample.distinct_pixels_max = sample.distinct_pixels_max.max(distinct_pixels);
+                return;
+            }
+        }
+        if self.rt_sample_count >= MAX_PIPELINE_RT_SAMPLE_PIPELINES {
+            self.rt_omitted = self.rt_omitted.saturating_add(1);
+            return;
+        }
+        self.rt_samples[self.rt_sample_count] = Some(PipelineRtSample {
+            pipeline_id,
+            nonzero_bytes_max: nonzero_bytes,
+            distinct_pixels_max: distinct_pixels,
+        });
+        self.rt_sample_count += 1;
+    }
 }
 
 static PIPELINE_CENSUS: OnceLock<Mutex<PipelineCensusLog>> = OnceLock::new();
@@ -4098,6 +4165,24 @@ pub fn note_refused_pipeline_work(commands: &[CommandV3]) {
         return;
     }
     apply_pipeline_work(commands, true);
+}
+
+/// Records one post-draw RT sample for `pipeline_id`.
+///
+/// The bounded ledger keeps the cumulative maximum `nonzero_bytes` and
+/// `distinct_pixels` per pipeline (at most
+/// [`MAX_PIPELINE_RT_SAMPLE_PIPELINES`] pipelines) so Boot #49 can name the
+/// pipeline whose draws produce pixels, including the geometry pipeline the
+/// composition-only trace never sampled. It never changes a draw and never
+/// allocates on the encode path: the row store is a fixed array.
+pub fn note_pipeline_rt_sample(pipeline_id: u64, nonzero_bytes: u64, distinct_pixels: u32) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let mut log = pipeline_census_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    log.note_rt_sample(pipeline_id, nonzero_bytes, distinct_pixels);
 }
 
 fn apply_pipeline_work(commands: &[CommandV3], subtract: bool) {
@@ -4136,11 +4221,16 @@ fn apply_pipeline_work(commands: &[CommandV3], subtract: bool) {
 /// `root_argument_census`, which are keyed by pipeline id and independent of
 /// the opt-in draw tracer. Entries are sorted by `pipeline_id`.
 pub fn pipeline_census() -> PipelineCensus {
-    let (observed, omitted, scanned) = {
+    let (observed, omitted, scanned, rt_samples) = {
         let log = pipeline_census_log()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        (log.observed, log.omitted, log.entries.clone())
+        (
+            log.observed,
+            log.omitted,
+            log.entries.clone(),
+            log.rt_samples[..log.rt_sample_count].to_vec(),
+        )
     };
     let tables = descriptor_table_refusal_census();
     let roots = root_argument_census();
@@ -4149,9 +4239,14 @@ pub fn pipeline_census() -> PipelineCensus {
         .map(|(pipeline_id, delta)| {
             let shape = pipeline_root_shape(pipeline_id);
             let reasons = inert_table_reasons(&tables, pipeline_id);
-            let inert_tables = reasons.iter().fold(0u64, |total, (_, count)| {
-                total.saturating_add(*count)
-            });
+            let inert_tables = reasons
+                .iter()
+                .fold(0u64, |total, (_, count)| total.saturating_add(*count));
+            let rt = rt_samples
+                .iter()
+                .flatten()
+                .copied()
+                .find(|sample| sample.pipeline_id == pipeline_id);
             PipelineCensusEntry {
                 pipeline_id,
                 draws: delta.draws,
@@ -4163,9 +4258,9 @@ pub fn pipeline_census() -> PipelineCensus {
                 inert_constants: inert_constants(&roots, pipeline_id),
                 declared_tables: shape.map(|shape| shape.declared_tables),
                 declared_constants: shape.map(|shape| shape.declared_constants),
-                rt_nonzero_bytes_max: 0,
-                distinct_pixels_max: 0,
-                rt_sampled: false,
+                rt_nonzero_bytes_max: rt.map_or(0, |sample| sample.nonzero_bytes_max),
+                distinct_pixels_max: rt.map_or(0, |sample| sample.distinct_pixels_max),
+                rt_sampled: rt.is_some(),
             }
         })
         .collect();
@@ -4186,9 +4281,7 @@ fn inert_table_reasons(
     let no_declared_table = census
         .entries
         .iter()
-        .filter(|entry| {
-            entry.key.pipeline_id == pipeline_id && entry.key.outcome == OUTCOME_INERT
-        })
+        .filter(|entry| entry.key.pipeline_id == pipeline_id && entry.key.outcome == OUTCOME_INERT)
         .fold(0u64, |total, entry| total.saturating_add(entry.count));
     // The mixed-table classes name their early return through the binding-drop
     // census, which carries the fixed reason word.
@@ -4204,10 +4297,7 @@ fn inert_table_reasons(
         }
     };
     add(DROP_NO_DECLARED_TABLE, no_declared_table);
-    for reason in [
-        DROP_NO_DECLARED_SLOT,
-        DROP_DECLARED_KIND_REJECTS_PARTITIONS,
-    ] {
+    for reason in [DROP_NO_DECLARED_SLOT, DROP_DECLARED_KIND_REJECTS_PARTITIONS] {
         let count = census
             .binding_drops
             .iter()
@@ -4224,9 +4314,7 @@ fn inert_constants(census: &RootArgumentCensus, pipeline_id: u64) -> u64 {
     census
         .entries
         .iter()
-        .filter(|entry| {
-            entry.key.pipeline_id == pipeline_id && entry.key.outcome == OUTCOME_INERT
-        })
+        .filter(|entry| entry.key.pipeline_id == pipeline_id && entry.key.outcome == OUTCOME_INERT)
         .fold(0u64, |total, entry| total.saturating_add(entry.count))
 }
 
@@ -4536,7 +4624,9 @@ fn indexed_draw_detail(
         scissor: bindings.scissor,
         clear_color: bindings.clear_color,
         rt_is_swapchain: bindings.rt_is_swapchain,
-        bound_tables: bindings.tables_seen.saturating_sub(bindings.inert_tables_seen),
+        bound_tables: bindings
+            .tables_seen
+            .saturating_sub(bindings.inert_tables_seen),
         inert_tables: bindings.inert_tables_seen,
         inert_constants: bindings.inert_constants_seen,
         root,
@@ -4593,7 +4683,9 @@ fn root_argument_evidence(
 /// host passes a probe over its session mappings; a pure caller passes a
 /// closure returning `None`, and the rows then publish `probe_available: false`.
 fn submission_work_drafts(commands: &[CommandV3]) -> Vec<WorkDraft> {
-    submission_work_drafts_probed(commands, None, &mut |_, _, _, _| None, &|_| None, &|_| false)
+    submission_work_drafts_probed(commands, None, &mut |_, _, _, _| None, &|_| None, &|_| {
+        false
+    })
 }
 
 /// [`submission_work_drafts`] with a per-buffer nonzero-byte probe, the
@@ -4652,10 +4744,8 @@ fn submission_work_drafts_probed(
                 clear_group_open = false;
             }
             CommandV3::SetVertexBuffers(set) => {
-                bindings.vertex_binding = set
-                    .buffers
-                    .first()
-                    .map(|buffer| (set.start_slot, *buffer));
+                bindings.vertex_binding =
+                    set.buffers.first().map(|buffer| (set.start_slot, *buffer));
                 clear_group_open = false;
             }
             CommandV3::SetIndexBuffer(binding) => {
@@ -4675,12 +4765,8 @@ fn submission_work_drafts_probed(
                 clear_group_open = false;
             }
             CommandV3::DrawIndexed(draw) => {
-                let root = root_argument_evidence(
-                    bindings.pipeline_id,
-                    root_command,
-                    plan,
-                    shape_of,
-                );
+                let root =
+                    root_argument_evidence(bindings.pipeline_id, root_command, plan, shape_of);
                 drafts.push(WorkDraft::Indexed(indexed_draw_detail(
                     &bindings,
                     draw.index_count,
@@ -4693,12 +4779,8 @@ fn submission_work_drafts_probed(
                 )))
             }
             CommandV3::DrawIndexedInstanced(draw) => {
-                let root = root_argument_evidence(
-                    bindings.pipeline_id,
-                    root_command,
-                    plan,
-                    shape_of,
-                );
+                let root =
+                    root_argument_evidence(bindings.pipeline_id, root_command, plan, shape_of);
                 drafts.push(WorkDraft::Indexed(indexed_draw_detail(
                     &bindings,
                     draw.index_count_per_instance,
@@ -4800,7 +4882,9 @@ fn submission_work_drafts_probed(
                     slot: clear.slot,
                     plane: CLEAR_PLANE_COLOR,
                     full: clear.rect.is_none(),
-                    rect: clear.rect.map(|rect| [rect.x, rect.y, rect.width, rect.height]),
+                    rect: clear
+                        .rect
+                        .map(|rect| [rect.x, rect.y, rect.width, rect.height]),
                     folded: CLEAR_FOLD_CONTINUATION,
                     merged_with_previous: clear_group_open,
                     depth: None,
@@ -5638,11 +5722,11 @@ impl RtHistory {
     /// Returns `None` when the history is full and the target is new; the
     /// caller's event is then only counted as dropped.
     fn upsert(&mut self, target: TraceTarget) -> Option<usize> {
-        if let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.target.is_some_and(|seen| seen.texture == target.texture))
-        {
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry
+                .target
+                .is_some_and(|seen| seen.texture == target.texture)
+        }) {
             return Some(index);
         }
         if self.entries.len() >= MAX_RT_HISTORY {
@@ -5740,10 +5824,8 @@ impl RtHistory {
         RtWriteEvidence {
             rt_traced: rts.len() as u64,
             rt_sampled: rts.iter().filter(|entry| entry.sampled_passes > 0).count() as u64,
-            rt_written_after_clear: rts
-                .iter()
-                .filter(|entry| entry.written_after_clear)
-                .count() as u64,
+            rt_written_after_clear: rts.iter().filter(|entry| entry.written_after_clear).count()
+                as u64,
             rt_erased_by_later_clear: rts
                 .iter()
                 .filter(|entry| entry.erased_by_later_clear)
@@ -6215,8 +6297,8 @@ mod tests {
         use crate::wire::Dispatch3d;
         use crate::wire_v3::{
             BeginRenderPass, ClearDepthStencilView, ClearRenderTargetView, ColorAttachment,
-            DepthStencilAttachment, DrawIndexedState, IndexBufferBinding, IndexFormat,
-            LoadOp, StoreOp,
+            DepthStencilAttachment, DrawIndexedState, IndexBufferBinding, IndexFormat, LoadOp,
+            StoreOp,
         };
         let commands = vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
@@ -6815,7 +6897,10 @@ mod tests {
         }
         note_descriptor_table_refusal(key(99));
         let census = descriptor_table_refusal_census();
-        assert_eq!(census.distinct_keys, MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS as u64);
+        assert_eq!(
+            census.distinct_keys,
+            MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS as u64
+        );
         assert_eq!(census.entries.len(), MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS);
         assert_eq!(census.omitted, 1);
         reset_descriptor_table_refusal_census();
@@ -6941,7 +7026,10 @@ mod tests {
         }
         note_descriptor_table_mix(mix_key(0, "buffer+texture", OUTCOME_SPLIT));
         let census = descriptor_table_refusal_census();
-        assert_eq!(census.distinct_keys, MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS as u64);
+        assert_eq!(
+            census.distinct_keys,
+            MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS as u64
+        );
         assert!(census.mix_keys.is_empty(), "the cap is shared");
         assert_eq!(census.omitted, 1);
         reset_descriptor_table_refusal_census();
@@ -6955,7 +7043,10 @@ mod tests {
         let census = descriptor_table_refusal_census();
         assert_eq!(census.distinct_keys, 1);
         assert_eq!(census.omitted, 0);
-        assert!(census.entries.is_empty(), "a kind mismatch is not a refusal key");
+        assert!(
+            census.entries.is_empty(),
+            "a kind mismatch is not a refusal key"
+        );
         assert_eq!(census.kind_mismatches.len(), 1);
         let entry = &census.kind_mismatches[0];
         assert_eq!(entry.count, 2);
@@ -6983,7 +7074,10 @@ mod tests {
         }
         note_descriptor_table_kind_mismatch(kind_key(1));
         let census = descriptor_table_refusal_census();
-        assert_eq!(census.distinct_keys, MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS as u64);
+        assert_eq!(
+            census.distinct_keys,
+            MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS as u64
+        );
         assert!(census.kind_mismatches.is_empty(), "the cap is shared");
         assert_eq!(census.omitted, 1);
         reset_descriptor_table_refusal_census();
@@ -7118,16 +7212,16 @@ mod tests {
         };
         history.note_draw_target(rt);
         assert_eq!(history.note_pass(rt, Some(clear)), Some(1));
-        assert_eq!(history.note_sample(rt, &window(1, Some(clear), 16_384)), Some(1));
+        assert_eq!(
+            history.note_sample(rt, &window(1, Some(clear), 16_384)),
+            Some(1)
+        );
         assert_eq!(history.class_of(rt.texture), Some(RT_CLASS_WRITTEN));
 
         // The second pass clears the same target before encoding its draw.
         assert_eq!(history.note_pass(rt, Some(clear)), Some(1));
         assert_eq!(history.class_of(rt.texture), Some(RT_CLASS_ERASED));
-        assert_eq!(
-            history.note_sample(rt, &window(1, Some(clear), 0)),
-            Some(1)
-        );
+        assert_eq!(history.note_sample(rt, &window(1, Some(clear), 0)), Some(1));
         let evidence = history.evidence();
         assert_eq!(evidence.rt_traced, 1);
         assert_eq!(evidence.rt_sampled, 1);
@@ -7277,7 +7371,10 @@ mod tests {
         );
         let json = loaded.evidence().json_value();
         assert!(json.contains("\"clear_color\": null"), "{json}");
-        assert!(json.contains("\"nonzero_bytes_after_clear\": null"), "{json}");
+        assert!(
+            json.contains("\"nonzero_bytes_after_clear\": null"),
+            "{json}"
+        );
         assert!(json.contains("\"class\": \"loaded-unknown\""), "{json}");
     }
 
@@ -7289,11 +7386,7 @@ mod tests {
         assert_eq!(stats.distinct_pixels_after_draws, 1);
         assert_eq!(stats.distinct_values, 2);
 
-        let mixed = [
-            [0_u8, 0, 0, 0].repeat(8),
-            [0xff_u8, 0, 0, 0xff].repeat(8),
-        ]
-        .concat();
+        let mixed = [[0_u8, 0, 0, 0].repeat(8), [0xff_u8, 0, 0, 0xff].repeat(8)].concat();
         let stats = pixel_stats(&mixed);
         assert_eq!(stats.distinct_pixels_after_draws, 2);
         assert_eq!(stats.distinct_values, 2);
@@ -7475,7 +7568,10 @@ mod tests {
         // A single lit texel at the origin; the 8x8 grid includes it.
         image[0..4].copy_from_slice(&[1, 2, 3, 255]);
         let stats = sample_texture_grid(&image, 64, 64);
-        assert_eq!(stats.sampled_texels, TEXTURE_SAMPLE_EDGE * TEXTURE_SAMPLE_EDGE);
+        assert_eq!(
+            stats.sampled_texels,
+            TEXTURE_SAMPLE_EDGE * TEXTURE_SAMPLE_EDGE
+        );
         assert_eq!(stats.sampled_bytes, 8 * 8 * 4);
         assert_eq!(stats.nonzero_bytes, 4);
         assert_eq!(stats.class(), TEXTURE_CLASS_PARTIAL);
@@ -7813,8 +7909,15 @@ mod indexed_probe_tests {
             omitted: 0,
         }
         .json_value();
-        assert!(json.len() <= MAX_INDEXED_PROBE_JSON_BYTES, "{} bytes", json.len());
-        assert_eq!(json.matches("\"zero_source\"").count(), MAX_INDEXED_PROBE_DRAWS);
+        assert!(
+            json.len() <= MAX_INDEXED_PROBE_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        assert_eq!(
+            json.matches("\"zero_source\"").count(),
+            MAX_INDEXED_PROBE_DRAWS
+        );
         assert!(json.contains("\"omitted\": 0"), "{json}");
 
         // Adversarial maximal rows: the cap trims and counts the loss.
@@ -7958,7 +8061,10 @@ mod indexed_probe_tests {
         assert!(detail.index_buffer.bytes_nonzero());
         assert_eq!(
             probed_ids,
-            vec![(900, 64, MAX_BUFFER_PROBE_BYTES), (901, 134, MAX_BUFFER_PROBE_BYTES)]
+            vec![
+                (900, 64, MAX_BUFFER_PROBE_BYTES),
+                (901, 134, MAX_BUFFER_PROBE_BYTES)
+            ]
         );
         // No sampled pass in a pure scan: the row names `no_rt`, never a guess.
         assert_eq!(evidence.indexed_probe.rt.known, false);
@@ -8084,7 +8190,9 @@ mod indexed_probe_tests {
         use crate::wire_v3::{DrawIndexedState, PipelineRef};
         reset();
         set_work_details_only(true);
-        let mut commands = vec![CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 61 })];
+        let mut commands = vec![CommandV3::SetGraphicsPipeline(PipelineRef {
+            pipeline_id: 61,
+        })];
         for _ in 0..20 {
             commands.push(CommandV3::DrawIndexed(DrawIndexedState {
                 index_count: 3,
@@ -8374,7 +8482,10 @@ mod root_argument_census_tests {
             declared_views: 5,
             ..shape
         });
-        assert_eq!(pipeline_root_shape(9).map(|known| known.declared_views), Some(5));
+        assert_eq!(
+            pipeline_root_shape(9).map(|known| known.declared_views),
+            Some(5)
+        );
 
         for id in 0..=(MAX_ROOT_ARGUMENT_SHAPES as u64 + 10) {
             note_pipeline_root_shape(PipelineRootShape {
@@ -8479,11 +8590,9 @@ mod root_argument_census_tests {
                 start_instance: 0,
             }),
         ];
-        note_submission_work_with_probe_and_plan(
-            &commands,
-            Some(&matching),
-            &mut |_, _, _, _| None,
-        );
+        note_submission_work_with_probe_and_plan(&commands, Some(&matching), &mut |_, _, _, _| {
+            None
+        });
         let evidence = work_trace_evidence();
         let detail = &evidence.indexed_probe.draws[0];
         assert_eq!(detail.root.plan_match, PLAN_MATCH_MATCH);
@@ -8616,10 +8725,7 @@ mod pipeline_census_tests {
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
-        assert_eq!(
-            census.json_fields(),
-            format!("\"pipeline_census\": {json}")
-        );
+        assert_eq!(census.json_fields(), format!("\"pipeline_census\": {json}"));
         reset_pipeline_census();
         reset_root_argument_census();
     }
@@ -8671,13 +8777,20 @@ mod pipeline_census_tests {
         ));
 
         let census = pipeline_census();
-        let entry = census.entries.iter().find(|entry| entry.pipeline_id == 5).expect("pipeline 5");
+        let entry = census
+            .entries
+            .iter()
+            .find(|entry| entry.pipeline_id == 5)
+            .expect("pipeline 5");
         assert_eq!(entry.draw_indexed, 2);
         assert_eq!(entry.inert_tables, 2, "{entry:?}");
         assert_eq!(entry.bound_tables, 2);
         assert_eq!(entry.inert_constants, 1);
         let reasons: Vec<(&'static str, u64)> = entry.inert_table_reasons.clone();
-        assert!(reasons.contains(&(DROP_NO_DECLARED_TABLE, 1)), "{reasons:?}");
+        assert!(
+            reasons.contains(&(DROP_NO_DECLARED_TABLE, 1)),
+            "{reasons:?}"
+        );
         assert!(reasons.contains(&(DROP_NO_DECLARED_SLOT, 1)), "{reasons:?}");
         let json = census.json_value();
         assert!(
@@ -8704,6 +8817,64 @@ mod pipeline_census_tests {
         reset_pipeline_census();
     }
 
+    /// Post-draw RT samples publish the cumulative maximum per pipeline; zero
+    /// is a real sample, so `rt_sampled` is true with `rt_nonzero_bytes_max 0`.
+    #[test]
+    fn rt_samples_publish_cumulative_maxima_per_pipeline() {
+        reset_pipeline_census();
+        note_pipeline_work(&draw(42, 1, 0, 0));
+        note_pipeline_rt_sample(42, 0, 1);
+        note_pipeline_rt_sample(42, 128, 3);
+        note_pipeline_rt_sample(42, 64, 9);
+        // A sample for a pipeline with no scanned work never invents a row.
+        note_pipeline_rt_sample(99, 512, 16);
+
+        let census = pipeline_census();
+        assert_eq!(census.entries.len(), 1, "{census:?}");
+        let entry = &census.entries[0];
+        assert_eq!(entry.pipeline_id, 42);
+        assert!(entry.rt_sampled);
+        assert_eq!(entry.rt_nonzero_bytes_max, 128);
+        assert_eq!(entry.distinct_pixels_max, 9);
+        let json = census.json_value();
+        assert!(json.contains("\"rt_sampled\": true"), "{json}");
+        assert!(json.contains("\"rt_nonzero_bytes_max\": 128"), "{json}");
+        assert!(json.contains("\"distinct_pixels_max\": 9"), "{json}");
+
+        // A pipeline whose only sample wrote zeros keeps `rt_sampled = true`.
+        reset_pipeline_census();
+        note_pipeline_work(&draw(43, 1, 0, 0));
+        note_pipeline_rt_sample(43, 0, 0);
+        let census = pipeline_census();
+        let entry = &census.entries[0];
+        assert!(entry.rt_sampled);
+        assert_eq!(entry.rt_nonzero_bytes_max, 0);
+        assert_eq!(entry.distinct_pixels_max, 0);
+        reset_pipeline_census();
+    }
+
+    /// The RT sample ledger is bounded to 32 pipelines and never allocates a
+    /// row for pipeline id 0.
+    #[test]
+    fn rt_samples_are_bounded_and_ignore_pipeline_zero() {
+        reset_pipeline_census();
+        note_pipeline_rt_sample(0, 1, 1);
+        for pipeline_id in 1..=40 {
+            note_pipeline_work(&draw(pipeline_id, 1, 0, 0));
+            note_pipeline_rt_sample(pipeline_id, pipeline_id, 1);
+        }
+        let census = pipeline_census();
+        assert_eq!(census.entries.len(), MAX_PIPELINE_CENSUS);
+        assert_eq!(census.entries[0].pipeline_id, 1);
+        assert!(census.entries[0].rt_sampled);
+        assert_eq!(census.entries[0].rt_nonzero_bytes_max, 1);
+        assert!(
+            census.entries.iter().all(|entry| entry.pipeline_id != 0),
+            "pipeline 0 is never a census row"
+        );
+        reset_pipeline_census();
+    }
+
     /// Forty observed pipelines keep 32 rows and count eight as `omitted`; an
     /// oversized hand-built object trims to the byte cap and counts the loss.
     #[test]
@@ -8722,7 +8893,11 @@ mod pipeline_census_tests {
             MAX_PIPELINE_CENSUS as u64
         );
         let json = census.json_value();
-        assert!(json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES, "{} bytes", json.len());
+        assert!(
+            json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
         assert!(json.contains("\"omitted\": 8"), "{json}");
 
         let entries: Vec<PipelineCensusEntry> = (0..100)
@@ -8748,7 +8923,11 @@ mod pipeline_census_tests {
             entries,
         };
         let json = oversized.json_value();
-        assert!(json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES, "{} bytes", json.len());
+        assert!(
+            json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
         let retained = json.matches("\"pipeline_id\"").count();
         assert!(retained < 100, "{retained} retained");
         assert!(
@@ -8769,7 +8948,11 @@ mod pipeline_census_tests {
         let second = pipeline_census();
         assert_eq!(first, second);
         assert_eq!(first.json_value(), second.json_value());
-        let ids: Vec<u64> = first.entries.iter().map(|entry| entry.pipeline_id).collect();
+        let ids: Vec<u64> = first
+            .entries
+            .iter()
+            .map(|entry| entry.pipeline_id)
+            .collect();
         assert_eq!(ids, vec![4, 19, 27]);
         reset_pipeline_census();
     }

@@ -578,10 +578,7 @@ impl DiskCache {
         })?;
         let path = self.path_for(key);
         let tmp = self.unique_temp_path(key);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         let write_result = file.write_all(&encoded).and_then(|()| file.sync_all());
         drop(file);
         if let Err(err) = write_result {
@@ -796,9 +793,7 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self) -> Option<u32> {
         let bytes = self.take(4)?;
-        Some(u32::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ]))
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     fn u64(&mut self) -> Option<u64> {
@@ -1032,7 +1027,9 @@ mod tests {
         let read = cache.get(&key).expect("cache hit");
         assert_eq!(read, cached);
 
-        let entry_bytes = fs::metadata(cache.path_for(&key)).expect("stat entry").len();
+        let entry_bytes = fs::metadata(cache.path_for(&key))
+            .expect("stat entry")
+            .len();
         println!(
             "stored entry bytes: {entry_bytes} (metallib {} + reflection {})",
             cached.metallib.len(),

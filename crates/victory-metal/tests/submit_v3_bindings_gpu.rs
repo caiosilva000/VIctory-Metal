@@ -331,7 +331,10 @@ impl HostPage {
     }
 
     fn write(&mut self, offset: usize, bytes: &[u8]) {
-        assert!(offset + bytes.len() <= self.len, "host page write out of bounds");
+        assert!(
+            offset + bytes.len() <= self.len,
+            "host page write out of bounds"
+        );
         // SAFETY: `offset + bytes.len() <= self.len` and `self.ptr` is live.
         unsafe {
             let destination = self.ptr.cast::<u8>().add(offset);
@@ -392,7 +395,9 @@ fn assert_uniform(pixels: &[[u8; 4]], expected: [u8; 4], label: &str) {
 fn graphics_mrt_depth_registry_pixels_are_exact() {
     let dir = TempDir::new("submit-v3-bindings-gfx");
     let Some(metallib) = compile_metallib(dir.path(), "graphics", GRAPHICS_MSL) else {
-        eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; graphics proof skipped");
+        eprintln!(
+            "PARTIAL: Apple Metal toolchain (metal/metallib) not found; graphics proof skipped"
+        );
         return;
     };
     let transport = DirectMetalTransport::new().expect("Metal device should open");
@@ -593,13 +598,8 @@ fragment MrtOut vd_fragment(VOut in [[stage_in]]) {
 
 /// The exact layout the host derives for the MSL above: float4 at offset 0,
 /// float4 at offset 16, both in buffer 0, stride 32.
-fn two_attribute_layout() -> (
-    victory_metal::macos::vertex_layout::VertexLayout,
-    u32,
-) {
-    use victory_metal::macos::vertex_layout::{
-        VertexAttribute, VertexFormat, VertexLayout,
-    };
+fn two_attribute_layout() -> (victory_metal::macos::vertex_layout::VertexLayout, u32) {
+    use victory_metal::macos::vertex_layout::{VertexAttribute, VertexFormat, VertexLayout};
     let position = VertexFormat::with_components(VertexFormat::FLOAT, 4).unwrap();
     let color = VertexFormat::with_components(VertexFormat::FLOAT, 4).unwrap();
     let layout = VertexLayout::from_attributes(vec![
@@ -960,11 +960,7 @@ fn converted_vertex_descriptor_pso_links_and_draws_exact_pixels() {
     const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
     const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
     const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-    let corners = [
-        [-1.0f32, -1.0, 0.0],
-        [3.0, -1.0, 0.0],
-        [-1.0, 3.0, 0.0],
-    ];
+    let corners = [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
     let colours = [RED, GREEN, BLUE];
     let stride = layout.attributes()[0].stride;
     let mut vertices = vec![0u8; 3 * stride as usize];
@@ -1085,7 +1081,9 @@ fn compute_content_pso_abi_runs_exact_value() {
     const THREADS: u32 = 64;
     let dir = TempDir::new("submit-v3-bindings-compute");
     let Some(metallib) = compile_metallib(dir.path(), "compute", COMPUTE_MSL) else {
-        eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; compute proof skipped");
+        eprintln!(
+            "PARTIAL: Apple Metal toolchain (metal/metallib) not found; compute proof skipped"
+        );
         return;
     };
     let transport = DirectMetalTransport::new().expect("Metal device should open");
@@ -1117,8 +1115,8 @@ fn compute_content_pso_abi_runs_exact_value() {
     let out_id = unsafe { transport.register_zerocopy(output.raw(), 16 * 1024) }
         .expect("UAV page must register");
 
-    let pipeline_state = victory_metal::macos::registry::PipelineState::default()
-        .encode(PipelineStage::Compute);
+    let pipeline_state =
+        victory_metal::macos::registry::PipelineState::default().encode(PipelineStage::Compute);
     const HANDLE: u64 = 0x5000;
     transport
         .register_content_hashed_compute_pipeline(
@@ -1238,7 +1236,10 @@ fn unknown_handles_are_refused_without_encoders() {
     let (reply, stats) = transport
         .submit_v3_with_stats(&unknown_pipeline, &allocations)
         .expect("an unknown pipeline must still return a reply");
-    assert_eq!(reply.status, victory_metal::wire::ReplyStatus::UnknownHandle);
+    assert_eq!(
+        reply.status,
+        victory_metal::wire::ReplyStatus::UnknownHandle
+    );
     assert_eq!(stats, EncoderStats::default(), "no encoder may be created");
 
     // Unknown texture handle: the allocation name resolves to a handle that was
@@ -1259,7 +1260,10 @@ fn unknown_handles_are_refused_without_encoders() {
     let (reply, stats) = transport
         .submit_v3_with_stats(&unknown_texture, &bad_allocations)
         .expect("an unknown texture must still return a reply");
-    assert_eq!(reply.status, victory_metal::wire::ReplyStatus::UnknownHandle);
+    assert_eq!(
+        reply.status,
+        victory_metal::wire::ReplyStatus::UnknownHandle
+    );
     assert_eq!(stats, EncoderStats::default(), "no encoder may be created");
 
     let after = transport
@@ -1650,10 +1654,11 @@ fn root_constant_and_vertex_buffer_bind_together_and_zero_fills_when_unwritten()
 
     // (a) The title writes the constant: it must be uploaded and bound with
     // the vertex stream, producing exact yellow.
-    let plan = victory_metal::root_arguments::decode_root_plan(&encoded_root_plan(&[
-        root_plan_record(0, 0, 0, 0),
-    ]))
-    .expect("the root-argument plan decodes");
+    let plan =
+        victory_metal::root_arguments::decode_root_plan(&encoded_root_plan(&[root_plan_record(
+            0, 0, 0, 0,
+        )]))
+        .expect("the root-argument plan decodes");
     let written = SubmissionV3 {
         sequence: 121,
         list: Some(ListIdentity {
@@ -1672,7 +1677,9 @@ fn root_constant_and_vertex_buffer_bind_together_and_zero_fills_when_unwritten()
     assert_eq!(bindings.unbound_parameters, 0, "nothing defaulted");
     assert_eq!(bindings.bound_bytes, 16, "16 constant bytes uploaded");
     assert_eq!(bindings.bound_kind(), "constants");
-    transport.wait_for_gpu().expect("the written pass completes");
+    transport
+        .wait_for_gpu()
+        .expect("the written pass completes");
     let pixels = transport
         .read_registered_texture_rgba8(TARGET)
         .expect("written-constant target readback");
@@ -1704,7 +1711,9 @@ fn root_constant_and_vertex_buffer_bind_together_and_zero_fills_when_unwritten()
     );
     assert_eq!(bindings.bound_bytes, 0);
     assert_eq!(bindings.bound_kind(), "none");
-    transport.wait_for_gpu().expect("the unwritten pass completes");
+    transport
+        .wait_for_gpu()
+        .expect("the unwritten pass completes");
     let pixels = transport
         .read_registered_texture_rgba8(TARGET)
         .expect("unwritten-constant target readback");

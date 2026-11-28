@@ -281,7 +281,9 @@ pub fn encode_root_plan(entries: &[RootPlanEntry]) -> Result<Vec<u8>, RootPlanEr
 /// refused before a record is partially used, and bytes after the last record
 /// are refused rather than ignored.
 pub fn decode_root_plan(bytes: &[u8]) -> Result<RootParameterPlan, RootPlanError> {
-    let header = bytes.get(..PLAN_HEADER_LEN).ok_or(RootPlanError::Truncated)?;
+    let header = bytes
+        .get(..PLAN_HEADER_LEN)
+        .ok_or(RootPlanError::Truncated)?;
     if header[..4] != ROOT_PLAN_MAGIC {
         return Err(RootPlanError::Invalid("the plan magic is not VRAB"));
     }
@@ -296,7 +298,11 @@ pub fn decode_root_plan(bytes: &[u8]) -> Result<RootParameterPlan, RootPlanError
         other => return Err(RootPlanError::UnsupportedVersion(other)),
     };
     let expected = PLAN_HEADER_LEN
-        .checked_add(record.checked_mul(count).ok_or(RootPlanError::TooMany(count))?)
+        .checked_add(
+            record
+                .checked_mul(count)
+                .ok_or(RootPlanError::TooMany(count))?,
+        )
         .ok_or(RootPlanError::TooMany(count))?;
     if bytes.len() < expected {
         return Err(RootPlanError::Truncated);
@@ -315,8 +321,9 @@ pub fn decode_root_plan(bytes: &[u8]) -> Result<RootParameterPlan, RootPlanError
             _ => (0, at + 2),
         };
         let code = bytes[kind_at];
-        let kind = PlanArgumentKind::from_code(code)
-            .ok_or(RootPlanError::Invalid("the plan names an unknown root-argument kind"))?;
+        let kind = PlanArgumentKind::from_code(code).ok_or(RootPlanError::Invalid(
+            "the plan names an unknown root-argument kind",
+        ))?;
         let space = if version == ROOT_PLAN_VERSION_LEGACY {
             kind.translated_space()
         } else {
@@ -326,8 +333,11 @@ pub fn decode_root_plan(bytes: &[u8]) -> Result<RootParameterPlan, RootPlanError
         let offset_at = register_at + 2;
         let size_at = offset_at + 4;
         let register = u16::from_le_bytes([bytes[register_at], bytes[register_at + 1]]);
-        let offset =
-            u32::from_le_bytes(bytes[offset_at..offset_at + 4].try_into().expect("four bytes"));
+        let offset = u32::from_le_bytes(
+            bytes[offset_at..offset_at + 4]
+                .try_into()
+                .expect("four bytes"),
+        );
         let size = u32::from_le_bytes(bytes[size_at..size_at + 4].try_into().expect("four bytes"));
         let entry = RootPlanEntry {
             root_parameter,
@@ -348,7 +358,12 @@ pub fn decode_root_plan(bytes: &[u8]) -> Result<RootParameterPlan, RootPlanError
 mod tests {
     use super::*;
 
-    fn entry(root_parameter: u16, space: u16, kind: PlanArgumentKind, register: u16) -> RootPlanEntry {
+    fn entry(
+        root_parameter: u16,
+        space: u16,
+        kind: PlanArgumentKind,
+        register: u16,
+    ) -> RootPlanEntry {
         RootPlanEntry {
             root_parameter,
             space,
@@ -377,14 +392,14 @@ mod tests {
         let encoded = encode_root_plan(&entries).expect("the plan encodes");
         assert_eq!(&encoded[..4], b"VRAB");
         assert_eq!(encoded[4], ROOT_PLAN_VERSION);
-        assert_eq!(
-            usize::from(u16::from_le_bytes([encoded[5], encoded[6]])),
-            2
-        );
+        assert_eq!(usize::from(u16::from_le_bytes([encoded[5], encoded[6]])), 2);
         assert_eq!(encoded.len(), PLAN_HEADER_LEN + 2 * PLAN_RECORD_V2_LEN);
         let decoded = decode_root_plan(&encoded).expect("the plan decodes");
         assert_eq!(decoded.entries(), entries.as_slice());
-        assert_eq!(decoded.entry(1).map(|entry| entry.kind), Some(PlanArgumentKind::Constants));
+        assert_eq!(
+            decoded.entry(1).map(|entry| entry.kind),
+            Some(PlanArgumentKind::Constants)
+        );
         assert!(decoded.entry(9).is_none());
     }
 
@@ -448,7 +463,14 @@ mod tests {
     #[test]
     fn a_plan_at_the_entry_cap_round_trips_and_one_past_it_is_refused() {
         let entries: Vec<RootPlanEntry> = (0..MAX_ROOT_PLAN_ENTRIES as u16)
-            .map(|slot| entry(slot, ROOT_CBV_SPACE as u16, PlanArgumentKind::RootView, slot))
+            .map(|slot| {
+                entry(
+                    slot,
+                    ROOT_CBV_SPACE as u16,
+                    PlanArgumentKind::RootView,
+                    slot,
+                )
+            })
             .collect();
         let encoded = encode_root_plan(&entries).expect("the cap encodes");
         assert_eq!(encoded.len(), MAX_ROOT_PLAN_LEN);
@@ -456,7 +478,12 @@ mod tests {
         assert_eq!(decoded.len(), MAX_ROOT_PLAN_ENTRIES);
 
         let mut over = entries.clone();
-        over.push(entry(999, ROOT_CBV_SPACE as u16, PlanArgumentKind::RootView, 0));
+        over.push(entry(
+            999,
+            ROOT_CBV_SPACE as u16,
+            PlanArgumentKind::RootView,
+            0,
+        ));
         assert_eq!(
             encode_root_plan(&over),
             Err(RootPlanError::TooMany(MAX_ROOT_PLAN_ENTRIES + 1))

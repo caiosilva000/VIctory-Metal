@@ -447,7 +447,10 @@ fn repeated_failed_jobs_do_not_restart_the_supervisor() {
 
     let stats = pool.stats();
     assert_eq!(stats.worker_restarts, 0, "no failure lost the supervisor");
-    assert_eq!(stats.worker_starts, 1, "one persistent supervisor for 6 jobs");
+    assert_eq!(
+        stats.worker_starts, 1,
+        "one persistent supervisor for 6 jobs"
+    );
     assert_eq!(stats.worker_jobs, 6);
     assert_eq!(stats.errors, 3);
     assert_eq!(stats.completed, 3);

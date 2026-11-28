@@ -29,18 +29,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use victory_metal::VmBufferId;
 use victory_metal::ipc_host::{
     BatchExecutor, HostError, HostSecret, IpcHost, KIND_ACK, KIND_SURFACE_REG, KIND_TEXTURE_REG,
     SURFACE_REG_PAYLOAD_LEN, TEXTURE_REG_PAYLOAD_LEN, V3_REQUEST_HEADER_LEN, V3_REQUEST_MAGIC,
 };
 use victory_metal::macos::registry::TextureDesc;
 use victory_metal::transport::MetalError;
-use victory_metal::wire::{decode_reply, Reply, ReplyStatus, Submission};
+use victory_metal::wire::{Reply, ReplyStatus, Submission, decode_reply};
 use victory_metal::wire_v3::{
-    encode_submission_v3, BeginRenderPass, ColorAttachment, CommandV3, LoadOp, StoreOp,
-    SubmissionV3, PROTOCOL_VERSION_V3,
+    BeginRenderPass, ColorAttachment, CommandV3, LoadOp, PROTOCOL_VERSION_V3, StoreOp,
+    SubmissionV3, encode_submission_v3,
 };
-use victory_metal::VmBufferId;
 
 const SECRET: [u8; 32] = [0x5a; 32];
 const TEXTURE_ID: u64 = 0x1000;

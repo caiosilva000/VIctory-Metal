@@ -367,7 +367,7 @@ fn one_line(reason: &str) -> String {
 #[cfg(target_os = "macos")]
 use std::collections::{BTreeMap, HashMap};
 #[cfg(target_os = "macos")]
-use std::ffi::{c_char, CStr};
+use std::ffi::{CStr, c_char};
 #[cfg(target_os = "macos")]
 use std::fs::{self, OpenOptions};
 #[cfg(target_os = "macos")]
@@ -392,13 +392,13 @@ use victory_metal::ipc_host::{
     BatchExecutor, HostSecret, IpcHost, PipelineStageLibrary, SessionStats,
 };
 #[cfg(target_os = "macos")]
+use victory_metal::macos::device::PipelineAbi;
+#[cfg(target_os = "macos")]
 use victory_metal::macos::render::{GraphicsPipeline, PixelFormat};
 #[cfg(target_os = "macos")]
 use victory_metal::macos::window::{NativeWindow, WindowConfig};
 #[cfg(target_os = "macos")]
 use victory_metal::wire::{Reply, ReplyStatus};
-#[cfg(target_os = "macos")]
-use victory_metal::macos::device::PipelineAbi;
 use victory_metal::wire_v3::{CommandV3, SubmissionV3};
 #[cfg(target_os = "macos")]
 use victory_metal::{DirectMetalTransport, MetalError, MetalTransport, VmBufferId, VmPipelineId};
@@ -794,12 +794,9 @@ impl DaemonExecutor {
             stats.abi_refusals = self.transport.abi_refusal_count();
             stats.plan_fallbacks = self.transport.plan_fallback_count();
             stats.inert_undeclared_constants = self.transport.inert_undeclared_constants_count();
-            stats.inert_undeclared_table_kind =
-                self.transport.inert_undeclared_table_kind_count();
-            stats.descriptor_table_inert =
-                self.transport.descriptor_table_inert_acceptance_count();
-            stats.descriptor_table_stale =
-                self.transport.descriptor_table_stale_refusal_count();
+            stats.inert_undeclared_table_kind = self.transport.inert_undeclared_table_kind_count();
+            stats.descriptor_table_inert = self.transport.descriptor_table_inert_acceptance_count();
+            stats.descriptor_table_stale = self.transport.descriptor_table_stale_refusal_count();
             // Cycle 25: the bounded root-argument census, read through the
             // transport accessor the device resolver writes.
             stats.root_argument_census = self.transport.root_argument_census();
@@ -815,9 +812,7 @@ impl DaemonExecutor {
             if matches!(&result, Ok(reply) if reply.status == ReplyStatus::UnknownHandle) {
                 let site = victory_metal::macos::device::last_unknown_site().to_string();
                 stats.unknown_handle_id = victory_metal::macos::device::last_unknown_id();
-                stats.last_error = Some(format!(
-                    "the executor answered UnknownHandle at {site}"
-                ));
+                stats.last_error = Some(format!("the executor answered UnknownHandle at {site}"));
                 stats.unknown_handle_site = Some(site);
             }
         }
@@ -916,7 +911,12 @@ impl BatchExecutor for DaemonExecutor {
         abi: PipelineAbi,
     ) -> Result<(), MetalError> {
         BatchExecutor::register_graphics_pipeline(
-            self.transport.as_ref(), handle, metallib, vertex_entry, state, abi,
+            self.transport.as_ref(),
+            handle,
+            metallib,
+            vertex_entry,
+            state,
+            abi,
         )
     }
 
@@ -928,7 +928,14 @@ impl BatchExecutor for DaemonExecutor {
         state: &[u8],
         abi: PipelineAbi,
     ) -> Result<(), MetalError> {
-        BatchExecutor::register_mesh_pipeline(self.transport.as_ref(), handle, metallib, mesh_entry, state, abi)
+        BatchExecutor::register_mesh_pipeline(
+            self.transport.as_ref(),
+            handle,
+            metallib,
+            mesh_entry,
+            state,
+            abi,
+        )
     }
 
     fn register_graphics_pipeline_stages(
@@ -938,7 +945,13 @@ impl BatchExecutor for DaemonExecutor {
         state: &[u8],
         abi: PipelineAbi,
     ) -> Result<(), MetalError> {
-        BatchExecutor::register_graphics_pipeline_stages(self.transport.as_ref(), handle, stages, state, abi)
+        BatchExecutor::register_graphics_pipeline_stages(
+            self.transport.as_ref(),
+            handle,
+            stages,
+            state,
+            abi,
+        )
     }
 
     fn register_mesh_pipeline_stages(
@@ -948,7 +961,13 @@ impl BatchExecutor for DaemonExecutor {
         state: &[u8],
         abi: PipelineAbi,
     ) -> Result<(), MetalError> {
-        BatchExecutor::register_mesh_pipeline_stages(self.transport.as_ref(), handle, stages, state, abi)
+        BatchExecutor::register_mesh_pipeline_stages(
+            self.transport.as_ref(),
+            handle,
+            stages,
+            state,
+            abi,
+        )
     }
 
     fn register_compute_pipeline_stages(
@@ -958,7 +977,13 @@ impl BatchExecutor for DaemonExecutor {
         state: &[u8],
         abi: PipelineAbi,
     ) -> Result<(), MetalError> {
-        BatchExecutor::register_compute_pipeline_stages(self.transport.as_ref(), handle, stages, state, abi)
+        BatchExecutor::register_compute_pipeline_stages(
+            self.transport.as_ref(),
+            handle,
+            stages,
+            state,
+            abi,
+        )
     }
 
     fn detach_fence_page(&self) {
@@ -1000,7 +1025,6 @@ impl BatchExecutor for DaemonExecutor {
     ) -> Result<Reply, MetalError> {
         self.run_v3(submission, allocations, plan)
     }
-
 
     fn load_pipeline(&self, metallib: &[u8], entry: &str) -> Result<VmPipelineId, MetalError> {
         BatchExecutor::load_pipeline(self.transport.as_ref(), metallib, entry)
@@ -1681,11 +1705,10 @@ fn write_telemetry(
         || "null".to_string(),
         |message| format!("\"{}\"", json_escape(message)),
     );
-    let texture_registration_reason =
-        stats.texture_registration_reason.as_deref().map_or_else(
-            || "null".to_string(),
-            |message| format!("\"{}\"", json_escape(message)),
-        );
+    let texture_registration_reason = stats.texture_registration_reason.as_deref().map_or_else(
+        || "null".to_string(),
+        |message| format!("\"{}\"", json_escape(message)),
+    );
     let compute_fields = stats.compute.json_fields();
     // Cycle 22: the refusal census. The invariant is asserted in a test build
     // so a new unnamed refusal path fails the suite instead of reaching a boot.
@@ -2040,8 +2063,7 @@ fn run(args: Args) -> Result<(), String> {
                 let active = extras.len();
                 // Only while a render session is running: a render connection
                 // itself must never be mistaken for an extra session.
-                if !primary_active.load(Ordering::Acquire)
-                    || active + 1 >= MAX_CONCURRENT_SESSIONS
+                if !primary_active.load(Ordering::Acquire) || active + 1 >= MAX_CONCURRENT_SESSIONS
                 {
                     thread::sleep(Duration::from_millis(2));
                     continue;
@@ -2925,8 +2947,9 @@ mod cycle_24_telemetry_tests {
     #[test]
     fn telemetry_publishes_the_root_argument_census_object() {
         use victory_metal::macos::trace::{
-            RootArgumentCensus, RootArgumentCount, RootArgumentKey, OUTCOME_REFUSED,
-            PLAN_KIND_ROOT_VIEW, ROOT_DOMAIN_GRAPHICS, ROOT_REASON_NO_DECLARED_PARAMETER,
+            OUTCOME_REFUSED, PLAN_KIND_ROOT_VIEW, ROOT_DOMAIN_GRAPHICS,
+            ROOT_REASON_NO_DECLARED_PARAMETER, RootArgumentCensus, RootArgumentCount,
+            RootArgumentKey,
         };
 
         let empty = read_telemetry("root-census-empty", &Stats::default());
@@ -2935,7 +2958,9 @@ mod cycle_24_telemetry_tests {
             "root_argument_census is a nested object: {empty}"
         );
         assert!(
-            empty.contains("\"root_argument_census\": {\"distinct_keys\": 0, \"omitted\": 0, \"keys\": []}"),
+            empty.contains(
+                "\"root_argument_census\": {\"distinct_keys\": 0, \"omitted\": 0, \"keys\": []}"
+            ),
             "{empty}"
         );
 
@@ -2992,7 +3017,7 @@ mod cycle_24_telemetry_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod state_trace_json_tests {
     use victory_metal::macos::render::state_trace::{
-        enabled_from, StateTraceReport, PassLine, STATE_TRACE_ENV,
+        PassLine, STATE_TRACE_ENV, StateTraceReport, enabled_from,
     };
 
     /// Every key `state_trace` carries, in the emitted order.

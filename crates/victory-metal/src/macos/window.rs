@@ -699,12 +699,17 @@ mod tests {
     fn on_uses_default_geometry() {
         assert_eq!(WindowConfig::parse("1"), Some(Ok(WindowConfig::default())));
         assert_eq!(WindowConfig::parse("on"), Some(Ok(WindowConfig::default())));
-        assert_eq!(WindowConfig::parse("true"), Some(Ok(WindowConfig::default())));
+        assert_eq!(
+            WindowConfig::parse("true"),
+            Some(Ok(WindowConfig::default()))
+        );
     }
 
     #[test]
     fn size_and_title_are_parsed() {
-        let parsed = WindowConfig::parse("1920x1080,title=Victory").unwrap().unwrap();
+        let parsed = WindowConfig::parse("1920x1080,title=Victory")
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed.width, 1920);
         assert_eq!(parsed.height, 1080);
         assert_eq!(parsed.title, "Victory");

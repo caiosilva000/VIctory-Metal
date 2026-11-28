@@ -151,12 +151,7 @@ fragment float4 root_fragment(constant UserData &user [[buffer(2)]]) {
 "#;
 
 /// The quad, in clip space, centred on the origin.
-const QUAD: [[f32; 2]; 4] = [
-    [-0.25, -0.25],
-    [0.25, -0.25],
-    [0.25, 0.25],
-    [-0.25, 0.25],
-];
+const QUAD: [[f32; 2]; 4] = [[-0.25, -0.25], [0.25, -0.25], [0.25, 0.25], [-0.25, 0.25]];
 
 /// Uint16 indices of the quad's two triangles.
 const INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
@@ -509,7 +504,10 @@ fn encoded_state_with_fragment(layout: &VertexLayout, fragment: &str) -> Vec<u8>
 }
 
 fn float_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn vertex_bytes() -> Vec<u8> {
@@ -519,7 +517,10 @@ fn vertex_bytes() -> Vec<u8> {
 }
 
 fn index_bytes() -> Vec<u8> {
-    INDICES.iter().flat_map(|index| index.to_le_bytes()).collect()
+    INDICES
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect()
 }
 
 /// One constants block of a translated signature.
@@ -841,11 +842,23 @@ fn two_title_root_constant_slots_feed_one_block_and_draw_exact_pixels() {
     // clip-space y flip; both triangles cover it, so two interior texels prove
     // the whole draw.
     assert_pixel(&pixels, 12, 28, EXACT_PIXEL, "shifted quad, first triangle");
-    assert_pixel(&pixels, 20, 36, EXACT_PIXEL, "shifted quad, second triangle");
+    assert_pixel(
+        &pixels,
+        20,
+        36,
+        EXACT_PIXEL,
+        "shifted quad, second triangle",
+    );
     // Without the slot-0 block the quad would sit in the centre; without the
     // slot-1 block it would be black. Neither happens.
     assert_pixel(&pixels, 32, 32, CLEAR, "centre is outside the shifted quad");
-    assert_pixel(&pixels, 48, 32, CLEAR, "right half is outside the shifted quad");
+    assert_pixel(
+        &pixels,
+        48,
+        32,
+        CLEAR,
+        "right half is outside the shifted quad",
+    );
     eprintln!(
         "root_constants_gpu: packed slots=0,1 exact={EXACT_PIXEL:?} \
          pixels={PIXELS} refusals=0"
@@ -878,12 +891,28 @@ fn two_title_root_constant_slots_feed_one_block_and_draw_exact_pixels() {
     watchdog.stage(STAGE_ASSERT);
     // Offset 0: the quad sits at x,y in [-0.25,0.25] -> texels 24..40.
     assert_pixel(&pixels, 32, 32, [0, 0, 191, 0], "partial blue word only");
-    assert_pixel(&pixels, 26, 30, [0, 0, 191, 0], "partial blue fills the quad");
-    assert_pixel(&pixels, 16, 32, CLEAR, "no vertex offset in the partial write");
-    assert_pixel(&pixels, 48, 32, CLEAR, "the partial write moved no geometry");
-    eprintln!(
-        "root_constants_gpu: partial-offset word=4 exact=[0, 0, 191, 0] refusals=0"
+    assert_pixel(
+        &pixels,
+        26,
+        30,
+        [0, 0, 191, 0],
+        "partial blue fills the quad",
     );
+    assert_pixel(
+        &pixels,
+        16,
+        32,
+        CLEAR,
+        "no vertex offset in the partial write",
+    );
+    assert_pixel(
+        &pixels,
+        48,
+        32,
+        CLEAR,
+        "the partial write moved no geometry",
+    );
+    eprintln!("root_constants_gpu: partial-offset word=4 exact=[0, 0, 191, 0] refusals=0");
 
     watchdog.stage(STAGE_TEARDOWN);
     transport
@@ -1370,10 +1399,28 @@ fn a_constant_write_on_a_declaring_signature_stays_fail_closed() {
         .read_registered_texture_rgba8(HANDLE_TARGET)
         .expect("the colour target reads back");
     assert_eq!(pixels.len(), PIXELS, "readback size");
-    assert_pixel(&pixels, 12, 28, EXACT_PIXEL, "declared block shifts the quad");
-    assert_pixel(&pixels, 20, 36, EXACT_PIXEL, "declared block fills the quad");
+    assert_pixel(
+        &pixels,
+        12,
+        28,
+        EXACT_PIXEL,
+        "declared block shifts the quad",
+    );
+    assert_pixel(
+        &pixels,
+        20,
+        36,
+        EXACT_PIXEL,
+        "declared block fills the quad",
+    );
     assert_pixel(&pixels, 32, 32, CLEAR, "centre is outside the shifted quad");
-    assert_pixel(&pixels, 48, 32, CLEAR, "right half is outside the shifted quad");
+    assert_pixel(
+        &pixels,
+        48,
+        32,
+        CLEAR,
+        "right half is outside the shifted quad",
+    );
 
     // --- The unresolvable write: named refusal, no inert counter ------------
     let mismatched_plan = RootParameterPlan::from_entries(vec![RootPlanEntry {
@@ -1553,11 +1600,9 @@ fn a_map_only_constants_block_is_inert_and_a_layout_declared_block_binds() {
     );
     let map_only_constants = RootParameterSlot::new(0, 0, RootParameterKind::Constants, 4);
     let map_only_root_view = RootParameterSlot::new(1, 1, RootParameterKind::ConstantBufferView, 8);
-    let map_only_abi = PipelineAbi::graphics(None, Some(map_only_view))
-        .with_root_parameters(RootParameterMap::from_slots(vec![
-            map_only_constants,
-            map_only_root_view,
-        ]));
+    let map_only_abi = PipelineAbi::graphics(None, Some(map_only_view)).with_root_parameters(
+        RootParameterMap::from_slots(vec![map_only_constants, map_only_root_view]),
+    );
     assert_eq!(
         map_only_abi
             .root_parameters
@@ -1662,9 +1707,27 @@ fn a_map_only_constants_block_is_inert_and_a_layout_declared_block_binds() {
     // The inert write reached no shader: the quad is centred and the constant
     // fragment colour is exact.
     assert_pixel(&pixels, 32, 32, EXACT_PIXEL, "map-only inert, quad centre");
-    assert_pixel(&pixels, 26, 30, EXACT_PIXEL, "map-only inert, quad interior");
-    assert_pixel(&pixels, 12, 28, CLEAR, "map-only inert, the quad was not shifted");
-    assert_pixel(&pixels, 48, 32, CLEAR, "map-only inert, the quad did not move");
+    assert_pixel(
+        &pixels,
+        26,
+        30,
+        EXACT_PIXEL,
+        "map-only inert, quad interior",
+    );
+    assert_pixel(
+        &pixels,
+        12,
+        28,
+        CLEAR,
+        "map-only inert, the quad was not shifted",
+    );
+    assert_pixel(
+        &pixels,
+        48,
+        32,
+        CLEAR,
+        "map-only inert, the quad did not move",
+    );
 
     // --- Case B: the layout-declared block binds the same write, exact pixels --
     let commands = with_root_constants(
@@ -1701,10 +1764,28 @@ fn a_map_only_constants_block_is_inert_and_a_layout_declared_block_binds() {
         .expect("the declaring target reads back");
     // The rerouted 24 bytes are the vertex offset (`[-0.5,0]`) plus the exact
     // fragment colour: the write a shader can read is delivered, not dropped.
-    assert_pixel(&pixels, 12, 28, EXACT_PIXEL, "declared block shifts the quad");
-    assert_pixel(&pixels, 20, 36, EXACT_PIXEL, "declared block fills the quad");
+    assert_pixel(
+        &pixels,
+        12,
+        28,
+        EXACT_PIXEL,
+        "declared block shifts the quad",
+    );
+    assert_pixel(
+        &pixels,
+        20,
+        36,
+        EXACT_PIXEL,
+        "declared block fills the quad",
+    );
     assert_pixel(&pixels, 32, 32, CLEAR, "centre is outside the shifted quad");
-    assert_pixel(&pixels, 48, 32, CLEAR, "right half is outside the shifted quad");
+    assert_pixel(
+        &pixels,
+        48,
+        32,
+        CLEAR,
+        "right half is outside the shifted quad",
+    );
     eprintln!(
         "root_constants_gpu: map-only constants slot=1 plan=(1,1)/root-view \
          inert=1 refusals=0 exact={EXACT_PIXEL:?}; layout-declared block bound \
@@ -1840,7 +1921,11 @@ fn a_planned_table_on_a_zero_table_signature_is_inert_and_a_declared_table_refus
         .expect("an inert table-kind acceptance must not refuse the submission");
     transport.wait_for_gpu().expect("the GPU drains");
     watchdog.stage(STAGE_ASSERT);
-    assert_eq!(reply.status, ReplyStatus::Ok, "the inert table list encodes");
+    assert_eq!(
+        reply.status,
+        ReplyStatus::Ok,
+        "the inert table list encodes"
+    );
     assert_eq!(
         RootCounters::of(&transport).delta(before),
         RootCounters {
@@ -1940,7 +2025,10 @@ fn a_planned_table_on_a_zero_table_signature_is_inert_and_a_declared_table_refus
     );
     let census = descriptor_table_refusal_census();
     assert_eq!(census.distinct_keys, 1, "one bounded census key");
-    assert_eq!(census.entries[0].key.pipeline_id, HANDLE_DECLARED_TABLE_PIPELINE);
+    assert_eq!(
+        census.entries[0].key.pipeline_id,
+        HANDLE_DECLARED_TABLE_PIPELINE
+    );
     assert_eq!(census.entries[0].key.wire_set, 7);
     assert_eq!(census.entries[0].key.declared_tables, 1);
     assert_eq!(

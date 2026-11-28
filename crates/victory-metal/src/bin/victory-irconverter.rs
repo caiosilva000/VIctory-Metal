@@ -391,9 +391,8 @@ root signature <= 1048576 bytes.
             let converter = converter.ok_or_else(|| {
                 format!("--converter is required with {CONVERT_ONE_ARG} ({CONVERTER_HINT})")
             })?;
-            let entry = entry.ok_or_else(|| {
-                format!("--entry is required with {CONVERT_ONE_ARG}")
-            })?;
+            let entry =
+                entry.ok_or_else(|| format!("--entry is required with {CONVERT_ONE_ARG}"))?;
             return Ok(Some(Args {
                 converter,
                 entry,
@@ -438,9 +437,7 @@ root signature <= 1048576 bytes.
                 );
             }
             if stage.is_some() {
-                return Err(
-                    "--stdio takes the stage from each job frame; drop --stage".to_string(),
-                );
+                return Err("--stdio takes the stage from each job frame; drop --stage".to_string());
             }
             let converter = converter.ok_or_else(|| {
                 format!("--converter is required with --stdio ({CONVERTER_HINT})")
@@ -559,12 +556,8 @@ root signature <= 1048576 bytes.
                 output.bytes.len()
             ));
         }
-        fs::write(&args.output, &output.bytes).map_err(|err| {
-            format!(
-                "failed to write output {}: {err}",
-                args.output.display()
-            )
-        })?;
+        fs::write(&args.output, &output.bytes)
+            .map_err(|err| format!("failed to write output {}: {err}", args.output.display()))?;
 
         if let Some(path) = &args.reflection {
             let reflection = ReflectionPayload::from_translation(
@@ -577,9 +570,8 @@ root signature <= 1048576 bytes.
                 &args.options,
                 &args.bindings,
             );
-            fs::write(path, reflection.encode()).map_err(|err| {
-                format!("failed to write reflection {}: {err}", path.display())
-            })?;
+            fs::write(path, reflection.encode())
+                .map_err(|err| format!("failed to write reflection {}: {err}", path.display()))?;
         }
 
         println!(
@@ -615,19 +607,19 @@ root signature <= 1048576 bytes.
         if let Err(message) = validate_job_inputs(&args.entry, &dxil) {
             return answer_child_error(2, &message);
         }
-        let output = match convert_dxil_to_metallib_with_reflection(
-            &dxil,
-            &args.entry,
-            &args.converter,
-        ) {
-            Ok(output) => output,
-            Err(err) => return answer_child_error(1, &format!("conversion failed: {err}")),
-        };
+        let output =
+            match convert_dxil_to_metallib_with_reflection(&dxil, &args.entry, &args.converter) {
+                Ok(output) => output,
+                Err(err) => return answer_child_error(1, &format!("conversion failed: {err}")),
+            };
         let metallib = output.metallib;
         if metallib.bytes.is_empty() || metallib.bytes.len() > MAX_METALLIB_OUTPUT_BYTES {
             return answer_child_error(
                 1,
-                &format!("converted metallib has invalid size {}", metallib.bytes.len()),
+                &format!(
+                    "converted metallib has invalid size {}",
+                    metallib.bytes.len()
+                ),
             );
         }
         if let Some(stage) = args.stage {
@@ -1053,10 +1045,7 @@ root signature <= 1048576 bytes.
         match (frame, waited) {
             (Ok(frame), Ok(_)) if frame.status == 0 => {
                 if frame.payload.is_empty() {
-                    return Err((
-                        1,
-                        "conversion child returned an empty metallib".to_string(),
-                    ));
+                    return Err((1, "conversion child returned an empty metallib".to_string()));
                 }
                 if stage != 0 && frame.stage != stage {
                     return Err((
@@ -1079,10 +1068,9 @@ root signature <= 1048576 bytes.
                 frame.status,
                 merge_reason(&frame.payload, stderr_tail.as_deref()),
             )),
-            (Ok(_), Err(err)) => Err((
-                1,
-                format!("could not wait for the conversion child: {err}"),
-            )),
+            (Ok(_), Err(err)) => {
+                Err((1, format!("could not wait for the conversion child: {err}")))
+            }
             (Err(err), waited) => Err((
                 1,
                 child_death_reason(waited.ok().as_ref(), stderr_tail.as_deref(), &err),
@@ -1201,11 +1189,14 @@ root signature <= 1048576 bytes.
         let stage = fields[2]
             .parse::<u32>()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid child stage"))?;
-        let payload_len = fields[3]
-            .parse::<usize>()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid child payload length"))?;
+        let payload_len = fields[3].parse::<usize>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid child payload length")
+        })?;
         let reflection_len = fields[4].parse::<usize>().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid child reflection length")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid child reflection length",
+            )
         })?;
         if payload_len > MAX_METALLIB_OUTPUT_BYTES {
             return Err(io::Error::new(
@@ -1307,8 +1298,18 @@ root signature <= 1048576 bytes.
                 let core = value.trim_matches(|ch: char| {
                     matches!(
                         ch,
-                        '\'' | '"' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<'
-                            | '>' | '.'
+                        '\'' | '"'
+                            | '`'
+                            | ','
+                            | ';'
+                            | ':'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '<'
+                            | '>'
+                            | '.'
                     )
                 });
                 if core.starts_with('/') || core.starts_with("~/") {
@@ -1401,12 +1402,7 @@ root signature <= 1048576 bytes.
         let mut bytes = Vec::with_capacity(reported as usize);
         File::open(path)
             .and_then(|mut file| file.read_to_end(&mut bytes))
-            .map_err(|err| {
-                format!(
-                    "failed to read root signature {}: {err}",
-                    path.display()
-                )
-            })?;
+            .map_err(|err| format!("failed to read root signature {}: {err}", path.display()))?;
         if bytes.len() > MAX_CACHED_ROOT_SIGNATURE_BYTES {
             return Err(format!(
                 "root signature grew past the {MAX_CACHED_ROOT_SIGNATURE_BYTES}-byte limit"

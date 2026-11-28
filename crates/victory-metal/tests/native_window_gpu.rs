@@ -738,7 +738,11 @@ fn run_drawn_window_frame(
     let mut client = Client::connect(host.port);
     register(&mut client);
     let reply = client.submit_commands(1, commands(pipeline));
-    assert_eq!(reply.status, ReplyStatus::Ok, "frame was refused: {reply:?}");
+    assert_eq!(
+        reply.status,
+        ReplyStatus::Ok,
+        "frame was refused: {reply:?}"
+    );
     drop(client);
 
     let output = host.wait();

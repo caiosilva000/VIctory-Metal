@@ -1600,7 +1600,6 @@ pub struct CopyBufferToTexture {
     pub origin: [u32; 3],
 }
 
-
 /// Convenience accessor: the frozen opcode of a command.
 impl CommandV3 {
     /// Returns the wire opcode for this command.
@@ -3087,10 +3086,7 @@ fn read_state_flag(code: u16, field: &'static str) -> Result<bool, WireError> {
     match code {
         0 => Ok(false),
         1 => Ok(true),
-        other => Err(WireError::InvalidEnumCode {
-            field,
-            code: other,
-        }),
+        other => Err(WireError::InvalidEnumCode { field, code: other }),
     }
 }
 
@@ -3299,13 +3295,7 @@ fn read_copy_buffer_to_texture(
     let slice = reader.u16()?;
     let origin = [reader.u32()?, reader.u32()?, reader.u32()?];
     reader.reserved_u32()?;
-    validate_pitched_copy(
-        offset,
-        bytes_per_row,
-        bytes_per_image,
-        extent,
-        origin,
-    )?;
+    validate_pitched_copy(offset, bytes_per_row, bytes_per_image, extent, origin)?;
     copy.allocation_id = allocation_id;
     copy.generation = generation;
     copy.destination_allocation_id = destination_allocation_id;
@@ -3360,7 +3350,6 @@ fn validate_pitched_copy(
     offset.checked_add(total).ok_or(WireError::OffsetOverflow)?;
     Ok(())
 }
-
 
 fn read_bindings_into(
     reader: &mut ReaderV3<'_>,
@@ -3420,9 +3409,7 @@ fn command_encoded_len(command: &CommandV3) -> Result<usize, WireError> {
         CommandV3::DrawIndexedInstanced(draw) => draw_indexed_instanced_encoded_len(draw),
         CommandV3::CopyBuffer(copy) => copy_buffer_encoded_len(copy),
         CommandV3::CopyTexture(copy) => copy_texture_encoded_len(copy),
-        CommandV3::ExecuteIndirectDraw(draw) => {
-            execute_indirect_draw_encoded_len(&draw.arguments)
-        }
+        CommandV3::ExecuteIndirectDraw(draw) => execute_indirect_draw_encoded_len(&draw.arguments),
         CommandV3::ExecuteIndirectDrawIndexed(draw) => {
             execute_indirect_draw_indexed_encoded_len(&draw.arguments)
         }
@@ -3599,9 +3586,7 @@ fn descriptor_table_encoded_len(table: &DescriptorTableV3) -> Result<usize, Wire
         return Err(WireError::ZeroDescriptorCount);
     }
     if table.bindings.len() > MAX_DESCRIPTOR_BINDINGS_V3 {
-        return Err(WireError::TooManyDescriptorBindingsV3(
-            table.bindings.len(),
-        ));
+        return Err(WireError::TooManyDescriptorBindingsV3(table.bindings.len()));
     }
     let tag = descriptor_table_entry_tag(table)?;
     let bindings_len = match tag {
@@ -3725,11 +3710,7 @@ fn descriptor_table_entry_tag(table: &DescriptorTableV3) -> Result<u16, WireErro
         }
     }
     let tag = tag.ok_or(WireError::ZeroDescriptorCount)?;
-    Ok(if mixed {
-        DESCRIPTOR_ENTRY_TAGGED
-    } else {
-        tag
-    })
+    Ok(if mixed { DESCRIPTOR_ENTRY_TAGGED } else { tag })
 }
 
 fn begin_render_pass_encoded_len(pass: &BeginRenderPass) -> Result<usize, WireError> {
@@ -3862,10 +3843,7 @@ fn present_encoded_len(present: &Present) -> Result<usize, WireError> {
 
 fn validate_indirect_arguments(arguments: &IndirectArguments) -> Result<(), WireError> {
     validate_handle(arguments.allocation_id, arguments.generation)?;
-    validate_alignment(
-        arguments.offset,
-        "indirect argument offset alignment",
-    )?;
+    validate_alignment(arguments.offset, "indirect argument offset alignment")?;
     validate_indirect_max_count(arguments.max_count)?;
     if let Some(count) = &arguments.count {
         validate_handle(count.allocation_id, count.generation)?;
@@ -3932,11 +3910,11 @@ fn blend_state_encoded_len(state: &BlendState) -> Result<usize, WireError> {
         .ok_or(WireError::FrameTooLarge)
 }
 
-fn clear_render_target_view_encoded_len(
-    clear: &ClearRenderTargetView,
-) -> Result<usize, WireError> {
+fn clear_render_target_view_encoded_len(clear: &ClearRenderTargetView) -> Result<usize, WireError> {
     if usize::from(clear.slot) >= MAX_COLOR_ATTACHMENTS {
-        return Err(WireError::TooManyColorAttachments(usize::from(clear.slot) + 1));
+        return Err(WireError::TooManyColorAttachments(
+            usize::from(clear.slot) + 1,
+        ));
     }
     if let Some(rect) = clear.rect {
         validate_extent("clear rect width", rect.width)?;
@@ -3945,9 +3923,7 @@ fn clear_render_target_view_encoded_len(
     Ok(CLEAR_RENDER_TARGET_VIEW_LEN)
 }
 
-fn clear_depth_stencil_view_encoded_len(
-    clear: &ClearDepthStencilView,
-) -> Result<usize, WireError> {
+fn clear_depth_stencil_view_encoded_len(clear: &ClearDepthStencilView) -> Result<usize, WireError> {
     if clear.depth.is_none() && clear.stencil.is_none() {
         return Err(WireError::EmptyClear);
     }
@@ -3960,10 +3936,7 @@ fn clear_depth_stencil_view_encoded_len(
 
 fn copy_buffer_to_texture_encoded_len(copy: &CopyBufferToTexture) -> Result<usize, WireError> {
     validate_handle(copy.allocation_id, copy.generation)?;
-    validate_handle(
-        copy.destination_allocation_id,
-        copy.destination_generation,
-    )?;
+    validate_handle(copy.destination_allocation_id, copy.destination_generation)?;
     validate_alignment(copy.offset, "copy source offset alignment")?;
     validate_pitched_copy(
         copy.offset,
@@ -3974,7 +3947,6 @@ fn copy_buffer_to_texture_encoded_len(copy: &CopyBufferToTexture) -> Result<usiz
     )?;
     Ok(COPY_BUFFER_TO_TEXTURE_LEN)
 }
-
 
 fn validate_subresource(subresource: &TextureSubresource) -> Result<(), WireError> {
     validate_handle(subresource.allocation_id, subresource.generation)
@@ -5739,9 +5711,7 @@ mod tests {
     /// receives it as a triangle list by accident.
     #[test]
     fn wire_v3_rect_list_topology_roundtrips_on_its_own_code() {
-        let frame = single_frame(CommandV3::SetPrimitiveTopology(
-            PrimitiveTopology::RectList,
-        ));
+        let frame = single_frame(CommandV3::SetPrimitiveTopology(PrimitiveTopology::RectList));
         assert_eq!(topology_code(PrimitiveTopology::RectList), 5);
         assert_eq!(
             decode_submission_v3(&frame).expect("rect list decodes"),
@@ -6140,10 +6110,8 @@ mod tests {
         let mut frame = single_frame(CommandV3::SetDescriptorTable(table));
         // The second entry's kind byte follows the header, the first kind
         // byte and the 32-byte buffer range.
-        let second_tag = COMMAND_START
-            + DESCRIPTOR_TABLE_HEADER_LEN
-            + DESCRIPTOR_ENTRY_TAG_LEN
-            + BINDING_LEN;
+        let second_tag =
+            COMMAND_START + DESCRIPTOR_TABLE_HEADER_LEN + DESCRIPTOR_ENTRY_TAG_LEN + BINDING_LEN;
         frame[second_tag] = 9;
         assert_eq!(
             decode_submission_v3(&frame),
@@ -6416,7 +6384,12 @@ mod tests {
                 threads_per_group: [8, 4, 2],
             },
         ));
-        assert_decode_error(&dispatch, base + 64, &0u32.to_le_bytes(), WireError::ZeroThreads);
+        assert_decode_error(
+            &dispatch,
+            base + 64,
+            &0u32.to_le_bytes(),
+            WireError::ZeroThreads,
+        );
         assert_decode_error(&dispatch, base, &[0; 8], WireError::ZeroPipelineId);
 
         let region = single_frame(CommandV3::CopyTextureRegion(CopyTextureRegion {
@@ -6661,9 +6634,9 @@ mod tests {
             WireError::TooManyBlendAttachments(9),
         );
         // 8 entries are the maximum and must round-trip.
-        assert_roundtrip(&submission_with(vec![CommandV3::SetBlendState(blend_state(
-            8,
-        ))]));
+        assert_roundtrip(&submission_with(vec![CommandV3::SetBlendState(
+            blend_state(8),
+        )]));
 
         let blend = single_frame(CommandV3::SetBlendState(blend_state(1)));
         assert_decode_error(
@@ -6702,7 +6675,12 @@ mod tests {
                 code: 2,
             },
         );
-        assert_decode_error(&blend, COMMAND_START + 10, &[1, 0], WireError::NonZeroReserved);
+        assert_decode_error(
+            &blend,
+            COMMAND_START + 10,
+            &[1, 0],
+            WireError::NonZeroReserved,
+        );
 
         let depth = single_frame(CommandV3::SetDepthStencilState(depth_stencil_state()));
         assert_decode_error(

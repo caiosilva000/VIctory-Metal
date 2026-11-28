@@ -17,15 +17,15 @@ use std::time::Duration;
 
 use victory_metal::abi::VmBufferId;
 use victory_metal::ipc_host::{
-    BatchExecutor, HostError, HostSecret, IpcHost, SessionSummary, KIND_ACK, KIND_AUTH,
-    KIND_REGISTER, KIND_SUBMISSION, KIND_SUBMISSION_V3, MAX_SUBMISSION_V3_LEN,
-    REGISTER_PAYLOAD_LEN, V3_REQUEST_HEADER_LEN, V3_REQUEST_MAGIC,
+    BatchExecutor, HostError, HostSecret, IpcHost, KIND_ACK, KIND_AUTH, KIND_REGISTER,
+    KIND_SUBMISSION, KIND_SUBMISSION_V3, MAX_SUBMISSION_V3_LEN, REGISTER_PAYLOAD_LEN,
+    SessionSummary, V3_REQUEST_HEADER_LEN, V3_REQUEST_MAGIC,
 };
 use victory_metal::transport::MetalError;
 use victory_metal::wire::{
     self, BufferBinding, Command, Dispatch1d, ListIdentity, Reply, ReplyStatus, Submission,
 };
-use victory_metal::wire_v3::{self, CommandV3, SubmissionV3, PROTOCOL_VERSION_V3};
+use victory_metal::wire_v3::{self, CommandV3, PROTOCOL_VERSION_V3, SubmissionV3};
 
 const SECRET: [u8; 32] = [0x5a; 32];
 const ALLOCATION_ID: u64 = 1;

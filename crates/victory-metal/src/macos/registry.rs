@@ -3370,7 +3370,15 @@ impl PipelineRegistry {
     ) -> Result<PipelineId, RegistryError> {
         let parsed = PipelineState::decode_for(state, PipelineStage::Graphics)?;
         require_entries(&parsed, PipelineStage::Graphics)?;
-        self.register(key, metallib, entry, state, PipelineStage::Graphics, parsed, None)
+        self.register(
+            key,
+            metallib,
+            entry,
+            state,
+            PipelineStage::Graphics,
+            parsed,
+            None,
+        )
     }
 
     /// Registers (or reuses) a mesh pipeline from metallib bytes.
@@ -3387,7 +3395,15 @@ impl PipelineRegistry {
     ) -> Result<PipelineId, RegistryError> {
         let parsed = PipelineState::decode_for(state, PipelineStage::Mesh)?;
         require_entries(&parsed, PipelineStage::Mesh)?;
-        self.register(key, metallib, entry, state, PipelineStage::Mesh, parsed, None)
+        self.register(
+            key,
+            metallib,
+            entry,
+            state,
+            PipelineStage::Mesh,
+            parsed,
+            None,
+        )
     }
 
     /// Registers (or reuses) a graphics pipeline from one library per stage.
@@ -6623,7 +6639,8 @@ fragment float4 fs_main() { return float4(1.0, 0.0, 0.0, 1.0); }
             let mut info = [0u8; 48];
             info[24] = stage;
             for (index, value) in threads.into_iter().enumerate() {
-                info[36 + 4 * index..40 + 4 * index].copy_from_slice(&u32::from(value).to_le_bytes());
+                info[36 + 4 * index..40 + 4 * index]
+                    .copy_from_slice(&u32::from(value).to_le_bytes());
             }
             out.extend_from_slice(&info);
             out

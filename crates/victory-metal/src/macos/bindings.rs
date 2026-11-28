@@ -598,20 +598,14 @@ impl RootSignatureLayout {
         }
 
         parameters.sort_by_key(|(_, parameter)| parameter.argument_offset);
-        let sources: Vec<Option<usize>> = parameters
-            .iter()
-            .map(|(index, _)| Some(*index))
-            .collect();
+        let sources: Vec<Option<usize>> =
+            parameters.iter().map(|(index, _)| Some(*index)).collect();
         let flattened: Vec<RootParameter> = parameters
             .into_iter()
             .map(|(_, parameter)| parameter)
             .collect();
         validate_parameters(&flattened, &sources, |source, fault| {
-            ReflectionLayoutError::entry(
-                source.unwrap_or_default(),
-                fault.field(),
-                fault.reason(),
-            )
+            ReflectionLayoutError::entry(source.unwrap_or_default(), fault.field(), fault.reason())
         })?;
 
         Self::assemble_sorted(
@@ -751,9 +745,7 @@ impl RootSignatureLayout {
         let table_count = self
             .parameters
             .iter()
-            .filter(|parameter| {
-                matches!(parameter.kind, RootParameterKind::DescriptorTable(_))
-            })
+            .filter(|parameter| matches!(parameter.kind, RootParameterKind::DescriptorTable(_)))
             .count();
         if kinds.len() != table_count {
             return Err(MetalError::InvalidArg(
@@ -1037,11 +1029,9 @@ impl RootParameterMap {
     /// reproduced.
     pub fn from_versioned_blob(blob: &[u8]) -> Result<Self, MetalError> {
         let word = |at: usize| -> Result<u32, MetalError> {
-            let bytes = blob
-                .get(at..at + 4)
-                .ok_or(MetalError::InvalidArg(
-                    "translated root signature is truncated",
-                ))?;
+            let bytes = blob.get(at..at + 4).ok_or(MetalError::InvalidArg(
+                "translated root signature is truncated",
+            ))?;
             Ok(u32::from_le_bytes(
                 bytes.try_into().expect("a four-byte slice"),
             ))
@@ -1088,11 +1078,9 @@ impl RootParameterMap {
             let (kind, size) = match parameter_type {
                 1 => {
                     let values = word(record + 8)? as usize;
-                    let size = values
-                        .checked_mul(4)
-                        .ok_or(MetalError::InvalidArg(
-                            "translated root signature constant size overflows",
-                        ))?;
+                    let size = values.checked_mul(4).ok_or(MetalError::InvalidArg(
+                        "translated root signature constant size overflows",
+                    ))?;
                     (RootParameterKind::Constants, size)
                 }
                 2 => (RootParameterKind::ConstantBufferView, DEVICE_ADDRESS_BYTES),
@@ -1244,21 +1232,14 @@ impl<'a> ArgumentBufferBuilder<'a> {
     /// `bytes` must be non-empty, 4-byte sized, and fit the reflected constant
     /// block. The parameter range is zeroed first, so a partial update zeroes
     /// the remaining dwords deterministically.
-    pub fn set_root_constants(
-        &mut self,
-        parameter: usize,
-        bytes: &[u8],
-    ) -> Result<(), MetalError> {
+    pub fn set_root_constants(&mut self, parameter: usize, bytes: &[u8]) -> Result<(), MetalError> {
         let root = *self.layout.parameter(parameter)?;
         if root.kind != RootParameterKind::Constants {
             return Err(MetalError::InvalidArg(
                 "root parameter is not a root-constants block",
             ));
         }
-        if bytes.is_empty()
-            || !bytes.len().is_multiple_of(4)
-            || bytes.len() > root.size
-        {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(4) || bytes.len() > root.size {
             return Err(MetalError::InvalidArg(
                 "root constants must be 1..=reflected bytes, in 4-byte units",
             ));
@@ -1283,11 +1264,7 @@ impl<'a> ArgumentBufferBuilder<'a> {
     /// Writes one root CBV/SRV/UAV device address.
     ///
     /// `address` must be nonzero and 8-byte aligned.
-    pub fn set_buffer_address(
-        &mut self,
-        parameter: usize,
-        address: u64,
-    ) -> Result<(), MetalError> {
+    pub fn set_buffer_address(&mut self, parameter: usize, address: u64) -> Result<(), MetalError> {
         let root = *self.layout.parameter(parameter)?;
         match root.kind {
             RootParameterKind::ConstantBufferView
@@ -1307,11 +1284,7 @@ impl<'a> ArgumentBufferBuilder<'a> {
     /// `address` must be nonzero and 8-byte aligned. Range/extent validation
     /// happens in [`ArgumentBufferEncoder::set_descriptor_table`]; this
     /// low-level builder only owns the argument-buffer field.
-    pub fn set_table_address(
-        &mut self,
-        parameter: usize,
-        address: u64,
-    ) -> Result<(), MetalError> {
+    pub fn set_table_address(&mut self, parameter: usize, address: u64) -> Result<(), MetalError> {
         let root = *self.layout.parameter(parameter)?;
         if !matches!(root.kind, RootParameterKind::DescriptorTable(_)) {
             return Err(MetalError::InvalidArg(
@@ -1386,7 +1359,9 @@ impl BufferBinding {
             ));
         }
         if self.address == 0 {
-            return Err(MetalError::InvalidArg("root buffer view has no GPU address"));
+            return Err(MetalError::InvalidArg(
+                "root buffer view has no GPU address",
+            ));
         }
         if self.length == 0 {
             return Err(MetalError::InvalidArg(
@@ -1440,10 +1415,7 @@ impl DescriptorTableBinding {
                 "descriptor table has no GPU address",
             ));
         }
-        if !self
-            .address
-            .is_multiple_of(DEVICE_ADDRESS_BYTES as u64)
-        {
+        if !self.address.is_multiple_of(DEVICE_ADDRESS_BYTES as u64) {
             return Err(MetalError::InvalidArg(
                 "descriptor table address must be 8-byte aligned",
             ));
@@ -1453,8 +1425,7 @@ impl DescriptorTableBinding {
                 "descriptor table count is outside 1..=65536",
             ));
         }
-        if self.stride < DEVICE_ADDRESS_BYTES || !self.stride.is_multiple_of(DEVICE_ADDRESS_BYTES)
-        {
+        if self.stride < DEVICE_ADDRESS_BYTES || !self.stride.is_multiple_of(DEVICE_ADDRESS_BYTES) {
             return Err(MetalError::InvalidArg(
                 "descriptor table stride must be an 8-byte multiple of at least 8",
             ));
@@ -1680,11 +1651,7 @@ impl<'a> ArgumentBufferEncoder<'a> {
     /// offset of the top-level argument buffer. When the layout was opted into
     /// [`RootSignatureLayout::with_root_constants_metal_index`], the bytes go
     /// to that Metal buffer index through `setBytes:length:atIndex:` instead.
-    pub fn set_root_constants(
-        &mut self,
-        parameter: usize,
-        bytes: &[u8],
-    ) -> Result<(), MetalError> {
+    pub fn set_root_constants(&mut self, parameter: usize, bytes: &[u8]) -> Result<(), MetalError> {
         let root = *self.layout.parameter(parameter)?;
         if root.kind != RootParameterKind::Constants {
             return Err(MetalError::InvalidArg(
@@ -1765,9 +1732,7 @@ impl<'a> ArgumentBufferEncoder<'a> {
             }
         }
         if resource.is_null() {
-            return Err(MetalError::InvalidArg(
-                "root buffer view resource is null",
-            ));
+            return Err(MetalError::InvalidArg("root buffer view resource is null"));
         }
         let address = binding.resolved_address()?;
         self.builder.set_buffer_address(parameter, address)?;
@@ -1833,9 +1798,7 @@ impl<'a> ArgumentBufferEncoder<'a> {
             MetalError::InternalError("argument buffer allocation returned null".to_string())
         })?;
         // SAFETY: `buffer` is a shared-storage `MTLBuffer` of `length` bytes.
-        let contents = unsafe {
-            objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents"))
-        };
+        let contents = unsafe { objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents")) };
         if contents.is_null() {
             return Err(MetalError::InternalError(
                 "argument buffer has no CPU-visible contents".to_string(),
@@ -1898,8 +1861,7 @@ impl BoundArgumentBuffer {
 }
 
 type SendBuffer = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize);
-type SendBytes =
-    unsafe extern "C" fn(objc::Id, objc::Sel, *const c_void, usize, usize);
+type SendBytes = unsafe extern "C" fn(objc::Id, objc::Sel, *const c_void, usize, usize);
 
 #[link(name = "objc")]
 unsafe extern "C" {
@@ -1915,7 +1877,8 @@ unsafe fn send_buffer(
 ) {
     // SAFETY: Caller supplies a live encoder, selector and buffer matching the
     // `set*Buffer:offset:atIndex:` ABI.
-    let function: SendBuffer = unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+    let function: SendBuffer =
+        unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
     // SAFETY: Same contract as above.
     unsafe { function(encoder, selector, buffer, offset, index) };
 }
@@ -1928,7 +1891,8 @@ unsafe fn send_bytes(
     index: usize,
 ) {
     // SAFETY: Caller supplies a live encoder and a readable `bytes` range.
-    let function: SendBytes = unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+    let function: SendBytes =
+        unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
     // SAFETY: Same contract as above.
     unsafe { function(encoder, selector, bytes, length, index) };
 }
@@ -2029,7 +1993,9 @@ impl<'a> JsonParser<'a> {
 
     fn value(&mut self, depth: usize) -> Result<Json, MetalError> {
         if depth > MAX_JSON_DEPTH {
-            return Err(MetalError::InvalidArg("converter reflection JSON is too deep"));
+            return Err(MetalError::InvalidArg(
+                "converter reflection JSON is too deep",
+            ));
         }
         self.skip_whitespace();
         match self.peek() {
@@ -2224,7 +2190,10 @@ impl<'a> JsonParser<'a> {
     }
 
     fn literal(&mut self, expected: &[u8]) -> Result<(), MetalError> {
-        let Some(slice) = self.input.get(self.position..self.position + expected.len()) else {
+        let Some(slice) = self
+            .input
+            .get(self.position..self.position + expected.len())
+        else {
             return Err(MetalError::InvalidArg(
                 "converter reflection JSON literal is truncated",
             ));
@@ -2306,8 +2275,11 @@ fn reflection_u64(
     index: usize,
     field: &'static str,
 ) -> Result<u64, ReflectionLayoutError> {
-    let value = json_object_field(entries, &[field])
-        .ok_or(ReflectionLayoutError::entry(index, field, missing_field_reason(field)))?;
+    let value = json_object_field(entries, &[field]).ok_or(ReflectionLayoutError::entry(
+        index,
+        field,
+        missing_field_reason(field),
+    ))?;
     value.as_u64().ok_or(ReflectionLayoutError::entry(
         index,
         field,
@@ -2368,17 +2340,16 @@ fn root_parameter_kind(type_name: &str) -> Option<RootParameterKind> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
 
     use super::{
         ArgumentBufferBuilder, ArgumentBufferEncoder, BufferBinding, DescriptorTableBinding,
-        DescriptorTableBuilder, DescriptorTableKind, EncoderKind, ResourceUsage,
-        MAX_ARGUMENT_BUFFER_BYTES, MAX_ROOT_CONSTANT_BYTES, ReflectedStage,
-        ReflectionLayoutError, RootParameterKind, RootParameterSpec, RootSignatureLayout,
-        SAMPLER_DESCRIPTOR_BYTES, TEXTURE_DESCRIPTOR_BYTES, TOP_LEVEL_ARGUMENT_BUFFER_INDEX,
+        DescriptorTableBuilder, DescriptorTableKind, EncoderKind, MAX_ARGUMENT_BUFFER_BYTES,
+        MAX_ROOT_CONSTANT_BYTES, ReflectedStage, ReflectionLayoutError, ResourceUsage,
+        RootParameterKind, RootParameterSpec, RootSignatureLayout, SAMPLER_DESCRIPTOR_BYTES,
+        TEXTURE_DESCRIPTOR_BYTES, TOP_LEVEL_ARGUMENT_BUFFER_INDEX,
     };
     use crate::macos::device::DirectMetalTransport;
     use crate::macos::objc;
@@ -2444,7 +2415,11 @@ mod tests {
         for (index, (kind, offset, size, register)) in expected.into_iter().enumerate() {
             let parameter = layout.parameter(index).expect("parameter exists");
             assert_eq!(parameter.kind(), kind, "parameter {index} kind");
-            assert_eq!(parameter.argument_offset(), offset, "parameter {index} offset");
+            assert_eq!(
+                parameter.argument_offset(),
+                offset,
+                "parameter {index} offset"
+            );
             assert_eq!(parameter.size(), size, "parameter {index} size");
             assert_eq!(parameter.register(), register, "parameter {index} register");
             if register == u32::MAX {
@@ -2474,8 +2449,8 @@ mod tests {
 
     #[test]
     fn unspecified_table_kinds_are_attached_in_declaration_order() {
-        let layout = RootSignatureLayout::from_converter_reflection_json(COMPUTE_REFLECTION)
-            .expect("parse");
+        let layout =
+            RootSignatureLayout::from_converter_reflection_json(COMPUTE_REFLECTION).expect("parse");
         assert!(matches!(
             layout.parameters()[4].kind(),
             RootParameterKind::DescriptorTable(DescriptorTableKind::Unspecified)
@@ -2498,10 +2473,12 @@ mod tests {
 
     #[test]
     fn table_kind_count_must_match_the_reflected_tables() {
-        let layout = RootSignatureLayout::from_converter_reflection_json(COMPUTE_REFLECTION)
-            .expect("parse");
+        let layout =
+            RootSignatureLayout::from_converter_reflection_json(COMPUTE_REFLECTION).expect("parse");
         assert!(matches!(
-            layout.clone().with_descriptor_table_kinds(&[DescriptorTableKind::Sampler]),
+            layout
+                .clone()
+                .with_descriptor_table_kinds(&[DescriptorTableKind::Sampler]),
             Err(MetalError::InvalidArg(_))
         ));
         assert!(matches!(
@@ -2568,12 +2545,10 @@ mod tests {
         ));
         // Overlapping parameters.
         assert!(matches!(
-            RootSignatureLayout::from_converter_reflection_json(&reflection_with(
-                concat!(
-                    r#"{"EltOffset":8,"Size":8,"Slot":0,"Space":0,"Type":"CBV"},"#,
-                    r#"{"EltOffset":8,"Size":8,"Slot":1,"Space":0,"Type":"SRV"}"#
-                )
-            )),
+            RootSignatureLayout::from_converter_reflection_json(&reflection_with(concat!(
+                r#"{"EltOffset":8,"Size":8,"Slot":0,"Space":0,"Type":"CBV"},"#,
+                r#"{"EltOffset":8,"Size":8,"Slot":1,"Space":0,"Type":"SRV"}"#
+            ))),
             Err(MetalError::InvalidArg(_))
         ));
         // More than 64 root parameters.
@@ -2591,9 +2566,8 @@ mod tests {
             Err(MetalError::InvalidArg(_))
         ));
         // Trailing junk after the JSON document.
-        let mut trailing = reflection_with(
-            r#"{"EltOffset":0,"Size":8,"Slot":0,"Space":0,"Type":"CBV"}"#,
-        );
+        let mut trailing =
+            reflection_with(r#"{"EltOffset":0,"Size":8,"Slot":0,"Space":0,"Type":"CBV"}"#);
         trailing.push_str(" {}");
         assert!(matches!(
             RootSignatureLayout::from_converter_reflection_json(&trailing),
@@ -2639,9 +2613,8 @@ mod tests {
         // The composition shape: a view field, then a `Sampler` table field
         // with the converter's 24-byte descriptor extent. Both the guessed
         // kind and the descriptor slot count reach the binding path.
-        let layout =
-            RootSignatureLayout::from_converter_reflection_json(PIXEL_SAMPLER_REFLECTION)
-                .expect("the observed pixel reflection must parse");
+        let layout = RootSignatureLayout::from_converter_reflection_json(PIXEL_SAMPLER_REFLECTION)
+            .expect("the observed pixel reflection must parse");
         let tables = layout.declared_tables();
         assert_eq!(tables.len(), 1, "only the sampler field is a table");
         assert_eq!(tables[0].parameter, 1);
@@ -2670,9 +2643,8 @@ mod tests {
 
     #[test]
     fn observed_pixel_sampler_reflection_is_a_usable_layout() {
-        let layout =
-            RootSignatureLayout::from_converter_reflection_json(PIXEL_SAMPLER_REFLECTION)
-                .expect("the observed pixel reflection must parse");
+        let layout = RootSignatureLayout::from_converter_reflection_json(PIXEL_SAMPLER_REFLECTION)
+            .expect("the observed pixel reflection must parse");
         assert_eq!(layout.stage(), ReflectedStage::Fragment);
         assert_eq!(layout.parameters().len(), 2);
         assert_eq!(layout.argument_buffer_len(), 48);
@@ -2712,19 +2684,16 @@ mod tests {
 
     #[test]
     fn detailed_refusal_names_the_entry_and_field() {
-        let error = RootSignatureLayout::from_converter_reflection_json_detailed(
-            &reflection_with(concat!(
+        let error = RootSignatureLayout::from_converter_reflection_json_detailed(&reflection_with(
+            concat!(
                 r#"{"EltOffset":0,"Size":8,"Slot":0,"Space":0,"Type":"CBV"},"#,
                 r#"{"EltOffset":8,"Size":8,"Slot":1,"Type":"SRV"}"#
-            )),
-        )
+            ),
+        ))
         .expect_err("a missing Space must be refused");
         assert_eq!(error.entry_index(), Some(1));
         assert_eq!(error.field(), "Space");
-        assert_eq!(
-            error.reason(),
-            "TopLevelArgumentBuffer entry has no Space"
-        );
+        assert_eq!(error.reason(), "TopLevelArgumentBuffer entry has no Space");
         assert_eq!(
             error.to_string(),
             "entry 1 field `Space`: TopLevelArgumentBuffer entry has no Space"
@@ -2742,12 +2711,12 @@ mod tests {
 
     #[test]
     fn detailed_refusal_names_the_failing_validation_entry() {
-        let error = RootSignatureLayout::from_converter_reflection_json_detailed(
-            &reflection_with(concat!(
+        let error = RootSignatureLayout::from_converter_reflection_json_detailed(&reflection_with(
+            concat!(
                 r#"{"EltOffset":0,"Size":8,"Slot":0,"Space":0,"Type":"CBV"},"#,
                 r#"{"EltOffset":4,"Size":8,"Slot":1,"Space":0,"Type":"SRV"}"#
-            )),
-        )
+            ),
+        ))
         .expect_err("a misaligned descriptor must be refused");
         assert_eq!(error.entry_index(), Some(1));
         assert_eq!(error.field(), "EltOffset");
@@ -2838,7 +2807,9 @@ mod tests {
             Err(MetalError::InvalidArg(_))
         ));
         // Partial constants zero the remainder deterministically.
-        builder.set_root_constants(0, &7u32.to_le_bytes()).expect("partial");
+        builder
+            .set_root_constants(0, &7u32.to_le_bytes())
+            .expect("partial");
         assert_eq!(&builder.bytes()[0..4], &7u32.to_le_bytes());
         assert_eq!(&builder.bytes()[4..8], &[0u8; 4]);
         assert!(matches!(
@@ -2895,8 +2866,8 @@ mod tests {
             Err(MetalError::InvalidArg(_))
         ));
 
-        let no_constants = RootSignatureLayout::from_converter_reflection_json(VERTEX_REFLECTION)
-            .expect("parse");
+        let no_constants =
+            RootSignatureLayout::from_converter_reflection_json(VERTEX_REFLECTION).expect("parse");
         assert!(matches!(
             no_constants.with_root_constants_metal_index(6),
             Err(MetalError::InvalidArg(_))
@@ -2920,7 +2891,10 @@ mod tests {
                 buffer: VmBufferId(0),
                 ..valid
             },
-            BufferBinding { address: 0, ..valid },
+            BufferBinding {
+                address: 0,
+                ..valid
+            },
             BufferBinding { length: 0, ..valid },
             BufferBinding {
                 length: wire::MAX_RESOURCE_LEN + 1,
@@ -2969,14 +2943,20 @@ mod tests {
         );
 
         let invalid = [
-            DescriptorTableBinding { address: 0, ..valid },
+            DescriptorTableBinding {
+                address: 0,
+                ..valid
+            },
             DescriptorTableBinding {
                 address: 0x1004,
                 ..valid
             },
             DescriptorTableBinding { count: 0, ..valid },
             DescriptorTableBinding { stride: 4, ..valid },
-            DescriptorTableBinding { stride: 12, ..valid },
+            DescriptorTableBinding {
+                stride: 12,
+                ..valid
+            },
             DescriptorTableBinding { count: 3, ..valid },
             DescriptorTableBinding {
                 count: 65_537,
@@ -3139,8 +3119,8 @@ mod tests {
 
     #[test]
     fn empty_layout_uses_the_minimum_argument_buffer() {
-        let layout = RootSignatureLayout::from_parameters(ReflectedStage::Other, &[])
-            .expect("empty layout");
+        let layout =
+            RootSignatureLayout::from_parameters(ReflectedStage::Other, &[]).expect("empty layout");
         assert_eq!(layout.argument_buffer_len(), 8);
         assert!(layout.supports(EncoderKind::Render));
         assert!(layout.supports(EncoderKind::Compute));
@@ -3417,7 +3397,10 @@ mod tests {
     const PIPELINE_COLOR_FORMAT_RGBA32_FLOAT: usize = 125;
 
     fn hex_bytes(hex: &str) -> Vec<u8> {
-        let digits: Vec<u8> = hex.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
+        let digits: Vec<u8> = hex
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
         assert!(digits.len() % 2 == 0, "hex literal has an odd length");
         digits
             .chunks_exact(2)
@@ -3492,8 +3475,7 @@ mod tests {
         // SAFETY: `target` is a live Objective-C object and the selector takes
         // one `NSUInteger` and returns an object pointer.
         unsafe {
-            let function: unsafe extern "C" fn(objc::Id, objc::Sel, usize) -> objc::Id =
-                send_fn();
+            let function: unsafe extern "C" fn(objc::Id, objc::Sel, usize) -> objc::Id = send_fn();
             function(target, sel, value)
         }
     }
@@ -3649,7 +3631,11 @@ mod tests {
         assert!(!contents.is_null());
         // SAFETY: `contents` is CPU-visible and `offset + bytes.len()` is in bounds.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>().add(offset), bytes.len())
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                contents.cast::<u8>().add(offset),
+                bytes.len(),
+            )
         };
     }
 
@@ -3685,10 +3671,7 @@ mod tests {
         objc::ObjcObject::from_retained(raw).expect("entry point function")
     }
 
-    fn new_compute_pipeline(
-        device: objc::Id,
-        function: &objc::ObjcObject,
-    ) -> objc::ObjcObject {
+    fn new_compute_pipeline(device: objc::Id, function: &objc::ObjcObject) -> objc::ObjcObject {
         let mut error = objc::empty_id();
         // SAFETY: `device` is a live `MTLDevice` and `function` a live `MTLFunction`.
         let raw = unsafe {
@@ -3701,7 +3684,9 @@ mod tests {
         };
         objc::ObjcObject::from_retained(raw).unwrap_or_else(|| {
             // SAFETY: Metal populated `error` on failure.
-            panic!("compute pipeline: {}", unsafe { objc::nserror_message(error) })
+            panic!("compute pipeline: {}", unsafe {
+                objc::nserror_message(error)
+            })
         })
     }
 
@@ -3730,16 +3715,10 @@ mod tests {
                 objc::sel(c"setFragmentFunction:"),
                 fragment.as_raw(),
             );
-            let attachments = objc::msg_send_id_0(
-                descriptor.as_raw(),
-                objc::sel(c"colorAttachments"),
-            );
+            let attachments =
+                objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"colorAttachments"));
             assert!(!attachments.is_null());
-            let attachment = send_id_usize(
-                attachments,
-                objc::sel(c"objectAtIndexedSubscript:"),
-                0,
-            );
+            let attachment = send_id_usize(attachments, objc::sel(c"objectAtIndexedSubscript:"), 0);
             assert!(!attachment.is_null());
             send_void_usize(attachment, objc::sel(c"setPixelFormat:"), format);
         }
@@ -3755,7 +3734,9 @@ mod tests {
         };
         objc::ObjcObject::from_retained(raw).unwrap_or_else(|| {
             // SAFETY: Metal populated `error` on failure.
-            panic!("render pipeline: {}", unsafe { objc::nserror_message(error) })
+            panic!("render pipeline: {}", unsafe {
+                objc::nserror_message(error)
+            })
         })
     }
 
@@ -3786,11 +3767,7 @@ mod tests {
             send_void_usize(descriptor, objc::sel(c"setUsage:"), usage);
         }
         let raw = unsafe {
-            objc::msg_send_id_1(
-                device,
-                objc::sel(c"newTextureWithDescriptor:"),
-                descriptor,
-            )
+            objc::msg_send_id_1(device, objc::sel(c"newTextureWithDescriptor:"), descriptor)
         };
         objc::ObjcObject::from_retained(raw).expect("texture allocation")
     }
@@ -3866,23 +3843,24 @@ mod tests {
             "MTLRegion must match the Metal ABI"
         );
         let dxil = hex_bytes(COMPUTE_DXIL_HEX);
-        let converted =
-            match crate::macos::irconverter::convert_dxil_to_metallib_with_reflection(
-                &dxil, "main", &converter,
-            ) {
-                Ok(converted) => converted,
-                Err(MetalError::NotSupported(reason)) => {
-                    eprintln!("skipping root-signature compute proof: {reason}");
-                    return;
-                }
-                Err(error) => panic!("IRConverter translation failed: {error}"),
-            };
-        let layout = RootSignatureLayout::from_converter_reflection_json(
-            &converted.reflection_json,
-        )
-        .expect("converter reflection must describe the compute layout")
-        .with_descriptor_table_kinds(&[DescriptorTableKind::Texture, DescriptorTableKind::Sampler])
-        .expect("attach the two reflected descriptor tables");
+        let converted = match crate::macos::irconverter::convert_dxil_to_metallib_with_reflection(
+            &dxil, "main", &converter,
+        ) {
+            Ok(converted) => converted,
+            Err(MetalError::NotSupported(reason)) => {
+                eprintln!("skipping root-signature compute proof: {reason}");
+                return;
+            }
+            Err(error) => panic!("IRConverter translation failed: {error}"),
+        };
+        let layout =
+            RootSignatureLayout::from_converter_reflection_json(&converted.reflection_json)
+                .expect("converter reflection must describe the compute layout")
+                .with_descriptor_table_kinds(&[
+                    DescriptorTableKind::Texture,
+                    DescriptorTableKind::Sampler,
+                ])
+                .expect("attach the two reflected descriptor tables");
         assert_eq!(layout.argument_buffer_len(), 48);
 
         let transport = DirectMetalTransport::new().expect("Metal device should open");
@@ -3913,12 +3891,16 @@ mod tests {
         let input_id = unsafe { transport.register_zerocopy(input_page.as_ptr(), HOST_PAGE_BYTES) }
             .expect("register SRV");
         // SAFETY: Same 16 KiB zero-copy contract.
-        let output_id = unsafe { transport.register_zerocopy(output_page.as_ptr(), HOST_PAGE_BYTES) }
-            .expect("register UAV");
+        let output_id =
+            unsafe { transport.register_zerocopy(output_page.as_ptr(), HOST_PAGE_BYTES) }
+                .expect("register UAV");
 
         let _pool = objc::AutoreleasePool::new();
         let texture = new_texture(device, PIPELINE_COLOR_FORMAT_RGBA32_FLOAT, 1, 1, 1);
-        let texel = [0.25f32, 0.0, 0.0, 1.0].iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+        let texel = [0.25f32, 0.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
         // SAFETY: The 1x1 RGBA32Float texture is shared-storage and the region
         // matches its extent.
         unsafe {
@@ -3926,7 +3908,11 @@ mod tests {
                 texture.as_raw(),
                 MTLRegion {
                     origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                    size: objc::MTLSize { width: 1, height: 1, depth: 1 },
+                    size: objc::MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
                 },
                 &texel,
                 16,
@@ -3958,14 +3944,12 @@ mod tests {
 
         // SAFETY: `queue` is a live `MTLCommandQueue`; the command buffer is
         // autoreleased into `_pool` and stays alive through completion.
-        let command_buffer = unsafe {
-            objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer"))
-        };
+        let command_buffer =
+            unsafe { objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer")) };
         assert!(!command_buffer.is_null());
         // SAFETY: The command buffer is uncommitted.
-        let encoder = unsafe {
-            objc::msg_send_id_0(command_buffer, objc::sel(c"computeCommandEncoder"))
-        };
+        let encoder =
+            unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"computeCommandEncoder")) };
         assert!(!encoder.is_null());
         // SAFETY: `encoder` is a live compute encoder and `pipeline` a live PSO.
         unsafe {
@@ -3977,10 +3961,9 @@ mod tests {
         }
 
         // SAFETY: The device and encoder are live for this scope.
-        let mut binder = unsafe {
-            ArgumentBufferEncoder::new(device, encoder, EncoderKind::Compute, &layout)
-        }
-        .expect("compute argument-buffer encoder");
+        let mut binder =
+            unsafe { ArgumentBufferEncoder::new(device, encoder, EncoderKind::Compute, &layout) }
+                .expect("compute argument-buffer encoder");
         binder
             .set_root_constants(0, &[2.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat())
             .expect("root constants");
@@ -4067,8 +4050,16 @@ mod tests {
         unsafe {
             objc::msg_send_dispatch_threads(
                 encoder,
-                objc::MTLSize { width: 64, height: 1, depth: 1 },
-                objc::MTLSize { width: 64, height: 1, depth: 1 },
+                objc::MTLSize {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
+                objc::MTLSize {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
             );
             objc::msg_send_void_0(encoder, objc::sel(c"endEncoding"));
             objc::msg_send_void_0(command_buffer, objc::sel(c"commit"));
@@ -4080,8 +4071,12 @@ mod tests {
         // The command buffer completed, so the registered pages are no longer
         // referenced by the GPU.
         transport.unregister_buffer(cbv_id).expect("unregister CBV");
-        transport.unregister_buffer(input_id).expect("unregister SRV");
-        transport.unregister_buffer(output_id).expect("unregister UAV");
+        transport
+            .unregister_buffer(input_id)
+            .expect("unregister SRV");
+        transport
+            .unregister_buffer(output_id)
+            .expect("unregister UAV");
 
         let expected = 2.0f32 * 3.0 + 1.0 + 0.5 + 0.25;
         // SAFETY: The output page is a live 16 KiB host allocation.
@@ -4097,7 +4092,11 @@ mod tests {
             "root-signature compute proof: {} dwords == {} (layout offsets {:?})",
             words.len(),
             expected,
-            layout.parameters().iter().map(|p| p.argument_offset()).collect::<Vec<_>>()
+            layout
+                .parameters()
+                .iter()
+                .map(|p| p.argument_offset())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -4114,7 +4113,9 @@ mod tests {
         let vertex_dxil = hex_bytes(VERTEX_DXIL_HEX);
         let pixel_dxil = hex_bytes(PIXEL_DXIL_HEX);
         let vertex = match crate::macos::irconverter::convert_dxil_to_metallib_with_reflection(
-            &vertex_dxil, "main", &converter,
+            &vertex_dxil,
+            "main",
+            &converter,
         ) {
             Ok(converted) => converted,
             Err(MetalError::NotSupported(reason)) => {
@@ -4123,8 +4124,9 @@ mod tests {
             }
             Err(error) => panic!("IRConverter vertex translation failed: {error}"),
         };
-        let pixel = crate::macos::irconverter::convert_dxil_to_metallib(&pixel_dxil, "main", &converter)
-            .expect("IRConverter pixel translation");
+        let pixel =
+            crate::macos::irconverter::convert_dxil_to_metallib(&pixel_dxil, "main", &converter)
+                .expect("IRConverter pixel translation");
         let layout = RootSignatureLayout::from_converter_reflection_json(&vertex.reflection_json)
             .expect("vertex reflection must describe the layout");
         assert_eq!(layout.argument_buffer_len(), 8);
@@ -4184,9 +4186,8 @@ mod tests {
         let (cbv_raw, cbv_address, cbv_len) = registered(&state, cbv_id);
 
         // SAFETY: `queue` is a live queue; objects are autoreleased into `_pool`.
-        let command_buffer = unsafe {
-            objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer"))
-        };
+        let command_buffer =
+            unsafe { objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer")) };
         assert!(!command_buffer.is_null());
         // SAFETY: The command buffer is uncommitted.
         let encoder = unsafe {
@@ -4207,10 +4208,9 @@ mod tests {
         }
 
         // SAFETY: Device and encoder are live for this scope.
-        let mut binder = unsafe {
-            ArgumentBufferEncoder::new(device, encoder, EncoderKind::Render, &layout)
-        }
-        .expect("render argument-buffer encoder");
+        let mut binder =
+            unsafe { ArgumentBufferEncoder::new(device, encoder, EncoderKind::Render, &layout) }
+                .expect("render argument-buffer encoder");
         // SAFETY: The registered handle resolves to `cbv_raw`.
         unsafe {
             binder
@@ -4254,7 +4254,11 @@ mod tests {
                 target.as_raw(),
                 MTLRegion {
                     origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                    size: objc::MTLSize { width: 2, height: 2, depth: 1 },
+                    size: objc::MTLSize {
+                        width: 2,
+                        height: 2,
+                        depth: 1,
+                    },
                 },
                 &mut pixels,
                 8,
@@ -4272,5 +4276,4 @@ mod tests {
             layout.parameters()[0].argument_offset()
         );
     }
-
 }

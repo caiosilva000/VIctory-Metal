@@ -30,11 +30,9 @@
 use std::path::Path;
 
 use victory_shader::emit::mesh_output_layout;
-use victory_shader::emit::{emit, mesh_pack_proof, METAL_MESH_OUTPUT_BYTES};
-use victory_shader::native::{
-    MeshIo, NativeProgram, PsInput, StageIo, Usage, VsOutput,
-};
-use victory_shader::{ir, structure, resource, io, Container, FourCC, HwStage, ShaderError};
+use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, emit, mesh_pack_proof};
+use victory_shader::native::{MeshIo, NativeProgram, PsInput, StageIo, Usage, VsOutput};
+use victory_shader::{Container, FourCC, HwStage, ShaderError, io, ir, resource, structure};
 
 /// A `DXBC` container from parts (the shader crate's test helper is private).
 fn build_container(parts: &[(FourCC, Vec<u8>)]) -> Vec<u8> {
@@ -192,12 +190,10 @@ fn mesh_shader() -> Result<Vec<u8>, ShaderError> {
 
 /// Build and translate a pixel shader that reads `TEXCOORD0.x`.
 fn pixel_shader() -> Result<Vec<u8>, ShaderError> {
-    let p1 = |vdst: u32, attr: u32, ch: u32| {
-        0xC800_0000u32 | (vdst << 18) | (attr << 10) | (ch << 8)
-    };
-    let p2 = |vdst: u32, attr: u32, ch: u32| {
-        0xC801_0001u32 | (vdst << 18) | (attr << 10) | (ch << 8)
-    };
+    let p1 =
+        |vdst: u32, attr: u32, ch: u32| 0xC800_0000u32 | (vdst << 18) | (attr << 10) | (ch << 8);
+    let p2 =
+        |vdst: u32, attr: u32, ch: u32| 0xC801_0001u32 | (vdst << 18) | (attr << 10) | (ch << 8);
     let words = [
         p1(2, 0, 0),
         p2(2, 0, 0),
@@ -262,12 +258,14 @@ fn translate(container: &[u8], native: &NativeProgram) -> Result<Vec<u8>, Shader
 /// Translates both stages through the configured x86_64 IRConverter worker.
 fn converter_outcome(mesh: &[u8], pixel: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     use victory_metal::macos::cache::TranslationOptions;
-    use victory_metal::macos::irconverter::{translate_dxil_with, ProcessWorker};
+    use victory_metal::macos::irconverter::{ProcessWorker, translate_dxil_with};
     let Some(worker) = ProcessWorker::from_env() else {
-        return Err("no IRConverter worker: set VICTORY_IRCONVERTER_WORKER to an \
+        return Err(
+            "no IRConverter worker: set VICTORY_IRCONVERTER_WORKER to an \
                     x86_64 victory-irconverter and VICTORY_METAL_IRCONVERTER to \
                     libmetalirconverter.dylib"
-            .to_string());
+                .to_string(),
+        );
     };
     let options = TranslationOptions::default();
     let run = |dxil: &[u8], label: &str| -> Result<Vec<u8>, String> {
@@ -286,10 +284,9 @@ fn mesh_pipeline_blocker() -> String {
     // vertex/fragment) and `load_metallib` (compute) only; its documented
     // command mapping refuses `DispatchMesh`: no mesh pipeline can be
     // registered on this transport.
-    let source = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/macos/device.rs"),
-    )
-    .unwrap_or_default();
+    let source =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/macos/device.rs"))
+            .unwrap_or_default();
     let refuses = source.contains("DispatchMesh` is refused")
         || source.contains("no mesh pipeline can be registered on this transport");
     if refuses {

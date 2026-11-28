@@ -296,7 +296,11 @@ pub fn decode(payload: &[u8]) -> Result<Chunk, TitleMapError> {
         return Err(TitleMapError::TooMany("entries in one chunk"));
     }
     let expected = HEADER_LEN
-        .checked_add(entries.checked_mul(ENTRY_LEN).ok_or(TitleMapError::Length)?)
+        .checked_add(
+            entries
+                .checked_mul(ENTRY_LEN)
+                .ok_or(TitleMapError::Length)?,
+        )
         .ok_or(TitleMapError::Length)?;
     if payload.len() != expected {
         return Err(TitleMapError::Length);
@@ -363,7 +367,14 @@ mod tests {
     #[test]
     fn a_large_map_is_chunked_and_every_chunk_round_trips() {
         let ranges: Vec<Range> = (0..(MAX_ENTRIES_PER_FRAME * 2 + 3))
-            .map(|k| range(0x1_0000 + (k as u64) * PAGE_BYTES, 1 + k as u64, 0, PAGE_BYTES))
+            .map(|k| {
+                range(
+                    0x1_0000 + (k as u64) * PAGE_BYTES,
+                    1 + k as u64,
+                    0,
+                    PAGE_BYTES,
+                )
+            })
             .collect();
         let chunks = chunks(9, &ranges).expect("chunk");
         assert_eq!(chunks.len(), 3);
@@ -376,7 +387,10 @@ mod tests {
         }
         assert_eq!(rebuilt, ranges, "chunking preserves every range in order");
         for bytes in &chunks {
-            assert!(bytes.len() <= MAX_PAYLOAD_LEN, "every chunk fits the envelope");
+            assert!(
+                bytes.len() <= MAX_PAYLOAD_LEN,
+                "every chunk fits the envelope"
+            );
         }
     }
 
@@ -392,7 +406,10 @@ mod tests {
     #[test]
     fn malformed_payloads_are_refused() {
         let good = encode(1, 0, 1, &[range(0x1_0000, 9, 0, PAGE_BYTES)]).expect("encode");
-        assert_eq!(decode(&good[..HEADER_LEN - 1]), Err(TitleMapError::TruncatedHeader));
+        assert_eq!(
+            decode(&good[..HEADER_LEN - 1]),
+            Err(TitleMapError::TruncatedHeader)
+        );
 
         let mut version = good.clone();
         version[0] = 2;
@@ -400,7 +417,10 @@ mod tests {
 
         let mut reserved = good.clone();
         reserved[1] = 1;
-        assert!(matches!(decode(&reserved), Err(TitleMapError::Malformed(_))));
+        assert!(matches!(
+            decode(&reserved),
+            Err(TitleMapError::Malformed(_))
+        ));
 
         let mut count = good.clone();
         count[8..10].copy_from_slice(&0u16.to_le_bytes());
@@ -412,11 +432,18 @@ mod tests {
 
         let mut unaligned = good.clone();
         unaligned[HEADER_LEN..HEADER_LEN + 8].copy_from_slice(&0x1_0001u64.to_le_bytes());
-        assert!(matches!(decode(&unaligned), Err(TitleMapError::InvalidEntry(_))));
+        assert!(matches!(
+            decode(&unaligned),
+            Err(TitleMapError::InvalidEntry(_))
+        ));
 
-        let mut zero_length = encode(1, 0, 1, &[range(0x1_0000, 9, 0, PAGE_BYTES)]).expect("encode");
+        let mut zero_length =
+            encode(1, 0, 1, &[range(0x1_0000, 9, 0, PAGE_BYTES)]).expect("encode");
         zero_length[HEADER_LEN + 24..HEADER_LEN + 32].copy_from_slice(&0u64.to_le_bytes());
-        assert!(matches!(decode(&zero_length), Err(TitleMapError::InvalidEntry(_))));
+        assert!(matches!(
+            decode(&zero_length),
+            Err(TitleMapError::InvalidEntry(_))
+        ));
     }
 
     #[test]
@@ -437,9 +464,11 @@ mod tests {
             Err(TitleMapError::InvalidEntry(_))
         ));
         let mut bytes = encode(1, 0, 1, &[range(at_limit, 1, 0, PAGE_BYTES)]).expect("encode");
-        bytes[HEADER_LEN + 24..HEADER_LEN + 32]
-            .copy_from_slice(&(2 * PAGE_BYTES).to_le_bytes());
-        assert!(matches!(decode(&bytes), Err(TitleMapError::InvalidEntry(_))));
+        bytes[HEADER_LEN + 24..HEADER_LEN + 32].copy_from_slice(&(2 * PAGE_BYTES).to_le_bytes());
+        assert!(matches!(
+            decode(&bytes),
+            Err(TitleMapError::InvalidEntry(_))
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -467,9 +496,15 @@ mod tests {
             sequence: 1,
         };
         let frame = crate::wire::encode_submission(&submission).expect("encode");
-        assert_ne!(decode(&frame).map(|_| ()), Ok(()), "a submission is not a chunk");
+        assert_ne!(
+            decode(&frame).map(|_| ()),
+            Ok(()),
+            "a submission is not a chunk"
+        );
         assert_eq!(
-            crate::wire::decode_submission(&frame).expect("submission").sequence,
+            crate::wire::decode_submission(&frame)
+                .expect("submission")
+                .sequence,
             1,
             "the existing frame still decodes exactly as before"
         );
@@ -478,8 +513,14 @@ mod tests {
     #[test]
     fn the_range_and_page_caps_are_enforced() {
         let too_many = vec![range(0x1_0000, 1, 0, PAGE_BYTES); MAX_RANGES + 1];
-        assert!(matches!(chunks(1, &too_many), Err(TitleMapError::TooMany(_))));
+        assert!(matches!(
+            chunks(1, &too_many),
+            Err(TitleMapError::TooMany(_))
+        ));
         let too_many_pages = vec![range(0x1_0000, 1, 0, (MAX_MAPPED_PAGES + 1) * PAGE_BYTES)];
-        assert!(matches!(chunks(1, &too_many_pages), Err(TitleMapError::TooMany(_))));
+        assert!(matches!(
+            chunks(1, &too_many_pages),
+            Err(TitleMapError::TooMany(_))
+        ));
     }
 }

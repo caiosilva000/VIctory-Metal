@@ -37,8 +37,8 @@ use victory_metal::MetalTransport;
 use victory_metal::VmBufferId;
 use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
 use victory_metal::macos::registry::{
-    compute_threadgroup_from_dxil_container, encode_compute_threadgroup_state, FunctionRole,
-    PipelineKey, PipelineRegistry, StageLibrary,
+    FunctionRole, PipelineKey, PipelineRegistry, StageLibrary,
+    compute_threadgroup_from_dxil_container, encode_compute_threadgroup_state,
 };
 use victory_metal::wire::{BufferBinding, Dispatch3d};
 use victory_metal::wire_v3::{CommandV3, PipelineRef, SubmissionV3};
@@ -241,12 +241,18 @@ fn a_registered_compute_pso_dispatches_with_its_parsed_threadgroup() {
 
     // 3. The registry stores the declared size on the pipeline entry.
     let mut registry = PipelineRegistry::new(&transport).expect("registry");
-    let key = PipelineKey::from_stages(&stages, victory_metal::macos::registry::PipelineStage::Compute, &state);
+    let key = PipelineKey::from_stages(
+        &stages,
+        victory_metal::macos::registry::PipelineStage::Compute,
+        &state,
+    );
     let id = registry
         .register_compute_stages(key, &stages, &state)
         .expect("staged compute registration");
     assert_eq!(
-        registry.get(id).and_then(|entry| entry.compute_threadgroup()),
+        registry
+            .get(id)
+            .and_then(|entry| entry.compute_threadgroup()),
         Some(declared),
         "the registered pipeline carries its threadgroup size"
     );
@@ -361,7 +367,9 @@ fn a_compute_pso_without_threadgroup_metadata_registers_as_missing() {
         .register_compute_stages(key, &stages, state)
         .expect("the registry registers a compute pipeline with no threadgroup record");
     assert_eq!(
-        registry.get(id).and_then(|entry| entry.compute_threadgroup()),
+        registry
+            .get(id)
+            .and_then(|entry| entry.compute_threadgroup()),
         None,
         "the registered pipeline reports `missing`, not a guessed size"
     );
@@ -398,7 +406,5 @@ fn a_compute_pso_without_threadgroup_metadata_registers_as_missing() {
         0,
         "registration and a refused Dispatch encode nothing"
     );
-    eprintln!(
-        "compute threadgroup missing proof: registry reports None; wire refused `{text}`"
-    );
+    eprintln!("compute threadgroup missing proof: registry reports None; wire refused `{text}`");
 }

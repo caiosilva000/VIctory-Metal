@@ -1021,13 +1021,12 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, WireError> {
 /// [`MAX_REPLY_REASON_BYTES`]; an empty reason is encoded as no trailer. The
 /// four-byte legacy payload is always the prefix, so the sequence and status
 /// a legacy reader inspects are unchanged.
-pub fn encode_reply_with_reason(
-    reply: &Reply,
-    reason: Option<&str>,
-) -> Result<Vec<u8>, WireError> {
+pub fn encode_reply_with_reason(reply: &Reply, reason: Option<&str>) -> Result<Vec<u8>, WireError> {
     validate_sequence(reply.sequence)?;
 
-    let reason = reason.map(bound_reply_reason).filter(|text| !text.is_empty());
+    let reason = reason
+        .map(bound_reply_reason)
+        .filter(|text| !text.is_empty());
     let payload_len = REPLY_PAYLOAD_LEN
         + reason
             .as_ref()
@@ -1095,8 +1094,8 @@ pub fn decode_reply_with_reason(bytes: &[u8]) -> Result<ReplyWithReason, WireErr
         if len == 0 || len > MAX_REPLY_REASON_BYTES {
             return Err(WireError::MalformedReplyReason);
         }
-        let text = std::str::from_utf8(reader.bytes(len)?)
-            .map_err(|_| WireError::MalformedReplyReason)?;
+        let text =
+            std::str::from_utf8(reader.bytes(len)?).map_err(|_| WireError::MalformedReplyReason)?;
         if !reader.is_empty() {
             return Err(WireError::TrailingBytes);
         }
@@ -1321,9 +1320,7 @@ fn descriptor_table_encoded_len(table: &DescriptorTable) -> Result<usize, WireEr
         return Err(WireError::ZeroDescriptorCount);
     }
     if table.bindings.len() > MAX_DESCRIPTOR_BINDINGS {
-        return Err(WireError::TooManyDescriptorBindings(
-            table.bindings.len(),
-        ));
+        return Err(WireError::TooManyDescriptorBindings(table.bindings.len()));
     }
     for binding in &table.bindings {
         validate_binding(binding)?;
@@ -2231,8 +2228,8 @@ mod tests {
             encode_submission_with_list(&submission, Some(list_identity())).expect("encode");
         assert_eq!(frame, unhex(GOLDEN_GRAPHICS));
 
-        let (decoded, list) = decode_submission_with_list(&unhex(GOLDEN_GRAPHICS))
-            .expect("graphics golden decodes");
+        let (decoded, list) =
+            decode_submission_with_list(&unhex(GOLDEN_GRAPHICS)).expect("graphics golden decodes");
         assert_eq!(decoded, submission);
         assert_eq!(list, Some(list_identity()));
     }
@@ -2313,8 +2310,8 @@ mod tests {
             sequence: 2,
             commands: vec![Command::DrawIndexed(draw_indexed())],
         };
-        let decoded = decode_submission(&encode_submission(&submission).expect("encode"))
-            .expect("decode");
+        let decoded =
+            decode_submission(&encode_submission(&submission).expect("encode")).expect("decode");
         let Command::DrawIndexed(draw) = &decoded.commands[0] else {
             panic!("expected indexed draw, got {:?}", decoded.commands[0]);
         };
@@ -2334,8 +2331,8 @@ mod tests {
             sequence: 2,
             commands: vec![Command::Draw(draw())],
         };
-        let decoded = decode_submission(&encode_submission(&submission).expect("encode"))
-            .expect("decode");
+        let decoded =
+            decode_submission(&encode_submission(&submission).expect("encode")).expect("decode");
         let Command::Draw(draw) = &decoded.commands[0] else {
             panic!("expected draw, got {:?}", decoded.commands[0]);
         };
@@ -2354,8 +2351,8 @@ mod tests {
             sequence: 2,
             commands: vec![Command::DispatchMesh(dispatch_mesh())],
         };
-        let decoded = decode_submission(&encode_submission(&submission).expect("encode"))
-            .expect("decode");
+        let decoded =
+            decode_submission(&encode_submission(&submission).expect("encode")).expect("decode");
         let Command::DispatchMesh(dispatch) = &decoded.commands[0] else {
             panic!("expected mesh dispatch, got {:?}", decoded.commands[0]);
         };
@@ -2392,8 +2389,8 @@ mod tests {
             sequence: 2,
             commands: vec![Command::ResourceBarrier(barrier())],
         };
-        let decoded = decode_submission(&encode_submission(&submission).expect("encode"))
-            .expect("decode");
+        let decoded =
+            decode_submission(&encode_submission(&submission).expect("encode")).expect("decode");
         let Command::ResourceBarrier(decoded_barrier) = &decoded.commands[0] else {
             panic!("expected barrier, got {:?}", decoded.commands[0]);
         };
@@ -2431,8 +2428,8 @@ mod tests {
             sequence: 2,
             commands: vec![Command::SetPipeline(set_pipeline())],
         };
-        let decoded = decode_submission(&encode_submission(&submission).expect("encode"))
-            .expect("decode");
+        let decoded =
+            decode_submission(&encode_submission(&submission).expect("encode")).expect("decode");
         assert_eq!(
             decoded.commands[0],
             Command::SetPipeline(SetPipeline { pipeline_id: 7 })
@@ -2453,8 +2450,8 @@ mod tests {
             sequence: 2,
             commands: vec![Command::RootConstants(root_constants())],
         };
-        let decoded = decode_submission(&encode_submission(&submission).expect("encode"))
-            .expect("decode");
+        let decoded =
+            decode_submission(&encode_submission(&submission).expect("encode")).expect("decode");
         let Command::RootConstants(constants) = &decoded.commands[0] else {
             panic!("expected root constants, got {:?}", decoded.commands[0]);
         };
@@ -2508,8 +2505,8 @@ mod tests {
             sequence: 2,
             commands: vec![Command::DescriptorTable(descriptor_table())],
         };
-        let decoded = decode_submission(&encode_submission(&submission).expect("encode"))
-            .expect("decode");
+        let decoded =
+            decode_submission(&encode_submission(&submission).expect("encode")).expect("decode");
         let Command::DescriptorTable(table) = &decoded.commands[0] else {
             panic!("expected descriptor table, got {:?}", decoded.commands[0]);
         };
@@ -2836,8 +2833,8 @@ mod tests {
             sequence: 0x1122_3344,
             status: ReplyStatus::ExecutionFailed,
         };
-        let frame = encode_reply_with_reason(&reply, Some("a host reason"))
-            .expect("encode extended reply");
+        let frame =
+            encode_reply_with_reason(&reply, Some("a host reason")).expect("encode extended reply");
 
         // This is exactly what a prefix-only legacy reader reads: the magic,
         // the frozen header through the sequence, and the status word.
