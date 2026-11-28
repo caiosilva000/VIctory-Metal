@@ -141,6 +141,11 @@ struct List {
     /// ([`note_state_flush`]).
     #[cfg(windows)]
     last_pipeline: std::sync::atomic::AtomicU64,
+    /// Guest texture uploads recorded for this list's current submission
+    /// (ADR-069): the per-submission cap ([`MAX_GUEST_TEXTURE_UPLOADS`]) is
+    /// counted here, cleared by `Reset` and `Close`.
+    #[cfg(windows)]
+    metal_uploads: std::sync::atomic::AtomicU32,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -264,6 +269,84 @@ pub(crate) fn with_metal(
 #[cfg(windows)]
 fn metal_list(this: This) -> bool {
     crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal && !this.is_null()
+}
+
+/// CPU-written texture uploads one list submission carries at most
+/// (ADR-069). A bind that needs more leaves the rest pending and counts them
+/// as dropped, so a later submission retries rather than losing the write.
+#[cfg(windows)]
+pub(crate) const MAX_GUEST_TEXTURE_UPLOADS: u32 = 64;
+
+/// The current submission's upload count.
+#[cfg(windows)]
+fn metal_uploads(this: This) -> &'static std::sync::atomic::AtomicU32 {
+    // SAFETY: the title passes one of our lists, and the field lives as long
+    // as the list the caller is recording into.
+    unsafe { &(*this.cast::<List>()).metal_uploads }
+}
+
+/// Records one `CopyBufferToTexture` per dirty texture, before the bind or
+/// copy that samples it is recorded.
+///
+/// The upload is taken only after the cap is checked, so a texture over the
+/// cap stays pending for the next submission (and is counted dropped here by
+/// [`take_dirty_texture_uploads`]). A refused upload is put back so a later
+/// bind can retry it once the cause (a missing resolver, a full host
+/// registry) is gone. A texture with no pending write costs one map lookup.
+#[cfg(windows)]
+fn flush_dirty_texture_uploads(
+    producer: &mut crate::native_metal::producer::MetalProducer,
+    handles: &[u64],
+    recorded: &std::sync::atomic::AtomicU32,
+) {
+    use std::sync::atomic::Ordering;
+
+    if handles.is_empty() {
+        return;
+    }
+    let used = u64::from(recorded.load(Ordering::Relaxed));
+    let remaining = usize::try_from(u64::from(MAX_GUEST_TEXTURE_UPLOADS).saturating_sub(used))
+        .unwrap_or(0);
+    let batch = crate::resource::take_dirty_texture_uploads(handles, remaining);
+    for pending in batch.uploads {
+        let request = pending.request(producer.identity());
+        match crate::native_metal::copy::record_guest_texture_upload(producer, &request) {
+            Ok(_) => {
+                recorded.fetch_add(1, Ordering::Relaxed);
+                census::note_texture_upload(request.guest_len);
+            }
+            Err(error) => {
+                crate::resource::restore_dirty_texture_upload(pending);
+                census::note_texture_upload_refused();
+                tracing::warn!(
+                    handle = format_args!("{:#x}", request.destination.allocation_id),
+                    %error,
+                    "VICTORY_BACKEND=metal: a CPU-written texture upload was refused"
+                );
+            }
+        }
+    }
+}
+
+/// The distinct registered texture handles of one descriptor table, in a
+/// stable order. Sampler entries and buffers are not textures.
+#[cfg(windows)]
+fn table_texture_handles(
+    table: &victory_metal::wire_v3::DescriptorTableV3,
+) -> Vec<u64> {
+    use victory_metal::wire_v3::DescriptorTableEntryV3;
+
+    let mut handles: Vec<u64> = table
+        .bindings
+        .iter()
+        .filter_map(|entry| match entry {
+            DescriptorTableEntryV3::Texture(handle) => Some(*handle),
+            DescriptorTableEntryV3::Buffer(_) | DescriptorTableEntryV3::Sampler(_) => None,
+        })
+        .collect();
+    handles.sort_unstable();
+    handles.dedup();
+    handles
 }
 
 /// Guest-side command census.
@@ -457,6 +540,65 @@ pub(crate) mod census {
         }
     }
 
+    /// Guest texture uploads (ADR-069): the CPU-written ranges that reached
+    /// the host before a draw or copy sampled them, their bytes, and the
+    /// writes no upload could carry. Counters only, never payloads.
+    static TEXTURE_UPLOADS: AtomicU64 = AtomicU64::new(0);
+    static TEXTURE_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+    static TEXTURE_UPLOAD_REFUSED: AtomicU64 = AtomicU64::new(0);
+    static TEXTURE_UPLOAD_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts one upload recorded before a bind, with its pitched byte range
+    /// length. Logs the four upload counters at the first upload and each
+    /// power of two after it: bounded, and at the same cadence as the command
+    /// census.
+    pub(crate) fn note_texture_upload(bytes: u64) {
+        let uploads = TEXTURE_UPLOADS.fetch_add(1, Ordering::Relaxed) + 1;
+        let total = TEXTURE_UPLOAD_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if uploads.is_power_of_two() {
+            tracing::info!(
+                guest_texture_uploads = uploads,
+                guest_texture_upload_bytes = total,
+                guest_texture_upload_refused = TEXTURE_UPLOAD_REFUSED.load(Ordering::Relaxed),
+                guest_texture_upload_dropped = TEXTURE_UPLOAD_DROPPED.load(Ordering::Relaxed),
+                "guest texture upload census (cumulative; CPU-written ranges carried to the host)"
+            );
+        }
+    }
+
+    /// Counts one write or upload the seam could not carry.
+    pub(crate) fn note_texture_upload_refused() {
+        TEXTURE_UPLOAD_REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts dirty texture uploads left for a later submission (the
+    /// per-submission cap, a superseded write, or a full registry).
+    pub(crate) fn note_texture_upload_dropped(count: u64) {
+        if count != 0 {
+            TEXTURE_UPLOAD_DROPPED.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// The four upload counters: uploads, bytes, refused, dropped (tests).
+    #[cfg(test)]
+    pub(crate) fn texture_upload_counts() -> [u64; 4] {
+        [
+            TEXTURE_UPLOADS.load(Ordering::Relaxed),
+            TEXTURE_UPLOAD_BYTES.load(Ordering::Relaxed),
+            TEXTURE_UPLOAD_REFUSED.load(Ordering::Relaxed),
+            TEXTURE_UPLOAD_DROPPED.load(Ordering::Relaxed),
+        ]
+    }
+
+    /// Zeroes the upload counters (tests only: process-wide).
+    #[cfg(test)]
+    pub(crate) fn reset_texture_uploads_for_test() {
+        TEXTURE_UPLOADS.store(0, Ordering::Relaxed);
+        TEXTURE_UPLOAD_BYTES.store(0, Ordering::Relaxed);
+        TEXTURE_UPLOAD_REFUSED.store(0, Ordering::Relaxed);
+        TEXTURE_UPLOAD_DROPPED.store(0, Ordering::Relaxed);
+    }
+
     /// Four counters for one method.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Counts {
@@ -574,6 +716,10 @@ pub(crate) mod census {
             calls = census.calls(),
             dropped = census.dropped(),
             refused = census.refused(),
+            guest_texture_uploads = TEXTURE_UPLOADS.load(Ordering::Relaxed),
+            guest_texture_upload_bytes = TEXTURE_UPLOAD_BYTES.load(Ordering::Relaxed),
+            guest_texture_upload_refused = TEXTURE_UPLOAD_REFUSED.load(Ordering::Relaxed),
+            guest_texture_upload_dropped = TEXTURE_UPLOAD_DROPPED.load(Ordering::Relaxed),
             "guest command census (cumulative; forwarded commands per entry point, and calls dropped or refused by name)"
         );
         if !census.sentinels.is_empty() {
@@ -604,6 +750,7 @@ pub(crate) mod census {
         }
         *SENTINELS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *SIGNATURE_MISSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        reset_texture_uploads_for_test();
     }
 
     #[cfg(test)]
@@ -2049,8 +2196,13 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
     } else {
         victory_shader::emit::ROOT_CBV_SPACE as u16
     };
+    let texture_handles = table_texture_handles(&table);
+    let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
     let mut recorded = None;
     with_metal(this, |producer| {
+        if let Some(slot) = upload_slot {
+            flush_dirty_texture_uploads(producer, &texture_handles, slot);
+        }
         let result = producer.set_graphics_descriptor_table_at(table, space);
         recorded = Some(result.is_ok());
         result
@@ -2169,8 +2321,13 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
     } else {
         victory_shader::emit::ROOT_CBV_SPACE as u16
     };
+    let texture_handles = table_texture_handles(&table);
+    let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
     let mut recorded = None;
     with_metal(this, |producer| {
+        if let Some(slot) = upload_slot {
+            flush_dirty_texture_uploads(producer, &texture_handles, slot);
+        }
         let result = producer.set_compute_descriptor_table_at(table, space);
         recorded = Some(result.is_ok());
         result
@@ -2597,6 +2754,8 @@ fn new_list(
         metal_retained: Default::default(),
         #[cfg(windows)]
         last_pipeline: Default::default(),
+        #[cfg(windows)]
+        metal_uploads: Default::default(),
     });
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
@@ -2657,6 +2816,9 @@ extern "system" fn close(this: This) -> HRESULT {
                 {
                     return error.hresult();
                 }
+                // The next submission starts with a fresh upload budget.
+                list.metal_uploads
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
             }
             return S_OK;
         }
@@ -2680,6 +2842,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let held = restart(this);
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &*this.cast::<List>() };
+        list.metal_uploads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
             let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(metal) = metal.as_mut()
@@ -3087,6 +3251,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 0,
             ],
         );
+        let source_texture = crate::resource::texture_memory(src)
+            .is_some()
+            .then(|| texture_entry(src as usize, 0).ok())
+            .flatten();
+        let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
         match with_metal(this, |producer| {
             if let (Some((to, to_size)), Some((from, from_size))) = (
                 crate::resource::buffer_bytes(dst),
@@ -3118,6 +3287,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if crate::resource::texture_memory(dst).is_some()
                 && crate::resource::texture_memory(src).is_some()
             {
+                if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
+                    flush_dirty_texture_uploads(producer, &[handle], slot);
+                }
                 return copy_texture_resource(producer, dst, src);
             }
             producer.refuse(
@@ -3297,6 +3469,10 @@ extern "system" fn copy_texture_region(
         let copy_refused = |why: &'static str| {
             ProducerError::unsupported_opcode(why, victory_metal::wire_v3::OP_COPY_TEXTURE_REGION)
         };
+        let source_texture = (src.kind == 0)
+            .then(|| texture_entry(src.resource as usize, 0).ok())
+            .flatten();
+        let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
         match with_metal(this, |producer| {
             // A buffer footprint is an upload (buffer -> texture) or a
             // readback (texture -> buffer). The upload has a Wire v3 command;
@@ -3410,6 +3586,9 @@ extern "system" fn copy_texture_region(
             }
             if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
                 crate::resource::note_copy_destination(base as u64);
+            }
+            if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
+                flush_dirty_texture_uploads(producer, &[handle], slot);
             }
             producer.copy_texture_region(from, to, origin, [x, y, z], size)
         }) {
@@ -3679,11 +3858,18 @@ extern "system" fn resolve(
             census::Method::Resolve,
             [u64::from(dst_sub), u64::from(src_sub), u64::from(format), 0],
         );
+        let source_handle = crate::resource::texture_memory(src)
+            .map(|(base, _)| base as u64)
+            .filter(|handle| crate::native_metal::queue::texture_registered(*handle));
+        let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
         match with_metal(this, |producer| {
             let to = metal_subresource(dst, dst_sub)?;
             let from = metal_subresource(src, src_sub)?;
             if let Some((base, _)) = crate::resource::texture_memory(dst) {
                 crate::resource::note_copy_destination(base as u64);
+            }
+            if let (Some(handle), Some(slot)) = (source_handle, upload_slot) {
+                flush_dirty_texture_uploads(producer, &[handle], slot);
             }
             producer.resolve_subresource(from, to)
         }) {
