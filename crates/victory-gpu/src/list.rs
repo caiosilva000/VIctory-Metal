@@ -322,9 +322,10 @@ fn flush_dirty_texture_uploads(
             }
             Err(error) => {
                 crate::resource::restore_dirty_texture_upload(pending);
-                census::note_texture_upload_refused();
+                census::note_texture_upload_refused(error.refusal());
                 tracing::warn!(
                     handle = format_args!("{:#x}", request.destination.allocation_id),
+                    reason = error.refusal().name(),
                     %error,
                     "VICTORY_BACKEND=metal: a CPU-written texture upload was refused"
                 );
@@ -672,6 +673,137 @@ pub(crate) mod census {
     static TEXTURE_UPLOAD_REFUSED: AtomicU64 = AtomicU64::new(0);
     static TEXTURE_UPLOAD_DROPPED: AtomicU64 = AtomicU64::new(0);
 
+    /// The fixed vocabulary one guest texture-upload refusal is counted
+    /// under.
+    ///
+    /// Boot #48's whole boot carried three refused uploads and no name for
+    /// any of them. A refusal is now counted under one of these names, never
+    /// under free text, so the census key count is bounded by the vocabulary
+    /// (see [`MAX_UPLOAD_REFUSAL_REASONS`]) rather than by what a title does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum UploadRefusal {
+        /// The guest range resolved to no share allocation (`no shared xmem
+        /// range`) or a share file that is missing or empty.
+        NoXmemBacking,
+        /// The share table knows the range but it is not one contiguous
+        /// shared allocation (the fragmented startup allocation).
+        FragmentedXmem,
+        /// The range is memory this backend committed (a heap it created, a
+        /// title-mapped address) with no host-visible share backing.
+        BackendCommitted,
+        /// The share table refused the range for a reason other than backing.
+        RangeNotShared,
+        /// No [`GuestRangeResolver`](crate::native_metal::bindings::GuestRangeResolver)
+        /// is installed in this process.
+        NoResolver,
+        /// The upload names a zero guest address.
+        ZeroAddress,
+        /// The upload's byte range is empty.
+        ZeroLength,
+        /// The upload's source row pitch is zero.
+        ZeroPitch,
+        /// The destination box has a zero extent.
+        ZeroExtent,
+        /// The destination box covers more than the one depth slice a wire
+        /// copy carries.
+        DepthNotOne,
+        /// The destination texture identity (allocation or generation) is zero.
+        DestinationUnbound,
+        /// The byte range leaves the backing window it resolved to.
+        SizeExceedsRange,
+        /// The in-allocation source offset is not 4-byte aligned.
+        OffsetMisaligned,
+        /// A guest or in-allocation byte offset overflowed.
+        RangeOverflow,
+        /// The format has no texel layout the upload seam can carry.
+        FormatUnsupported,
+        /// The texture's console layout is not linear, so no one pitched row
+        /// range can name it.
+        LayoutNotLinear,
+        /// The box, pitch or block shape is not one pitched range of rows.
+        ShapeUnsupported,
+        /// The resource names no guest memory or no console layout at all.
+        NoGuestRange,
+        /// The bounded pending-upload registry is full.
+        RegistryFull,
+        /// The producer or its sink refused the recorded copy.
+        ProducerRefused,
+        /// A refusal with no more specific name.
+        RangeInvalid,
+    }
+
+    impl UploadRefusal {
+        /// Every name, in discriminant order.
+        pub(crate) const NAMES: [&'static str; 21] = [
+            "no-xmem-backing",
+            "fragmented-xmem",
+            "backend-committed",
+            "range-not-shared",
+            "no-resolver",
+            "zero-address",
+            "zero-length",
+            "zero-pitch",
+            "zero-extent",
+            "depth-not-one",
+            "destination-unbound",
+            "size-exceeds-range",
+            "offset-misaligned",
+            "range-overflow",
+            "format-unsupported",
+            "layout-not-linear",
+            "shape-unsupported",
+            "no-guest-range",
+            "registry-full",
+            "producer-refused",
+            "range-invalid",
+        ];
+
+        /// The census name of this refusal.
+        pub(crate) fn name(self) -> &'static str {
+            Self::NAMES[self as usize]
+        }
+    }
+
+    /// The most distinct upload-refusal names one census line lists.
+    ///
+    /// The vocabulary is closed at [`UploadRefusal::NAMES`], so this cap
+    /// cannot bind today; it keeps the line bounded if the vocabulary ever
+    /// grows past it, and the tail is then folded into `omitted`.
+    pub(crate) const MAX_UPLOAD_REFUSAL_REASONS: usize = 24;
+
+    static UPLOAD_REFUSED_BY_REASON: [AtomicU64; UploadRefusal::NAMES.len()] =
+        [const { AtomicU64::new(0) }; UploadRefusal::NAMES.len()];
+
+    /// Folds a reason list to [`MAX_UPLOAD_REFUSAL_REASONS`] keys, summing
+    /// the tail into `omitted` so the published line stays bounded.
+    pub(crate) fn bounded_reason_pairs(
+        mut pairs: Vec<(&'static str, u64)>,
+    ) -> Vec<(&'static str, u64)> {
+        if pairs.len() <= MAX_UPLOAD_REFUSAL_REASONS {
+            return pairs;
+        }
+        let omitted: u64 = pairs[MAX_UPLOAD_REFUSAL_REASONS..]
+            .iter()
+            .map(|(_, count)| *count)
+            .sum();
+        pairs.truncate(MAX_UPLOAD_REFUSAL_REASONS - 1);
+        pairs.push(("omitted", omitted));
+        pairs
+    }
+
+    /// The upload refusals by reason, in vocabulary order, with zeroes
+    /// omitted.
+    pub(crate) fn texture_upload_refusals_by_reason() -> Vec<(&'static str, u64)> {
+        let pairs: Vec<(&'static str, u64)> = UploadRefusal::NAMES
+            .iter()
+            .copied()
+            .zip(UPLOAD_REFUSED_BY_REASON.iter())
+            .map(|(name, count)| (name, count.load(Ordering::Relaxed)))
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        bounded_reason_pairs(pairs)
+    }
+
     /// Counts one upload recorded before a bind, with its pitched byte range
     /// length. Logs the four upload counters at the first upload and each
     /// power of two after it: bounded, and at the same cadence as the command
@@ -690,9 +822,12 @@ pub(crate) mod census {
         }
     }
 
-    /// Counts one write or upload the seam could not carry.
-    pub(crate) fn note_texture_upload_refused() {
+    /// Counts one write or upload the seam could not carry, under a fixed
+    /// reason: the total stays comparable with earlier boots and the reason
+    /// is what says which fix is missing.
+    pub(crate) fn note_texture_upload_refused(reason: UploadRefusal) {
         TEXTURE_UPLOAD_REFUSED.fetch_add(1, Ordering::Relaxed);
+        UPLOAD_REFUSED_BY_REASON[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts dirty texture uploads left for a later submission (the
@@ -721,6 +856,9 @@ pub(crate) mod census {
         TEXTURE_UPLOAD_BYTES.store(0, Ordering::Relaxed);
         TEXTURE_UPLOAD_REFUSED.store(0, Ordering::Relaxed);
         TEXTURE_UPLOAD_DROPPED.store(0, Ordering::Relaxed);
+        for count in &UPLOAD_REFUSED_BY_REASON {
+            count.store(0, Ordering::Relaxed);
+        }
         COPY_BYTES.store(0, Ordering::Relaxed);
         DSTORAGE_COMPLETED_BYTES.store(0, Ordering::Relaxed);
     }
@@ -871,6 +1009,8 @@ pub(crate) mod census {
         let forwarded = |method| census.method(method).forwarded;
         let calls = |method| census.method(method).calls;
         let refused = |method| census.method(method).refused;
+        // Read once, published under both upload names in the same line.
+        let upload_refusals = texture_upload_refusals_by_reason();
         tracing::info!(
             frame,
             draws = forwarded(Method::DrawInstanced),
@@ -895,6 +1035,11 @@ pub(crate) mod census {
             write_subresource_calls = calls(Method::WriteSubresource),
             write_subresource_refused = refused(Method::WriteSubresource),
             copy_memory_calls = calls(Method::CopyMemory),
+            // Lowered onto `CopyBuffer` (no named drop left): a forwarded
+            // call is a wire copy, a refused one names its reason in the
+            // telemetry refusal census.
+            copy_memory_forwarded = forwarded(Method::CopyMemory),
+            copy_memory_refused = refused(Method::CopyMemory),
             copy_bytes = COPY_BYTES.load(Ordering::Relaxed),
             calls = census.calls(),
             dropped = census.dropped(),
@@ -910,6 +1055,13 @@ pub(crate) mod census {
             xmem_tex_upload_bytes = TEXTURE_UPLOAD_BYTES.load(Ordering::Relaxed),
             xmem_tex_upload_refused = TEXTURE_UPLOAD_REFUSED.load(Ordering::Relaxed),
             xmem_tex_upload_dropped = TEXTURE_UPLOAD_DROPPED.load(Ordering::Relaxed),
+            // Why each refusal happened, under the fixed `UploadRefusal`
+            // vocabulary: Boot #48's three refusals had no name anywhere.
+            guest_texture_upload_refused_by_reason = ?upload_refusals,
+            xmem_tex_upload_refused_by_reason = ?upload_refusals,
+            // The created-range resolver's own refusals (heap table,
+            // title-mapped address, fragmented xmem, committed title memory).
+            created_range_refused_by_reason = ?crate::native_metal::queue::created_range_refusal_pairs(),
             dstorage_completed_bytes = DSTORAGE_COMPLETED_BYTES.load(Ordering::Relaxed),
             "guest command census (cumulative; forwarded commands per entry point, and calls dropped or refused by name)"
         );
@@ -4564,10 +4716,31 @@ extern "system" fn clear_dsv(
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
-        // Wire v3 carries no CopyMemoryToMemoryX command, and the native
-        // backend has no host D3D12 list to defer it on: count the call as a
-        // drop rather than let it disappear.
-        census::enter(census::Method::CopyMemory, [len, 0, 0, 0]).dropped();
+        // Wire v3 has no CopyMemoryToMemoryX command, but it does carry the
+        // equivalent `CopyBuffer`: both guest ranges are resolved, registered
+        // and lowered exactly as `CopyBufferRegion`'s are, so the call is no
+        // longer a named drop.
+        let entry = census::enter(census::Method::CopyMemory, [len, dst, src, 0]);
+        match with_metal(this, |producer| {
+            let (source, destination) =
+                crate::native_metal::queue::register_copy_buffers((src, len), (dst, len))
+                    .map_err(|error| {
+                        registration_refusal(
+                            "CopyMemoryToMemoryX: a range is not registered with the host",
+                            error,
+                        )
+                    })?;
+            lower_copy_memory(producer, &source, src, &destination, dst, len)
+        }) {
+            MetalRun::Forwarded => {
+                census::note_copy_bytes(len);
+                entry.forwarded();
+            }
+            MetalRun::Refused => entry.refused(),
+            // A null list names no producer; the call is still counted, not
+            // silently lost.
+            MetalRun::NotRun => entry.dropped(),
+        }
         return;
     }
     #[cfg(windows)]
@@ -4583,6 +4756,71 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
+}
+
+/// The in-allocation byte offset of `address` inside the resolved `range`.
+///
+/// The same relation a root buffer view and a guest texture upload use: the
+/// share window starts at the allocation's `byte_offset` and the guest
+/// address's page offset is exact, so an unaligned address stays exact.
+#[cfg(any(windows, test))]
+fn range_offset(range: &crate::native_metal::bindings::GuestRange, address: u64) -> Option<u64> {
+    range
+        .byte_offset
+        .checked_add(address & (crate::native_metal::bindings::PAGE - 1))
+}
+
+/// Lowers one `CopyMemoryToMemoryX` of two already-resolved ranges onto a
+/// `CopyBuffer` command.
+///
+/// `CopyMemoryToMemoryX` names guest GPU addresses, so the caller resolves
+/// both ranges (and registers their allocations) first. Same-allocation
+/// overlap is refused by name: a wire buffer copy has no `memmove` ordering,
+/// so one command reading and writing the same bytes is undefined.
+#[cfg(any(windows, test))]
+fn lower_copy_memory(
+    producer: &mut crate::native_metal::producer::MetalProducer,
+    source: &crate::native_metal::bindings::GuestRange,
+    source_address: u64,
+    destination: &crate::native_metal::bindings::GuestRange,
+    destination_address: u64,
+    len: u64,
+) -> Result<(), crate::native_metal::producer::ProducerError> {
+    use crate::native_metal::producer::{ProducerError, ResourceId};
+
+    let refuse = |why: &'static str| {
+        ProducerError::unsupported_opcode(why, victory_metal::wire_v3::OP_COPY_BUFFER)
+    };
+    if len == 0 || !len.is_multiple_of(4) {
+        return Err(refuse(
+            "CopyMemoryToMemoryX: the byte length is zero or not 4-byte aligned",
+        ));
+    }
+    let source_offset = range_offset(source, source_address)
+        .ok_or_else(|| refuse("CopyMemoryToMemoryX: the source offset overflows"))?;
+    let destination_offset = range_offset(destination, destination_address)
+        .ok_or_else(|| refuse("CopyMemoryToMemoryX: the destination offset overflows"))?;
+    if !source_offset.is_multiple_of(4) || !destination_offset.is_multiple_of(4) {
+        return Err(refuse(
+            "CopyMemoryToMemoryX: a guest address is not 4-byte aligned",
+        ));
+    }
+    if source.allocation_id == destination.allocation_id
+        && source_offset.abs_diff(destination_offset) < len
+    {
+        return Err(refuse(
+            "CopyMemoryToMemoryX: the source and destination overlap in one allocation",
+        ));
+    }
+    let source = ResourceId::from_range(source)?;
+    let destination = ResourceId::from_range(destination)?;
+    producer.copy_buffer(
+        source,
+        source_offset,
+        destination,
+        destination_offset,
+        len,
+    )
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
@@ -7846,5 +8084,106 @@ mod tests {
             ],
             "each source, refusal and kind is counted under its own name"
         );
+    }
+
+    /// `CopyMemoryToMemoryX` is lowered onto the wire's `CopyBuffer`, not a
+    /// named drop: the offsets are the exact allocation-relative addresses the
+    /// guest named, so the host copies the bytes the call named.
+    #[test]
+    fn copy_memory_lowers_to_one_copy_buffer_with_allocation_offsets() {
+        use crate::native_metal::bindings::{GuestRange, PAGE};
+        use crate::native_metal::producer::{MetalProducer, RecordingSink};
+        use victory_metal::wire_v3::CommandV3;
+
+        let source = GuestRange {
+            allocation_id: 5,
+            generation: 1,
+            byte_offset: 0x1_0000,
+            size: PAGE,
+        };
+        let destination = GuestRange {
+            allocation_id: 9,
+            generation: 1,
+            byte_offset: 0x3_0000,
+            size: PAGE,
+        };
+        let mut producer = MetalProducer::new(2, 1).expect("a list identity");
+        lower_copy_memory(
+            &mut producer,
+            &source,
+            0x1_0a00,
+            &destination,
+            0x3_0040,
+            0x100,
+        )
+        .expect("two registered, non-overlapping ranges are copyable");
+
+        let mut sink = RecordingSink::new();
+        producer.submit(&mut sink).expect("the copy records");
+        let submissions = sink.submissions();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].commands.len(), 1);
+        match &submissions[0].commands[0] {
+            CommandV3::CopyBuffer(copy) => {
+                assert_eq!(copy.src_allocation_id, 5);
+                assert_eq!(copy.src_offset, 0x10000 + 0xa00);
+                assert_eq!(copy.dst_allocation_id, 9);
+                assert_eq!(copy.dst_offset, 0x30000 + 0x40);
+                assert_eq!(copy.length, 0x100);
+            }
+            other => panic!("expected one CopyBuffer, got {other:?}"),
+        }
+    }
+
+    /// A same-allocation copy whose ranges overlap is refused by name: the
+    /// wire copy has no `memmove` ordering, so lowering it would be undefined.
+    #[test]
+    fn copy_memory_overlap_in_one_allocation_is_refused_by_name() {
+        use crate::native_metal::bindings::{GuestRange, PAGE};
+        use crate::native_metal::producer::MetalProducer;
+
+        let range = GuestRange {
+            allocation_id: 5,
+            generation: 1,
+            byte_offset: 0,
+            size: PAGE,
+        };
+        let mut producer = MetalProducer::new(2, 1).expect("a list identity");
+        let error = lower_copy_memory(&mut producer, &range, 0x100, &range, 0x180, 0x100)
+            .expect_err("overlapping ranges cannot be one wire copy");
+        let shown = error.to_string();
+        assert!(shown.contains("overlap"), "{shown}");
+
+        // The adjacent case is not an overlap and still lowers.
+        lower_copy_memory(&mut producer, &range, 0x100, &range, 0x200, 0x100)
+            .expect("adjacent ranges do not overlap");
+    }
+
+    /// Every upload refusal is counted under a fixed name, and the published
+    /// list cannot grow past its cap: an overflow is folded into `omitted`.
+    #[test]
+    fn upload_refusal_reasons_are_fixed_and_the_published_list_is_bounded() {
+        use census::UploadRefusal as Reason;
+
+        census::reset_texture_uploads_for_test();
+        census::note_texture_upload_refused(Reason::FormatUnsupported);
+        census::note_texture_upload_refused(Reason::FormatUnsupported);
+        census::note_texture_upload_refused(Reason::NoXmemBacking);
+        assert_eq!(
+            census::texture_upload_refusals_by_reason(),
+            vec![("no-xmem-backing", 1), ("format-unsupported", 2)]
+        );
+        assert_eq!(census::texture_upload_counts()[2], 3, "the total agrees");
+
+        // The cap is enforced by the fold, not by the caller: one pair per
+        // reason plus a tail becomes `MAX - 1` pairs and one `omitted`.
+        let pairs: Vec<(&'static str, u64)> = (0..census::MAX_UPLOAD_REFUSAL_REASONS + 2)
+            .map(|index| (Reason::NAMES[index % Reason::NAMES.len()], 1))
+            .collect();
+        let folded = census::bounded_reason_pairs(pairs);
+        assert_eq!(folded.len(), census::MAX_UPLOAD_REFUSAL_REASONS);
+        assert_eq!(folded.last(), Some(&("omitted", 2)));
+
+        census::reset_texture_uploads_for_test();
     }
 }

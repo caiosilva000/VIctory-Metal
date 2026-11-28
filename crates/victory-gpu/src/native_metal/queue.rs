@@ -1824,6 +1824,80 @@ pub(crate) fn reset_guest_range_refusals() {
         .unwrap_or_else(|error| error.into_inner()) = RangeRefusalCensus::default();
 }
 
+/// Why the created-range resolver refused a guest range, under fixed names.
+///
+/// The per-range census above names the address once and counts repeats; this
+/// is its class, which the cumulative command census publishes. Boot #48
+/// refused 30 distinct ranges (336.5 MB) with no class total, so the largest
+/// block of unnameable guest memory could not be compared between boots.
+pub(crate) mod created_range_refusals {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The share table knows the range but it is not one contiguous shared
+    /// allocation (the fragmented startup allocation).
+    pub(crate) const FRAGMENTED_XMEM: usize = 0;
+    /// Committed title memory with no host-visible share backing: the share
+    /// table's own name for memory this backend did not create.
+    pub(crate) const BACKEND_COMMITTED: usize = 1;
+    /// A range inside a heap this backend created.
+    pub(crate) const HEAP_TABLE: usize = 2;
+    /// A range at an address the title mapped itself.
+    pub(crate) const TITLE_ADDRESS_TABLE: usize = 3;
+    /// The share table has no range at the address (`no shared xmem range`).
+    pub(crate) const XMEM_UNBACKED: usize = 4;
+    /// The share table refused the range for a reason other than its backing.
+    pub(crate) const SHARE_TABLE_MISS: usize = 5;
+    /// The provider could not pin or retire the backing range.
+    pub(crate) const PIN_FAILED: usize = 6;
+    /// The guest address or descriptor handle was malformed.
+    pub(crate) const MALFORMED: usize = 7;
+
+    /// The static counter names, in the order of the constants above.
+    pub(crate) const NAMES: [&str; 8] = [
+        "fragmented-xmem",
+        "backend-committed",
+        "heap-table",
+        "title-address-table",
+        "xmem-unbacked",
+        "share-table-miss",
+        "pin-failed",
+        "malformed",
+    ];
+
+    static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+
+    /// Counts one refusal class.
+    pub(crate) fn note(reason: usize) {
+        if let Some(count) = COUNTS.get(reason) {
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The counters, in [`NAMES`] order.
+    pub(crate) fn counts() -> [u64; NAMES.len()] {
+        std::array::from_fn(|index| COUNTS[index].load(Relaxed))
+    }
+
+    /// Zeroes every counter: tests start from a known state.
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        for count in &COUNTS {
+            count.store(0, Relaxed);
+        }
+    }
+}
+
+/// The created-range refusals by class, with zeroes omitted, for the
+/// cumulative command census line.
+pub(crate) fn created_range_refusal_pairs() -> Vec<(&'static str, u64)> {
+    created_range_refusals::NAMES
+        .iter()
+        .copied()
+        .zip(created_range_refusals::counts())
+        .filter(|(_, count)| *count != 0)
+        .collect()
+}
+
 /// The installed resolver, wrapped so a range inside memory this backend
 /// created is refused by name.
 ///
@@ -1845,9 +1919,11 @@ impl GuestRangeResolver for CreatedRangeResolver {
             Ok(range) => Ok(range),
             Err(error) => {
                 let branch = crate::resource::guest_range_branch(guest_address, len);
+                let reason = created_range_refusal_reason(branch, &error);
+                created_range_refusals::note(reason);
                 let Some(refusal) = branch.refusal() else {
                     // The share table's own refusal is already named; still
-                    // count it once per distinct range.
+                    // count it once per distinct range and by class.
                     note_refused_guest_range(guest_address, len, branch, &error);
                     return Err(error);
                 };
@@ -1863,6 +1939,46 @@ impl GuestRangeResolver for CreatedRangeResolver {
 
     fn retire(&self, token: u64) -> Result<(), ResolveError> {
         self.inner.retire(token)
+    }
+}
+
+/// The fixed census class of one created-range refusal.
+///
+/// The branch says whether this backend created the memory; inside the share
+/// table the resolver's own reason separates a fragmented allocation from
+/// committed title memory with no share file, which are different fixes.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn created_range_refusal_reason(
+    branch: crate::resource::RangeRefusalBranch,
+    error: &ResolveError,
+) -> usize {
+    use crate::resource::RangeRefusalBranch;
+    match branch {
+        RangeRefusalBranch::Heap(_) => created_range_refusals::HEAP_TABLE,
+        RangeRefusalBranch::AtAddress(_) => created_range_refusals::TITLE_ADDRESS_TABLE,
+        RangeRefusalBranch::ShareTable => match error {
+            ResolveError::Unmapped { .. } => created_range_refusals::XMEM_UNBACKED,
+            // The share provider reports a fragmented allocation as
+            // `Invalid("... not one contiguous shared allocation")` and
+            // committed title memory as `Unsupported("... host-visible ...")`;
+            // match the name, not only the variant, so both spellings land in
+            // their own class.
+            ResolveError::Unsupported(why) | ResolveError::Invalid(why)
+                if why.contains("contiguous") =>
+            {
+                created_range_refusals::FRAGMENTED_XMEM
+            }
+            ResolveError::Unsupported(why) | ResolveError::Invalid(why)
+                if why.contains("host-visible") =>
+            {
+                created_range_refusals::BACKEND_COMMITTED
+            }
+            ResolveError::Retain(_) | ResolveError::Retire(_) => {
+                created_range_refusals::PIN_FAILED
+            }
+            ResolveError::Invalid(_) => created_range_refusals::MALFORMED,
+            ResolveError::Unsupported(_) => created_range_refusals::SHARE_TABLE_MISS,
+        },
     }
 }
 
@@ -4951,6 +5067,97 @@ mod tests {
         );
         let (named, counted, overflow, total) = guest_range_refusal_counts();
         assert_eq!((named, counted, overflow, total), (1, 1, 0, 1));
+        reset_guest_range_refusals();
+    }
+
+    /// The created-range resolver's refusals are counted by class: a
+    /// fragmented share allocation, committed title memory, a heap this
+    /// backend created and a plain xmem miss are different fixes.
+    #[test]
+    fn created_range_refusals_are_counted_by_class() {
+        /// A resolver that refuses every range with one fixed error.
+        struct Refusing(ResolveError);
+
+        impl GuestRangeResolver for Refusing {
+            fn resolve(&self, _: u64, _: u64) -> Result<GuestRange, ResolveError> {
+                Err(self.0.clone())
+            }
+
+            fn retain(&self, _: &GuestRange) -> Result<u64, ResolveError> {
+                Ok(1)
+            }
+
+            fn retire(&self, _: u64) -> Result<(), ResolveError> {
+                Ok(())
+            }
+        }
+
+        let _serial = serialized();
+        reset_guest_range_refusals();
+        created_range_refusals::reset();
+        crate::resource::clear_created_ranges_for_test();
+
+        // The share provider's own spellings: a fragmented allocation is
+        // `Invalid`, committed title memory is `Unsupported`.
+        let fragmented = CreatedRangeResolver {
+            inner: Arc::new(Refusing(ResolveError::Invalid(
+                "the range is not one contiguous shared allocation",
+            ))),
+        };
+        for _ in 0..2 {
+            fragmented
+                .resolve(0x10_0000, 4096)
+                .expect_err("the fragmented range is refused");
+        }
+        let committed = CreatedRangeResolver {
+            inner: Arc::new(Refusing(ResolveError::Unsupported(
+                "the range is committed title memory with no host-visible share backing",
+            ))),
+        };
+        committed
+            .resolve(0x20_0000, 4096)
+            .expect_err("the committed range is refused");
+
+        // A range inside a heap this backend created keeps its own name.
+        crate::resource::note_created_range_for_test(
+            0x30_0000,
+            0x1_0000,
+            crate::resource::CreatedRangeOrigin::Heap,
+        );
+        let heap = CreatedRangeResolver {
+            inner: Arc::new(Refusing(ResolveError::Unmapped {
+                address: 0x30_1000,
+                len: 16,
+            })),
+        };
+        heap.resolve(0x30_1000, 16)
+            .expect_err("the heap range is refused");
+
+        // A range no table knows is the share table's own miss.
+        let unbacked = CreatedRangeResolver {
+            inner: Arc::new(RangeMapResolver::new(&[])),
+        };
+        unbacked
+            .resolve(0x40_0000, 4096)
+            .expect_err("the unbacked range is refused");
+
+        let pairs = created_range_refusal_pairs();
+        assert!(
+            pairs.contains(&("fragmented-xmem", 2)),
+            "fragmented: {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("backend-committed", 1)),
+            "committed: {pairs:?}"
+        );
+        assert!(pairs.contains(&("heap-table", 1)), "heap: {pairs:?}");
+        assert!(
+            pairs.contains(&("xmem-unbacked", 1)),
+            "unbacked: {pairs:?}"
+        );
+
+        crate::resource::clear_created_ranges_for_test();
+        created_range_refusals::reset();
         reset_guest_range_refusals();
     }
 
