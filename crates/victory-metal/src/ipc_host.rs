@@ -521,6 +521,17 @@ impl std::fmt::Debug for HostSecret {
 pub trait BatchExecutor {
     /// Required page alignment for zero-copy buffer registration.
     fn page_size(&self) -> Result<u64, MetalError>;
+    /// Root-argument plan entries whose translated identity the bound pipeline
+    /// did not declare and the deterministic ladder rerouted.
+    ///
+    /// Published with the transport counters (`plan_fallbacks`): a boot can
+    /// tell "every planned entry resolved by its translated identity" from
+    /// "the bound signature lowered that argument and the ladder placed it".
+    /// A reroute is never a refusal; the default is zero for an executor that
+    /// carries no root-argument plan at all.
+    fn plan_fallback_count(&self) -> u64 {
+        0
+    }
     /// Registers a live mapping as a zero-copy Metal buffer.
     fn register_window(&self, ptr: *mut u8, len: usize) -> Result<VmBufferId, MetalError>;
     /// Releases the Metal wrapper, not the backing mapping.
@@ -738,6 +749,10 @@ pub trait BatchExecutor {
 impl BatchExecutor for DirectMetalTransport {
     fn page_size(&self) -> Result<u64, MetalError> {
         Ok(crate::transport::MetalTransport::device_info(self)?.page_size)
+    }
+
+    fn plan_fallback_count(&self) -> u64 {
+        DirectMetalTransport::plan_fallback_count(self)
     }
 
     // The pointer is produced only from `FileMapping`, which owns the mapping
@@ -1201,6 +1216,12 @@ pub struct SessionStats {
     pub compute: ComputeTelemetry,
     /// Every refused submission by fixed class and command family.
     pub refusals: SubmissionRefusalTelemetry,
+    /// Root-argument plan entries the bound signature did not declare and the
+    /// deterministic ladder rerouted instead of refusing the submission.
+    ///
+    /// The transport publishes the same number as `plan_fallbacks`; it is
+    /// neither a refusal nor a plan-less binding.
+    pub plan_fallbacks: u64,
     /// Clear ops the host encoded into accepted v3 submissions (folded
     /// explicit clears plus pass-load clears).
     pub clear_ops_encoded: u64,
@@ -2369,6 +2390,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             host_pipeline_cache_hits: self.host_pipeline_cache_hits,
             compute: self.compute_telemetry(),
             refusals: self.refusal_telemetry(),
+            plan_fallbacks: self.executor.plan_fallback_count(),
             clear_ops_encoded: self.host_clear_ops_encoded,
             clear_ops_folded: self.host_clear_ops_folded,
             clear_ops_pass_load: self.host_clear_ops_pass_load,
