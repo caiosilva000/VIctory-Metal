@@ -2082,6 +2082,18 @@ pub(crate) fn note_pass_attachment(handle: u64, desc: &ResourceDesc) {
     emit_present_surface_census(&mut census);
 }
 
+/// Counts bytes the `DStorage` seam finished decompressing into guest memory,
+/// for the guest command census (`dstorage_completed_bytes`).
+///
+/// The decompressor is `crate::native_metal`'s peer in `victory-hle`
+/// (`modules::dstorage`), which calls this at each completed request. The
+/// counter is cumulative for the boot, one relaxed add per completion, and is
+/// published by [`crate::list`]'s census line together with the copies and the
+/// CPU-written texture ranges those bytes later need.
+pub fn note_dstorage_completed_bytes(bytes: u64) {
+    crate::list::census::note_dstorage_completed_bytes(bytes);
+}
+
 /// Records one texture written as a copy or upload destination.
 pub(crate) fn note_copy_destination(handle: u64) {
     if handle == 0 {
@@ -4204,17 +4216,21 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
     S_OK
 }
 
-extern "system" fn unmap(this: This, sub: u32, _written: *const c_void) {
+extern "system" fn unmap(this: This, sub: u32, written: *const c_void) {
     #[cfg(any(windows, test, target_os = "macos"))]
-    if this.is_null() {
-        telemetry::note_call_failure(
-            call_names::UNMAP,
-            crate::object::S_OK,
-            [u64::from(sub), 0, 0],
-        );
+    {
+        if this.is_null() {
+            telemetry::note_call_failure(
+                call_names::UNMAP,
+                crate::object::S_OK,
+                [u64::from(sub), 0, 0],
+            );
+        } else {
+            note_mapped_texture_write(this, sub, written);
+        }
     }
     #[cfg(not(any(windows, test, target_os = "macos")))]
-    let _ = (this, sub);
+    let _ = (this, sub, written);
 }
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
@@ -4391,44 +4407,56 @@ pub(crate) struct PendingTextureUploadBatch {
     pub(crate) dropped: u64,
 }
 
-/// Distinct textures whose CPU-written subresource is waiting for a bind.
+/// Distinct texture subresources whose CPU-written range is waiting for a
+/// bind.
 ///
-/// One entry per texture (the newest write wins; a superseded write is
-/// counted as dropped). Bounded, so a title cannot grow it without limit.
+/// One entry per texture subresource — the texture's guest handle, its mip and
+/// its array slice — because each subresource is a separate wire copy: a title
+/// that writes mip 0 and then mip 1 before the first bind needs both carried,
+/// not just the newest. A second write to the *same* subresource supersedes the
+/// earlier range (the newest bytes are what guest memory holds) and is counted
+/// as dropped. Bounded, so a title cannot grow it without limit.
 #[cfg(any(windows, test, target_os = "macos"))]
 const MAX_PENDING_TEXTURE_UPLOADS: usize = 1024;
 
+/// The subresource a pending upload writes: guest handle, mip, array slice.
+#[cfg(any(windows, test, target_os = "macos"))]
+type UploadKey = (u64, u16, u16);
+
 #[cfg(any(windows, test, target_os = "macos"))]
 static PENDING_TEXTURE_UPLOADS: std::sync::Mutex<
-    Option<std::collections::BTreeMap<u64, PendingTextureUpload>>,
+    Option<std::collections::BTreeMap<UploadKey, PendingTextureUpload>>,
 > = std::sync::Mutex::new(None);
 
 #[cfg(any(windows, test, target_os = "macos"))]
 fn pending_texture_uploads() -> std::sync::MutexGuard<
     'static,
-    Option<std::collections::BTreeMap<u64, PendingTextureUpload>>,
+    Option<std::collections::BTreeMap<UploadKey, PendingTextureUpload>>,
 > {
     PENDING_TEXTURE_UPLOADS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Records (or supersedes) the pending upload of one texture.
+/// Records (or supersedes) the pending upload of one texture subresource.
 ///
 /// Returns `false` when the bounded registry is full: the write still reached
 /// guest memory, but no later bind can carry it, so the caller names the
-/// refusal. A write that replaces an earlier one before a bind is counted as a
-/// dropped upload: the newest range is what guest memory holds, and the
-/// earlier one is no longer a separate command.
+/// refusal. A write that replaces an earlier one to the same subresource before
+/// a bind is counted as a dropped upload: the newest range is what guest memory
+/// holds, and the earlier one is no longer a separate command. A write to a
+/// *different* subresource of the same texture is a separate copy command and
+/// is kept.
 #[cfg(any(windows, test, target_os = "macos"))]
 fn note_pending_texture_upload(upload: PendingTextureUpload) -> bool {
+    let key = (upload.handle, upload.mip_level, upload.slice);
     let mut map = pending_texture_uploads();
     let map = map.get_or_insert_with(std::collections::BTreeMap::new);
-    if !map.contains_key(&upload.handle) && map.len() >= MAX_PENDING_TEXTURE_UPLOADS {
+    if !map.contains_key(&key) && map.len() >= MAX_PENDING_TEXTURE_UPLOADS {
         crate::list::census::note_texture_upload_dropped(1);
         return false;
     }
-    if map.insert(upload.handle, upload).is_some() {
+    if map.insert(key, upload).is_some() {
         crate::list::census::note_texture_upload_dropped(1);
     }
     true
@@ -4437,25 +4465,37 @@ fn note_pending_texture_upload(upload: PendingTextureUpload) -> bool {
 /// Takes up to `limit` pending uploads for `handles`, counting the rest as
 /// dropped for this submission. The cap leaves them pending, so a later
 /// submission retries rather than losing the write.
+///
+/// Every subresource of a named texture is a candidate: a bind of a texture
+/// carries all of its dirty mips and slices that fit the cap. Allocates only
+/// when the registry holds a write for one of `handles`.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub(crate) fn take_dirty_texture_uploads(
     handles: &[u64],
     limit: usize,
 ) -> PendingTextureUploadBatch {
     let mut batch = PendingTextureUploadBatch::default();
+    if handles.is_empty() {
+        return batch;
+    }
     let mut map = pending_texture_uploads();
     let Some(map) = map.as_mut() else {
         return batch;
     };
-    for &handle in handles {
-        if !map.contains_key(&handle) {
-            continue;
-        }
+    if map.is_empty() {
+        return batch;
+    }
+    let keys: Vec<UploadKey> = map
+        .keys()
+        .copied()
+        .filter(|(handle, _, _)| handles.contains(handle))
+        .collect();
+    for key in keys {
         if batch.uploads.len() >= limit {
             batch.dropped += 1;
             continue;
         }
-        if let Some(upload) = map.remove(&handle) {
+        if let Some(upload) = map.remove(&key) {
             batch.uploads.push(upload);
         }
     }
@@ -4470,20 +4510,21 @@ pub(crate) fn take_dirty_texture_uploads(
 #[cfg(any(windows, test, target_os = "macos"))]
 #[allow(dead_code)] // used by the Windows list bind path only
 pub(crate) fn restore_dirty_texture_upload(upload: PendingTextureUpload) {
+    let key = (upload.handle, upload.mip_level, upload.slice);
     let mut map = pending_texture_uploads();
     let map = map.get_or_insert_with(std::collections::BTreeMap::new);
     if map.len() < MAX_PENDING_TEXTURE_UPLOADS {
-        map.entry(upload.handle).or_insert(upload);
+        map.entry(key).or_insert(upload);
     }
 }
 
-/// Forgets a texture's pending upload when the resource goes (a reused guest
-/// address must not inherit another resource's write).
+/// Forgets every pending upload of a texture when the resource goes (a reused
+/// guest address must not inherit another resource's writes).
 #[cfg(any(windows, test, target_os = "macos"))]
 #[allow(dead_code)] // `Resource::drop` is the Windows object path
 fn forget_dirty_texture_upload(handle: u64) {
     if let Some(map) = pending_texture_uploads().as_mut() {
-        map.remove(&handle);
+        map.retain(|&(pending, _, _), _| pending != handle);
     }
 }
 
@@ -4709,12 +4750,67 @@ fn write_texture_subresource(
              linear pitched rows only (the write reached guest memory)",
         ));
     }
-    if back - front != 1 {
+
+    let upload = plan_subresource_upload(
+        handle,
+        &desc,
+        &texture,
+        mip,
+        slice,
+        [left, top, front, right, bottom, back],
+    )?;
+    if !note_pending_texture_upload(upload) {
+        return Err(TextureWriteRefusal::Named(
+            "the pending upload registry is full",
+        ));
+    }
+    Ok(())
+}
+
+/// The one pitched range a linear subresource box becomes on the wire.
+///
+/// `texture` is the console layout of `desc` and `box6` a validated
+/// `[left, top, front, right, bottom, back]` in texels of subresource
+/// `(mip, slice)`. Nothing is read or written here — the caller owns how the
+/// texels reached guest memory — so a mapped write and a CPU copy share one
+/// plan. A swizzled layout, a box deeper than the one depth slice a wire copy
+/// carries, a mip with no console layout or an overflowing address is a named
+/// refusal, never an approximation.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn plan_subresource_upload(
+    handle: u64,
+    desc: &ResourceDesc,
+    texture: &texture::Texture,
+    mip: u16,
+    slice: u16,
+    box6: [u32; 6],
+) -> Result<PendingTextureUpload, TextureWriteRefusal> {
+    use victory_formats::texture::Swizzle;
+
+    let Some((element, block)) = upload_texel_layout(desc.format) else {
+        return Err(TextureWriteRefusal::Format(desc.format));
+    };
+    let Ok(block) = u32::try_from(block) else {
+        return Err(TextureWriteRefusal::Format(desc.format));
+    };
+    let plane = &texture.planes[0];
+    let layout = &plane.layout;
+    if layout.desc.swizzle != Swizzle::LINEAR {
+        return Err(TextureWriteRefusal::Named(
+            "the texture's console layout is not linear; the upload seam carries \
+             linear pitched rows only (the write reached guest memory)",
+        ));
+    }
+    let [left, top, front, right, bottom, back] = box6;
+    if back.saturating_sub(front) != 1 {
         return Err(TextureWriteRefusal::Named(
             "a guest upload covers exactly one destination depth slice",
         ));
     }
 
+    let blocks_x = (right - left).div_ceil(block);
+    let blocks_y = (bottom - top).div_ceil(block);
+    let box_row_bytes = u64::from(blocks_x) * element;
     let pitch = u64::from(
         layout
             .mips
@@ -4746,27 +4842,91 @@ fn write_texture_subresource(
         .checked_mul(rows - 1)
         .and_then(|pitched| pitched.checked_add(box_row_bytes))
         .ok_or(TextureWriteRefusal::Named("the upload byte range overflows"))?;
-    let origin = [
-        left,
-        top,
-        if desc.dimension == TEXTURE_3D { front } else { 0 },
-    ];
-    let upload = PendingTextureUpload {
+    Ok(PendingTextureUpload {
         handle,
         guest_address,
         guest_len,
         bytes_per_row: pitch,
         extent: [right - left, bottom - top, 1],
-        origin,
+        origin: [
+            left,
+            top,
+            if desc.dimension == TEXTURE_3D { front } else { 0 },
+        ],
         mip_level: mip,
         slice,
-    };
-    if !note_pending_texture_upload(upload) {
-        return Err(TextureWriteRefusal::Named(
-            "the pending upload registry is full",
-        ));
+    })
+}
+
+/// Records the upload a title's mapped write of a texture leaves behind.
+///
+/// A console heap is unified memory, so a title may `Map` a *texture* and write
+/// its texels through the returned pointer. Those bytes are in guest memory and
+/// the host texture has none of them: only the pending-upload seam carries
+/// them. `Unmap` is therefore the only place that can see the write, and its
+/// `pWrittenRange` says whether one happened (`NULL` is D3D12's "the whole
+/// resource", an empty range means nothing was written).
+///
+/// The whole subresource the call names is recorded — a byte range inside a
+/// console layout is not texel-addressable — so a linear texture becomes one
+/// pitched copy at the next bind, and a swizzled one, an unknown format or
+/// more than one depth slice is the same named, counted refusal
+/// `WriteToSubresource` makes. Nothing is copied: the title's own bytes are
+/// already the guest range the host reads.
+///
+/// A readback texture is the one heap this seam must not touch: there the
+/// *host* writes guest memory, so its contents are a copy of GPU work, not a
+/// title write, and uploading them back would only replay the readback.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn note_mapped_texture_write(this: This, subresource: u32, written: *const c_void) {
+    const READBACK_HEAP: u32 = 3;
+    if !written.is_null() {
+        // SAFETY: the title passes a `D3D12_RANGE` (two `usize`s) or null.
+        let [begin, end] = unsafe { written.cast::<[usize; 2]>().read_unaligned() };
+        if begin >= end {
+            return;
+        }
     }
-    Ok(())
+    if this.is_null() {
+        return;
+    }
+    if resource(this).heap.kind == READBACK_HEAP {
+        return;
+    }
+    let (base, desc) = match texture_memory(this) {
+        Some(memory) => memory,
+        // Buffers are not this seam: the host reads their share file directly.
+        None => return,
+    };
+    let Some((handle, mip, slice, extent)) = texture_subresource(this, subresource) else {
+        refuse_texture_write(TextureWriteRefusal::Named(
+            "the mapped subresource index names no texel range",
+        ));
+        return;
+    };
+    if base.is_null() || handle == 0 {
+        refuse_texture_write(TextureWriteRefusal::Named(
+            "the mapped texture has no guest memory range",
+        ));
+        return;
+    }
+    let Some(texture) = texture_layout(&desc) else {
+        refuse_texture_write(TextureWriteRefusal::Named(
+            "the mapped texture description has no console layout",
+        ));
+        return;
+    };
+    let whole = [0, 0, 0, extent[0], extent[1], extent[2]];
+    match plan_subresource_upload(handle, &desc, &texture, mip, slice, whole) {
+        Ok(upload) => {
+            if !note_pending_texture_upload(upload) {
+                refuse_texture_write(TextureWriteRefusal::Named(
+                    "the pending upload registry is full",
+                ));
+            }
+        }
+        Err(refusal) => refuse_texture_write(refusal),
+    }
 }
 
 /// `WriteToSubresource` (slot 12): the CPU writes a resource's memory
@@ -6813,6 +6973,160 @@ mod texture_upload_tests {
         assert_eq!(crate::list::census::texture_upload_counts()[2], 1);
         assert_eq!(pending_texture_upload_count(), 0);
 
+        release(resource);
+        // SAFETY: freed once, after the resource is gone.
+        unsafe { std::alloc::dealloc(memory, layout) };
+        reset_dirty_texture_uploads();
+    }
+
+    /// Every dirty subresource of one texture is carried to the next bind, not
+    /// only the newest: mip 0 then mip 1 is two wire copies. Before this held,
+    /// the registry kept one entry per texture and the first mip's bytes were
+    /// counted as "dropped" and never reached the host.
+    #[test]
+    fn each_dirty_subresource_of_one_texture_is_carried() {
+        reset_dirty_texture_uploads();
+        crate::list::census::reset_texture_uploads_for_test();
+
+        let (memory, layout) = guest_memory(PAGE as usize);
+        let address = memory as u64;
+        let mut desc = linear_rgba8(8, 8);
+        desc.mip_levels = 2;
+        let resource = test_texture_at_address(desc, address);
+        let source = [0x3Cu8; 256];
+        // A null box is the whole subresource: 8x8 then 4x4 RGBA8.
+        write_to_subresource(resource, 0, std::ptr::null(), source.as_ptr(), 32, 0);
+        write_to_subresource(resource, 1, std::ptr::null(), source.as_ptr(), 16, 0);
+        assert_eq!(
+            crate::list::census::texture_upload_counts()[2],
+            0,
+            "both writes are carryable"
+        );
+        assert_eq!(
+            pending_texture_upload_count(),
+            2,
+            "one entry per dirty subresource"
+        );
+
+        let batch = take_dirty_texture_uploads(&[address], 64);
+        assert_eq!(batch.uploads.len(), 2, "both mips, not just the newest");
+        assert_eq!(batch.dropped, 0, "a new subresource is not a superseded write");
+        let mips: Vec<u16> = batch.uploads.iter().map(|u| u.mip_level).collect();
+        assert_eq!(mips, vec![0, 1]);
+        assert_eq!(batch.uploads[0].extent, [8, 8, 1]);
+        assert_eq!(batch.uploads[0].bytes_per_row, 256);
+        assert_eq!(batch.uploads[1].extent, [4, 4, 1]);
+        // Both ranges are inside the texture's guest page, and each names the
+        // layout's own place for its mip (the chain is not ordered by index).
+        for upload in &batch.uploads {
+            assert!(upload.guest_address >= address);
+            assert!(upload.guest_address - address < PAGE);
+        }
+        assert_ne!(
+            batch.uploads[0].guest_address,
+            batch.uploads[1].guest_address,
+            "two subresources cannot share one source range"
+        );
+
+        // The same subresource written twice before a bind is still one copy
+        // command: the newest bytes are what guest memory holds.
+        write_to_subresource(resource, 0, std::ptr::null(), source.as_ptr(), 32, 0);
+        write_to_subresource(resource, 0, std::ptr::null(), source.as_ptr(), 32, 0);
+        assert_eq!(
+            crate::list::census::texture_upload_counts()[3],
+            1,
+            "the superseded range is counted, not silently merged"
+        );
+        assert_eq!(take_dirty_texture_uploads(&[address], 64).uploads.len(), 1);
+
+        release(resource);
+        // SAFETY: freed once, after the resource is gone.
+        unsafe { std::alloc::dealloc(memory, layout) };
+        reset_dirty_texture_uploads();
+    }
+
+    /// A texture the title maps and writes through the returned pointer is
+    /// carried by the next bind. The bytes are already in the guest range, so
+    /// `Unmap` records the whole subresource and copies nothing; a buffer's
+    /// unmap is not this seam and an empty written range is not a write.
+    #[test]
+    fn a_mapped_texture_write_becomes_one_pending_upload() {
+        reset_dirty_texture_uploads();
+        crate::list::census::reset_texture_uploads_for_test();
+
+        let (memory, layout) = guest_memory(PAGE as usize);
+        let address = memory as u64;
+        let resource = test_texture_at_address(linear_rgba8(8, 8), address);
+        let mut at = std::ptr::null_mut();
+        assert_eq!(map(resource, 0, std::ptr::null(), &mut at), S_OK);
+        assert_eq!(at as u64, address, "console memory is the mapped pointer");
+        // SAFETY: the mapped pointer is the 8x8 RGBA8 texture's first row.
+        unsafe { at.write_bytes(0x5A, 16) };
+
+        // D3D12's empty written range says the CPU wrote nothing.
+        let empty = [0usize, 0];
+        unmap(resource, 0, empty.as_ptr().cast());
+        assert_eq!(
+            pending_texture_upload_count(),
+            0,
+            "an empty written range is not a write"
+        );
+
+        // A null written range is D3D12's "the whole resource was written".
+        unmap(resource, 0, std::ptr::null());
+        assert_eq!(pending_texture_upload_count(), 1);
+        let batch = take_dirty_texture_uploads(&[address], 64);
+        assert_eq!(batch.uploads.len(), 1, "one upload, not one per texel");
+        let upload = &batch.uploads[0];
+        assert_eq!(upload.extent, [8, 8, 1], "the whole subresource");
+        assert_eq!(upload.origin, [0, 0, 0]);
+        assert_eq!(upload.guest_address, address);
+        assert_eq!(upload.bytes_per_row, 256);
+        assert_eq!(upload.guest_len, 256 * 7 + 32);
+        assert_eq!(upload.mip_level, 0);
+
+        // A buffer's unmap is not this seam: the host reads its share file.
+        let buffer = test_buffer(64);
+        unmap(buffer, 0, std::ptr::null());
+        assert!(
+            take_dirty_texture_uploads(&[buffer as u64], 64)
+                .uploads
+                .is_empty(),
+            "a buffer mapped write needs no texture upload"
+        );
+
+        // A readback texture is written by the host, not the title, so a
+        // mapped write there must not replay the readback into the texture.
+        let readback = HeapProperties {
+            kind: 3,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 0,
+            visible_nodes: 0,
+        };
+        let mut staging = std::ptr::null();
+        assert_eq!(
+            create_committed(
+                std::ptr::null(),
+                &readback,
+                0,
+                &linear_rgba8(8, 8),
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut staging,
+            ),
+            S_OK
+        );
+        unmap(staging, 0, std::ptr::null());
+        assert_eq!(
+            pending_texture_upload_count(),
+            0,
+            "a readback texture is not a title write"
+        );
+
+        release(staging);
+        release(buffer);
         release(resource);
         // SAFETY: freed once, after the resource is gone.
         unsafe { std::alloc::dealloc(memory, layout) };

@@ -626,6 +626,44 @@ pub(crate) mod census {
         }
     }
 
+    /// Bytes the guest named to a forwarded copy: `CopyBufferRegion`, a
+    /// buffer `CopyResource`, a buffer-footprint `CopyTextureRegion` upload, a
+    /// texture-region copy and a whole-resource texture `CopyResource` all add
+    /// their extent here. One relaxed add per forwarded copy, never per draw.
+    static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// Bytes the `DStorage` seam finished decompressing into guest memory.
+    ///
+    /// The decompressor lives in `victory-hle` (`modules/dstorage.rs`), which
+    /// calls [`crate::resource::note_dstorage_completed_bytes`] at each
+    /// completion. It is published here so one census line carries the whole
+    /// upload story: decompressed bytes, CPU-written texture ranges, and the
+    /// copies that name them.
+    static DSTORAGE_COMPLETED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts the extent of one forwarded copy (see [`COPY_BYTES`]).
+    pub(crate) fn note_copy_bytes(bytes: u64) {
+        if bytes != 0 {
+            COPY_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts bytes the `DStorage` seam completed into guest memory.
+    pub(crate) fn note_dstorage_completed_bytes(bytes: u64) {
+        if bytes != 0 {
+            DSTORAGE_COMPLETED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// The copy and `DStorage` byte totals (tests).
+    #[cfg(test)]
+    pub(crate) fn copy_byte_counts() -> [u64; 2] {
+        [
+            COPY_BYTES.load(Ordering::Relaxed),
+            DSTORAGE_COMPLETED_BYTES.load(Ordering::Relaxed),
+        ]
+    }
+
     /// Guest texture uploads (ADR-069): the CPU-written ranges that reached
     /// the host before a draw or copy sampled them, their bytes, and the
     /// writes no upload could carry. Counters only, never payloads.
@@ -683,6 +721,8 @@ pub(crate) mod census {
         TEXTURE_UPLOAD_BYTES.store(0, Ordering::Relaxed);
         TEXTURE_UPLOAD_REFUSED.store(0, Ordering::Relaxed);
         TEXTURE_UPLOAD_DROPPED.store(0, Ordering::Relaxed);
+        COPY_BYTES.store(0, Ordering::Relaxed);
+        DSTORAGE_COMPLETED_BYTES.store(0, Ordering::Relaxed);
     }
 
     /// Five counters for one method.
@@ -829,6 +869,8 @@ pub(crate) mod census {
         }
         let census = snapshot();
         let forwarded = |method| census.method(method).forwarded;
+        let calls = |method| census.method(method).calls;
+        let refused = |method| census.method(method).refused;
         tracing::info!(
             frame,
             draws = forwarded(Method::DrawInstanced),
@@ -842,6 +884,18 @@ pub(crate) mod census {
             resolve = forwarded(Method::Resolve),
             clear_rtv = forwarded(Method::ClearRtv),
             clear_dsv = forwarded(Method::ClearDsv),
+            // Calls, not only forwarded commands: `copy_tex = 0` alone cannot
+            // tell "the title issued no copy" from "every copy was refused".
+            copy_tex_calls = calls(Method::CopyTexture),
+            copy_tex_refused = refused(Method::CopyTexture),
+            copy_res_calls = calls(Method::CopyResource),
+            copy_res_refused = refused(Method::CopyResource),
+            copy_buf_calls = calls(Method::CopyBuffer),
+            copy_buf_refused = refused(Method::CopyBuffer),
+            write_subresource_calls = calls(Method::WriteSubresource),
+            write_subresource_refused = refused(Method::WriteSubresource),
+            copy_memory_calls = calls(Method::CopyMemory),
+            copy_bytes = COPY_BYTES.load(Ordering::Relaxed),
             calls = census.calls(),
             dropped = census.dropped(),
             barriers_noop = census.noops(),
@@ -850,6 +904,13 @@ pub(crate) mod census {
             guest_texture_upload_bytes = TEXTURE_UPLOAD_BYTES.load(Ordering::Relaxed),
             guest_texture_upload_refused = TEXTURE_UPLOAD_REFUSED.load(Ordering::Relaxed),
             guest_texture_upload_dropped = TEXTURE_UPLOAD_DROPPED.load(Ordering::Relaxed),
+            // The same four ranges under the names the upload audit reads:
+            // CPU-written (`xmem`) texture ranges and their pitched bytes.
+            xmem_tex_uploads = TEXTURE_UPLOADS.load(Ordering::Relaxed),
+            xmem_tex_upload_bytes = TEXTURE_UPLOAD_BYTES.load(Ordering::Relaxed),
+            xmem_tex_upload_refused = TEXTURE_UPLOAD_REFUSED.load(Ordering::Relaxed),
+            xmem_tex_upload_dropped = TEXTURE_UPLOAD_DROPPED.load(Ordering::Relaxed),
+            dstorage_completed_bytes = DSTORAGE_COMPLETED_BYTES.load(Ordering::Relaxed),
             "guest command census (cumulative; forwarded commands per entry point, and calls dropped or refused by name)"
         );
         if !census.sentinels.is_empty() {
@@ -1110,6 +1171,43 @@ pub(crate) mod census {
             let snapshot = snapshot();
             assert_eq!(snapshot.signature_miss_count(7), 2);
             assert_eq!(snapshot.signature_miss_count(SIG_MISS_MULTI_ARGUMENT), 1);
+        }
+
+        /// The copy and decompression byte totals are cumulative, and a
+        /// zero-byte completion is not a byte: a boot can read `copy_bytes = 0`
+        /// as "no copy extent reached the host" rather than as an unset field.
+        #[test]
+        fn copy_and_decompression_bytes_are_cumulative() {
+            let _guard = fresh();
+            assert_eq!(copy_byte_counts(), [0, 0], "a fresh boot starts at zero");
+            note_copy_bytes(4096);
+            note_copy_bytes(96);
+            note_copy_bytes(0);
+            note_dstorage_completed_bytes(0);
+            note_dstorage_completed_bytes(1 << 20);
+            assert_eq!(copy_byte_counts(), [4192, 1 << 20]);
+            reset_for_test();
+            assert_eq!(copy_byte_counts(), [0, 0], "the reset clears both totals");
+        }
+
+        /// The extent a copy names in texels, in the bytes it occupies: blocks
+        /// are rounded up, an unknown format contributes nothing and a large
+        /// surface does not overflow.
+        #[test]
+        fn a_texel_box_counts_the_bytes_it_names() {
+            let bytes = super::super::texel_box_bytes;
+            // RGBA8: one byte a channel, one texel a block.
+            assert_eq!(bytes([4, 4, 1], 28), 64);
+            assert_eq!(bytes([1280, 720, 1], 28), 1280 * 720 * 4);
+            // BC1: 8 bytes for each 4x4 block, rounded up at the edges.
+            assert_eq!(bytes([4, 4, 1], 70), 8);
+            assert_eq!(bytes([8, 8, 1], 70), 32);
+            assert_eq!(bytes([5, 5, 1], 70), 32);
+            // A volume copy counts every slice; an unknown format no bytes.
+            assert_eq!(bytes([4, 4, 2], 28), 128);
+            assert_eq!(bytes([4, 4, 1], 0), 0);
+            // 16K x 16K RGBA8 stays inside u64.
+            assert_eq!(bytes([16384, 16384, 1], 28), 16384u64 * 16384 * 4);
         }
 
         #[test]
@@ -3438,7 +3536,10 @@ extern "system" fn copy_buffer_region(
             let dst = crate::native_metal::producer::ResourceId::from_range(&destination)?;
             producer.copy_buffer(src, src_offset, dst, dst_offset, len)
         }) {
-            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Forwarded => {
+                census::note_copy_bytes(len);
+                entry.forwarded();
+            }
             MetalRun::Refused => entry.refused(),
             MetalRun::NotRun => {}
         }
@@ -3456,7 +3557,7 @@ extern "system" fn copy_buffer_region(
 }
 
 /// Expands a whole-resource `CopyResource` into one wire texture-region copy
-/// per subresource.
+/// per subresource, and answers the texel bytes those copies name.
 ///
 /// D3D12 `CopyResource` copies every mip/slice of an identically described
 /// resource. The wire has no whole-texture command, so each subresource is
@@ -3468,7 +3569,7 @@ fn copy_texture_resource(
     producer: &mut crate::native_metal::producer::MetalProducer,
     dst: This,
     src: This,
-) -> Result<(), crate::native_metal::producer::ProducerError> {
+) -> Result<u64, crate::native_metal::producer::ProducerError> {
     use crate::native_metal::producer::ProducerError;
     let refuse = |why: &'static str| {
         ProducerError::unsupported_opcode(why, victory_metal::wire_v3::OP_COPY_TEXTURE)
@@ -3486,6 +3587,7 @@ fn copy_texture_resource(
         return Err(refuse("CopyResource: source and destination descriptions differ"));
     }
     let subresources = destination.subresources;
+    let mut bytes = 0u64;
     if let Some((base, _)) = crate::resource::texture_memory(dst) {
         crate::resource::note_copy_destination(base as u64);
     }
@@ -3505,8 +3607,24 @@ fn copy_texture_resource(
         let to = metal_subresource(dst, index)?;
         let from = metal_subresource(src, index)?;
         producer.copy_texture_region(from, to, [0, 0, 0], [0, 0, 0], to_extent)?;
+        bytes = bytes.saturating_add(texel_box_bytes(to_extent, destination.format));
     }
-    Ok(())
+    Ok(bytes)
+}
+
+/// The bytes a texel box of `format` occupies, blocks rounded up: the extent
+/// a copy names on the wire, not a host allocation size.
+#[cfg(any(windows, test))]
+fn texel_box_bytes(extent: [u32; 3], format: u32) -> u64 {
+    let Some((bytes, block)) = crate::resource::element(format) else {
+        return 0;
+    };
+    let block = u64::from(block.max(1));
+    u64::from(extent[0])
+        .div_ceil(block)
+        .saturating_mul(u64::from(extent[1]).div_ceil(block))
+        .saturating_mul(u64::from(extent[2]))
+        .saturating_mul(bytes)
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
@@ -3528,6 +3646,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             .then(|| texture_entry(src as usize, 0).ok())
             .flatten();
         let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
+        let mut copied = 0u64;
         match with_metal(this, |producer| {
             if let (Some((to, to_size)), Some((from, from_size))) = (
                 crate::resource::buffer_bytes(dst),
@@ -3554,7 +3673,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 })?;
                 let to = crate::native_metal::producer::ResourceId::from_range(&destination)?;
                 let from = crate::native_metal::producer::ResourceId::from_range(&source)?;
-                return producer.copy_buffer(from, 0, to, 0, length);
+                let result = producer.copy_buffer(from, 0, to, 0, length);
+                if result.is_ok() {
+                    copied = length;
+                }
+                return result;
             }
             if crate::resource::texture_memory(dst).is_some()
                 && crate::resource::texture_memory(src).is_some()
@@ -3562,14 +3685,19 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
                     flush_dirty_texture_uploads(producer, &[handle], slot);
                 }
-                return copy_texture_resource(producer, dst, src);
+                return copy_texture_resource(producer, dst, src).map(|bytes| {
+                    copied = bytes;
+                });
             }
             producer.refuse(
                 "CopyResource: a resource is neither a buffer nor a texture",
                 Some(victory_metal::wire_v3::OP_COPY_TEXTURE),
             )
         }) {
-            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Forwarded => {
+                census::note_copy_bytes(copied);
+                entry.forwarded();
+            }
             MetalRun::Refused => entry.refused(),
             MetalRun::NotRun => {}
         }
@@ -3745,6 +3873,7 @@ extern "system" fn copy_texture_region(
             .then(|| texture_entry(src.resource as usize, 0).ok())
             .flatten();
         let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
+        let mut copied = 0u64;
         match with_metal(this, |producer| {
             // A buffer footprint is an upload (buffer -> texture) or a
             // readback (texture -> buffer). The upload has a Wire v3 command;
@@ -3799,7 +3928,7 @@ extern "system" fn copy_texture_region(
                 if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
                     crate::resource::note_copy_destination(base as u64);
                 }
-                return producer.copy_buffer_to_texture(
+                let result = producer.copy_buffer_to_texture(
                     copy.source,
                     copy.destination,
                     copy.offset,
@@ -3807,6 +3936,11 @@ extern "system" fn copy_texture_region(
                     copy.extent,
                     copy.origin,
                 );
+                if result.is_ok() {
+                    copied = u64::from(copy.bytes_per_row)
+                        .saturating_mul(u64::from(copy.extent[1]));
+                }
+                return result;
             }
             // A buffer readback (texture -> buffer) has no wire command yet.
             if dst.kind != 0 || src.kind != 0 {
@@ -3862,9 +3996,17 @@ extern "system" fn copy_texture_region(
             if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
                 flush_dirty_texture_uploads(producer, &[handle], slot);
             }
-            producer.copy_texture_region(from, to, origin, [x, y, z], size)
+            let format = crate::resource::title_format(dst.resource).unwrap_or(0);
+            let result = producer.copy_texture_region(from, to, origin, [x, y, z], size);
+            if result.is_ok() {
+                copied = texel_box_bytes(size, format);
+            }
+            result
         }) {
-            MetalRun::Forwarded => entry.forwarded(),
+            MetalRun::Forwarded => {
+                census::note_copy_bytes(copied);
+                entry.forwarded();
+            }
             MetalRun::Refused => entry.refused(),
             MetalRun::NotRun => {}
         }
