@@ -2674,3 +2674,139 @@ All 18 steps exit 0: Win64 `diag`; Win64 all-targets checks for `victory-metal`,
 199/0/1; `git diff --check` clean; `aaa-preboot-gate.sh --runs 2` PASS both runs
 with checksum `11527919792119713699`, p50/p95/p99 0.768/0.957/1.039 and
 0.705/0.776/0.838 ms, 1265.16 and 1397.37 FPS, fallback 0.
+
+---
+
+# Cycle 23 — the plan was never delivered
+
+Tag `cycle-23`, head `9145583c` on `integrate/metal-arm64` (base `3620e78d`,
+tag `cycle-22`). Cycles 22 and 23 had both been reading a diagnostic that was
+true but not causal: every submission logged `plan_present=false`, so the
+graphics root-constant writes fell through to the legacy wire-slot lookup. The
+guest was sending a plan the whole time.
+
+### 23.1 The daemon dropped every root-argument plan
+
+`DaemonExecutor` (`crates/victory-metal/src/bin/victory_metal_host.rs`) is the
+only live host executor. It implemented `BatchExecutor::submit_v3` but not
+`submit_v3_with_root_plan`, so the trait's default forwarded `submit_v3` and
+discarded the guest's `VRAB` plan. `DirectMetalTransport` implemented the method
+correctly; nothing reached it. Instrumented evidence is unambiguous: for the
+same sequence the request decoder logged `section=11 plan_present=true`, and the
+executor logged `plan_present=false` two lines later. Fixed by adding the
+delegation through a shared `run_v3` that keeps the same accounting, window
+present and counter publication (`c5926ace`, ADR-081). This is the same defect
+class as the five missing delegations recorded in Cycle 05.
+
+Boot #44 (wave 23A, plan still dropped) encoded 1,161 draws with 454 refusals
+and still 0 indexed draws — the plan was never part of that boot's execution.
+
+### 23.2 With the plan delivered, the plan itself was wrong
+
+Boot #44b (`c5926ace`) surfaced two new named refusals and no draws:
+
+- 584 × `descriptor table set names a table the bound pipeline does not
+  declare`. The guest recorded a descriptor table's *base descriptor register*
+  as its identity; the translated root-parameter map keys a table (and a root
+  view) by the title root-parameter index. Root views already did this; tables
+  did not (`c80f08e7`, ADR-082).
+- 49 × `graphics root argument names a parameter the render signature does not
+  declare` at `(space 1, register 0)`.
+
+A plan is advisory with respect to the bound signature: it is recorded per
+list, one identity per wire slot, while a list can select several pipelines, and
+the translator lowers tables and some views to heap/memory access rather than
+declaring them. Refusing the submission on a plan miss aborted whole passes.
+Wave 23B therefore routes a missing identity — and a kind mismatch — through the
+existing deterministic, kind-gated root ladder and counts the reroute
+(`plan_fallbacks`), refusing only when no parameter of the command's kind exists
+(`393e1af2`, `9145583c`, ADR-083).
+
+### 23.3 Boot table (#43 → #44 → #44b → #45 → #45b)
+
+`#43` ran the 150 s boot; every later boot is 28–30 s, so absolute frame and
+submission counts are not directly comparable.
+
+| metric | #43 (22) | #44 (23A) | #44b (+plan) | #45 (23B) | **#45b** |
+|---|---:|---:|---:|---:|---:|
+| frames | 16,583 | 2,114 | 2,407 | 2,346 | 2,401 |
+| submissions | 20,654 | 2,568 | 3,040 | 2,965 | 2,988 |
+| refused | 4,071 | 454 | 633 | 619 | **587** |
+| `draws_encoded` | 8,395 | 1,161 | 0 | 53 | **1,232** |
+| `draw_indexed_encoded` | 0 | 0 | 0 | 0 | 0 |
+| `dispatches_encoded` | 4,109 | 490 | 0 | 567 | 574 |
+| `render_passes_encoded` | 4,326 | 709 | 50 | 622 | 695 |
+| `clear_ops_encoded` | 86 | 86 | 1 | 2 | 37 |
+| `abi_bound_parameters` | 8,563 | 1,329 | 0 | 53 | **1,302** |
+| `plan_fallbacks` | — | — | — | 53 | 693 |
+| `descriptor_table_stale_refusals` | 0 | 0 | 584 | 0 | **0** |
+| probe `nonzero_bytes` | 0 | 0 | 0 | 16,384 | 16,384 |
+| probe `uniform_color` | transparent_black | transparent_black | transparent_black | swatch_0d1a33 | swatch_0d1a33 |
+| `non_black_pixels` / `rt_nonzero_bytes` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| host p50 / p95 ms | 0.004 / 0.012 | 0.005 / 0.016 | 0.005 / 0.014 | 0.005 / 0.013 | 0.005 / 0.013 |
+| D3DMetal / host D3D12 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| launcher status | FAIL (timeout) | PASS presenting | PASS presenting | PASS presenting | PASS presenting |
+
+The probe's `nonzero_bytes=16,384` with a uniform `swatch_0d1a33` is the first
+non-transparent composed content any boot has reported: the swapchain is filled
+with one dark colour instead of transparent black. It is **not** a rendered
+scene and the counted non-black pixels are still 0.
+
+### 23.4 Net effect, stated plainly
+
+Refusals per submission did not improve materially (19.7% in #43, 19.6% in
+#45b). The `draws_encoded` recovery in #45b is a recovery of the pre-plan legacy
+ladder's work, not new coverage. What Cycle 23 actually established is causal
+clarity: the plan now reaches the executor, its identities are correct for
+tables, a plan miss no longer aborts a pass, and the refusal taxonomy names the
+domain it came from (`graphics-root-signature`, `graphics-root-argument` instead
+of `compute-root-signature` for a render failure).
+
+`clear_ops_encoded` dropped from 86 to 37 because fewer submissions now reach
+the pass encoder: 90% of the 30 s boot's submits are still refused.
+
+### 23.5 The remaining blocker, exactly
+
+539 of the 587 refusals are `graphics root constants plan names a non-constant
+root argument`, and 48 are `descriptor table plan names a non-table root
+argument`. Both are commands whose recorded wire-slot identity is another kind
+while the bound render signature declares **no parameter of the command's kind**
+— for the constants case, no `USER_DATA_SPACE` block at all. The title's words
+have nowhere to land in that translated shader. The honest next step is a named,
+counted **inert acceptance** for that case, proven against the translated
+signature's declared word range, exactly as tables already are — never a silent
+drop. 9,624 indexed draws sit behind those 539 submissions.
+
+### 23.6 Regression at `9145583c`
+
+21/21 steps exit 0 (`victory-metal --lib` never wrapped in the GPU lock):
+`victory-metal --lib` **590/0/10**; `root_constants_gpu` 2/0,
+`fragment_table_binding_gpu` 2/0, `compute_threadgroup_prod_gpu` 2/0,
+`draw_trace_gpu` 1/0/5, `descriptor_table_plan_gpu` 2/0, `srv_texture_table_gpu`
+7/0, `mixed_segment_gpu` 2/0, `indexed_clear_gpu` 5/0; `victory-shader`
+**260/0/2**; `victory-gpu --lib` 499/0/1 and `root_argument_plan` 11/0;
+`victory` bin 20/0; Wine `victory-hle` **198/0/1** plus 3 ancillary binaries
+(1/0, 1/0, 1 ignored); Win64 `diag` plus all-targets
+checks for `victory-metal`, `victory-gpu`, `victory-hle`; launcher hygiene
+self-test; `git diff --check` clean. `aaa-preboot-gate.sh --runs 2`: PASS both,
+checksum `11527919792119713699` identical, p50/p95/p99 0.720/0.801/0.876 and
+0.720/0.809/0.859 ms, 1371.32 and 1368.55 FPS, fallback 0.
+
+`descriptor_table_kind_gpu` — recorded as a pre-existing failure in Cycles 21
+and 22 — now passes 6/6; the mixed-table inert acceptance no longer returns
+`UnknownHandle`.
+
+`vrab_host_binding_gpu`'s two `#[ignore]` proofs were run once by hand: the
+graphics proof passes; `translated_compute_reads_user_data_and_memory_space`
+fails (0.0 instead of 10.0) **at base `3620e78d` as well** when the x86_64
+converter worker exists, so it is a pre-existing host plan-path defect, not a
+Cycle 23 regression. It is not part of the gated suite.
+
+### 23.7 Hygiene
+
+SSD free 119 GB; zero `victory-title.*`, `victory-aaa-gate.*` and
+`victory-aaa-pool.*` directories; no surviving host, converter, wine or guest
+process; GPU lock free; every worker `target/` pruned. The gate harness invokes
+the launcher with `--keep` and never removes its own `mktemp` directories, so a
+`--runs 2` gate leaves a ~800 MB session behind; the orchestrator pruned it and
+this is a Cycle 24 hygiene item for `aaa-preboot-gate.sh`.
