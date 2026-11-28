@@ -12,6 +12,11 @@
 
 use std::mem::offset_of;
 
+#[cfg(windows)]
+use std::collections::HashMap;
+#[cfg(windows)]
+use std::sync::{LazyLock, Mutex};
+
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -4557,10 +4562,20 @@ fn set_native_pipeline(list: This, pipeline: This) {
         return;
     }
     let stages = crate::pipeline::stage_names(pipeline);
+    // The translated signature has one constants parameter per stage; where
+    // each title slot's words belong inside it comes from the pipeline's
+    // console root layout, so declare it with the pipeline selection.
+    let constants = native_constants_layout(pipeline);
     if stages.iter().all(|stage| *stage == "compute") {
         match crate::pipeline::native_pipeline(pipeline) {
             Ok(id) => {
-                with_metal(list, |producer| producer.set_compute_pipeline(id));
+                with_metal(list, |producer| {
+                    producer.declare_root_constant_layout(
+                        crate::native_metal::producer::RootSignatureStage::Compute,
+                        &constants.compute,
+                    );
+                    producer.set_compute_pipeline(id)
+                });
             }
             Err(error) => {
                 with_metal(list, |producer| {
@@ -4583,6 +4598,10 @@ fn set_native_pipeline(list: This, pipeline: This) {
         Ok(id) => {
             tracing::info!(?pipeline, stage, id, "native pipeline registered");
             with_metal(list, |producer| {
+                producer.declare_root_constant_layout(
+                    crate::native_metal::producer::RootSignatureStage::Graphics,
+                    &constants.graphics,
+                );
                 if stage == "mesh" {
                     producer.set_mesh_pipeline(id)
                 } else {
@@ -4614,6 +4633,87 @@ fn set_native_pipeline(list: This, pipeline: This) {
             with_metal(list, |producer| producer.refuse(operation, Some(opcode)));
         }
     }
+}
+
+/// The root-constant layout of a title pipeline's stages, per domain.
+#[cfg(windows)]
+#[derive(Debug, Default, Clone)]
+struct NativeConstantsLayout {
+    graphics: Vec<crate::native_metal::bindings::ConstantsSlot>,
+    compute: Vec<crate::native_metal::bindings::ConstantsSlot>,
+}
+
+/// Layouts already read from a title pipeline, keyed by its object address.
+///
+/// A title binds the same pipeline thousands of times; the containers do not
+/// change, so the table is read once per pipeline object.
+#[cfg(windows)]
+static NATIVE_CONSTANTS_LAYOUTS: LazyLock<Mutex<HashMap<usize, NativeConstantsLayout>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The `(title slot -> base user-data dword, dword count)` table of every
+/// constant root parameter a title pipeline's stages read.
+///
+/// It comes from the console program's own root layout
+/// ([`victory_shader::native_programs`]) inside each registered stage
+/// container: a [`victory_shader::RootParam`] of kind `Constants` records the
+/// first user-data dword it fills and how many dwords it spans. The first
+/// stage to define a slot wins; stages that disagree are logged, because one
+/// packed block cannot honour two ranges.
+#[cfg(windows)]
+fn native_constants_layout(pipeline: This) -> NativeConstantsLayout {
+    let key = pipeline as usize;
+    if let Some(known) = NATIVE_CONSTANTS_LAYOUTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return known.clone();
+    }
+    let mut layout = NativeConstantsLayout::default();
+    if let Ok(programs) = crate::pipeline::native_stages(pipeline) {
+        for program in programs {
+            let Ok(container) = victory_shader::Container::parse(&program.dxil) else {
+                continue;
+            };
+            let Some(part) = container.part(victory_shader::FourCC::DXIL) else {
+                continue;
+            };
+            let Ok(natives) = victory_shader::native_programs(part.data) else {
+                continue;
+            };
+            let conflicts = crate::native_metal::bindings::constants_layout_conflicts(&natives);
+            if !conflicts.is_empty() {
+                tracing::warn!(
+                    ?conflicts,
+                    "native root constants: stages disagree on a title slot's user-data range; \
+                     the first range is packed"
+                );
+            }
+            let slots = crate::native_metal::bindings::constants_layout(&natives);
+            let target = if program.stage == crate::native_metal::pso::PipelineStage::Compute {
+                &mut layout.compute
+            } else {
+                &mut layout.graphics
+            };
+            for entry in slots {
+                if !target.iter().any(|known| known.slot == entry.slot) {
+                    target.push(entry);
+                }
+            }
+        }
+    }
+    for slots in [&mut layout.graphics, &mut layout.compute] {
+        slots.sort_by_key(|entry| entry.slot);
+    }
+    let mut cached = NATIVE_CONSTANTS_LAYOUTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cached.len() >= 4096 {
+        cached.clear();
+    }
+    cached.insert(key, layout.clone());
+    layout
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
