@@ -56,7 +56,8 @@
 #
 # Exit codes:
 #   0  guest exited 0, no D3DMetal fallback/module and, in gate mode, a clean
-#      guest report
+#      guest report; also a clean windowed boot that reached the measured frame
+#      count and was stopped at the launcher timeout (`boot_class=presenting-timeout`)
 #   2  usage error
 #   3  setup failure (missing Wine, host build, daemon not ready, ...)
 #  10  the guest exited non-zero
@@ -68,6 +69,25 @@
 #  15  the diagnostic summary could not be produced (e.g. host telemetry lost;
 #      never raised in d3d12 reference mode, which has no host telemetry)
 # 130  interrupted by SIGINT; 143 by SIGTERM; 129 by SIGHUP
+#
+# Boot status: every summary carries `boot_class=` besides `status=`, so a
+# windowed boot that presented its frames and was stopped by the launcher is no
+# longer indistinguishable from a stall, a crash or a D3DMetal fallback:
+#   presenting-timeout  windowed, presenting frames >= frames_expected, 0 crashes,
+#                       0 D3DMetal fallback/module, 0 survivors -> PASS, exit 0
+#   presenting-exit     windowed, the guest presented its frames and exited 0
+#   stalled             the guest timed out or stopped with too few frames -> 10
+#   crash               the guest exited non-zero on its own -> 10
+#   d3dmetal            fallback/module/image observed -> 11
+#   telemetry-missing   the host telemetry could not prove 0 fallbacks -> 15
+#   host-exit           the host exited non-zero on its own -> 14
+#   orphan              a child this run started survived -> 13
+#   headless/reference  a clean non-windowed title boot
+#   gate               gate mode keeps its strict report/measurement verdict
+# `frames=` stays the guest CSV count (a title boot has no CSV); the presenting
+# evidence is `presenting_frames=`, taken from the host window counters when the
+# guest writes no CSV. `guest_timed_out=` and `survivors_before_cleanup=` make
+# the PASS conditions auditable. A `gate`-mode run keeps its old semantics.
 #
 # The session directory is removed on every exit path unless --keep-session (or
 # one of its aliases) is given; children are still reaped and the orphan
@@ -100,6 +120,225 @@ set -eu
 
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SELF_DIR/process-hygiene.sh"
+
+# --- This run's identity ---------------------------------------------------
+# Recorded before any child exists, so the last-resort reap below can prove a
+# process started with (or after) this launcher and nothing older.
+LAUNCHER_START_EPOCH="$(date +%s)"
+
+# Seconds PID has been running, or nothing when it cannot be derived.
+# `ps -o etime=` is the portable source on macOS ([[dd-]hh:]mm:ss).
+_session_start_epoch() {
+    _sse_etime="$(ps -o etime= -p "${1:-0}" 2>/dev/null | tr -d ' ')"
+    [ -n "$_sse_etime" ] || return 1
+    _sse_days=0
+    _sse_h=0
+    _sse_m=0
+    _sse_s=0
+    case "$_sse_etime" in
+        *-*)
+            _sse_days="${_sse_etime%%-*}"
+            _sse_etime="${_sse_etime#*-}"
+            ;;
+    esac
+    case "$_sse_etime" in
+        *:*:*)
+            _sse_h="${_sse_etime%%:*}"
+            _sse_rest="${_sse_etime#*:}"
+            _sse_m="${_sse_rest%%:*}"
+            _sse_s="${_sse_rest#*:}"
+            ;;
+        *:*)
+            _sse_m="${_sse_etime%%:*}"
+            _sse_s="${_sse_etime#*:}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    for _sse_n in "$_sse_days" "$_sse_h" "$_sse_m" "$_sse_s"; do
+        case "$_sse_n" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+    done
+    printf '%s\n' $(( _sse_days * 86400 + _sse_h * 3600 + _sse_m * 60 + _sse_s ))
+}
+
+# --- Ownership-proven marker reap -----------------------------------------
+# process-hygiene.sh is shared (and read-only here): its last-resort reap sends
+# TERM/KILL to *every* `pgrep -f <WORK>` match except this shell. That can
+# include an ancestor shell, a sibling agent's monitor, `opencode`, or any
+# process whose argv merely mentions the session directory. This local override
+# keeps the intent and adds the ownership proof the shared helper lacks:
+#   * the candidate must name this run's literal temp directory in its argv;
+#   * it must descend from this shell, or be reparented to pid 1 and have
+#     started at or after this launcher (a daemonised Wine/converter child);
+#   * this shell, its ancestors, pid 1 and any argv naming `opencode` are never
+#     signalled. Direct children are reaped by `victory_hygiene_reap` by PID.
+# The TERM -> bounded grace -> KILL -> bounded wait -> survivor accounting is
+# identical to the shared helper, so `victory_hygiene_finalize` still exits 13.
+_vhr_is_descendant() {
+    _vhr_d_pid="${1:-}"
+    case "$_vhr_d_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    _vhr_d_cur="$_vhr_d_pid"
+    _vhr_d_guard=0
+    while [ "$_vhr_d_guard" -lt 64 ] && [ "$_vhr_d_cur" -gt 1 ]; do
+        _vhr_d_cur="$(ps -o ppid= -p "$_vhr_d_cur" 2>/dev/null | tr -d ' ')"
+        case "$_vhr_d_cur" in ''|*[!0-9]*) return 1 ;; esac
+        if [ "$_vhr_d_cur" = "$$" ]; then
+            return 0
+        fi
+        _vhr_d_guard=$((_vhr_d_guard + 1))
+    done
+    return 1
+}
+
+# True when PID started at or after this launcher (five seconds of slack for
+# `ps` second rounding). Used only with the reparented-to-pid-1 proof.
+_vhr_started_with_run() {
+    _vhr_s_elapsed="$(_session_start_epoch "${1:-0}" 2>/dev/null || true)"
+    case "$_vhr_s_elapsed" in ''|*[!0-9]*) return 1 ;; esac
+    _vhr_s_started=$(( $(date +%s) - _vhr_s_elapsed ))
+    [ "$_vhr_s_started" -ge $(( LAUNCHER_START_EPOCH - 5 )) ]
+}
+
+# True only when PID provably belongs to this run.
+_vhr_owned_by_run() {
+    _vhr_o_pid="${1:-}"
+    case "$_vhr_o_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    if [ "$_vhr_o_pid" = "$$" ]; then
+        return 1
+    fi
+    if _vh_lock_pid_is_ancestor "$_vhr_o_pid"; then
+        return 1
+    fi
+    if _vhr_is_descendant "$_vhr_o_pid"; then
+        return 0
+    fi
+    _vhr_o_ppid="$(ps -o ppid= -p "$_vhr_o_pid" 2>/dev/null | tr -d ' ')"
+    if [ "$_vhr_o_ppid" != 1 ]; then
+        return 1
+    fi
+    _vhr_started_with_run "$_vhr_o_pid"
+}
+
+# Print `own PID` or `skip PID` for every process whose argv names MARKER.
+# `-ww` keeps long command lines intact so a marker late in argv is visible.
+_vhr_marker_scan() {
+    _vhr_m_marker="${1:-}"
+    [ -n "$_vhr_m_marker" ] || return 0
+    ps -ax -ww -o pid=,command= 2>/dev/null | while read -r _vhr_m_pid _vhr_m_cmd; do
+        case "$_vhr_m_cmd" in
+            *"$_vhr_m_marker"*) ;;
+            *) continue ;;
+        esac
+        case "$_vhr_m_cmd" in
+            *opencode*|*OpenCode*)
+                printf 'skip %s\n' "$_vhr_m_pid"
+                continue
+                ;;
+        esac
+        if _vhr_owned_by_run "$_vhr_m_pid"; then
+            printf 'own %s\n' "$_vhr_m_pid"
+        else
+            printf 'skip %s\n' "$_vhr_m_pid"
+        fi
+    done
+}
+
+# Print the owned PIDs whose argv names MARKER, one per line. No signal is sent.
+_vhr_owned_marker_pids() {
+    _vhr_p_marker="${1:-}"
+    [ -n "$_vhr_p_marker" ] || return 0
+    _vhr_p_scan="$(_vhr_marker_scan "$_vhr_p_marker")"
+    _vhr_p_out=""
+    _vhr_p_prev=""
+    for _vhr_p_tok in $_vhr_p_scan; do
+        if [ "$_vhr_p_prev" = "own" ]; then
+            _vhr_p_out="$_vhr_p_out $_vhr_p_tok"
+        fi
+        _vhr_p_prev="$_vhr_p_tok"
+    done
+    printf '%s\n' "$_vhr_p_out"
+}
+
+victory_hygiene_reap_marker() {
+    _vhr_marker="${1:-}"
+    if [ -z "$_vhr_marker" ]; then
+        return 0
+    fi
+    if ! command -v ps >/dev/null 2>&1; then
+        return 0
+    fi
+    _vhr_scan="$(_vhr_marker_scan "$_vhr_marker")"
+    _vhr_owned=""
+    _vhr_skipped=0
+    _vhr_prev=""
+    for _vhr_tok in $_vhr_scan; do
+        if [ "$_vhr_prev" = "own" ]; then
+            _vhr_owned="$_vhr_owned $_vhr_tok"
+        elif [ "$_vhr_prev" = "skip" ]; then
+            _vhr_skipped=$((_vhr_skipped + 1))
+        fi
+        _vhr_prev="$_vhr_tok"
+    done
+    if [ "$_vhr_skipped" -gt 0 ]; then
+        echo "process-hygiene: marker reap left $_vhr_skipped unowned marker match(es) alone" >&2
+    fi
+    if [ -z "$_vhr_owned" ]; then
+        return 0
+    fi
+    echo "process-hygiene: reaping marker-owned pids:$_vhr_owned" >&2
+    for _vhr_pid in $_vhr_owned; do
+        kill -TERM "$_vhr_pid" 2>/dev/null || true
+    done
+    _vhr_ticks=0
+    _vhr_limit=$(( ${VICTORY_HYGIENE_GRACE:-5} * 10 ))
+    while [ "$_vhr_ticks" -lt "$_vhr_limit" ]; do
+        _vhr_any=0
+        for _vhr_pid in $_vhr_owned; do
+            if victory_hygiene_alive "$_vhr_pid"; then
+                _vhr_any=1
+                break
+            fi
+        done
+        if [ "$_vhr_any" -eq 0 ]; then
+            break
+        fi
+        sleep 0.1
+        _vhr_ticks=$((_vhr_ticks + 1))
+    done
+    for _vhr_pid in $_vhr_owned; do
+        if victory_hygiene_alive "$_vhr_pid"; then
+            VICTORY_HYGIENE_ESCALATED=1
+            kill -KILL "$_vhr_pid" 2>/dev/null || true
+        fi
+    done
+    _vhr_ticks=0
+    while [ "$_vhr_ticks" -lt 20 ]; do
+        _vhr_any=0
+        for _vhr_pid in $_vhr_owned; do
+            if victory_hygiene_alive "$_vhr_pid"; then
+                _vhr_any=1
+                break
+            fi
+        done
+        if [ "$_vhr_any" -eq 0 ]; then
+            break
+        fi
+        sleep 0.1
+        _vhr_ticks=$((_vhr_ticks + 1))
+    done
+    for _vhr_pid in $_vhr_owned; do
+        if victory_hygiene_alive "$_vhr_pid"; then
+            VICTORY_HYGIENE_SURVIVORS="$VICTORY_HYGIENE_SURVIVORS $_vhr_pid"
+        fi
+    done
+}
+
+# --- Helper-only test hook -------------------------------------------------
+# The hook itself lives just before `trap cleanup EXIT`, after every helper is
+# defined; sourcing therefore runs the ordinary argument parsing first.
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 START_DIR="$(pwd)"
@@ -343,45 +582,8 @@ case "$SESSION_MIN_FREE_GB" in
     ''|*[!0-9]*) SESSION_MIN_FREE_GB=60 ;;
 esac
 
-# Print the epoch at which PID started, or nothing when it cannot be derived.
-# `ps -o etime=` is the portable source on macOS ([[dd-]hh:]mm:ss). The owner
-# marker stores the marker's creation epoch, which is always at or after the
-# owner's start: a process that started after it has a recycled PID.
-_session_start_epoch() {
-    _sse_etime="$(ps -o etime= -p "${1:-0}" 2>/dev/null | tr -d ' ')"
-    [ -n "$_sse_etime" ] || return 1
-    _sse_days=0
-    _sse_h=0
-    _sse_m=0
-    _sse_s=0
-    case "$_sse_etime" in
-        *-*)
-            _sse_days="${_sse_etime%%-*}"
-            _sse_etime="${_sse_etime#*-}"
-            ;;
-    esac
-    case "$_sse_etime" in
-        *:*:*)
-            _sse_h="${_sse_etime%%:*}"
-            _sse_rest="${_sse_etime#*:}"
-            _sse_m="${_sse_rest%%:*}"
-            _sse_s="${_sse_rest#*:}"
-            ;;
-        *:*)
-            _sse_m="${_sse_etime%%:*}"
-            _sse_s="${_sse_etime#*:}"
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-    for _sse_n in "$_sse_days" "$_sse_h" "$_sse_m" "$_sse_s"; do
-        case "$_sse_n" in
-            ''|*[!0-9]*) return 1 ;;
-        esac
-    done
-    printf '%s\n' $(( _sse_days * 86400 + _sse_h * 3600 + _sse_m * 60 + _sse_s ))
-}
+# `_session_start_epoch` (elapsed seconds for a PID) is defined with this run's
+# identity at the top of the file.
 
 # Print `alive`, `dead` or `none` for the session directory in $1.
 #   alive - the marker names a running process that started before the marker
@@ -528,7 +730,9 @@ cleanup() {
     fi
     # Reap every PID this launcher started (host daemon, Wine guest, helper
     # children): TERM, bounded wait, KILL survivors, bounded wait. The unique
-    # temp dir is then the ownership proof for any leftover grandchild.
+    # temp dir is the ownership proof for any leftover grandchild; the local
+    # `victory_hygiene_reap_marker` override above signs only a marker match
+    # whose parentage or start time proves it belongs to this run.
     victory_hygiene_reap || true
     victory_hygiene_reap_marker "${WORK:-}" || true
     echo "PROCESS_CHECK host=0 guest=0 survivors=${VICTORY_HYGIENE_SURVIVORS:-0}"
@@ -538,6 +742,17 @@ cleanup() {
     trap - EXIT INT TERM HUP
     victory_hygiene_finalize "$status"
 }
+# --- Helper-only test hook -------------------------------------------------
+# test-launcher-hygiene.sh sources this file (with a valid `--headless --
+# /usr/bin/true` argument list) and VICTORY_LAUNCHER_HELPERS_ONLY=1 to exercise
+# the cleanup helpers without a host, a guest, Wine or a GPU. It returns after
+# every helper is defined and before the EXIT trap, the session sweep or any
+# directory is created. `return` applies to a sourced file; `exit` covers direct
+# execution.
+if [ "${VICTORY_LAUNCHER_HELPERS_ONLY:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -1245,11 +1460,27 @@ if [ "$HOST_STARTED" = 1 ]; then
 fi
 
 # --- Structured summary ----------------------------------------------------
+# A tracked child still alive at summary time is not a clean boot. Normally the
+# host and the guest were untracked after their bounded wait, so this is 0. An
+# owned marker match that is still running is also a survivor by definition:
+# cleanup will stop it, but the summary must not call the boot clean first.
+# (The scan is name-only and sends no signal; the cleanup reaper does the kill.)
+PENDING_SURVIVORS=0
+for _ps_pid in ${VICTORY_HYGIENE_PIDS:-}; do
+    if victory_hygiene_alive "$_ps_pid"; then
+        PENDING_SURVIVORS=$((PENDING_SURVIVORS + 1))
+    fi
+done
+for _ps_pid in $(_vhr_owned_marker_pids "${WORK:-}"); do
+    PENDING_SURVIVORS=$((PENDING_SURVIVORS + 1))
+done
+
 SUMMARY_RC=0
 python3 - "$FRAMES_CSV" "$GUEST_REPORT" "$TELEMETRY" "$GUEST_RC" "$HOST_RC" \
     "$MODE" "$WINDOW" "$WINDOW_SIZE" "$FRAMES" "$SUMMARY" "$HOST_TERMINATED" \
     "$GUEST_TIMED_OUT" "$HOST_READY_LINE" "$GUEST_LOG" "$POOL_STATUS" \
-    "$ABI_STATUS" "$graphics_id" "$compute_id" "$BACKEND" <<'PY' || SUMMARY_RC=$?
+    "$ABI_STATUS" "$graphics_id" "$compute_id" "$BACKEND" \
+    "$PENDING_SURVIVORS" <<'PY' || SUMMARY_RC=$?
 import json
 import math
 import os
@@ -1258,11 +1489,12 @@ import sys
 (csv_path, report_path, telemetry_path, guest_rc, host_rc, mode, window,
  window_size, frames_cli, summary_path, host_terminated, guest_timed_out,
  ready_line, guest_log, pool_status, abi_status, graphics_id,
- compute_id, backend) = sys.argv[1:20]
+ compute_id, backend, pending_survivors) = sys.argv[1:21]
 guest_rc = int(guest_rc)
 host_rc = int(host_rc)
 host_terminated = host_terminated == "1"
 guest_timed_out = guest_timed_out == "1"
+pending_survivors = int(pending_survivors)
 # The daemon, its telemetry and the D3DMetal fallback assertions describe the
 # native metal path only. A d3d12 run is D3DMetal by design and has no host.
 check_host = backend == "metal"
@@ -1331,35 +1563,139 @@ if os.path.exists(guest_log):
 def one_line(value):
     return str(value).replace("\n", " ").replace("\r", " ").strip()
 
+def as_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+# A title boot writes no guest frames CSV (only the gate does), so a windowed
+# run proves presentation with the daemon's own counters. The window counters
+# are the presenting evidence; generic host frames only stand in when nothing
+# better exists and never on their own establish a presenting boot.
+host_frames_value = as_int(telemetry.get("frames")) if telemetry_ok else 0
+host_window_presented = as_int(telemetry.get("window_presented")) if telemetry_ok else 0
+host_window_drawables = as_int(telemetry.get("window_drawables")) if telemetry_ok else 0
+if count > 0:
+    presenting_frames = count
+elif host_window_presented > 0:
+    presenting_frames = host_window_presented
+elif host_window_drawables > 0:
+    presenting_frames = host_window_drawables
+elif host_frames_value > 0:
+    presenting_frames = host_frames_value
+else:
+    presenting_frames = 0
+presenting_evidence = count > 0 or host_window_presented > 0 or host_window_drawables > 0
+
+presenting_mode = check_host and window == "1" and mode != "gate"
+expected_positive = expected > 0
+frames_complete = expected_positive and presenting_frames >= expected
+host_bad_exit = host_rc != 0 and not host_terminated
+
+def d3dmetal_problem():
+    """(exit, reason) for an observed D3DMetal fallback/module/image, or None."""
+    if not check_host:
+        return None
+    if host_fallback not in (0, "0"):
+        return (11, f"host d3dmetal_fallback_count={host_fallback}")
+    if guest_fallback is not None and guest_fallback not in (0, "0"):
+        return (11, f"guest d3dmetal_fallback_count={guest_fallback}")
+    if guest_module is not None and guest_module not in (0, "0"):
+        return (11, f"guest_d3dmetal_module={guest_module}")
+    if host_loaded not in (False, 0):
+        return (11, f"host d3dmetal_loaded={host_loaded}")
+    if host_images:
+        return (11, "host d3dmetal_images=" + ",".join(map(str, host_images)))
+    return None
+
+evidence = d3dmetal_problem()
 problem = None
-if guest_timed_out:
-    problem = (10, "guest exceeded the launcher timeout")
-elif guest_rc != 0:
-    problem = (10, f"guest exited {guest_rc}")
-elif check_host and not telemetry_ok:
-    problem = (15, "host telemetry missing; cannot prove d3dmetal_fallback_count=0")
-elif check_host and host_fallback not in (0, "0"):
-    problem = (11, f"host d3dmetal_fallback_count={host_fallback}")
-elif check_host and guest_fallback is not None and guest_fallback not in (0, "0"):
-    problem = (11, f"guest d3dmetal_fallback_count={guest_fallback}")
-elif check_host and guest_module is not None and guest_module not in (0, "0"):
-    problem = (11, f"guest_d3dmetal_module={guest_module}")
-elif check_host and host_loaded not in (False, 0):
-    problem = (11, f"host d3dmetal_loaded={host_loaded}")
-elif check_host and host_images:
-    problem = (11, "host d3dmetal_images=" + ",".join(map(str, host_images)))
-elif host_rc != 0 and not host_terminated:
-    problem = (14, f"host exited {host_rc}")
-elif mode == "gate":
-    if report.get("ok") != "1":
-        reason = report.get("reason", "report missing or incomplete")
-        problem = (12, "gate report ok=" + str(report.get("ok", "missing")) + " " + one_line(reason))
+if mode == "gate":
+    # Gate mode keeps its strict report/measurement verdict; only the label is
+    # added, so a gate run can never be relabelled as a clean presenting boot.
+    boot_class = "gate"
+    problem = None
+    if guest_timed_out:
+        problem = (10, "guest exceeded the launcher timeout")
+    elif guest_rc != 0:
+        problem = (10, f"guest exited {guest_rc}")
+    elif check_host and not telemetry_ok:
+        problem = (15, "host telemetry missing; cannot prove d3dmetal_fallback_count=0")
+    elif evidence is not None:
+        problem = evidence
+    elif host_bad_exit:
+        problem = (14, f"host exited {host_rc}")
+    elif report.get("ok") != "1":
+        gate_reason = report.get("reason", "report missing or incomplete")
+        problem = (12, "gate report ok=" + str(report.get("ok", "missing")) + " " + one_line(gate_reason))
     elif count != expected:
         problem = (12, f"gate measured {count} of {expected} frames")
+elif pending_survivors > 0:
+    boot_class = "orphan"
+    problem = (13, f"{pending_survivors} child(ren) this run started are still alive")
+elif guest_timed_out:
+    # A window keeps presenting past the measured frame count; the launcher
+    # stops the guest at GUEST_TIMEOUT. That is a clean presenting boot only
+    # when presentation reached the expected frames and no GPU verdict failed.
+    if not check_host:
+        boot_class = "reference"
+        problem = (10, "guest exceeded the launcher timeout")
+    elif not presenting_mode:
+        boot_class = "stalled"
+        problem = (10, "guest exceeded the launcher timeout at "
+                      f"{presenting_frames} of {expected} expected frames")
+    elif evidence is not None:
+        boot_class = "d3dmetal"
+        problem = evidence
+    elif not telemetry_ok:
+        boot_class = "telemetry-missing"
+        problem = (15, "host telemetry missing; cannot prove d3dmetal_fallback_count=0")
+    elif not frames_complete or not presenting_evidence:
+        boot_class = "stalled"
+        problem = (10, "guest exceeded the launcher timeout at "
+                      f"{presenting_frames} of {expected} expected presenting frames")
+    else:
+        # A daemon exit after our own guest stop is not a host failure: the
+        # `--once` session sees its only client disappear (boot #43 exited 1
+        # with "connection reset by peer"). host_exit is still reported.
+        boot_class = "presenting-timeout"
+        problem = None
+elif guest_rc != 0:
+    boot_class = "crash"
+    problem = (10, f"guest exited {guest_rc}")
+elif check_host and not telemetry_ok:
+    boot_class = "telemetry-missing"
+    problem = (15, "host telemetry missing; cannot prove d3dmetal_fallback_count=0")
+elif evidence is not None:
+    boot_class = "d3dmetal"
+    problem = evidence
+elif host_bad_exit:
+    boot_class = "host-exit"
+    problem = (14, f"host exited {host_rc}")
+elif presenting_mode and not (frames_complete and presenting_evidence):
+    boot_class = "stalled"
+    problem = (10, "windowed guest presented "
+                  f"{presenting_frames} of {expected} expected frames")
+elif presenting_mode:
+    boot_class = "presenting-exit"
+else:
+    boot_class = "headless" if check_host else "reference"
 
 status = "PASS" if problem is None else "FAIL"
 exit_code = 0 if problem is None else problem[0]
-reason = "clean" if problem is None else one_line(problem[1])
+if problem is not None:
+    reason = one_line(problem[1])
+elif boot_class == "presenting-timeout":
+    reason = ("clean presenting boot: "
+              f"{presenting_frames} presenting frames (>= {expected} expected), "
+              "0 crashes, 0 D3DMetal fallback/module, 0 survivors; the launcher "
+              "stopped the still-presenting window at its guest timeout")
+elif boot_class == "presenting-exit":
+    reason = ("windowed guest presented "
+              f"{presenting_frames} frames (>= {expected} expected) and exited 0")
+else:
+    reason = "clean"
 
 window_value = window_size if (window == "1" and window_size) else ("none" if window != "1" else "unknown")
 
@@ -1370,16 +1706,20 @@ lines = [
     f"exit_code={exit_code}",
     f"reason={reason}",
     f"mode={mode}",
+    f"boot_class={boot_class}",
     f"headless={0 if window == '1' else 1}",
     f"window={window_value}",
     f"host_ready_line={one_line(ready_line)}",
     f"graphics_pipeline_id={graphics_id or 'none'}",
     f"compute_pipeline_id={compute_id or 'none'}",
     f"guest_exit={guest_rc}",
+    f"guest_timed_out={1 if guest_timed_out else 0}",
     f"host_exit={host_rc}",
     f"host_terminated_by_launcher={1 if host_terminated else 0}",
     f"frames={count}",
     f"frames_expected={expected}",
+    f"presenting_frames={presenting_frames}",
+    f"survivors_before_cleanup={pending_survivors}",
     f"p50_ms={p50:.3f}",
     f"p95_ms={p95:.3f}",
     f"p99_ms={p99:.3f}",
