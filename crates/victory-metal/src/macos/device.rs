@@ -6334,16 +6334,32 @@ fn planned_root_parameter(
     wire_slot: u16,
     site: RootArgumentSite,
 ) -> Result<RootParameterSlot, PrepareAbort> {
+    // A plan entry of another kind does not describe this command: the guest
+    // recorded one identity per wire slot for the whole list, so a list that
+    // binds a slot as constants under one pipeline and as a view/table under
+    // another carries the last identity it recorded. Rather than refuse the
+    // pass, run the same deterministic ladder a missing identity uses and
+    // count the reroute; only a signature that cannot express the command's
+    // kind still refuses (with the mismatched-plan reason).
     if entry.kind != site.kind {
-        transport.count_abi_refusal();
-        root_refusal_census::note(
-            site.domain,
-            wire_slot,
-            Some(entry.space),
-            Some(entry.register),
-            site.mismatched,
-        );
-        return Err(MetalError::InvalidArg(site.mismatched).into());
+        return match fallback_root_argument(abi, wire_slot, site.kind) {
+            Some(slot) => {
+                transport.count_plan_fallback();
+                note_plan_fallback(pipeline_id, site.domain, wire_slot, entry, slot);
+                Ok(slot)
+            }
+            None => {
+                transport.count_abi_refusal();
+                root_refusal_census::note(
+                    site.domain,
+                    wire_slot,
+                    Some(entry.space),
+                    Some(entry.register),
+                    site.mismatched,
+                );
+                Err(MetalError::InvalidArg(site.mismatched).into())
+            }
+        };
     }
     match resolve_planned_argument(abi, entry, wire_slot, site.kind) {
         PlannedArgument::Declared(slot) => Ok(slot),
