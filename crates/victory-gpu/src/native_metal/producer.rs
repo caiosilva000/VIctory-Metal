@@ -35,6 +35,37 @@
 //!   session-wide sequence when the submission is enqueued, so a pass never
 //!   spans two submissions and an empty or dropped stream consumes nothing.
 //!
+//! # Graphics and compute state stay separate
+//!
+//! D3D12 keeps one state block per command list and lets a title interleave
+//! compute and graphics work in any order. Wire v3 does not: the host encodes
+//! a dispatch on a compute encoder and a draw on a render encoder, and refuses
+//! a command in the wrong one (`plan_encoder_segments` plus the per-segment
+//! executor). The producer therefore keeps two disjoint state blocks and
+//! settles them at different points in the stream:
+//!
+//! - `GraphicsState` (graphics PSO, viewport, scissor, primitive topology,
+//!   vertex/index buffers, blend factor, stencil reference, graphics root
+//!   constants/views/tables) is emitted only by `flush_graphics_state`, which
+//!   requires an open render pass. A graphics-only command therefore never
+//!   appears before `BeginRenderPass` or in a compute dispatch's preamble.
+//! - `ComputeState` (compute PSO, threadgroup size, compute root
+//!   arguments/tables/views) is emitted only by `flush_compute_state`, which
+//!   refuses to run while a render pass is open. Every compute segment
+//!   re-emits its full state, because each segment is its own encoder.
+//! - `SetDescriptorHeaps` is list-wide state, not encoder state: it is
+//!   emitted once per change, outside any render pass, before the work that
+//!   needs it (ADR-064). A repeated call with the same heaps emits nothing.
+//! - Render-target and depth *formats* are not wire state: the host resolves
+//!   them from the allocation registry. The producer tracks an attachment by
+//!   `ResourceId`, mip level and slice only.
+//!
+//! A pass boundary invalidates the per-segment bookkeeping: an
+//! `EndRenderPass` forgets which compute pipeline the last compute segment
+//! emitted, so the next dispatch re-emits `SetComputePipeline` instead of
+//! relying on an encoder that no longer exists (and, on the host, losing the
+//! translated root-signature ABI for that segment).
+//!
 //! # Clears
 //!
 //! `ClearRenderTargetView` and `ClearDepthStencilView` name a descriptor's
@@ -102,7 +133,8 @@ use victory_metal::wire::{
 };
 pub use victory_metal::wire::BarrierEntry;
 use victory_metal::wire_v3::{
-    BeginRenderPass, ColorAttachment, CommandV3, CopyBuffer, CopyBufferToTexture, CopyTexture,
+    BeginRenderPass, BlendFactorValue, ColorAttachment, CommandV3, CopyBuffer,
+    CopyBufferToTexture, CopyTexture,
     CopyTextureRegion as WireCopyTextureRegion, DepthStencilAttachment, DescriptorKind,
     DescriptorTableEntryV3, DescriptorTableV3,
     DescriptorHeapsV3,
@@ -110,14 +142,16 @@ use victory_metal::wire_v3::{
     ExecuteIndirectDraw, ExecuteIndirectDrawIndexed, IndirectArguments,
     IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, Present, PrimitiveTopology,
     ResolveSubresource as WireResolveSubresource, RootBufferView, RootConstantsV3, ScissorRect,
-    StoreOp, TextureSubresource, VertexBuffer, VertexBufferSet, Viewport, MAX_BARRIERS_V3,
-    MAX_COLOR_ATTACHMENTS, MAX_COMMANDS_V3, MAX_INDIRECT_COMMANDS_V3, MAX_ROOT_CONSTANT_BYTES_V3,
-    MAX_VERTEX_BUFFERS, OP_BEGIN_RENDER_PASS, OP_COPY_BUFFER, OP_COPY_BUFFER_TO_TEXTURE,
+    StencilRef, StoreOp, TextureSubresource, VertexBuffer, VertexBufferSet, Viewport,
+    MAX_BARRIERS_V3, MAX_COLOR_ATTACHMENTS, MAX_COMMANDS_V3, MAX_INDIRECT_COMMANDS_V3,
+    MAX_ROOT_CONSTANT_BYTES_V3, MAX_VERTEX_BUFFERS, OP_BEGIN_RENDER_PASS, OP_COPY_BUFFER,
+    OP_COPY_BUFFER_TO_TEXTURE,
     OP_COPY_TEXTURE, OP_COPY_TEXTURE_REGION, OP_DESCRIPTOR_TABLE, OP_DISPATCH_3D, OP_DISPATCH_MESH,
     OP_DRAW_INDEXED_INSTANCED, OP_EXECUTE_INDIRECT_DISPATCH, OP_EXECUTE_INDIRECT_DISPATCH_MESH,
     OP_EXECUTE_INDIRECT_DRAW,
     OP_EXECUTE_INDIRECT_DRAW_INDEXED, OP_PRESENT, OP_RESOURCE_BARRIER,
-    OP_ROOT_CONSTANTS, OP_SET_INDEX_BUFFER, OP_SET_PRIMITIVE_TOPOLOGY, OP_SET_ROOT_BUFFER_VIEW,
+    OP_ROOT_CONSTANTS, OP_SET_BLEND_FACTOR, OP_SET_INDEX_BUFFER, OP_SET_PRIMITIVE_TOPOLOGY,
+    OP_SET_ROOT_BUFFER_VIEW,
     OP_SET_SCISSOR, OP_SET_VIEWPORT, OP_SET_VERTEX_BUFFERS,
 };
 pub use victory_metal::wire_v3::SubmissionV3;
@@ -903,6 +937,10 @@ enum PendingClear {
 }
 
 /// Graphics state kept across draws, emitted in a fixed order.
+///
+/// This block is **graphics-only**. It is never read by
+/// `flush_compute_state` and never emitted unless a render
+/// pass is open, so no field here can reach a compute dispatch preamble.
 #[derive(Debug, Default)]
 struct GraphicsState {
     viewport: Option<Viewport>,
@@ -911,6 +949,10 @@ struct GraphicsState {
     pipeline: Option<u64>,
     vertex_buffers: [Option<VertexBuffer>; MAX_VERTEX_SLOTS],
     index: Option<IndexBufferBinding>,
+    /// Last `OMSetBlendFactor` value, emitted inside the pass at the next draw.
+    blend_factor: Option<[f32; 4]>,
+    /// Last `OMSetStencilRef` value, emitted inside the pass at the next draw.
+    stencil_ref: Option<u32>,
     constants: BTreeMap<u16, Vec<u8>>,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
@@ -918,6 +960,28 @@ struct GraphicsState {
     pixel_shader_depth_order: Option<u32>,
     /// Last `SetShadingRate` value, kept for a consistent read.
     shading_rate: Option<u32>,
+}
+
+/// Compute state kept across dispatches.
+///
+/// This block is **compute-only**. It is never read by
+/// `flush_graphics_state` and never emitted while a render
+/// pass is open, so no field here can land inside a render segment. Every
+/// dispatch re-emits all of it: each compute segment is its own
+/// `MTLComputeCommandEncoder` and inherits nothing from the previous one.
+#[derive(Debug, Default)]
+struct ComputeState {
+    /// Compute PSO selected by `SetPipelineState` of a compute-only PSO.
+    pipeline: Option<u64>,
+    /// Local threads per threadgroup, from the registered pipeline or an
+    /// explicit `set_compute_threadgroup_size`.
+    local_size: Option<[u32; 3]>,
+    /// Whether `local_size` was applied automatically from the registered
+    /// pipeline (as opposed to set explicitly by a caller).
+    local_size_auto: bool,
+    constants: BTreeMap<u16, Vec<u8>>,
+    views: BTreeMap<u16, RootBufferView>,
+    tables: BTreeMap<(u16, u16), DescriptorTableV3>,
 }
 
 /// Which parts of [`GraphicsState`] still need a command in the current pass.
@@ -929,6 +993,8 @@ struct GraphicsDirty {
     pipeline: bool,
     vertex_buffers: bool,
     index: bool,
+    blend_factor: bool,
+    stencil_ref: bool,
     constants: BTreeSet<u16>,
     views: BTreeSet<u16>,
     tables: BTreeSet<(u16, u16)>,
@@ -943,6 +1009,8 @@ impl GraphicsDirty {
             pipeline: state.pipeline.is_some(),
             vertex_buffers: state.vertex_buffers.iter().any(Option::is_some),
             index: state.index.is_some(),
+            blend_factor: state.blend_factor.is_some(),
+            stencil_ref: state.stencil_ref.is_some(),
             constants: state.constants.keys().copied().collect(),
             views: state.views.keys().copied().collect(),
             tables: state.tables.keys().copied().collect(),
@@ -956,6 +1024,8 @@ impl GraphicsDirty {
             || self.pipeline
             || self.vertex_buffers
             || self.index
+            || self.blend_factor
+            || self.stencil_ref
             || !self.constants.is_empty()
             || !self.views.is_empty()
             || !self.tables.is_empty()
@@ -983,19 +1053,14 @@ pub struct MetalProducer {
     pass: PassState,
     pass_open: bool,
     pending_clears: Vec<PendingClear>,
+    /// Graphics-only state: emitted by `flush_graphics_state` inside a pass.
     graphics: GraphicsState,
     dirty: GraphicsDirty,
     graphics_root_signature: Option<u64>,
     compute_root_signature: Option<u64>,
-    compute_pipeline: Option<u64>,
+    /// Compute-only state: emitted by `flush_compute_state` outside a pass.
+    compute: ComputeState,
     mesh_pipeline: Option<u64>,
-    compute_constants: BTreeMap<u16, Vec<u8>>,
-    compute_views: BTreeMap<u16, RootBufferView>,
-    compute_tables: BTreeMap<(u16, u16), DescriptorTableV3>,
-    compute_local_size: Option<[u32; 3]>,
-    /// Whether `compute_local_size` was applied automatically from the
-    /// registered pipeline (as opposed to set explicitly by a caller).
-    compute_local_size_auto: bool,
     emitted_compute_pipeline: Option<u64>,
     emitted_mesh_pipeline: Option<u64>,
     commands: Vec<CommandV3>,
@@ -1011,6 +1076,10 @@ pub struct MetalProducer {
     /// (ADR-064). `None` means the list never bound one, so root descriptor
     /// tables keep resolving through the live-slot registry fallback.
     descriptor_heaps: Option<DescriptorHeapsV3>,
+    /// The heap set the current submission already carries. A repeated
+    /// `SetDescriptorHeaps` with the same heaps emits no second command; the
+    /// field is cleared by `flush` so every submission states its heaps once.
+    emitted_descriptor_heaps: Option<DescriptorHeapsV3>,
 }
 
 impl MetalProducer {
@@ -1025,19 +1094,15 @@ impl MetalProducer {
             dirty: GraphicsDirty::default(),
             graphics_root_signature: None,
             compute_root_signature: None,
-            compute_pipeline: None,
+            compute: ComputeState::default(),
             mesh_pipeline: None,
-            compute_constants: BTreeMap::new(),
-            compute_views: BTreeMap::new(),
-            compute_tables: BTreeMap::new(),
-            compute_local_size: None,
-            compute_local_size_auto: false,
             emitted_compute_pipeline: None,
             emitted_mesh_pipeline: None,
             commands: Vec::new(),
             root_arguments: Vec::new(),
             root_constant_blocks: BTreeMap::new(),
             descriptor_heaps: None,
+            emitted_descriptor_heaps: None,
         })
     }
 
@@ -1119,7 +1184,7 @@ impl MetalProducer {
             .graphics
             .tables
             .values()
-            .chain(self.compute_tables.values())
+            .chain(self.compute.tables.values())
         {
             let (kind, space) = if table.kind == DescriptorKind::Sampler {
                 (
@@ -1224,6 +1289,7 @@ impl MetalProducer {
         self.pending_clears.clear();
         self.emitted_compute_pipeline = None;
         self.emitted_mesh_pipeline = None;
+        self.emitted_descriptor_heaps = None;
         self.root_arguments.clear();
     }
 
@@ -1326,6 +1392,13 @@ impl MetalProducer {
         }
         self.push(CommandV3::EndRenderPass)?;
         self.pass_open = false;
+        // The render encoder is finished. Whatever follows is a new encoder,
+        // so the next graphics work re-draws its state... and the next compute
+        // segment must select its pipeline again: the host's compute segment
+        // starts with no pipeline (and therefore no translated root-signature
+        // ABI) unless `SetComputePipeline` is in it.
+        self.emitted_compute_pipeline = None;
+        self.emitted_mesh_pipeline = None;
         // The pass stored its attachments. A later pass over the same set loads
         // them instead of repeating the clear its load action already applied.
         for color in &mut self.pass.colors {
@@ -1500,6 +1573,43 @@ impl MetalProducer {
         });
         self.dirty.scissor = true;
         Ok(())
+    }
+
+    /// `OMSetBlendFactor`: records the blend constant for the next draw.
+    ///
+    /// Graphics-only state: the value is lowered by
+    /// `flush_graphics_state` inside the open
+    /// render pass, so it never appears in a compute dispatch's preamble. A
+    /// draw already in flight is unaffected, exactly as D3D12 records it.
+    pub fn set_blend_factor(&mut self, factor: [f32; 4]) -> Result<(), ProducerError> {
+        if !factor.iter().all(|component| component.is_finite()) {
+            return Err(ProducerError::unsupported_opcode(
+                "OMSetBlendFactor: non-finite factor",
+                OP_SET_BLEND_FACTOR,
+            ));
+        }
+        self.graphics.blend_factor = Some(factor);
+        self.dirty.blend_factor = true;
+        Ok(())
+    }
+
+    /// The last `OMSetBlendFactor` value, when the title set one.
+    pub fn blend_factor(&self) -> Option<[f32; 4]> {
+        self.graphics.blend_factor
+    }
+
+    /// `OMSetStencilRef`: records the stencil reference for the next draw.
+    ///
+    /// Graphics-only state, emitted like the blend factor inside the pass.
+    pub fn set_stencil_ref(&mut self, reference: u32) -> Result<(), ProducerError> {
+        self.graphics.stencil_ref = Some(reference);
+        self.dirty.stencil_ref = true;
+        Ok(())
+    }
+
+    /// The last `OMSetStencilRef` value, when the title set one.
+    pub fn stencil_ref(&self) -> Option<u32> {
+        self.graphics.stencil_ref
     }
 
     /// `IASetPrimitiveTopology` with a D3D12 topology number.
@@ -1841,8 +1951,8 @@ impl MetalProducer {
             offset,
             values.len(),
         )?;
-        let merge = merge_constants(&self.compute_constants, slot, values, offset)?;
-        self.compute_constants.insert(slot_u16, merge);
+        let merge = merge_constants(&self.compute.constants, slot, values, offset)?;
+        self.compute.constants.insert(slot_u16, merge);
         let argument = RootArgument::constants(slot_u16, space, offset, values.len())
             .map_err(refuse_root_argument)?;
         self.record_root_argument(argument)
@@ -1878,7 +1988,7 @@ impl MetalProducer {
                 OP_SET_ROOT_BUFFER_VIEW,
             ));
         }
-        self.compute_views.insert(view.slot, view);
+        self.compute.views.insert(view.slot, view);
         self.record_root_argument(RootArgument::root_view(view.slot, space, view.length as u32))
     }
 
@@ -1890,13 +2000,27 @@ impl MetalProducer {
     /// enumerate from these heaps and emit already-resolved entries. A bind
     /// recorded inside an open pass splits the pass so the heap command is a
     /// list-state command outside it, as D3D12 intends.
+    ///
+    /// This is list-wide state, not encoder state, so it is emitted **once per
+    /// change**: a repeated call with the heaps already on the wire records the
+    /// call and emits nothing, which keeps a title that re-binds the same heaps
+    /// every pass from flooding — and, because a list-wide command is the only
+    /// command that may legally sit immediately before a compute dispatch,
+    /// from widening a compute dispatch's preamble. `flush` forgets what the
+    /// last submission emitted, so every submission still states its heaps
+    /// before the work that uses them instead of relying on an earlier one.
     pub fn set_descriptor_heaps(
         &mut self,
         heaps: DescriptorHeapsV3,
     ) -> Result<(), ProducerError> {
+        if self.emitted_descriptor_heaps == Some(heaps) {
+            self.descriptor_heaps = Some(heaps);
+            return Ok(());
+        }
         self.flush_pending_clears()?;
         self.close_pass()?;
         self.descriptor_heaps = Some(heaps);
+        self.emitted_descriptor_heaps = Some(heaps);
         self.push(CommandV3::SetDescriptorHeaps(heaps))
     }
 
@@ -1969,7 +2093,8 @@ impl MetalProducer {
             entries,
         );
         self.record_root_argument(argument)?;
-        self.compute_tables
+        self.compute
+            .tables
             .insert((table.set, table.base_register), table);
         Ok(())
     }
@@ -2097,6 +2222,29 @@ impl MetalProducer {
     }
 
     /// `DrawIndexedInstanced`.
+    ///
+    /// The wire command carries the five draw parameters verbatim
+    /// (`index_count_per_instance`, `instance_count`, `start_index`,
+    /// `base_vertex`, `start_instance`); the index buffer itself is the
+    /// `SetIndexBuffer` state emitted earlier in the same pass, so the draw is
+    /// only legal once that binding exists:
+    ///
+    /// * [`set_index_buffer_bound`](Self::set_index_buffer_bound) (the
+    ///   production path, from `IASetIndexBuffer`) has already refused a zero
+    ///   allocation, generation or length, so the wire binding names a real
+    ///   allocation with its exact in-page byte offset;
+    /// * [`set_index_buffer_at`](Self::set_index_buffer_at) refuses an empty
+    ///   buffer and any format other than `R16_UINT`/`R32_UINT`
+    ///   (`index_format`), so the element width on the wire is one of the
+    ///   two the host encodes — never a default;
+    /// * a null `IASetIndexBuffer` keeps the last real binding
+    ///   ([`unbind_index_buffer`](Self::unbind_index_buffer)).
+    ///
+    /// A draw with no index buffer ever bound, or with no graphics pipeline
+    /// selected, is a named refusal instead of a draw with a zeroed or
+    /// invented binding. The graphics state the draw needs (pipeline, vertex
+    /// buffers, index buffer, topology, viewport, scissor) is re-emitted into
+    /// the pass because `open_pass` marks it all dirty.
     pub fn draw_indexed(
         &mut self,
         index_count: u32,
@@ -2246,7 +2394,7 @@ impl MetalProducer {
         arguments: IndirectArguments,
     ) -> Result<(), ProducerError> {
         Self::checked_indirect(&arguments, 12, OP_EXECUTE_INDIRECT_DISPATCH)?;
-        let Some(threads_per_group) = self.compute_local_size else {
+        let Some(threads_per_group) = self.compute.local_size else {
             return Err(ProducerError::unsupported_opcode(
                 "ExecuteIndirect(dispatch): compute threadgroup size not set",
                 OP_EXECUTE_INDIRECT_DISPATCH,
@@ -2258,7 +2406,7 @@ impl MetalProducer {
                 OP_EXECUTE_INDIRECT_DISPATCH,
             ));
         }
-        let Some(pipeline_id) = self.compute_pipeline else {
+        let Some(pipeline_id) = self.compute.pipeline else {
             return Err(ProducerError::MissingPipeline { stage: "compute" });
         };
         self.flush_pending_clears()?;
@@ -2306,10 +2454,10 @@ impl MetalProducer {
                 OP_DISPATCH_3D,
             ));
         }
-        let Some(pipeline_id) = self.compute_pipeline else {
+        let Some(pipeline_id) = self.compute.pipeline else {
             return Err(ProducerError::MissingPipeline { stage: "compute" });
         };
-        let Some(threads_per_group) = self.compute_local_size else {
+        let Some(threads_per_group) = self.compute.local_size else {
             return Err(ProducerError::unsupported_opcode(
                 "Dispatch: compute threadgroup size not set",
                 OP_DISPATCH_3D,
@@ -2350,8 +2498,8 @@ impl MetalProducer {
                 OP_DISPATCH_3D,
             ));
         }
-        self.compute_local_size = Some(size);
-        self.compute_local_size_auto = false;
+        self.compute.local_size = Some(size);
+        self.compute.local_size_auto = false;
         Ok(())
     }
 
@@ -2433,20 +2581,20 @@ impl MetalProducer {
                 operation: "SetPipelineState(compute)",
             });
         }
-        self.compute_pipeline = Some(pipeline_id);
+        self.compute.pipeline = Some(pipeline_id);
         match crate::native_metal::pso::compute_threadgroup_for(pipeline_id) {
             Some(size) => {
-                self.compute_local_size = Some(size);
-                self.compute_local_size_auto = true;
+                self.compute.local_size = Some(size);
+                self.compute.local_size_auto = true;
                 crate::native_metal::pso::compute_threadgroup_census::note(
                     crate::native_metal::pso::compute_threadgroup_census::APPLIED,
                 );
             }
             None => {
                 // Do not reuse a size auto-applied for a different pipeline.
-                if self.compute_local_size_auto {
-                    self.compute_local_size = None;
-                    self.compute_local_size_auto = false;
+                if self.compute.local_size_auto {
+                    self.compute.local_size = None;
+                    self.compute.local_size_auto = false;
                 }
                 crate::native_metal::pso::compute_threadgroup_census::note(
                     crate::native_metal::pso::compute_threadgroup_census::UNAPPLIED,
@@ -2750,6 +2898,10 @@ impl MetalProducer {
         let commands = std::mem::take(&mut self.commands);
         self.emitted_compute_pipeline = None;
         self.emitted_mesh_pipeline = None;
+        // A submission is its own command buffer: it states its descriptor
+        // heaps once even when the recorded set is unchanged since the last
+        // one, so no submission depends on an earlier submission's list state.
+        self.emitted_descriptor_heaps = None;
         self.dirty = GraphicsDirty::all(&self.graphics);
         Ok(SubmissionV3 {
             sequence: UNASSIGNED_SEQUENCE,
@@ -2894,17 +3046,39 @@ impl MetalProducer {
         });
     }
 
+    /// The mip level and array slice the recorded attachments give `resource`.
+    ///
+    /// A standalone clear pass must clear the same subresource the title named
+    /// when it last bound that resource; the producer does not carry a
+    /// per-view mip/slice on the clear call itself, so the recorded attachment
+    /// is the only evidence. A resource that was never recorded is addressed
+    /// at mip 0, slice 0, exactly as its first bind would be.
+    fn recorded_subresource(&self, resource: ResourceId) -> (u16, u16) {
+        if let Some(color) = self.pass.colors.iter().find(|color| {
+            color.allocation_id == resource.allocation_id && color.generation == resource.generation
+        }) {
+            return (color.mip_level, color.slice);
+        }
+        if let Some(depth) = self.pass.depth_stencil.as_ref().filter(|depth| {
+            depth.allocation_id == resource.allocation_id && depth.generation == resource.generation
+        }) {
+            return (depth.mip_level, depth.slice);
+        }
+        (0, 0)
+    }
+
     /// Encodes one standalone, single-attachment colour clear pass.
     fn push_color_clear_pass(
         &mut self,
         resource: ResourceId,
         clear_color: [f64; 4],
     ) -> Result<(), ProducerError> {
+        let (mip_level, slice) = self.recorded_subresource(resource);
         let attachment = ColorAttachment {
             allocation_id: resource.allocation_id,
             generation: resource.generation,
-            mip_level: 0,
-            slice: 0,
+            mip_level,
+            slice,
             load: LoadOp::Clear,
             store: StoreOp::Store,
             clear_color,
@@ -2934,6 +3108,7 @@ impl MetalProducer {
                 OP_BEGIN_RENDER_PASS,
             ));
         };
+        let (mip_level, slice) = self.recorded_subresource(resource);
         let color = ColorAttachment {
             load: LoadOp::Load,
             store: StoreOp::Store,
@@ -2942,8 +3117,8 @@ impl MetalProducer {
         let depth = DepthStencilAttachment {
             allocation_id: resource.allocation_id,
             generation: resource.generation,
-            mip_level: 0,
-            slice: 0,
+            mip_level,
+            slice,
             depth_load: if clear_depth.is_some() {
                 LoadOp::Clear
             } else {
@@ -3054,7 +3229,27 @@ impl MetalProducer {
         Ok(())
     }
 
+    /// Emits the graphics state a draw still owes, **inside** the open pass.
+    ///
+    /// This is the only producer of the graphics-only wire commands
+    /// (`SetViewport`, `SetScissor`, `SetPrimitiveTopology`,
+    /// `SetGraphicsPipeline`, `SetVertexBuffers`, `SetIndexBuffer`,
+    /// `SetBlendFactor`, `SetStencilRef`), so they can never be recorded in
+    /// the pending run that precedes a compute dispatch. `SetRootConstants`,
+    /// `SetRootBufferView` and `SetDescriptorTable` are shared with compute on
+    /// the wire; here they are the *graphics* root arguments, and only a
+    /// dispatch's own preamble carries the compute ones.
     fn flush_graphics_state(&mut self) -> Result<(), ProducerError> {
+        if !self.pass_open {
+            // Unreachable from the recording entry points: they open the pass
+            // before lowering. Refuse instead of emitting encoder state that
+            // has no render encoder (and would be captured by a compute
+            // segment) if that ever changes.
+            return Err(ProducerError::unsupported_opcode(
+                "graphics state outside a render pass",
+                OP_BEGIN_RENDER_PASS,
+            ));
+        }
         if !self.dirty.any() {
             return Ok(());
         }
@@ -3095,6 +3290,21 @@ impl MetalProducer {
         {
             self.commands.push(CommandV3::SetIndexBuffer(index));
         }
+        if dirty.blend_factor
+            && let Some(value) = self.graphics.blend_factor
+        {
+            self.commands
+                .push(CommandV3::SetBlendFactor(BlendFactorValue { value }));
+        }
+        if dirty.stencil_ref
+            && let Some(reference) = self.graphics.stencil_ref
+        {
+            // D3D12 takes a `UINT`; the stencil buffer compares 8 bits, so the
+            // wire's `u8` carries exactly the value a comparison can see.
+            self.commands.push(CommandV3::SetStencilRef(StencilRef {
+                value: (reference & 0xff) as u8,
+            }));
+        }
         for slot in dirty.constants {
             if let Some(bytes) = self.graphics.constants.get(&slot) {
                 self.commands
@@ -3118,23 +3328,37 @@ impl MetalProducer {
         Ok(())
     }
 
+    /// Emits the compute state a dispatch still owes, **outside** any pass.
+    ///
+    /// Every dispatch re-emits the whole compute block: each compute segment
+    /// is its own encoder, so a view, constant or table bound for an earlier
+    /// segment is not visible to this one. Nothing here is graphics state and
+    /// nothing here may run while a render pass is open — a dispatch closes
+    /// the pass before it calls this.
     fn flush_compute_state(&mut self) -> Result<(), ProducerError> {
-        // Each dispatch may start a new compute segment (a render pass in
-        // between splits them), so every current root argument is re-emitted
-        // instead of relying on state from an earlier segment.
+        if self.pass_open {
+            // Unreachable: every compute entry point closes the pass first.
+            // A compute bind inside a render pass would be encoded by the
+            // render encoder and silently mis-bound.
+            return Err(ProducerError::unsupported_opcode(
+                "compute state inside an open render pass",
+                OP_DISPATCH_3D,
+            ));
+        }
         let constants: Vec<(u16, Vec<u8>)> = self
-            .compute_constants
+            .compute
+            .constants
             .iter()
             .map(|(slot, bytes)| (*slot, bytes.clone()))
             .collect();
         for (slot, bytes) in constants {
             self.push(CommandV3::SetRootConstants(RootConstantsV3 { slot, bytes }))?;
         }
-        let views: Vec<RootBufferView> = self.compute_views.values().copied().collect();
+        let views: Vec<RootBufferView> = self.compute.views.values().copied().collect();
         for view in views {
             self.push(CommandV3::SetRootBufferView(view))?;
         }
-        let tables: Vec<DescriptorTableV3> = self.compute_tables.values().cloned().collect();
+        let tables: Vec<DescriptorTableV3> = self.compute.tables.values().cloned().collect();
         for table in tables {
             self.push(CommandV3::SetDescriptorTable(table))?;
         }
@@ -3149,7 +3373,8 @@ impl MetalProducer {
     /// at its own slot, which covers a sparse set (a descriptor table or a
     /// root constant at an earlier slot) without mis-binding.
     fn compute_bindings(&self) -> Vec<BufferBinding> {
-        self.compute_views
+        self.compute
+            .views
             .iter()
             .enumerate()
             .take(MAX_BINDINGS_PER_DISPATCH)
@@ -3170,7 +3395,7 @@ impl MetalProducer {
     /// none. The named counter keeps that from being a silent empty dispatch
     /// (`Dispatch3d.bindings` empty and no compute descriptor table).
     fn note_unbound_dispatch(&self) {
-        if self.compute_views.is_empty() && self.compute_tables.is_empty() {
+        if self.compute.views.is_empty() && self.compute.tables.is_empty() {
             crate::native_metal::telemetry::note_compute_dispatch_without_bindings();
         }
     }
@@ -3192,6 +3417,12 @@ fn graphics_state_count(state: &GraphicsState) -> usize {
     }
     count += vertex_buffer_sets(&state.vertex_buffers).len();
     if state.index.is_some() {
+        count += 1;
+    }
+    if state.blend_factor.is_some() {
+        count += 1;
+    }
+    if state.stencil_ref.is_some() {
         count += 1;
     }
     count + state.constants.len() + state.views.len() + state.tables.len()
@@ -3648,6 +3879,135 @@ mod tests {
     fn assert_host_planner_accepts(commands: &[CommandV3]) {
         victory_metal::macos::render::plan_encoder_segments(commands)
             .expect("the host planner accepts the recorded mesh pass");
+    }
+
+    /// A non-empty heap set the producer records as list-wide state (ADR-064).
+    fn test_heaps(generation: u32) -> DescriptorHeapsV3 {
+        DescriptorHeapsV3 {
+            cbv_srv_uav: Some(victory_metal::wire_v3::DescriptorHeapRefV3 {
+                allocation_id: 0x31,
+                generation,
+                offset: 128,
+                gpu_base: 0x1_0000_0000,
+                stride: 32,
+                count: 1024,
+                active: true,
+            }),
+            sampler: Some(victory_metal::wire_v3::DescriptorHeapRefV3 {
+                allocation_id: 0x32,
+                generation,
+                offset: 0,
+                gpu_base: 0x2_0000_0000,
+                stride: 16,
+                count: 64,
+                active: true,
+            }),
+        }
+    }
+
+    /// Commands whose opcode can only execute on a render encoder.
+    ///
+    /// `SetRootConstants`, `SetRootBufferView` and `SetDescriptorTable` are
+    /// shared by both stages on the wire, so they are deliberately absent: the
+    /// producer's segment discipline (graphics root state only inside a pass,
+    /// compute root state only in a dispatch preamble) is what keeps a
+    /// *graphics* root argument out of a compute segment.
+    #[cfg(target_os = "macos")]
+    fn is_graphics_only(command: &CommandV3) -> bool {
+        matches!(
+            command,
+            CommandV3::SetViewport(_)
+                | CommandV3::SetScissor(_)
+                | CommandV3::SetPrimitiveTopology(_)
+                | CommandV3::SetVertexBuffers(_)
+                | CommandV3::SetIndexBuffer(_)
+                | CommandV3::SetGraphicsPipeline(_)
+                | CommandV3::SetMeshPipeline(_)
+                | CommandV3::SetBlendFactor(_)
+                | CommandV3::SetStencilRef(_)
+                | CommandV3::SetBlendState(_)
+                | CommandV3::SetDepthStencilState(_)
+                | CommandV3::SetRasterizerState(_)
+                | CommandV3::DispatchMesh(_)
+                | CommandV3::ExecuteIndirectDispatchMesh(_)
+                | CommandV3::Draw(_)
+                | CommandV3::DrawIndexed(_)
+                | CommandV3::DrawInstanced(_)
+                | CommandV3::DrawIndexedInstanced(_)
+                | CommandV3::ExecuteIndirectDraw(_)
+                | CommandV3::ExecuteIndirectDrawIndexed(_)
+                | CommandV3::BeginRenderPass(_)
+                | CommandV3::EndRenderPass
+                | CommandV3::ClearRenderTargetView(_)
+                | CommandV3::ClearDepthStencilView(_)
+        )
+    }
+
+    /// Commands the host's compute encoder accepts (`prepare_compute_segment`).
+    ///
+    /// `SetDescriptorHeaps` is list-wide state with no GPU work of its own
+    /// (ADR-064): the guest resolves every table entry before the wire, so the
+    /// command only carries heap identity. It is the one command a compute
+    /// range may hold that is not compute-only, and the host executor accepts
+    /// it there in both places (`prepare_compute_segment`/`prepare_render_segment`);
+    /// the C22-HOST planner fix owns keeping it out of a compute *range*.
+    #[cfg(target_os = "macos")]
+    fn is_compute_legal(command: &CommandV3) -> bool {
+        matches!(
+            command,
+            CommandV3::SetComputePipeline(_)
+                | CommandV3::SetPipeline(_)
+                | CommandV3::SetRootConstants(_)
+                | CommandV3::SetRootBufferView(_)
+                | CommandV3::SetDescriptorTable(_)
+                | CommandV3::Dispatch1d(_)
+                | CommandV3::Dispatch3d(_)
+                | CommandV3::ExecuteIndirectDispatch(_)
+                | CommandV3::ResourceBarrier(_)
+                | CommandV3::SetDescriptorHeaps(_)
+        )
+    }
+
+    /// Asserts every compute segment in `plan` is clean: compute-legal
+    /// commands only, and never a graphics-only one. Returns the per-compute
+    /// segment `(dispatch_count, has_compute_pipeline_before_first_dispatch)`.
+    #[cfg(target_os = "macos")]
+    fn assert_compute_segments_are_clean(
+        commands: &[CommandV3],
+        plan: &[victory_metal::macos::render::Segment],
+    ) -> Vec<(usize, bool)> {
+        use victory_metal::macos::render::SegmentKind;
+
+        let mut summary = Vec::new();
+        for segment in plan {
+            let SegmentKind::Compute(range) = &segment.kind else {
+                continue;
+            };
+            let mut dispatches = 0usize;
+            let mut pipeline_before_first_dispatch = false;
+            for index in range.clone() {
+                let command = &commands[index];
+                assert!(
+                    !is_graphics_only(command),
+                    "command {index} ({command:?}) is graphics-only but sits in compute range {range:?}"
+                );
+                assert!(
+                    is_compute_legal(command),
+                    "command {index} ({command:?}) is not executable in a compute segment"
+                );
+                match command {
+                    CommandV3::Dispatch3d(_) | CommandV3::ExecuteIndirectDispatch(_) => {
+                        dispatches += 1;
+                    }
+                    CommandV3::SetComputePipeline(_) if dispatches == 0 => {
+                        pipeline_before_first_dispatch = true;
+                    }
+                    _ => {}
+                }
+            }
+            summary.push((dispatches, pipeline_before_first_dispatch));
+        }
+        summary
     }
 
     #[test]
@@ -6270,5 +6630,518 @@ mod tests {
             }),
             "the heaps command is on the wire"
         );
+    }
+
+    /// A producer-generated stream that mixes every family the boot recorded —
+    /// list-wide heap state, graphics setup, a dispatch, a pass with a clear
+    /// and an indexed draw, then a second dispatch — is accepted by the real
+    /// ARM64 segment planner, and every compute segment holds only commands a
+    /// compute encoder executes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mixed_producer_stream_plans_into_clean_encoder_segments() {
+        use victory_metal::macos::render::{SegmentKind, plan_encoder_segments};
+
+        let mut producer = MetalProducer::new(61, 1).expect("producer");
+        let heaps = test_heaps(2);
+        producer
+            .set_descriptor_heaps(heaps)
+            .expect("list-wide heap state");
+
+        // Graphics setup recorded before any work, as a title does.
+        let (colors, depth) = targets();
+        producer
+            .set_render_targets(&colors, depth)
+            .expect("render targets");
+        producer
+            .set_viewport(0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0)
+            .expect("viewport");
+        producer
+            .set_scissor_edges(0, 0, 1920, 1080)
+            .expect("scissor");
+        producer.set_topology_value(4).expect("topology");
+        producer.set_pipeline(0x900).expect("graphics pipeline");
+        producer
+            .set_blend_factor([0.5, 0.25, 0.0, 1.0])
+            .expect("blend factor");
+        producer.set_stencil_ref(3).expect("stencil reference");
+        producer
+            .set_vertex_buffers_at(
+                0,
+                &[VertexBufferView {
+                    address: 0x10_0000,
+                    size: 4096,
+                    stride: 32,
+                }],
+            )
+            .expect("vertex buffer");
+        producer
+            .set_index_buffer_bound(IndexBufferBinding {
+                allocation_id: 0x20_0000,
+                generation: 1,
+                offset: 512,
+                length: 4096,
+                format: IndexFormat::Uint32,
+            })
+            .expect("index buffer");
+
+        // First dispatch: compute state only.
+        producer
+            .set_compute_pipeline(0x700)
+            .expect("compute pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 8, 1])
+            .expect("threadgroup size");
+        producer
+            .set_compute_root_constants(0, &[1, 2, 3, 4], 0)
+            .expect("compute constants");
+        producer
+            .set_compute_root_buffer_view_at(
+                victory_metal::wire_v3::RootBufferView {
+                    slot: 2,
+                    allocation_id: 0x40_0000,
+                    generation: 1,
+                    offset: 0,
+                    length: 4096,
+                },
+                0,
+            )
+            .expect("compute root view");
+        producer.dispatch(4, 4, 1).expect("first dispatch");
+
+        // The recorded pass: its clear folds into the pass load action.
+        producer
+            .clear_render_target(resource(0x1000), [0.0, 0.25, 0.5, 1.0])
+            .expect("clear");
+        record_draw(&mut producer);
+        // Second dispatch: a new compute segment after the render segment.
+        producer.dispatch(2, 2, 1).expect("second dispatch");
+
+        let submission = flush_for_wire(&mut producer);
+        let commands = &submission.commands;
+        let plan =
+            plan_encoder_segments(commands).expect("the host planner accepts the mixed stream");
+
+        // The counts the plan must reflect, counted on the emitted stream.
+        let dispatches = commands
+            .iter()
+            .filter(|command| matches!(command, CommandV3::Dispatch3d(_)))
+            .count();
+        let draws = commands
+            .iter()
+            .filter(|command| matches!(command, CommandV3::DrawIndexedInstanced(_)))
+            .count();
+        let clear_loads: usize = commands
+            .iter()
+            .filter_map(|command| match command {
+                CommandV3::BeginRenderPass(pass) => Some(
+                    pass.colors
+                        .iter()
+                        .filter(|color| color.load == LoadOp::Clear)
+                        .count(),
+                ),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            (dispatches, draws, clear_loads),
+            (2, 1, 1),
+            "the producer emitted two dispatches, one indexed draw and one clear load action"
+        );
+
+        let compute = assert_compute_segments_are_clean(commands, &plan);
+        assert_eq!(compute.len(), 2, "one compute segment per dispatch run");
+        assert_eq!(
+            compute
+                .iter()
+                .map(|(dispatches, _)| dispatches)
+                .sum::<usize>(),
+            dispatches,
+            "every dispatch executes in a compute segment"
+        );
+        // The only command a compute range may hold that is not compute-only
+        // is the list-wide `SetDescriptorHeaps` (ADR-064) the title recorded
+        // before any work: the wire has no segment separator, so a command
+        // recorded before the first work opens the run the first segment
+        // starts at. Accepting list-wide state in a compute range is the
+        // host's half of the contract (C22-HOST); the guest guarantees that no
+        // encoder state ever leaks there.
+        let heaps_at = commands
+            .iter()
+            .position(|command| matches!(command, CommandV3::SetDescriptorHeaps(_)))
+            .expect("the heaps command is on the wire");
+        for segment in &plan {
+            let SegmentKind::Compute(range) = &segment.kind else {
+                continue;
+            };
+            for index in range.clone() {
+                let list_wide = matches!(commands[index], CommandV3::SetDescriptorHeaps(_));
+                assert_eq!(
+                    list_wide,
+                    index == heaps_at,
+                    "command {index} is list-wide state only at the heap bind"
+                );
+            }
+        }
+
+        let mut render_draws = 0usize;
+        let mut render_clear_loads = 0usize;
+        let mut render_viewports = 0usize;
+        for segment in &plan {
+            let SegmentKind::Render { range, .. } = &segment.kind else {
+                continue;
+            };
+            for index in range.clone() {
+                match &commands[index] {
+                    CommandV3::BeginRenderPass(pass) => {
+                        render_clear_loads += pass
+                            .colors
+                            .iter()
+                            .filter(|color| color.load == LoadOp::Clear)
+                            .count();
+                    }
+                    CommandV3::DrawIndexedInstanced(_) => render_draws += 1,
+                    CommandV3::SetViewport(_) => render_viewports += 1,
+                    CommandV3::Dispatch3d(_) | CommandV3::ExecuteIndirectDispatch(_) => {
+                        panic!("a dispatch reached a render segment")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(render_draws, draws, "the indexed draw executes in its pass");
+        assert_eq!(
+            render_clear_loads, clear_loads,
+            "the clear executes in its pass"
+        );
+        assert_eq!(
+            render_viewports, 1,
+            "the viewport is encoder state in the pass"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, CommandV3::SetBlendFactor(_))),
+            "the blend factor reaches the render segment"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, CommandV3::SetStencilRef(_))),
+            "the stencil reference reaches the render segment"
+        );
+    }
+
+    /// Graphics-only state recorded before a dispatch is never emitted in the
+    /// dispatch's preamble: it waits for the render pass that needs it, and the
+    /// host planner puts it inside that pass's segment.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn graphics_state_recorded_before_a_dispatch_never_reaches_a_compute_segment() {
+        use victory_metal::macos::render::{SegmentKind, plan_encoder_segments};
+
+        let mut producer = MetalProducer::new(62, 1).expect("producer");
+        // A title that sets its pass state and then runs a compute job.
+        producer
+            .set_viewport(0.0, 0.0, 1280.0, 720.0, 0.0, 1.0)
+            .expect("viewport");
+        producer
+            .set_scissor_edges(0, 0, 1280, 720)
+            .expect("scissor");
+        producer.set_topology_value(4).expect("topology");
+        producer
+            .set_blend_factor([1.0, 1.0, 1.0, 1.0])
+            .expect("blend factor");
+        producer.set_stencil_ref(9).expect("stencil reference");
+        producer.set_pipeline(0x900).expect("graphics pipeline");
+
+        producer
+            .set_compute_pipeline(0x700)
+            .expect("compute pipeline");
+        producer
+            .set_compute_threadgroup_size([4, 4, 1])
+            .expect("threadgroup size");
+        producer
+            .dispatch(1, 1, 1)
+            .expect("dispatch with no pass open");
+
+        let after_dispatch = producer.commands().to_vec();
+        assert!(
+            after_dispatch
+                .iter()
+                .all(|command| !is_graphics_only(command)),
+            "no graphics-only command was emitted for a dispatch: {after_dispatch:?}"
+        );
+
+        // Now the graphics work that needs the state.
+        let (colors, depth) = targets();
+        producer
+            .set_render_targets(&colors, depth)
+            .expect("render targets");
+        record_draw(&mut producer);
+
+        let submission = flush_for_wire(&mut producer);
+        let commands = &submission.commands;
+        let plan = plan_encoder_segments(commands).expect("the host planner accepts the stream");
+        let compute = assert_compute_segments_are_clean(commands, &plan);
+        assert_eq!(compute.len(), 1);
+        assert_eq!(compute[0].0, 1, "one dispatch in the compute segment");
+        assert!(
+            compute[0].1,
+            "the compute segment selects its pipeline before the dispatch"
+        );
+
+        let viewport_indices: Vec<usize> = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| matches!(command, CommandV3::SetViewport(_)))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            viewport_indices.len(),
+            1,
+            "the viewport is emitted once, for the pass that needs it"
+        );
+        let viewport_index = viewport_indices[0];
+        let in_render_segment = plan.iter().any(|segment| {
+            matches!(
+                &segment.kind,
+                SegmentKind::Render { range, .. } if range.contains(&viewport_index)
+            )
+        });
+        assert!(
+            in_render_segment,
+            "the viewport belongs to a render segment, not the compute preamble"
+        );
+    }
+
+    /// `DrawIndexedInstanced` reaches the wire with every parameter verbatim
+    /// and with a complete, real index-buffer binding in the same pass: a
+    /// non-zero allocation, its generation, the exact byte offset and the
+    /// element width the title named.
+    #[test]
+    fn an_indexed_draw_carries_its_exact_parameters_and_index_binding() {
+        let mut producer = MetalProducer::new(63, 1).expect("producer");
+        let (colors, depth) = targets();
+        producer
+            .set_render_targets(&colors, depth)
+            .expect("render targets");
+        producer.set_pipeline(0x900).expect("graphics pipeline");
+        producer
+            .set_vertex_buffers_at(
+                0,
+                &[VertexBufferView {
+                    address: 0x10_0000,
+                    size: 2048,
+                    stride: 24,
+                }],
+            )
+            .expect("vertex buffer");
+        let binding = IndexBufferBinding {
+            allocation_id: 0x20_0000,
+            generation: 7,
+            offset: 512,
+            length: 4096,
+            format: IndexFormat::Uint32,
+        };
+        producer
+            .set_index_buffer_bound(binding)
+            .expect("index buffer");
+        producer
+            .draw_indexed(12, 3, 5, -2, 7)
+            .expect("indexed draw");
+
+        let submission = flush_for_wire(&mut producer);
+        let commands = &submission.commands;
+        let index_at = commands
+            .iter()
+            .position(|command| matches!(command, CommandV3::SetIndexBuffer(_)))
+            .expect("the pass carries the index binding");
+        let draw_at = commands
+            .iter()
+            .position(|command| matches!(command, CommandV3::DrawIndexedInstanced(_)))
+            .expect("the indexed draw reached the wire");
+        assert!(
+            index_at < draw_at,
+            "the index buffer is bound before the draw that reads it"
+        );
+
+        match &commands[index_at] {
+            CommandV3::SetIndexBuffer(recorded) => {
+                assert_eq!(
+                    *recorded, binding,
+                    "allocation, generation, offset, length and format survive verbatim"
+                );
+                assert_ne!(recorded.allocation_id, 0, "a real allocation, never zero");
+                assert_ne!(recorded.generation, 0);
+                assert_eq!(recorded.offset, 512, "the in-page byte offset is kept");
+                assert_eq!(recorded.format, IndexFormat::Uint32);
+            }
+            other => panic!("expected SetIndexBuffer, found {other:?}"),
+        }
+        match &commands[draw_at] {
+            CommandV3::DrawIndexedInstanced(draw) => {
+                assert_eq!(draw.index_count_per_instance, 12);
+                assert_eq!(draw.instance_count, 3);
+                assert_eq!(draw.start_index, 5, "first_index is not defaulted");
+                assert_eq!(draw.base_vertex, -2, "a negative base_vertex is kept");
+                assert_eq!(draw.start_instance, 7, "first_instance is not defaulted");
+            }
+            other => panic!("expected DrawIndexedInstanced, found {other:?}"),
+        }
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, CommandV3::SetVertexBuffers(_))),
+            "the draw's vertex buffer set is in the same pass"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, CommandV3::SetGraphicsPipeline(_))),
+            "the draw has an active graphics pipeline in the same pass"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            use victory_metal::macos::render::{SegmentKind, plan_encoder_segments};
+            let plan = plan_encoder_segments(commands).expect("the host planner accepts the pass");
+            assert!(plan.iter().any(|segment| matches!(
+                &segment.kind,
+                SegmentKind::Render { range, .. } if range.contains(&index_at) && range.contains(&draw_at)
+            )));
+        }
+
+        // A 16-bit index buffer keeps its own width instead of inheriting the
+        // 32-bit default.
+        let mut producer = MetalProducer::new(64, 1).expect("producer");
+        producer
+            .set_render_targets(&colors, depth)
+            .expect("render targets");
+        producer.set_pipeline(0x900).expect("graphics pipeline");
+        producer
+            .set_index_buffer_bound(IndexBufferBinding {
+                allocation_id: 0x21_0000,
+                generation: 2,
+                offset: 0,
+                length: 2048,
+                format: IndexFormat::Uint16,
+            })
+            .expect("16-bit index buffer");
+        producer
+            .draw_indexed(6, 1, 0, 0, 0)
+            .expect("indexed draw");
+        let submission = flush_for_wire(&mut producer);
+        assert!(
+            submission.commands.iter().any(|command| matches!(
+                command,
+                CommandV3::SetIndexBuffer(recorded) if recorded.format == IndexFormat::Uint16
+            )),
+            "the R16_UINT width reaches the wire"
+        );
+    }
+
+    /// A repeated `SetDescriptorHeaps` with the heaps already on the wire is
+    /// recorded but emits nothing; a changed set emits once; and each
+    /// submission states its heaps once instead of relying on an earlier one.
+    #[test]
+    fn a_repeated_descriptor_heap_bind_emits_once_per_change() {
+        fn heap_commands(commands: &[CommandV3]) -> usize {
+            commands
+                .iter()
+                .filter(|command| matches!(command, CommandV3::SetDescriptorHeaps(_)))
+                .count()
+        }
+
+        let mut producer = MetalProducer::new(65, 1).expect("producer");
+        let heaps = test_heaps(2);
+        producer.set_descriptor_heaps(heaps).expect("first bind");
+        producer.set_descriptor_heaps(heaps).expect("same heaps again");
+        assert_eq!(
+            heap_commands(producer.commands()),
+            1,
+            "one list-wide command per change, not per call"
+        );
+        assert_eq!(
+            producer.descriptor_heaps(),
+            Some(&heaps),
+            "the recorded heaps are still authoritative for table enumeration"
+        );
+
+        let changed = test_heaps(3);
+        producer.set_descriptor_heaps(changed).expect("a change");
+        assert_eq!(heap_commands(producer.commands()), 2, "a change emits once");
+
+        let first = flush_for_wire(&mut producer);
+        assert_eq!(heap_commands(&first.commands), 2);
+        // The same set again in the next submission: the submission is its own
+        // command buffer, so it states its heaps instead of inheriting them.
+        producer
+            .set_descriptor_heaps(changed)
+            .expect("same heaps, new submission");
+        let second = flush_for_wire(&mut producer);
+        assert_eq!(
+            heap_commands(&second.commands),
+            1,
+            "the second submission carries its own heap command"
+        );
+    }
+
+    /// After a render pass splits two dispatches, the second compute segment
+    /// selects its pipeline and re-emits its root arguments: the host's compute
+    /// encoder is new, so inherited state would be silently missing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_compute_segment_reselects_its_pipeline_after_a_render_pass() {
+        use victory_metal::macos::render::{SegmentKind, plan_encoder_segments};
+
+        let mut producer = MetalProducer::new(66, 1).expect("producer");
+        producer
+            .set_compute_pipeline(0x700)
+            .expect("compute pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 4, 1])
+            .expect("threadgroup size");
+        producer
+            .set_compute_root_constants(0, &[0xAA, 0xBB], 0)
+            .expect("compute constants");
+        producer.dispatch(2, 2, 1).expect("first dispatch");
+
+        let (colors, depth) = targets();
+        producer
+            .set_render_targets(&colors, depth)
+            .expect("render targets");
+        producer.set_pipeline(0x900).expect("graphics pipeline");
+        record_draw(&mut producer);
+
+        producer.dispatch(1, 1, 1).expect("second dispatch");
+
+        let submission = flush_for_wire(&mut producer);
+        let commands = &submission.commands;
+        let plan =
+            plan_encoder_segments(commands).expect("the host planner accepts the stream");
+        let compute = assert_compute_segments_are_clean(commands, &plan);
+        assert_eq!(compute.len(), 2, "the render pass splits the dispatches");
+        for (segment, (dispatches, pipeline_first)) in compute.iter().enumerate() {
+            assert_eq!(*dispatches, 1, "segment {segment} runs one dispatch");
+            assert!(
+                *pipeline_first,
+                "segment {segment} selects its compute pipeline before the dispatch"
+            );
+        }
+
+        // Both compute segments carry the root constants the kernel reads.
+        for segment in &plan {
+            let SegmentKind::Compute(range) = &segment.kind else {
+                continue;
+            };
+            assert!(
+                range.clone().any(|index| matches!(
+                    &commands[index],
+                    CommandV3::SetRootConstants(constants) if constants.slot == 0 && !constants.bytes.is_empty()
+                )),
+                "compute range {range:?} re-emits its root constants"
+            );
+        }
     }
 }

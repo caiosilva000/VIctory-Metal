@@ -2196,6 +2196,56 @@ mod tests {
         assert_eq!(resolver.live(), 0);
     }
 
+    /// `IASetIndexBuffer` keeps the allocation, the exact in-page byte offset
+    /// and the element width the title named — the three fields a silently
+    /// defaulted zero would change the draw.
+    #[test]
+    fn an_index_buffer_keeps_its_allocation_offset_and_element_width() {
+        let resolver = FakeResolver::new();
+        let page = resolver.page_address(1);
+        let address = page + 0x200;
+
+        for format in [IndexFormat::Uint16, IndexFormat::Uint32] {
+            let resolved = index_buffer(&resolver, address, 0x180, format)
+                .expect("an index buffer in a mapped page");
+            let (binding, tokens) = resolved.into_parts();
+            assert_eq!(binding.allocation_id, 7, "the share allocation, never 0");
+            assert_eq!(binding.generation, 1);
+            assert_eq!(
+                binding.offset,
+                PAGE + 0x200,
+                "the byte offset inside the allocation is exact"
+            );
+            assert_eq!(binding.length, 0x180, "the length is the title's range");
+            assert_eq!(
+                binding.format, format,
+                "R16_UINT and R32_UINT keep their own width"
+            );
+            assert_eq!(tokens.len(), 1, "the backing range stays pinned");
+            retire_all(&resolver, &tokens);
+        }
+        assert_eq!(
+            resolver.live(),
+            0,
+            "each resolution is retired exactly once"
+        );
+
+        // The empty and zero-address views are named refusals, not a binding
+        // the host would read as allocation 0.
+        assert!(index_buffer(&resolver, 0, 0x100, IndexFormat::Uint32).is_err());
+        assert!(index_buffer(&resolver, address, 0, IndexFormat::Uint32).is_err());
+        assert!(
+            index_buffer(
+                &resolver,
+                address,
+                MAX_RESOURCE_LEN + 1,
+                IndexFormat::Uint32
+            )
+            .is_err()
+        );
+        assert!(resolver.live() == 0, "a refused view pins nothing");
+    }
+
     #[test]
     fn descriptor_tables_bind_every_entry_at_its_exact_offset() {
         let resolver = FakeResolver::new();
