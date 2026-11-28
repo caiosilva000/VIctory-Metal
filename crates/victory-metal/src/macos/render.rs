@@ -3031,40 +3031,54 @@ impl DirectMetalTransport {
     }
 }
 
-/// One contiguous encoder segment of a version 3 command stream.
+/// One encoder segment of a version 3 command stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
-    /// Segment class and the command range it encodes.
+    /// Segment class and the commands it encodes.
     pub kind: SegmentKind,
 }
 
-/// Encoder class and command range of a [`Segment`].
+/// Encoder class and commands of a [`Segment`].
 ///
-/// Ranges index the submission's command slice. A render range includes any
-/// state commands recorded before `BeginRenderPass` up to (excluding) the
-/// matching `EndRenderPass`; the `Begin`/`End` commands themselves are skipped
-/// by the executor and the pass descriptor comes from `pass_index`.
+/// Commands are named by their index in the submission's command slice and are
+/// always listed in recording order. A compute or blit segment lists only the
+/// commands its encoder can carry, so it may skip host-side state that belongs
+/// to the other domain (D3D12's graphics and compute state machines are
+/// independent). A render segment keeps the contiguous body of its pass and
+/// separately lists the graphics state commands carried into it from before
+/// `BeginRenderPass`; the `Begin`/`End` commands themselves are skipped by the
+/// executor and the pass descriptor comes from `pass_index`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SegmentKind {
-    /// One `MTLComputeCommandEncoder` over this command range.
-    Compute(Range<usize>),
+    /// One `MTLComputeCommandEncoder` over these command indexes, in order.
+    Compute(Vec<usize>),
     /// One `MTLRenderCommandEncoder` for render pass `pass_index`.
     Render {
         /// Zero-based index of the `BeginRenderPass` in submission order.
         pass_index: usize,
-        /// Commands replayed inside the encoder.
-        range: Range<usize>,
+        /// Graphics state replayed before the pass's first draw.
+        carried: Vec<usize>,
+        /// The pass body: `BeginRenderPass` up to (excluding) `EndRenderPass`.
+        body: Range<usize>,
     },
-    /// One `MTLBlitCommandEncoder` over this command range.
-    Blit(Range<usize>),
+    /// One `MTLBlitCommandEncoder` over these command indexes, in order.
+    Blit(Vec<usize>),
 }
 
 impl Segment {
-    /// The command range this segment encodes.
+    /// The command extent this segment encloses.
+    ///
+    /// Index lists are reported as `first..last + 1`; the executor uses the
+    /// explicit list, and this method only bounds a diagnostic.
     pub fn range(&self) -> Range<usize> {
         match &self.kind {
-            SegmentKind::Compute(range) | SegmentKind::Blit(range) => range.clone(),
-            SegmentKind::Render { range, .. } => range.clone(),
+            SegmentKind::Compute(indexes) | SegmentKind::Blit(indexes) => {
+                match (indexes.first(), indexes.last()) {
+                    (Some(first), Some(last)) => *first..last + 1,
+                    _ => 0..0,
+                }
+            }
+            SegmentKind::Render { body, .. } => body.clone(),
         }
     }
 }
@@ -3080,18 +3094,123 @@ fn plan_error(message: &'static str) -> MetalError {
     MetalError::InvalidArg(message)
 }
 
-/// Plans contiguous encoder segments for one version 3 command stream.
+/// Whether a command only selects a pipeline (host-side state with no encoder
+/// call for the segment that carries it).
+fn is_pipeline_selection(command: &CommandV3) -> bool {
+    matches!(
+        command,
+        CommandV3::SetGraphicsPipeline(_)
+            | CommandV3::SetMeshPipeline(_)
+            | CommandV3::SetPipeline(_)
+            | CommandV3::SetComputePipeline(_)
+    )
+}
+
+/// Appends `extra` to `target` and restores recording order.
+///
+/// `extra` only ever holds commands recorded after `target`'s last entry, so
+/// the sort is a cheap merge in practice and a correctness guard in principle.
+fn sorted_merge(target: &mut Vec<usize>, extra: &mut Vec<usize>) {
+    if extra.is_empty() {
+        return;
+    }
+    target.append(extra);
+    target.sort_unstable();
+}
+
+/// Opens or extends the compute segment consumed by one dispatch.
+///
+/// Only compute-domain state and neutral commands join the segment: graphics
+/// state stays carried for the next render pass, so a graphics-only command can
+/// never land in a compute range and cause a compute refusal.
+fn open_compute_segment(
+    segments: &mut Vec<Segment>,
+    current: &mut Option<(WorkKind, usize)>,
+    compute_run: &mut Vec<usize>,
+    root_run: &mut Vec<usize>,
+    barrier_run: &mut Vec<usize>,
+    index: usize,
+) {
+    if let Some((WorkKind::Compute, segment_index)) = *current
+        && let SegmentKind::Compute(indexes) = &mut segments[segment_index].kind
+    {
+        // Consecutive dispatches share one encoder, so state recorded between
+        // them (root arguments, barriers) is appended in place.
+        sorted_merge(indexes, compute_run);
+        sorted_merge(indexes, root_run);
+        sorted_merge(indexes, barrier_run);
+        indexes.push(index);
+        return;
+    }
+    let mut indexes = Vec::new();
+    sorted_merge(&mut indexes, compute_run);
+    sorted_merge(&mut indexes, root_run);
+    sorted_merge(&mut indexes, barrier_run);
+    indexes.push(index);
+    segments.push(Segment {
+        kind: SegmentKind::Compute(indexes),
+    });
+    *current = Some((WorkKind::Compute, segments.len() - 1));
+}
+
+/// Opens or extends the blit segment consumed by one copy.
+///
+/// Domain-heavy state (graphics, compute) is carried past the copy exactly as
+/// D3D12 keeps it; only neutral root arguments and barriers join the blit
+/// list, where a command the blit encoder cannot encode is refused by name.
+fn open_blit_segment(
+    segments: &mut Vec<Segment>,
+    current: &mut Option<(WorkKind, usize)>,
+    root_run: &mut Vec<usize>,
+    barrier_run: &mut Vec<usize>,
+    index: usize,
+) {
+    if let Some((WorkKind::Blit, segment_index)) = *current
+        && let SegmentKind::Blit(indexes) = &mut segments[segment_index].kind
+    {
+        sorted_merge(indexes, root_run);
+        sorted_merge(indexes, barrier_run);
+        indexes.push(index);
+        return;
+    }
+    let mut indexes = Vec::new();
+    sorted_merge(&mut indexes, root_run);
+    sorted_merge(&mut indexes, barrier_run);
+    indexes.push(index);
+    segments.push(Segment {
+        kind: SegmentKind::Blit(indexes),
+    });
+    *current = Some((WorkKind::Blit, segments.len() - 1));
+}
+
+/// Plans encoder segments for one version 3 command stream.
 ///
 /// This is a pure CPU function: it inspects opcodes and ordering only, creates
-/// no Metal objects and can be tested without a device. The rules are exactly
-/// those ADR-006 needs for a single command buffer:
+/// no Metal objects and can be tested without a device. D3D12 keeps two
+/// independent state machines and Metal needs one encoder per class, so the
+/// plan carries each domain's state to the next encoder that can apply it:
 ///
-/// * Consecutive compute dispatches (including state commands and explicit
-///   barriers between them) share one [`SegmentKind::Compute`].
-/// * Each `BeginRenderPass`/`EndRenderPass` pair is one
-///   [`SegmentKind::Render`], including every draw and state command inside it
-///   and any state recorded immediately before the `Begin`.
-/// * Consecutive copies share one [`SegmentKind::Blit`].
+/// * Graphics-only state recorded outside a pass is carried to the next
+///   [`SegmentKind::Render`] and replayed there before the pass's first draw.
+///   It never enters a compute range, so it can never be the cause of a
+///   compute refusal, and a dispatch recorded after that state neither
+///   consumes nor reorders it.
+/// * Compute state (`SetComputePipeline`) is carried to the next compute
+///   segment, including across an intervening render pass, and never enters a
+///   render range.
+/// * Root constants, descriptor tables, root buffer views and resource
+///   barriers are domain-neutral: whichever encoder opens next applies them,
+///   in recording order.
+/// * `SetDescriptorHeaps` is list-wide state with no encoder command of its
+///   own; it is legal anywhere on a list and is never a refusal.
+/// * Consecutive compute dispatches (including neutral commands between them)
+///   share one [`SegmentKind::Compute`]; consecutive copies share one
+///   [`SegmentKind::Blit`].
+/// * A render pass lists its carried graphics state explicitly and keeps its
+///   body contiguous, so a compute dispatch recorded between that state and
+///   `BeginRenderPass` stays in its own earlier segment: work is never
+///   reordered or dropped. The Metal encoder boundary is the execution barrier
+///   between the domains.
 /// * `DispatchMesh` is render-encoder work: it needs an open render pass and a
 ///   preceding `SetMeshPipeline`, and it shares the pass's
 ///   [`SegmentKind::Render`].
@@ -3101,8 +3220,10 @@ fn plan_error(message: &'static str) -> MetalError {
 ///   after `Present` are explicit [`MetalError::InvalidArg`] errors instead of
 ///   being silently dropped.
 ///
-/// A trailing open pass or a state command that is never followed by work is
-/// also an error; nothing is skipped without the caller knowing.
+/// A trailing open pass, or state that no work encoder ever applies, is also an
+/// error; nothing is skipped without the caller knowing. A trailing pipeline
+/// selection is host-side state with no encoder effect, so it stays legal
+/// exactly as before.
 pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, MetalError> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut current: Option<(WorkKind, usize)> = None;
@@ -3110,7 +3231,12 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
     let mut pass_count = 0usize;
     let mut graphics_pipeline_selected = false;
     let mut mesh_pipeline_selected = false;
-    let mut cursor = 0usize;
+    // D3D12's two independent state machines, plus the neutral commands either
+    // encoder class can apply.
+    let mut graphics_run: Vec<usize> = Vec::new();
+    let mut compute_run: Vec<usize> = Vec::new();
+    let mut root_run: Vec<usize> = Vec::new();
+    let mut barrier_run: Vec<usize> = Vec::new();
     let mut pending_work_state = 0usize;
     let mut presented = false;
 
@@ -3131,20 +3257,14 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "dispatch pipeline handle and thread counts must be nonzero",
                     ));
                 }
-                match current {
-                    Some((WorkKind::Compute, segment_index)) => {
-                        if let SegmentKind::Compute(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Compute(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Compute, segments.len() - 1));
-                    }
-                }
-                cursor = index + 1;
+                open_compute_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut compute_run,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
                 pending_work_state = 0;
             }
             CommandV3::Dispatch3d(dispatch) => {
@@ -3160,20 +3280,40 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "3D dispatch handle, dimensions and thread product must be nonzero",
                     ));
                 }
-                match current {
-                    Some((WorkKind::Compute, segment_index)) => {
-                        if let SegmentKind::Compute(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Compute(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Compute, segments.len() - 1));
-                    }
+                open_compute_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut compute_run,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
+                pending_work_state = 0;
+            }
+            CommandV3::ExecuteIndirectDispatch(dispatch) => {
+                if pass_open.is_some() {
+                    return Err(plan_error("compute dispatch inside an open render pass"));
                 }
-                cursor = index + 1;
+                if dispatch.pipeline_id == 0 {
+                    return Err(plan_error(
+                        "dispatch pipeline handle must be nonzero",
+                    ));
+                }
+                if dispatch.arguments.max_count == 0
+                    || dispatch.threads_per_group.contains(&0)
+                {
+                    return Err(plan_error(
+                        "indirect dispatch handle, count and threadgroup must be nonzero",
+                    ));
+                }
+                open_compute_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut compute_run,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
                 pending_work_state = 0;
             }
             CommandV3::DispatchMesh(mesh) => {
@@ -3195,15 +3335,14 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     return Err(plan_error("mesh dispatch requires a preceding SetMeshPipeline"));
                 }
                 if let Some((WorkKind::Render, segment_index)) = current {
-                    if let SegmentKind::Render { range, .. } = &mut segments[segment_index].kind
-                        && range.end < index + 1
+                    if let SegmentKind::Render { body, .. } = &mut segments[segment_index].kind
+                        && body.end < index + 1
                     {
-                        range.end = index + 1;
+                        body.end = index + 1;
                     }
                 } else {
                     return Err(plan_error("mesh dispatch outside a render pass"));
                 }
-                cursor = index + 1;
                 pending_work_state = 0;
             }
             CommandV3::ExecuteIndirectDispatchMesh(dispatch) => {
@@ -3222,47 +3361,14 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     return Err(plan_error("mesh dispatch requires a preceding SetMeshPipeline"));
                 }
                 if let Some((WorkKind::Render, segment_index)) = current {
-                    if let SegmentKind::Render { range, .. } = &mut segments[segment_index].kind
-                        && range.end < index + 1
+                    if let SegmentKind::Render { body, .. } = &mut segments[segment_index].kind
+                        && body.end < index + 1
                     {
-                        range.end = index + 1;
+                        body.end = index + 1;
                     }
                 } else {
                     return Err(plan_error("mesh dispatch outside a render pass"));
                 }
-                cursor = index + 1;
-                pending_work_state = 0;
-            }
-            CommandV3::ExecuteIndirectDispatch(dispatch) => {
-                if pass_open.is_some() {
-                    return Err(plan_error("compute dispatch inside an open render pass"));
-                }
-                if dispatch.pipeline_id == 0 {
-                    return Err(plan_error(
-                        "dispatch pipeline handle must be nonzero",
-                    ));
-                }
-                if dispatch.arguments.max_count == 0
-                    || dispatch.threads_per_group.contains(&0)
-                {
-                    return Err(plan_error(
-                        "indirect dispatch handle, count and threadgroup must be nonzero",
-                    ));
-                }
-                match current {
-                    Some((WorkKind::Compute, segment_index)) => {
-                        if let SegmentKind::Compute(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Compute(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Compute, segments.len() - 1));
-                    }
-                }
-                cursor = index + 1;
                 pending_work_state = 0;
             }
             CommandV3::CopyBuffer(copy) => {
@@ -3272,20 +3378,13 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 if copy.length == 0 {
                     return Err(plan_error("buffer copy length must be nonzero"));
                 }
-                match current {
-                    Some((WorkKind::Blit, segment_index)) => {
-                        if let SegmentKind::Blit(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Blit(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Blit, segments.len() - 1));
-                    }
-                }
-                cursor = index + 1;
+                open_blit_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
                 pending_work_state = 0;
             }
             CommandV3::CopyTexture(copy) => {
@@ -3297,20 +3396,13 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "texture copy width, height and depth must be nonzero",
                     ));
                 }
-                match current {
-                    Some((WorkKind::Blit, segment_index)) => {
-                        if let SegmentKind::Blit(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Blit(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Blit, segments.len() - 1));
-                    }
-                }
-                cursor = index + 1;
+                open_blit_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
                 pending_work_state = 0;
             }
             CommandV3::CopyTextureRegion(copy) => {
@@ -3322,20 +3414,13 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "texture copy width, height and depth must be nonzero",
                     ));
                 }
-                match current {
-                    Some((WorkKind::Blit, segment_index)) => {
-                        if let SegmentKind::Blit(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Blit(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Blit, segments.len() - 1));
-                    }
-                }
-                cursor = index + 1;
+                open_blit_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
                 pending_work_state = 0;
             }
             CommandV3::CopyBufferToTexture(copy) => {
@@ -3347,40 +3432,26 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "texture copy width, height and depth must be nonzero",
                     ));
                 }
-                match current {
-                    Some((WorkKind::Blit, segment_index)) => {
-                        if let SegmentKind::Blit(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Blit(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Blit, segments.len() - 1));
-                    }
-                }
-                cursor = index + 1;
+                open_blit_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
                 pending_work_state = 0;
             }
             CommandV3::ResolveSubresource(_) => {
                 if pass_open.is_some() {
                     return Err(plan_error("texture resolve inside an open render pass"));
                 }
-                match current {
-                    Some((WorkKind::Blit, segment_index)) => {
-                        if let SegmentKind::Blit(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
-                        }
-                    }
-                    _ => {
-                        segments.push(Segment {
-                            kind: SegmentKind::Blit(cursor..index + 1),
-                        });
-                        current = Some((WorkKind::Blit, segments.len() - 1));
-                    }
-                }
-                cursor = index + 1;
+                open_blit_segment(
+                    &mut segments,
+                    &mut current,
+                    &mut root_run,
+                    &mut barrier_run,
+                    index,
+                );
                 pending_work_state = 0;
             }
             CommandV3::BeginRenderPass(pass) => {
@@ -3408,26 +3479,32 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 }
                 pass_count += 1;
                 let pass_index = pass_count - 1;
+                // The graphics state machine is applied before the pass's first
+                // draw, exactly as it would have been before the `Begin` in the
+                // original stream.
+                let mut carried = Vec::new();
+                sorted_merge(&mut carried, &mut graphics_run);
+                sorted_merge(&mut carried, &mut root_run);
+                sorted_merge(&mut carried, &mut barrier_run);
                 segments.push(Segment {
                     kind: SegmentKind::Render {
                         pass_index,
-                        range: cursor..index + 1,
+                        carried,
+                        body: index..index + 1,
                     },
                 });
                 pass_open = Some(segments.len() - 1);
                 current = Some((WorkKind::Render, segments.len() - 1));
-                cursor = index + 1;
                 pending_work_state = 0;
             }
             CommandV3::EndRenderPass => {
                 let Some(segment_index) = pass_open.take() else {
                     return Err(plan_error("EndRenderPass without an open render pass"));
                 };
-                if let SegmentKind::Render { range, .. } = &mut segments[segment_index].kind {
-                    range.end = index;
+                if let SegmentKind::Render { body, .. } = &mut segments[segment_index].kind {
+                    body.end = index;
                 }
                 current = None;
-                cursor = index + 1;
                 pending_work_state = 0;
             }
             CommandV3::Draw(_)
@@ -3457,15 +3534,14 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     ));
                 }
                 if let Some((WorkKind::Render, segment_index)) = current {
-                    if let SegmentKind::Render { range, .. } = &mut segments[segment_index].kind
-                        && range.end < index + 1
+                    if let SegmentKind::Render { body, .. } = &mut segments[segment_index].kind
+                        && body.end < index + 1
                     {
-                        range.end = index + 1;
+                        body.end = index + 1;
                     }
                 } else {
                     return Err(plan_error("draw outside a render pass"));
                 }
-                cursor = index + 1;
                 pending_work_state = 0;
             }
             CommandV3::SetGraphicsPipeline(pipeline) => {
@@ -3475,11 +3551,10 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 graphics_pipeline_selected = true;
                 mesh_pipeline_selected = false;
                 if pass_open.is_none() {
-                    // Pipeline selection before Begin is host-side state; it is
-                    // still part of the pending run so the render range covers
-                    // it, but it is not "work state" that must be followed by a
-                    // dispatch or draw.
-                    continue;
+                    // Host-side state carried to the next render pass. It is
+                    // not "state that must be followed by work": selecting a
+                    // pipeline alone stays a legal, no-work list.
+                    graphics_run.push(index);
                 }
             }
             CommandV3::SetMeshPipeline(pipeline) => {
@@ -3492,7 +3567,7 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 graphics_pipeline_selected = false;
                 mesh_pipeline_selected = true;
                 if pass_open.is_none() {
-                    continue;
+                    graphics_run.push(index);
                 }
             }
             CommandV3::SetPipeline(pipeline) => {
@@ -3502,7 +3577,7 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 graphics_pipeline_selected = true;
                 mesh_pipeline_selected = false;
                 if pass_open.is_none() {
-                    continue;
+                    graphics_run.push(index);
                 }
             }
             CommandV3::SetComputePipeline(pipeline) => {
@@ -3512,33 +3587,36 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 if pass_open.is_some() {
                     return Err(plan_error("compute pipeline inside an open render pass"));
                 }
+                // Compute PSO state persists across an intervening render pass
+                // and is re-applied on the next compute encoder.
+                compute_run.push(index);
             }
             CommandV3::ResourceBarrier(barrier) => {
                 if barrier.entries.is_empty() {
                     return Err(plan_error("resource barrier needs at least one entry"));
                 }
                 if pass_open.is_none() {
+                    // A barrier recorded after a dispatch is encoded by the
+                    // compute encoder at its exact position, as before. The
+                    // encoder boundary provides the fence for the other classes.
                     if let Some((WorkKind::Compute, segment_index)) = current {
-                        // Keep consecutive dispatches in one encoder; the
-                        // explicit barrier is emitted inside it.
-                        if let SegmentKind::Compute(range) = &mut segments[segment_index].kind {
-                            range.end = index + 1;
+                        if let SegmentKind::Compute(indexes) =
+                            &mut segments[segment_index].kind
+                        {
+                            indexes.push(index);
+                            pending_work_state = 0;
+                            continue;
                         }
-                        cursor = index + 1;
-                        pending_work_state = 0;
-                        continue;
                     }
-                    if let Some((WorkKind::Blit, _)) = current {
+                    if matches!(current, Some((WorkKind::Blit, _))) {
                         // A blit encoder has no `memoryBarrier`; the encoder
                         // boundary after the barrier provides the fence, so the
-                        // current blit segment closes and the barrier stays in
-                        // the pending run for the next segment.
+                        // current blit segment closes and the barrier waits for
+                        // the next segment of any class.
                         current = None;
                     }
-                }
-                pending_work_state += 1;
-                if pass_open.is_some() {
-                    pending_work_state = 0;
+                    barrier_run.push(index);
+                    pending_work_state += 1;
                 }
             }
             CommandV3::Present(present) => {
@@ -3554,7 +3632,6 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     ));
                 }
                 presented = true;
-                cursor = index + 1;
                 pending_work_state = 0;
             }
             CommandV3::SetViewport(_)
@@ -3562,19 +3639,30 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
             | CommandV3::SetPrimitiveTopology(_)
             | CommandV3::SetVertexBuffers(_)
             | CommandV3::SetIndexBuffer(_)
-            | CommandV3::SetRootConstants(_)
-            | CommandV3::SetDescriptorTable(_)
-            | CommandV3::SetRootBufferView(_)
             | CommandV3::SetBlendState(_)
             | CommandV3::SetDepthStencilState(_)
             | CommandV3::SetRasterizerState(_)
             | CommandV3::SetStencilRef(_)
             | CommandV3::SetBlendFactor(_) => {
                 if pass_open.is_some() {
-                    // Inside a pass the contiguous range already covers this
+                    // Inside a pass the contiguous body already covers this
                     // command up to `EndRenderPass`.
                     continue;
                 }
+                graphics_run.push(index);
+                pending_work_state += 1;
+            }
+            CommandV3::SetRootConstants(_)
+            | CommandV3::SetDescriptorTable(_)
+            | CommandV3::SetRootBufferView(_) => {
+                if pass_open.is_some() {
+                    // The render body applies these to the graphics state
+                    // machine; they stay out of both pending runs.
+                    continue;
+                }
+                // Shared root arguments are applied by whichever encoder opens
+                // next, in recording order.
+                root_run.push(index);
                 pending_work_state += 1;
             }
             // ADR-064: `SetDescriptorHeaps` carries no GPU work of its own; the
@@ -3601,7 +3689,93 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
             "state commands are not followed by a dispatch, draw or copy",
         ));
     }
+    // A run that survives the list is state no encoder ever applied. A pure
+    // pipeline selection has no encoder effect and stays legal; anything else
+    // is an error rather than a silent drop.
+    let unapplied_state = !graphics_run.is_empty()
+        || !compute_run.is_empty()
+        || !root_run.is_empty()
+        || !barrier_run.is_empty();
+    if unapplied_state {
+        let selections_only = graphics_run
+            .iter()
+            .all(|&index| is_pipeline_selection(&commands[index]))
+            && compute_run
+                .iter()
+                .all(|&index| is_pipeline_selection(&commands[index]))
+            && root_run.is_empty()
+            && barrier_run.is_empty();
+        if !selections_only {
+            return Err(plan_error(
+                "state commands are not followed by a dispatch, draw or copy",
+            ));
+        }
+    }
     Ok(segments)
+}
+
+/// The bounded refusal reason a compute segment reports for a command it cannot
+/// encode.
+///
+/// The message is chosen by an exhaustive match, so naming the offending
+/// `CommandV3` variant allocates nothing on the per-command path, and adding a
+/// new variant fails to compile here instead of producing an opaque refusal.
+pub(crate) fn compute_segment_rejection(command: &CommandV3) -> &'static str {
+    macro_rules! rejection {
+        ($($variant:ident),* $(,)?) => {
+            match command {
+                $(CommandV3::$variant(_) => concat!(
+                    "command ",
+                    stringify!($variant),
+                    " is not valid in a compute segment"
+                ),)*
+                CommandV3::EndRenderPass => {
+                    "command EndRenderPass is not valid in a compute segment"
+                }
+            }
+        };
+    }
+    rejection!(
+        Dispatch1d,
+        Dispatch3d,
+        DrawIndexed,
+        Draw,
+        DispatchMesh,
+        ResourceBarrier,
+        SetPipeline,
+        SetRootConstants,
+        SetDescriptorTable,
+        SetDescriptorHeaps,
+        BeginRenderPass,
+        SetViewport,
+        SetScissor,
+        SetGraphicsPipeline,
+        SetMeshPipeline,
+        SetComputePipeline,
+        SetPrimitiveTopology,
+        SetVertexBuffers,
+        SetIndexBuffer,
+        SetRootBufferView,
+        DrawInstanced,
+        DrawIndexedInstanced,
+        CopyBuffer,
+        CopyTexture,
+        ExecuteIndirectDraw,
+        ExecuteIndirectDrawIndexed,
+        ExecuteIndirectDispatchMesh,
+        ExecuteIndirectDispatch,
+        CopyTextureRegion,
+        ResolveSubresource,
+        SetBlendState,
+        SetDepthStencilState,
+        SetRasterizerState,
+        SetStencilRef,
+        SetBlendFactor,
+        ClearRenderTargetView,
+        ClearDepthStencilView,
+        CopyBufferToTexture,
+        Present,
+    )
 }
 
 #[link(name = "objc")]
@@ -5556,10 +5730,11 @@ mod tests {
     }
     // ---- plan_encoder_segments (pure CPU, no Metal objects) ----------------
 
-    use crate::wire::{BarrierEntry, Dispatch1d, DispatchMesh, ResourceBarrier};
+    use crate::wire::{BarrierEntry, Dispatch1d, Dispatch3d, DispatchMesh, ResourceBarrier};
     use crate::wire_v3::{
-        BeginRenderPass, ColorAttachment, CommandV3, CopyBuffer, CopyTexture, DrawIndexedState,
-        DrawState, LoadOp, PipelineRef, Present, ScissorRect as WireScissor, StoreOp,
+        BeginRenderPass, ClearRenderTargetView, ColorAttachment, CommandV3, CopyBuffer, CopyTexture,
+        DescriptorHeapsV3, DrawIndexedState, DrawState, IndexBufferBinding, IndexFormat, LoadOp,
+        PipelineRef, Present, ScissorRect as WireScissor, StoreOp, VertexBuffer, VertexBufferSet,
         Viewport as WireViewport,
     };
 
@@ -5707,6 +5882,95 @@ mod tests {
         })
     }
 
+    fn segment_dispatch3d(pipeline_id: u64) -> CommandV3 {
+        CommandV3::Dispatch3d(Dispatch3d {
+            pipeline_id,
+            group_counts: [1, 1, 1],
+            threads_per_group: [64, 1, 1],
+            bindings: Vec::new(),
+        })
+    }
+
+    fn segment_descriptor_heaps() -> CommandV3 {
+        CommandV3::SetDescriptorHeaps(DescriptorHeapsV3 {
+            cbv_srv_uav: None,
+            sampler: None,
+        })
+    }
+
+    fn segment_vertex_buffers() -> CommandV3 {
+        CommandV3::SetVertexBuffers(VertexBufferSet {
+            start_slot: 0,
+            buffers: vec![VertexBuffer {
+                allocation_id: 3,
+                generation: 1,
+                offset: 0,
+                stride: 16,
+                length: 48,
+            }],
+        })
+    }
+
+    fn segment_index_buffer() -> CommandV3 {
+        CommandV3::SetIndexBuffer(IndexBufferBinding {
+            allocation_id: 4,
+            generation: 1,
+            offset: 0,
+            length: 12,
+            format: IndexFormat::Uint32,
+        })
+    }
+
+    fn segment_clear() -> CommandV3 {
+        CommandV3::ClearRenderTargetView(ClearRenderTargetView {
+            slot: 0,
+            rect: None,
+            color: [0.0, 0.0, 0.0, 1.0],
+        })
+    }
+
+    fn segment_primitive_topology() -> CommandV3 {
+        CommandV3::SetPrimitiveTopology(crate::wire_v3::PrimitiveTopology::TriangleList)
+    }
+
+    /// Commands that only the graphics state machine owns: they may never be
+    /// encoded by a compute encoder and must never appear in a compute segment.
+    fn is_graphics_only(command: &CommandV3) -> bool {
+        matches!(
+            command,
+            CommandV3::SetGraphicsPipeline(_)
+                | CommandV3::SetMeshPipeline(_)
+                | CommandV3::SetPipeline(_)
+                | CommandV3::SetViewport(_)
+                | CommandV3::SetScissor(_)
+                | CommandV3::SetPrimitiveTopology(_)
+                | CommandV3::SetVertexBuffers(_)
+                | CommandV3::SetIndexBuffer(_)
+                | CommandV3::SetBlendState(_)
+                | CommandV3::SetDepthStencilState(_)
+                | CommandV3::SetRasterizerState(_)
+                | CommandV3::SetStencilRef(_)
+                | CommandV3::SetBlendFactor(_)
+        )
+    }
+
+    fn assert_no_compute_segment_holds_graphics_state(
+        plan: &[Segment],
+        commands: &[CommandV3],
+    ) {
+        for segment in plan {
+            if let SegmentKind::Compute(indexes) = &segment.kind {
+                for &index in indexes {
+                    assert!(
+                        !is_graphics_only(&commands[index]),
+                        "compute segment {segment:?} holds graphics-only command {index}: {:?}",
+                        commands[index]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn segment_plan_coalesces_consecutive_dispatches_into_one_compute_segment() {
         let plan = plan_encoder_segments(&[
@@ -5718,7 +5982,7 @@ mod tests {
         assert_eq!(
             plan,
             vec![Segment {
-                kind: SegmentKind::Compute(0..3)
+                kind: SegmentKind::Compute(vec![0, 1, 2])
             }]
         );
     }
@@ -5731,7 +5995,7 @@ mod tests {
         assert_eq!(
             plan,
             vec![Segment {
-                kind: SegmentKind::Compute(0..3)
+                kind: SegmentKind::Compute(vec![0, 1, 2])
             }]
         );
     }
@@ -5743,7 +6007,7 @@ mod tests {
         assert_eq!(
             plan,
             vec![Segment {
-                kind: SegmentKind::Blit(0..2)
+                kind: SegmentKind::Blit(vec![0, 1])
             }]
         );
     }
@@ -5770,17 +6034,19 @@ mod tests {
             Segment {
                 kind: SegmentKind::Render {
                     pass_index: 0,
-                    range: 0..6,
+                    carried: vec![0],
+                    body: 1..6,
                 }
             },
-            "the first pass owns its pipeline state, both draws and excludes End"
+            "the first pass carries its pipeline state and owns both draws"
         );
         assert_eq!(
             plan[1],
             Segment {
                 kind: SegmentKind::Render {
                     pass_index: 1,
-                    range: 7..9,
+                    carried: Vec::new(),
+                    body: 7..9,
                 }
             }
         );
@@ -5804,13 +6070,13 @@ mod tests {
         assert_eq!(
             plan[0],
             Segment {
-                kind: SegmentKind::Compute(0..1)
+                kind: SegmentKind::Compute(vec![0])
             }
         );
         assert_eq!(
             plan[1],
             Segment {
-                kind: SegmentKind::Blit(1..2)
+                kind: SegmentKind::Blit(vec![1])
             }
         );
         assert!(matches!(
@@ -5820,13 +6086,13 @@ mod tests {
         assert_eq!(
             plan[3],
             Segment {
-                kind: SegmentKind::Blit(6..7)
+                kind: SegmentKind::Blit(vec![6])
             }
         );
         assert_eq!(
             plan[4],
             Segment {
-                kind: SegmentKind::Compute(7..8)
+                kind: SegmentKind::Compute(vec![7])
             }
         );
     }
@@ -5919,7 +6185,7 @@ mod tests {
         assert_eq!(
             plan,
             vec![Segment {
-                kind: SegmentKind::Compute(0..1)
+                kind: SegmentKind::Compute(vec![0])
             }]
         );
     }
@@ -6014,9 +6280,135 @@ mod tests {
             vec![Segment {
                 kind: SegmentKind::Render {
                     pass_index: 0,
-                    range: 0..3
+                    carried: Vec::new(),
+                    body: 0..3,
                 }
             }]
         );
+    }
+
+    /// The Boot #41 shape: graphics setup, a list-wide heap set, a compute
+    /// dispatch, a render pass that draws, and a second dispatch. The plan must
+    /// be accepted and no compute segment may carry graphics-only state.
+    #[test]
+    fn mixed_compute_graphics_list_plans_without_graphics_state_in_a_compute_segment() {
+        let commands = vec![
+            segment_viewport(),
+            segment_scissor(),
+            segment_primitive_topology(),
+            segment_vertex_buffers(),
+            segment_index_buffer(),
+            segment_descriptor_heaps(),
+            segment_dispatch3d(5),
+            segment_begin(),
+            segment_pipeline(),
+            segment_clear(),
+            segment_draw_indexed(),
+            CommandV3::EndRenderPass,
+            segment_dispatch3d(5),
+        ];
+        let plan = plan_encoder_segments(&commands).expect("the mixed list must plan");
+        assert_no_compute_segment_holds_graphics_state(&plan, &commands);
+        assert_eq!(
+            plan,
+            vec![
+                Segment {
+                    kind: SegmentKind::Compute(vec![6])
+                },
+                Segment {
+                    kind: SegmentKind::Render {
+                        pass_index: 0,
+                        carried: vec![0, 1, 2, 3, 4],
+                        body: 7..11,
+                    }
+                },
+                Segment {
+                    kind: SegmentKind::Compute(vec![12])
+                },
+            ],
+            "graphics state is carried to the pass; both dispatches keep their own segment"
+        );
+    }
+
+    /// A viewport recorded between two dispatches belongs to the graphics state
+    /// machine: it is carried to the next render segment instead of being
+    /// swallowed by the second compute segment.
+    #[test]
+    fn a_viewport_between_dispatches_is_carried_to_the_next_render_segment() {
+        let commands = vec![
+            segment_dispatch3d(5),
+            segment_viewport(),
+            segment_dispatch3d(5),
+            segment_begin(),
+            segment_pipeline(),
+            segment_draw(),
+            CommandV3::EndRenderPass,
+        ];
+        let plan = plan_encoder_segments(&commands).expect("the mixed list must plan");
+        assert_no_compute_segment_holds_graphics_state(&plan, &commands);
+        assert_eq!(
+            plan[0].kind,
+            SegmentKind::Compute(vec![0, 2]),
+            "the dispatches keep one encoder and never encode the viewport"
+        );
+        assert_eq!(
+            plan[1].kind,
+            SegmentKind::Render {
+                pass_index: 0,
+                carried: vec![1],
+                body: 3..6,
+            },
+            "the pass replays the viewport before the draw"
+        );
+        assert_eq!(plan.len(), 2, "one compute and one render segment: {plan:?}");
+    }
+
+    /// Graphics state recorded before a compute dispatch is replayed by the
+    /// render pass that follows, so the draw runs with it and the dispatch keeps
+    /// its own segment.
+    #[test]
+    fn a_pass_replays_graphics_state_recorded_before_a_dispatch() {
+        let commands = vec![
+            segment_viewport(),
+            segment_scissor(),
+            segment_dispatch3d(5),
+            segment_begin(),
+            segment_pipeline(),
+            segment_draw(),
+            CommandV3::EndRenderPass,
+        ];
+        let plan = plan_encoder_segments(&commands).expect("the mixed list must plan");
+        assert_no_compute_segment_holds_graphics_state(&plan, &commands);
+        assert_eq!(plan[0].kind, SegmentKind::Compute(vec![2]));
+        assert_eq!(
+            plan[1].kind,
+            SegmentKind::Render {
+                pass_index: 0,
+                carried: vec![0, 1],
+                body: 3..6,
+            },
+            "the pass replays the viewport and scissor recorded before the dispatch"
+        );
+    }
+
+    /// A compute-segment refusal must name the exact offending opcode instead
+    /// of the old opaque "not valid in a compute segment" text.
+    #[test]
+    fn compute_segment_refusal_names_the_offending_opcode() {
+        let cases = [
+            (segment_viewport(), "SetViewport"),
+            (segment_draw(), "Draw"),
+            (segment_draw_indexed(), "DrawIndexed"),
+            (CommandV3::EndRenderPass, "EndRenderPass"),
+            (segment_copy_buffer(), "CopyBuffer"),
+        ];
+        for (command, name) in cases {
+            let reason = compute_segment_rejection(&command);
+            assert!(
+                reason.contains(name),
+                "refusal {reason:?} does not name {name}"
+            );
+            assert!(reason.contains("compute segment"));
+        }
     }
 }

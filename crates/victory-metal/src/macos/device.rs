@@ -201,9 +201,9 @@ pub(crate) fn annotate_gpu_error(
 /// The command family and first command index of one v3 encoder segment.
 fn segment_failure_site(segment: &crate::macos::render::Segment) -> (&'static str, usize) {
     match &segment.kind {
-        SegmentKind::Compute(range) => ("dispatch", range.start),
-        SegmentKind::Render { range, .. } => ("render pass", range.start),
-        SegmentKind::Blit(range) => ("copy", range.start),
+        SegmentKind::Compute(indexes) => ("dispatch", indexes.first().copied().unwrap_or(0)),
+        SegmentKind::Render { body, .. } => ("render pass", body.start),
+        SegmentKind::Blit(indexes) => ("copy", indexes.first().copied().unwrap_or(0)),
     }
 }
 
@@ -7568,7 +7568,7 @@ fn prepare_compute_segment(
     transport: &DirectMetalTransport,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     commands: &[CommandV3],
-    range: Range<usize>,
+    indexes: &[usize],
     root_plan: Option<&RootParameterPlan>,
 ) -> Result<Vec<PreparedComputeOp>, PrepareAbort> {
     let device = transport.device_raw();
@@ -7579,8 +7579,9 @@ fn prepare_compute_segment(
     let mut abi: Option<PipelineAbi> = None;
     let mut pending = AbiPending::default();
     let mut current_pipeline_id = 0u64;
-    for index in range {
-        match &commands[index] {
+    for &index in indexes {
+        let command = &commands[index];
+        match command {
             CommandV3::SetComputePipeline(pipeline) => {
                 let pso = resolve_compute_pipeline(state, pipeline.pipeline_id)?;
                 abi = pipeline_abi(state, pipeline.pipeline_id);
@@ -7924,9 +7925,13 @@ fn prepare_compute_segment(
                 ops.push(PreparedComputeOp::Barrier);
             }
             _ => {
-                return Err(
-                    MetalError::InvalidArg("command is not valid in a compute segment").into(),
-                );
+                // Never opaque: the static reason names the exact `CommandV3`
+                // opcode that reached a compute encoder it cannot encode, with
+                // no allocation on this per-command path.
+                return Err(MetalError::InvalidArg(crate::macos::render::compute_segment_rejection(
+                    command,
+                ))
+                .into());
             }
         }
     }
@@ -7958,12 +7963,19 @@ enum ClearSpec {
 /// This is the "fold into the next pass load action" rule; a clear is never
 /// silently dropped. Partial-rectangle clears cannot be expressed as a load
 /// action and are refused explicitly.
+///
+/// `carried` lists the graphics state commands recorded before `BeginRenderPass`
+/// (and carried across any intervening compute or copy segment); `body` is the
+/// contiguous `Begin`..`EndRenderPass` range. Both are applied in recording
+/// order by the render encoder, and only `carried` state is replayed as state
+/// in a continuation sub-pass.
 fn prepare_render_segment(
     state: &mut DeviceState,
     transport: &DirectMetalTransport,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     commands: &[CommandV3],
-    range: Range<usize>,
+    carried: &[usize],
+    body: Range<usize>,
     pass: &BeginRenderPass,
     root_plan: Option<&RootParameterPlan>,
 ) -> Result<(Vec<PreparedRenderPass>, u32, u32), PrepareAbort> {
@@ -8085,7 +8097,7 @@ fn prepare_render_segment(
     // Group clears that are adjacent in the command stream, so two clears of
     // two attachments share one continuation pass.
     let mut groups: Vec<(usize, Vec<ClearSpec>)> = Vec::new();
-    for index in range.clone() {
+    for index in body.clone() {
         match &commands[index] {
             CommandV3::ClearRenderTargetView(clear) => {
                 if clear.rect.is_some() {
@@ -8139,14 +8151,14 @@ fn prepare_render_segment(
     // A group is only a boundary if the clear is the first command of the
     // group after a run of non-clear commands; adjacent groups are merged by
     // `push_clear_group`.
-    let groups = merge_clear_groups(commands, range.clone(), groups);
+    let groups = merge_clear_groups(commands, body.clone(), groups);
     let folded_clears: u64 = groups.iter().map(|(_, specs)| specs.len() as u64).sum();
     for _ in 0..folded_clears {
         transport.encode_counters.bump_clear();
     }
 
     let mut passes = Vec::with_capacity(groups.len() + 1);
-    let mut cursor = range.start;
+    let mut cursor = body.start;
     let mut previous_clears: &[ClearSpec] = &[];
     let mut first = true;
     for (clear_at, clears) in &groups {
@@ -8156,7 +8168,8 @@ fn prepare_render_segment(
             transport,
             allocations,
             commands,
-            range.start,
+            carried,
+            body.start,
             cursor..*clear_at,
             &color_formats,
             depth_format,
@@ -8194,8 +8207,9 @@ fn prepare_render_segment(
         transport,
         allocations,
         commands,
-        range.start,
-        cursor..range.end,
+        carried,
+        body.start,
+        cursor..body.end,
         &color_formats,
         depth_format,
         width,
@@ -8409,11 +8423,14 @@ fn pipeline_rasterizer_op(
 
 /// Builds the replayed ops of one render sub-pass.
 ///
-/// `state_from` is the first command of the pass; commands in
-/// `state_from..emit.start` are replayed as state only (draws and barriers are
-/// skipped) so a sub-pass that follows an explicit clear starts from the same
-/// pipeline, viewport, buffers and bindings as the pass did. Clear commands are
-/// never replayed: each one is the load action of the sub-pass it starts.
+/// `carried` lists the graphics state commands recorded before `BeginRenderPass`
+/// (already ordered); they are applied first, so a pass whose state was recorded
+/// before an intervening compute dispatch starts from that state. `body_start`
+/// is the `BeginRenderPass` index: body commands in `body_start..emit.start` are
+/// replayed as state only (draws and barriers are skipped) so a sub-pass that
+/// follows an explicit clear starts from the same pipeline, viewport, buffers and
+/// bindings as the pass did. Clear commands are never replayed: each one is the
+/// load action of the sub-pass it starts.
 #[allow(clippy::too_many_arguments)]
 fn build_render_ops(
     device: objc::Id,
@@ -8421,7 +8438,8 @@ fn build_render_ops(
     transport: &DirectMetalTransport,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     commands: &[CommandV3],
-    state_from: usize,
+    carried: &[usize],
+    body_start: usize,
     emit: Range<usize>,
     color_formats: &[PixelFormat],
     depth_format: Option<PixelFormat>,
@@ -8464,8 +8482,11 @@ fn build_render_ops(
     // against the selected pipeline so a mismatch is an explicit error.
     let mut current_blend: Option<crate::wire_v3::BlendState> = None;
     let mut selected_blend: Option<Option<crate::wire_v3::BlendState>> = None;
-    for index in state_from..emit.end {
-        if index < emit.start && is_work_command(&commands[index]) {
+    for index in carried.iter().copied().chain(emit.clone()) {
+        // Carried state is always recorded before the pass and is applied in
+        // recording order; only body commands before the emit start are
+        // replayed as state in a continuation sub-pass.
+        if index >= body_start && index < emit.start && is_work_command(&commands[index]) {
             continue;
         }
         match &commands[index] {
@@ -9517,10 +9538,10 @@ fn prepare_blit_segment(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     commands: &[CommandV3],
-    range: Range<usize>,
+    indexes: &[usize],
 ) -> Result<Vec<PreparedBlitOp>, PrepareAbort> {
     let mut ops = Vec::new();
-    for index in range {
+    for &index in indexes {
         match &commands[index] {
             CommandV3::CopyBuffer(copy) => {
                 if copy.length == 0 || !copy.length.is_multiple_of(4) {
@@ -9920,17 +9941,21 @@ fn prepare_v3(
     let mut prepared = Vec::with_capacity(plan.len());
     for segment in plan {
         match &segment.kind {
-            SegmentKind::Compute(range) => prepared.push(PreparedSegment::Compute(
+            SegmentKind::Compute(indexes) => prepared.push(PreparedSegment::Compute(
                 prepare_compute_segment(
                     state,
                     transport,
                     allocations,
                     commands,
-                    range.clone(),
+                    indexes,
                     root_plan,
                 )?,
             )),
-            SegmentKind::Render { pass_index, range } => {
+            SegmentKind::Render {
+                pass_index,
+                carried,
+                body,
+            } => {
                 let pass = passes.get(*pass_index).ok_or(MetalError::InternalError(
                     "render segment names a missing BeginRenderPass".to_string(),
                 ))?;
@@ -9939,7 +9964,8 @@ fn prepare_v3(
                     transport,
                     allocations,
                     commands,
-                    range.clone(),
+                    carried,
+                    body.clone(),
                     pass,
                     root_plan,
                 )?;
@@ -9949,12 +9975,9 @@ fn prepare_v3(
                     height,
                 });
             }
-            SegmentKind::Blit(range) => prepared.push(PreparedSegment::Blit(prepare_blit_segment(
-                state,
-                allocations,
-                commands,
-                range.clone(),
-            )?)),
+            SegmentKind::Blit(indexes) => prepared.push(PreparedSegment::Blit(
+                prepare_blit_segment(state, allocations, commands, indexes)?,
+            )),
         }
     }
     Ok(prepared)
