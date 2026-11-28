@@ -14,6 +14,7 @@
 pub mod abi_trace;
 pub mod bindings;
 pub mod client;
+pub mod copy;
 pub mod fence_page_guest;
 pub mod present;
 pub mod producer;

@@ -1548,10 +1548,39 @@ impl ViewPlan {
     }
 }
 
+/// Bounded per-texture count of writes the host did not observe through a GPU
+/// command (ADR-069).
+///
+/// A title may write a texture's contents into guest RAM (a mapped upload
+/// heap, a `DStorage`-style CPU write) and then sample it. The registry cannot
+/// see such a write, so it records that one may have happened. The count
+/// saturates instead of wrapping, so a long boot cannot turn it into a zero,
+/// and it changes no behaviour by itself: the owner decides what to do with a
+/// non-zero count.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ExternalWriteCounter {
+    writes: u64,
+}
+
+impl ExternalWriteCounter {
+    const fn count(self) -> u64 {
+        self.writes
+    }
+
+    /// Bumps the count. Called by [`TextureEntry::note_external_write`]; the
+    /// device path (Wave 21B) is its production caller.
+    #[allow(dead_code)]
+    fn note(&mut self) -> u64 {
+        self.writes = self.writes.saturating_add(1);
+        self.writes
+    }
+}
+
 /// Registered texture plus its validated description.
 pub struct TextureEntry {
     texture: ObjcObject,
     desc: TextureDesc,
+    external_writes: ExternalWriteCounter,
 }
 
 impl TextureEntry {
@@ -1563,6 +1592,20 @@ impl TextureEntry {
     /// Retained raw `MTLTexture`.
     pub(crate) fn raw(&self) -> objc::Id {
         self.texture.as_raw()
+    }
+
+    /// Records that this texture's contents may have been written in guest RAM.
+    ///
+    /// Returns the saturating count after the write. No GPU work and no
+    /// descriptor change: the wire format still carries no guest address.
+    #[allow(dead_code)] // Wave 21B: the device path notes an xmem-backed write.
+    pub(crate) fn note_external_write(&mut self) -> u64 {
+        self.external_writes.note()
+    }
+
+    /// How many possible guest-RAM writes this texture's handle has noted.
+    pub fn external_write_count(&self) -> u64 {
+        self.external_writes.count()
     }
 }
 
@@ -1810,6 +1853,19 @@ pub fn reset_texture_object_census() {
     with_texture_object_census(|census| *census = TextureObjectCensus::default());
 }
 
+/// Pitched bytes read back from one texture region.
+///
+/// `bytes_per_row` is the buffer pitch the blit used (the exact row size
+/// rounded up to 256 bytes, Metal's texture-to-buffer row alignment); the
+/// first `format.row_bytes(width)` bytes of every row are texture data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureRegionBytes {
+    /// Bytes between the starts of consecutive rows in `bytes`.
+    pub bytes_per_row: usize,
+    /// `bytes_per_row * height` bytes, one pitched row per copied row.
+    pub bytes: Vec<u8>,
+}
+
 /// Host texture registry: one `MTLTexture` per caller-supplied id.
 pub struct TextureRegistry {
     device: ObjcObject,
@@ -1870,7 +1926,14 @@ impl TextureRegistry {
 
         verify_texture_attributes(&texture, &desc, self.support)?;
         note_texture_object_for(id, texture.as_raw() as usize, TextureObjectOrigin::Creation);
-        self.textures.insert(id, TextureEntry { texture, desc });
+        self.textures.insert(
+            id,
+            TextureEntry {
+                texture,
+                desc,
+                external_writes: ExternalWriteCounter::default(),
+            },
+        );
         Ok(())
     }
 
@@ -2059,6 +2122,8 @@ impl TextureRegistry {
             copy_texture_to_buffer(
                 encoder,
                 view.raw(),
+                0,
+                0,
                 MTLOrigin { x: 0, y: 0, z: 0 },
                 MTLSize {
                     width,
@@ -2085,6 +2150,270 @@ impl TextureRegistry {
             .chunks_exact(4)
             .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
             .collect())
+    }
+
+    /// Uploads host bytes into one subresource through the ADR-069 upload seam.
+    ///
+    /// `bytes` is host memory staged into a shared buffer; the live texture's
+    /// format decides the exact row size, so a depth or unknown format is
+    /// refused before a command buffer exists. The call encodes one pitched
+    /// `copyFromBuffer:...toTexture:...`, commits it and waits, so the pixels
+    /// are visible to the next command buffer on this queue.
+    ///
+    /// A 3D texture addresses its depth slice with `origin[2]` and
+    /// `subresource` layer 0, exactly as Metal's blit selector does.
+    pub fn upload_texture_region(
+        &self,
+        id: u64,
+        subresource: TextureSubresource,
+        bytes: &[u8],
+        bytes_per_row: usize,
+        origin: [u32; 3],
+        size: [u32; 3],
+    ) -> Result<(), RegistryError> {
+        let reference = self.single_subresource(id, subresource)?;
+        let _pool = AutoreleasePool::new();
+        let cb = self.new_command_buffer()?;
+        // SAFETY: `cb` is a live uncommitted command buffer.
+        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        if encoder.is_null() {
+            return Err(RegistryError::Metal(MetalError::InternalError(
+                "blitCommandEncoder returned null".to_string(),
+            )));
+        }
+        let result = crate::macos::blit::upload_texture_bytes(
+            encoder,
+            reference.texture,
+            reference,
+            bytes,
+            bytes_per_row,
+            origin.map(|value| value as usize),
+            size.map(|value| value as usize),
+        );
+        // SAFETY: `encoder` is the live blit encoder opened above; `cb` is
+        // uncommitted. A refusal still closes the encoder so the command
+        // buffer is never submitted with an open encoder.
+        unsafe {
+            objc::msg_send_void_0(encoder, objc::sel(c"endEncoding"));
+            objc::msg_send_void_0(cb, objc::sel(c"commit"));
+        }
+        result.map_err(RegistryError::Metal)?;
+        wait_for_completion(cb, "texture upload")
+    }
+
+    /// Reads one texel box of a registered texture back as pitched raw bytes.
+    ///
+    /// Any format with a texel byte layout is readable (RGBA8/BGRA8, RGBA16F,
+    /// BC1-BC7, R10G10B10A2, ...): the blit copies raw texel bytes and never
+    /// converts. [`Self::read_view_rgba8`] stays the typed 8-bit view readback.
+    /// A 3D texture addresses its depth slice with `origin[2]`.
+    pub fn read_texture_region(
+        &self,
+        id: u64,
+        subresource: TextureSubresource,
+        origin: [u32; 3],
+        size: [u32; 3],
+    ) -> Result<TextureRegionBytes, RegistryError> {
+        let reference = self.single_subresource(id, subresource)?;
+        let entry = self.get(id).ok_or(RegistryError::UnknownTexture(id))?;
+        let desc = entry.desc();
+        let extent = level_extent_of(desc, subresource.base_mip_level);
+        let origin_usize = origin.map(|value| value as usize);
+        let size_usize = size.map(|value| value as usize);
+        for axis in 0..3 {
+            let end = origin_usize[axis].checked_add(size_usize[axis]).ok_or(
+                RegistryError::InvalidSubresource("readback box overflows usize"),
+            )?;
+            if size_usize[axis] == 0 || end > extent[axis] {
+                return Err(RegistryError::InvalidSubresource(
+                    "readback box exceeds the mip extent",
+                ));
+            }
+        }
+        let layout = crate::macos::blit::region_layout(desc.format, origin_usize, size_usize)
+            .map_err(RegistryError::Metal)?;
+        let bytes_per_row = layout.row_bytes.next_multiple_of(256);
+        let len =
+            bytes_per_row
+                .checked_mul(size_usize[1])
+                .ok_or(RegistryError::InvalidSubresource(
+                    "readback byte length overflows usize",
+                ))?;
+
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `self.device` is a live `MTLDevice`; storage mode `0` is
+        // shared and `len` is nonzero; the result is retained (+1).
+        let buffer = ObjcObject::from_retained(unsafe {
+            objc::msg_send_new_buffer(self.device.as_raw(), len, 0)
+        })
+        .ok_or_else(|| {
+            RegistryError::Metal(MetalError::InternalError(
+                "readback MTLBuffer allocation returned null".to_string(),
+            ))
+        })?;
+        let cb = self.new_command_buffer()?;
+        // SAFETY: `cb` is a live uncommitted command buffer.
+        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        if encoder.is_null() {
+            return Err(RegistryError::Metal(MetalError::InternalError(
+                "blitCommandEncoder returned null".to_string(),
+            )));
+        }
+        // A 3D texture uses origin.z for the depth slice and slice 0; every
+        // other dimension uses the array-layer index for slice 0.
+        let source_slice = if desc.dimension == TextureDimension::D3 {
+            0
+        } else {
+            reference.slice
+        };
+        // SAFETY: `encoder` is a live blit encoder, the texture is registry-held,
+        // and the source box and destination pitch were checked above.
+        unsafe {
+            copy_texture_to_buffer(
+                encoder,
+                reference.texture,
+                source_slice,
+                reference.level,
+                MTLOrigin {
+                    x: origin_usize[0],
+                    y: origin_usize[1],
+                    z: origin_usize[2],
+                },
+                MTLSize {
+                    width: size_usize[0],
+                    height: size_usize[1],
+                    depth: size_usize[2],
+                },
+                buffer.as_raw(),
+                0,
+                bytes_per_row,
+            );
+            objc::msg_send_void_0(encoder, objc::sel(c"endEncoding"));
+            objc::msg_send_void_0(cb, objc::sel(c"commit"));
+        }
+        wait_for_completion(cb, "texture readback")?;
+
+        // SAFETY: the buffer is shared; `contents` is valid for `len` bytes.
+        let contents = unsafe { objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents")) };
+        if contents.is_null() {
+            return Err(RegistryError::Metal(MetalError::InternalError(
+                "readback buffer has no CPU-visible contents".to_string(),
+            )));
+        }
+        // SAFETY: `contents` points to `len` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(contents.cast::<u8>(), len) };
+        Ok(TextureRegionBytes {
+            bytes_per_row,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// Copies one texel box between two registered textures
+    /// (`copyFromTexture:...toTexture:...`).
+    ///
+    /// Both subresources must be one mip of one layer and both textures must
+    /// share one pixel format, which Metal's texture-to-texture blit requires.
+    /// Every box is checked against the live geometry before the selector.
+    pub fn copy_region(
+        &self,
+        source: (u64, TextureSubresource),
+        source_origin: [u32; 3],
+        destination: (u64, TextureSubresource),
+        destination_origin: [u32; 3],
+        size: [u32; 3],
+    ) -> Result<(), RegistryError> {
+        let source_ref = self.single_subresource(source.0, source.1)?;
+        let destination_ref = self.single_subresource(destination.0, destination.1)?;
+        let source_format = self
+            .get(source.0)
+            .ok_or(RegistryError::UnknownTexture(source.0))?
+            .desc()
+            .format;
+        let destination_format = self
+            .get(destination.0)
+            .ok_or(RegistryError::UnknownTexture(destination.0))?
+            .desc()
+            .format;
+        if source_format != destination_format {
+            return Err(RegistryError::Unsupported(
+                "a texture copy requires matching pixel formats",
+            ));
+        }
+        let region = crate::macos::blit::TextureRegion {
+            source: source_ref,
+            source_origin: source_origin.map(|value| value as usize),
+            destination: destination_ref,
+            destination_origin: destination_origin.map(|value| value as usize),
+            size: size.map(|value| value as usize),
+        };
+        region.validate().map_err(RegistryError::Metal)?;
+
+        let _pool = AutoreleasePool::new();
+        let cb = self.new_command_buffer()?;
+        // SAFETY: `cb` is a live uncommitted command buffer.
+        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        if encoder.is_null() {
+            return Err(RegistryError::Metal(MetalError::InternalError(
+                "blitCommandEncoder returned null".to_string(),
+            )));
+        }
+        let result = crate::macos::blit::copy_texture_region(encoder, &region);
+        // SAFETY: `encoder` is the live blit encoder opened above; `cb` is
+        // uncommitted. A refusal still closes the encoder.
+        unsafe {
+            objc::msg_send_void_0(encoder, objc::sel(c"endEncoding"));
+            objc::msg_send_void_0(cb, objc::sel(c"commit"));
+        }
+        result.map_err(RegistryError::Metal)?;
+        wait_for_completion(cb, "texture region copy")
+    }
+
+    /// Notes that `id`'s contents may have been written in guest RAM (ADR-069).
+    ///
+    /// No GPU work and no descriptor change: this is the bookkeeping the device
+    /// path raises when a registered texture's guest bytes are non-zero, before
+    /// it resolves them to the upload seam.
+    #[allow(dead_code)] // Wave 21B wires the device path to this accessor.
+    pub(crate) fn note_external_write(&mut self, id: u64) -> Result<u64, RegistryError> {
+        let entry = self
+            .textures
+            .get_mut(&id)
+            .ok_or(RegistryError::UnknownTexture(id))?;
+        Ok(entry.note_external_write())
+    }
+
+    /// Possible guest-RAM writes noted for `id`, saturating at `u64::MAX`.
+    pub fn external_write_count(&self, id: u64) -> Option<u64> {
+        self.get(id).map(TextureEntry::external_write_count)
+    }
+
+    /// Resolves one mip of one array layer of a registered texture.
+    fn single_subresource(
+        &self,
+        id: u64,
+        subresource: TextureSubresource,
+    ) -> Result<crate::macos::blit::TextureSubresourceRef, RegistryError> {
+        if subresource.mip_level_count != 1 || subresource.array_layer_count != 1 {
+            return Err(RegistryError::InvalidSubresource(
+                "one mip level of one array layer is addressed",
+            ));
+        }
+        let entry = self.get(id).ok_or(RegistryError::UnknownTexture(id))?;
+        if subresource.base_mip_level >= entry.desc.mip_levels {
+            return Err(RegistryError::InvalidSubresource(
+                "mip level is out of range",
+            ));
+        }
+        if subresource.base_array_layer >= entry.desc.array_layers {
+            return Err(RegistryError::InvalidSubresource(
+                "array layer is out of range",
+            ));
+        }
+        Ok(crate::macos::blit::TextureSubresourceRef {
+            texture: entry.raw(),
+            slice: subresource.base_array_layer as usize,
+            level: subresource.base_mip_level as usize,
+        })
     }
 
     fn new_command_buffer(&self) -> Result<objc::Id, RegistryError> {
@@ -4312,9 +4641,19 @@ unsafe fn set_clear_color(attachment: objc::Id, clear: MTLClearColor) {
     unsafe { f(attachment, objc::sel(c"setClearColor:"), clear) };
 }
 
+/// Level dimensions of a registered description, halved per mip and floored at
+/// one texel (the rule `blit` reads from a live texture).
+fn level_extent_of(desc: &TextureDesc, level: u32) -> [usize; 3] {
+    let shift = level.min(31);
+    let half = |value: u32| ((value >> shift).max(1)) as usize;
+    [half(desc.width), half(desc.height), half(desc.depth)]
+}
+
 unsafe fn copy_texture_to_buffer(
     encoder: objc::Id,
     texture: objc::Id,
+    source_slice: usize,
+    source_level: usize,
     origin: MTLOrigin,
     size: MTLSize,
     buffer: objc::Id,
@@ -4335,7 +4674,7 @@ unsafe fn copy_texture_to_buffer(
         usize,
     );
     // SAFETY: Caller supplies a live blit encoder and live Metal objects; the
-    // per-image stride is `0` for a single level-0 image.
+    // per-image stride is `0` for a single image.
     let f: Fn = unsafe { mem::transmute(objc::msg_send_entry()) };
     // SAFETY: Argument layout matches the selector declaration.
     unsafe {
@@ -4343,8 +4682,8 @@ unsafe fn copy_texture_to_buffer(
             encoder,
             objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
             texture,
-            0,
-            0,
+            source_slice,
+            source_level,
             origin,
             size,
             buffer,
@@ -4412,6 +4751,30 @@ mod tests {
             usage: TextureUsage::sampled(),
             label: None,
         }
+    }
+
+    #[test]
+    fn the_external_write_counter_is_per_texture_and_saturates() {
+        let mut counter = ExternalWriteCounter::default();
+        assert_eq!(counter.count(), 0);
+        assert_eq!(counter.note(), 1);
+        assert_eq!(counter.note(), 2);
+        assert_eq!(counter.count(), 2);
+        counter.writes = u64::MAX;
+        assert_eq!(counter.note(), u64::MAX, "the count saturates, never wraps");
+        assert_eq!(counter.count(), u64::MAX);
+    }
+
+    #[test]
+    fn a_descriptor_level_extent_halves_and_floors_at_one() {
+        let mut target = desc();
+        target.width = 64;
+        target.height = 32;
+        target.depth = 8;
+        assert_eq!(level_extent_of(&target, 0), [64, 32, 8]);
+        assert_eq!(level_extent_of(&target, 1), [32, 16, 4]);
+        assert_eq!(level_extent_of(&target, 3), [8, 4, 1]);
+        assert_eq!(level_extent_of(&target, 9), [1, 1, 1]);
     }
 
     #[test]
