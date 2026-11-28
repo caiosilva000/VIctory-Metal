@@ -52,10 +52,25 @@ use crate::wire_v3::{
 const V3_EXECUTED_LIST_CAPACITY: usize = 256;
 
 const APPLE_SILICON_NOCOPY_PAGE_SIZE: usize = 16 * 1024;
+/// Hard bound on cached pass-target snapshot scratch textures.
+///
+/// A 4K boot samples its own attachments every frame; without a bound the
+/// cache would grow one private texture per distinct attachment shape. Eight
+/// entries cover a handful of live 4K targets (see the byte budget below).
+const MAX_PASS_TARGET_SNAPSHOT_SCRATCH: usize = 8;
+/// Hard byte budget for cached pass-target snapshot scratch textures.
+///
+/// 256 MiB is roughly four live 4K RGBA8 / depth32float targets, so a boot that
+/// ping-pongs a composited surface and an offscreen target still never grows
+/// the cache without limit. A request larger than this is not cached and the
+/// pass is left without a snapshot (counted as a skip).
+const MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES: u64 = 256 * 1024 * 1024;
 /// `MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared | MTLResourceHazardTrackingModeDefault`.
 const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
 /// `MTLStorageModePrivate`, read by the ADR-069 texture-sample diagnostic.
 const MTL_TEXTURE_STORAGE_MODE_PRIVATE: usize = 2;
+/// `MTLTextureUsageShaderRead`: the only usage a snapshot scratch needs.
+const MTL_TEXTURE_USAGE_SHADER_READ: usize = 1;
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 /// `MTLResourceUsageRead`.
 const MTL_RESOURCE_USAGE_READ: usize = 1;
@@ -1255,6 +1270,21 @@ pub struct DirectMetalTransport {
     /// `abi_refusal`, and never used when the signature declares a compatible
     /// table that fails to bind.
     inert_undeclared_table_kind: std::sync::atomic::AtomicU64,
+    /// Passes whose fragment/vertex SRV aliased one of their own colour or depth
+    /// attachments and were therefore snapshotted before the encoder opened.
+    pass_target_snapshots: std::sync::atomic::AtomicU64,
+    /// Bytes copied by those pass-target snapshot blits (all mips and slices).
+    pass_target_snapshot_bytes: std::sync::atomic::AtomicU64,
+    /// Hazard aliases dropped because their shape cannot be snapshotted (a
+    /// multisample or 3D target, or a pixel format the renderer does not model).
+    pass_target_snapshot_skips: std::sync::atomic::AtomicU64,
+    /// Cached scratch textures newest-first; see
+    /// [`MAX_PASS_TARGET_SNAPSHOT_SCRATCH`].
+    pass_target_scratch: Mutex<PassTargetScratchCache>,
+    /// New scratch textures the snapshot cache allocated.
+    pass_target_scratch_allocations: std::sync::atomic::AtomicU64,
+    /// Reuses of a cached scratch texture.
+    pass_target_scratch_reuses: std::sync::atomic::AtomicU64,
 }
 
 impl DirectMetalTransport {
@@ -1333,6 +1363,12 @@ impl DirectMetalTransport {
             abi_stale_parameters_dropped: std::sync::atomic::AtomicU64::new(0),
             inert_undeclared_constants: std::sync::atomic::AtomicU64::new(0),
             inert_undeclared_table_kind: std::sync::atomic::AtomicU64::new(0),
+            pass_target_snapshots: std::sync::atomic::AtomicU64::new(0),
+            pass_target_snapshot_bytes: std::sync::atomic::AtomicU64::new(0),
+            pass_target_snapshot_skips: std::sync::atomic::AtomicU64::new(0),
+            pass_target_scratch: Mutex::new(PassTargetScratchCache::new()),
+            pass_target_scratch_allocations: std::sync::atomic::AtomicU64::new(0),
+            pass_target_scratch_reuses: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1347,6 +1383,51 @@ impl DirectMetalTransport {
             self.memory_space_bound
                 .load(std::sync::atomic::Ordering::Relaxed),
             self.memory_space_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Cumulative `(passes snapshotted, bytes copied)` for self-sampled pass
+    /// targets.
+    ///
+    /// A pass that binds one of its own colour/depth attachments as a
+    /// vertex/fragment SRV is undefined on Metal, so the host copies the
+    /// attachment into a cached scratch texture before the render encoder opens
+    /// and binds the snapshot instead. These counters are cumulative for the
+    /// transport's lifetime.
+    pub fn pass_target_snapshot_counters(&self) -> (u64, u64) {
+        (
+            self.pass_target_snapshots
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.pass_target_snapshot_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Number of self-sampled passes that were snapshotted before encoding.
+    pub fn pass_target_snapshot_count(&self) -> u64 {
+        self.pass_target_snapshots
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bytes copied by pass-target snapshot blits.
+    pub fn pass_target_snapshot_byte_count(&self) -> u64 {
+        self.pass_target_snapshot_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Aliases a snapshot could not replace (multisample/3D/unknown format).
+    pub fn pass_target_snapshot_skip_count(&self) -> u64 {
+        self.pass_target_snapshot_skips
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `(new scratch textures, scratch reuses)` for the bounded cache.
+    pub fn pass_target_scratch_counters(&self) -> (u64, u64) {
+        (
+            self.pass_target_scratch_allocations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.pass_target_scratch_reuses
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
     }
@@ -4027,6 +4108,13 @@ struct PreparedArgumentBuffer {
     title: Vec<ObjcObject>,
     /// Resources the argument buffer references, declared with `useResource:`.
     resources: Vec<objc::Id>,
+    /// `MTLTexture` handles this argument buffer binds as a vertex/fragment
+    /// sampled input (read-only SRV tables), in binding order.
+    ///
+    /// Only pass-target hazard detection reads it: it is compared against the
+    /// pass's live attachments so a self-sampled target can be snapshotted.
+    /// Never published.
+    sampled_textures: Vec<usize>,
 }
 
 /// One validated compute-segment command.
@@ -4740,6 +4828,13 @@ enum PendingAbiBinding {
         /// slot at a fragment table parameter is a real fragment texture
         /// source.
         texture_source: bool,
+        /// The table was recorded as a read-only SRV table.
+        ///
+        /// A UAV texture table writes its resources and is never a sampled
+        /// input, so pass-target hazard detection ignores it. The guest's wire
+        /// kind is the authority here: the converter shape cannot distinguish
+        /// an SRV texture array from a UAV one.
+        sampled: bool,
     },
 }
 
@@ -5332,6 +5427,7 @@ fn build_descriptor_table_entries(
             shape,
             DescriptorTableKind::Texture | DescriptorTableKind::Sampler
         ),
+        sampled: matches!(table.kind, DescriptorKind::Srv),
     })
 }
 
@@ -5496,6 +5592,7 @@ fn build_merged_descriptor_table(
                 DescriptorTableEntryV3::Texture(_) | DescriptorTableEntryV3::Sampler(_)
             )
         }),
+        sampled: matches!(table.kind, DescriptorKind::Srv),
     })
 }
 
@@ -7913,6 +8010,7 @@ fn flush_abi(
         let mut builder = ArgumentBufferBuilder::new(layout);
         let mut resources: Vec<(objc::Id, usize)> = Vec::new();
         let mut tables: Vec<ObjcObject> = Vec::new();
+        let mut sampled_textures: Vec<usize> = Vec::new();
         let mut stage_bytes: Option<(usize, Vec<u8>)> = None;
         for binding in &pending.bindings {
             let Some(index) = abi_parameter_index(layout, binding) else {
@@ -8154,6 +8252,7 @@ fn flush_abi(
                         }
                         PendingAbiBinding::Table {
                             texture_source,
+                            sampled,
                             textures,
                             ..
                         } => {
@@ -8161,6 +8260,20 @@ fn flush_abi(
                                 .bound_bytes
                                 .saturating_add(u32::try_from(parameter.size()).unwrap_or(u32::MAX));
                             summary.table = true;
+                            // Pass-target hazard detection: a vertex- or
+                            // fragment-stage read-only table's textures are
+                            // sampled inputs of this draw. A UAV table writes
+                            // its resources and is not a sample.
+                            if *texture_source
+                                && *sampled
+                                && matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment)
+                            {
+                                for texture in textures {
+                                    if !sampled_textures.contains(texture) {
+                                        sampled_textures.push(*texture);
+                                    }
+                                }
+                            }
                             if is_fragment {
                                 summary.fragment_bound_tables =
                                     summary.fragment_bound_tables.saturating_add(1);
@@ -8239,6 +8352,7 @@ fn flush_abi(
             tables,
             title: title_owned,
             resources: resources.into_iter().map(|(resource, _)| resource).collect(),
+            sampled_textures,
         });
     }
     let bound = summary.fragment_texture_sources_bound;
@@ -12155,7 +12269,24 @@ impl DirectMetalTransport {
                     height,
                 } => {
                     for pass in passes {
-                        let PreparedRenderPass { descriptor, ops, .. } = pass;
+                        let PreparedRenderPass {
+                            descriptor,
+                            mut ops,
+                            draws,
+                            ..
+                        } = pass;
+                        if draws > 0 {
+                            // A pass that samples one of its own attachments is
+                            // undefined on Metal; snapshot it before the render
+                            // encoder exists and bind the snapshot instead.
+                            self.snapshot_sampled_pass_targets(
+                                cb,
+                                descriptor,
+                                &mut ops,
+                                stats,
+                                residency,
+                            )?;
+                        }
                         if ops.iter().any(PreparedRenderOp::is_indirect) {
                             encode_indirect_render_segment(
                                 cb,
@@ -12509,6 +12640,556 @@ impl Drop for DirectMetalTransport {
     /// handler can still reference freed memory.
     fn drop(&mut self) {
         let _ = self.wait_for_gpu();
+    }
+}
+
+/// Identity of one pass-target snapshot scratch texture.
+///
+/// Two attachments with the same geometry, pixel format, mip/array/sample
+/// shape and texture type are byte-compatible, so they share one scratch
+/// texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PassTargetScratchKey {
+    width: u32,
+    height: u32,
+    depth: u32,
+    pixel_format: usize,
+    texture_type: usize,
+    mip_levels: u32,
+    array_length: u32,
+    sample_count: u32,
+}
+
+/// One cached snapshot scratch texture and the bytes it represents.
+struct PassTargetScratch {
+    key: PassTargetScratchKey,
+    bytes: u64,
+    texture: ObjcObject,
+}
+
+/// Bounded LRU cache of snapshot scratch textures.
+///
+/// Entries are ordered oldest-first; [`Self::acquire`] evicts from the front
+/// until the new entry fits both the entry and byte bounds.
+struct PassTargetScratchCache {
+    entries: Vec<PassTargetScratch>,
+    bytes: u64,
+}
+
+impl PassTargetScratchCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Finds or makes room for `key`; returns whether a texture was allocated.
+    fn slot(&mut self, key: PassTargetScratchKey, bytes: u64) -> Result<bool, MetalError> {
+        if self.entries.iter().any(|entry| entry.key == key) {
+            return Ok(false);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_PASS_TARGET_SNAPSHOT_SCRATCH
+                || self.bytes.saturating_add(bytes) > MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES)
+        {
+            let evicted = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(evicted.bytes);
+        }
+        if bytes > MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES {
+            return Err(MetalError::NotSupported(
+                "pass-target snapshot scratch would exceed the cache byte budget",
+            ));
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(true)
+    }
+
+    fn insert(&mut self, key: PassTargetScratchKey, bytes: u64, texture: ObjcObject) {
+        self.entries.push(PassTargetScratch {
+            key,
+            bytes,
+            texture,
+        });
+    }
+
+    fn get(&self, key: PassTargetScratchKey) -> Option<objc::Id> {
+        self.entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.texture.as_raw())
+    }
+}
+
+/// Geometry and byte size of a texture that can be snapshotted.
+///
+/// `None` when the shape cannot be copied byte-for-byte by a blit: a
+/// multisample target needs a resolve, and an unmodelled pixel format has no
+/// width the copy can be sized with. The pass keeps its live binding and the
+/// skip is counted, never silently claimed as a snapshot.
+fn pass_target_snapshot_geometry(
+    texture: objc::Id,
+) -> Result<Option<(PassTargetScratchKey, u64)>, MetalError> {
+    // SAFETY: `texture` is a live `MTLTexture`; every accessor reads an
+    // immutable property.
+    let (width, height, depth, format, texture_type, mip_levels, array_length, sample_count) = unsafe {
+        (
+            objc::msg_send_usize_0(texture, objc::sel(c"width")),
+            objc::msg_send_usize_0(texture, objc::sel(c"height")),
+            objc::msg_send_usize_0(texture, objc::sel(c"depth")),
+            objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat")),
+            objc::msg_send_usize_0(texture, objc::sel(c"textureType")),
+            objc::msg_send_usize_0(texture, objc::sel(c"mipmapLevelCount")),
+            objc::msg_send_usize_0(texture, objc::sel(c"arrayLength")),
+            objc::msg_send_usize_0(texture, objc::sel(c"sampleCount")),
+        )
+    };
+    if sample_count != 1 || width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let Some(format) = PixelFormat::from_mtl_pixel_format(format) else {
+        return Ok(None);
+    };
+    let width = u32::try_from(width)
+        .map_err(|_| MetalError::InternalError("texture width exceeds u32".to_string()))?;
+    let height = u32::try_from(height)
+        .map_err(|_| MetalError::InternalError("texture height exceeds u32".to_string()))?;
+    let depth = u32::try_from(depth)
+        .map_err(|_| MetalError::InternalError("texture depth exceeds u32".to_string()))?;
+    let mip_levels = u32::try_from(mip_levels)
+        .map_err(|_| MetalError::InternalError("texture mip count exceeds u32".to_string()))?;
+    let array_length = u32::try_from(array_length)
+        .map_err(|_| MetalError::InternalError("texture slice count exceeds u32".to_string()))?;
+    let sample_count = u32::try_from(sample_count)
+        .map_err(|_| MetalError::InternalError("texture sample count exceeds u32".to_string()))?;
+    let bytes = snapshot_copy_bytes(
+        width,
+        height,
+        depth,
+        mip_levels.max(1),
+        array_length.max(1),
+        format.bytes_per_texel(),
+    );
+    Ok(Some((
+        PassTargetScratchKey {
+            width,
+            height,
+            depth,
+            pixel_format: format.mtl_pixel_format(),
+            texture_type,
+            mip_levels: mip_levels.max(1),
+            array_length: array_length.max(1),
+            sample_count,
+        },
+        bytes,
+    )))
+}
+
+/// Bytes one whole-texture snapshot copy moves.
+///
+/// Sums every mip level over `depth`/`array_length`, so a mipmapped or array
+/// attachment is counted by what the blit actually copies, not by level 0.
+fn snapshot_copy_bytes(
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_levels: u32,
+    array_length: u32,
+    bytes_per_texel: u32,
+) -> u64 {
+    let mut bytes = 0u64;
+    for level in 0..mip_levels.max(1) {
+        let level_width = u64::from((width >> level).max(1));
+        let level_height = u64::from((height >> level).max(1));
+        let level_depth = u64::from((depth >> level).max(1));
+        bytes = bytes.saturating_add(
+            level_width
+                .saturating_mul(level_height)
+                .saturating_mul(level_depth)
+                .saturating_mul(u64::from(bytes_per_texel))
+                .saturating_mul(u64::from(array_length.max(1))),
+        );
+    }
+    bytes
+}
+
+/// Creates one private snapshot scratch texture for `key`.
+///
+/// The scratch is shader-read only: the pass samples it as an SRV and never
+/// renders into it, so it needs neither render-target usage nor a stored
+/// render-pass descriptor.
+fn create_pass_target_scratch_texture(
+    device: objc::Id,
+    key: PassTargetScratchKey,
+) -> Result<ObjcObject, MetalError> {
+    let _pool = AutoreleasePool::new();
+    let cls = objc::class(c"MTLTextureDescriptor");
+    if cls.is_null() {
+        return Err(MetalError::InternalError(
+            "MTLTextureDescriptor class unavailable".to_string(),
+        ));
+    }
+    // SAFETY: `cls` is the documented class factory; the selector takes an
+    // `MTLPixelFormat`, two `NSUInteger`s and a `BOOL` byte (nonzero: the
+    // texture may carry mips).
+    let descriptor = unsafe {
+        type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, usize, usize, usize, u8) -> objc::Id;
+        let send: Fn = std::mem::transmute(objc::msg_send_entry());
+        send(
+            cls,
+            objc::sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            key.pixel_format,
+            key.width as usize,
+            key.height as usize,
+            1,
+        )
+    };
+    if descriptor.is_null() {
+        return Err(MetalError::InternalError(
+            "MTLTextureDescriptor creation returned null".to_string(),
+        ));
+    }
+    // SAFETY: `descriptor` is a live texture descriptor and every value is a
+    // documented `MTLTextureType`/count/storage/usage encoding. The scratch is
+    // sampled only, so shader-read usage is sufficient.
+    unsafe {
+        objc::msg_send_void_usize(descriptor, objc::sel(c"setTextureType:"), key.texture_type);
+        objc::msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setMipmapLevelCount:"),
+            key.mip_levels as usize,
+        );
+        objc::msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setArrayLength:"),
+            key.array_length as usize,
+        );
+        objc::msg_send_void_usize(descriptor, objc::sel(c"setDepth:"), key.depth as usize);
+        objc::msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setStorageMode:"),
+            MTL_TEXTURE_STORAGE_MODE_PRIVATE,
+        );
+        objc::msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setUsage:"),
+            MTL_TEXTURE_USAGE_SHADER_READ,
+        );
+    }
+    // SAFETY: `device` is a live `MTLDevice`, `descriptor` is a live descriptor
+    // owned by this pool, and `newTextureWithDescriptor:` returns a retained
+    // texture.
+    let raw = unsafe {
+        objc::msg_send_id_1(
+            device,
+            objc::sel(c"newTextureWithDescriptor:"),
+            descriptor,
+        )
+    };
+    ObjcObject::from_retained(raw).ok_or_else(|| {
+        MetalError::InternalError(
+            "MTLDevice.newTextureWithDescriptor returned null for pass-target scratch".to_string(),
+        )
+    })
+}
+
+/// Copies every mip level and slice of `source` into `destination`.
+fn encode_pass_target_snapshot_copy(
+    blit: objc::Id,
+    source: objc::Id,
+    destination: objc::Id,
+    key: PassTargetScratchKey,
+) {
+    for slice in 0..key.array_length as usize {
+        for level in 0..key.mip_levels as usize {
+            let width = (key.width >> level).max(1) as usize;
+            let height = (key.height >> level).max(1) as usize;
+            let depth = (key.depth >> level).max(1) as usize;
+            // SAFETY: both textures are live and byte-compatible with `key`;
+            // the level/slice indices are inside the shapes read for `key`.
+            unsafe {
+                msg_send_copy_texture(
+                    blit,
+                    source,
+                    slice,
+                    level,
+                    HostOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize {
+                        width,
+                        height,
+                        depth,
+                    },
+                    destination,
+                    slice,
+                    level,
+                    HostOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+        }
+    }
+}
+
+/// Live colour and depth attachment textures of a render pass descriptor.
+fn pass_attachment_textures(descriptor: objc::Id) -> Vec<objc::Id> {
+    let mut textures = Vec::new();
+    // SAFETY: `descriptor` is a live `MTLRenderPassDescriptor`.
+    let attachments = unsafe { objc::msg_send_id_0(descriptor, objc::sel(c"colorAttachments")) };
+    if !attachments.is_null() {
+        for index in 0..crate::wire_v3::MAX_COLOR_ATTACHMENTS {
+            // SAFETY: `attachments` is the colour attachment array and `index`
+            // is below the declared limit.
+            let attachment = unsafe {
+                objc::msg_send_id_usize(
+                    attachments,
+                    objc::sel(c"objectAtIndexedSubscript:"),
+                    index,
+                )
+            };
+            if attachment.is_null() {
+                break;
+            }
+            // SAFETY: `attachment` is a live colour attachment descriptor.
+            let texture = unsafe { objc::msg_send_id_0(attachment, objc::sel(c"texture")) };
+            if !texture.is_null() {
+                textures.push(texture);
+            }
+        }
+    }
+    // SAFETY: `descriptor` is a live render pass descriptor.
+    let depth = unsafe { objc::msg_send_id_0(descriptor, objc::sel(c"depthAttachment")) };
+    if !depth.is_null() {
+        // SAFETY: `depth` is a live depth attachment descriptor.
+        let texture = unsafe { objc::msg_send_id_0(depth, objc::sel(c"texture")) };
+        if !texture.is_null() {
+            textures.push(texture);
+        }
+    }
+    textures
+}
+
+/// Sampled textures of `ops` that alias one of `descriptor`'s attachments.
+///
+/// Identity is the `MTLTexture` pointer the host resolved for both bindings:
+/// the filter and the attachment come out of the same registry, so the same
+/// guest resource resolves to the same object. A UAV-only binding is absent
+/// from [`PreparedArgumentBuffer::sampled_textures`] and is never reported.
+fn sampled_attachment_aliases(
+    descriptor: objc::Id,
+    ops: &[PreparedRenderOp],
+) -> Vec<objc::Id> {
+    let attachments = pass_attachment_textures(descriptor);
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let mut aliases: Vec<objc::Id> = Vec::new();
+    for op in ops {
+        let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op else {
+            continue;
+        };
+        for texture in &argument_buffer.sampled_textures {
+            let raw = *texture as objc::Id;
+            if attachments.contains(&raw) && !aliases.contains(&raw) {
+                aliases.push(raw);
+            }
+        }
+    }
+    aliases
+}
+
+/// Rewrites every converted texture descriptor of this op that names `from`.
+///
+/// A converted texture descriptor is 24 bytes `{gpuResourceID, gpuResourceID,
+/// 0}`; an address or sampler descriptor leaves the second word zero, so a
+/// paired match identifies exactly a texture entry. The table buffers are
+/// shared-storage argument-buffer memory written on the CPU before any command
+/// buffer exists, so the rewrite is visible to the pass's draw.
+fn substitute_table_texture(
+    argument_buffer: &mut PreparedArgumentBuffer,
+    from: u64,
+    to: u64,
+) -> usize {
+    let mut replaced = 0usize;
+    for table in &argument_buffer.tables {
+        // SAFETY: `table` is a live shared-storage `MTLBuffer`.
+        let length = unsafe { objc::msg_send_usize_0(table.as_raw(), objc::sel(c"length")) };
+        // SAFETY: a shared-storage buffer exposes `contents` for `length` bytes.
+        let contents = unsafe { objc::msg_send_ptr_0(table.as_raw(), objc::sel(c"contents")) };
+        if contents.is_null() || length == 0 {
+            continue;
+        }
+        // SAFETY: `contents` names `length` writable bytes of a buffer no
+        // command buffer references yet.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(contents.cast::<u8>(), length) };
+        replaced += rewrite_texture_descriptors(bytes, from, to);
+    }
+    replaced
+}
+
+/// Replaces `from` with `to` in every complete 24-byte texture descriptor.
+///
+/// Returns the number of descriptors rewritten. Only a descriptor whose two
+/// handle words are both `from` is a texture entry: an address descriptor
+/// stores a device address followed by zero, and a sampler descriptor stores
+/// its id followed by zero.
+fn rewrite_texture_descriptors(bytes: &mut [u8], from: u64, to: u64) -> usize {
+    let mut replaced = 0usize;
+    let mut offset = 0usize;
+    while offset + 2 * std::mem::size_of::<u64>() <= bytes.len() {
+        let mut words = [0u64; 2];
+        for (index, word) in words.iter_mut().enumerate() {
+            let start = offset + index * std::mem::size_of::<u64>();
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes[start..start + 8]);
+            *word = u64::from_le_bytes(raw);
+        }
+        if words == [from, from] {
+            for index in 0..2 {
+                let start = offset + index * std::mem::size_of::<u64>();
+                bytes[start..start + 8].copy_from_slice(&to.to_le_bytes());
+            }
+            replaced += 1;
+        }
+        offset += TEXTURE_DESCRIPTOR_BYTES;
+    }
+    replaced
+}
+
+impl DirectMetalTransport {
+    /// Finds or creates the cached scratch texture for `key`.
+    ///
+    /// Returns the live `MTLTexture` and whether this call allocated it. The
+    /// cache is bounded by entry count and total bytes; the oldest entry is
+    /// evicted first. A Metal command buffer retains every resource it
+    /// references, so an eviction cannot free a texture still in flight.
+    fn acquire_pass_target_scratch(
+        &self,
+        key: PassTargetScratchKey,
+        bytes: u64,
+    ) -> Result<(objc::Id, bool), MetalError> {
+        let mut cache = self.pass_target_scratch.lock().map_err(|_| {
+            MetalError::InternalError("pass-target scratch cache is poisoned".to_string())
+        })?;
+        if let Some(texture) = cache.get(key) {
+            self.pass_target_scratch_reuses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok((texture, false));
+        }
+        let allocate = cache.slot(key, bytes)?;
+        if !allocate {
+            // `slot` reported the key appeared between the lookup and the call;
+            // it can only be a concurrent allocation, so reuse it.
+            let texture = cache.get(key).ok_or_else(|| {
+                MetalError::InternalError(
+                    "pass-target scratch cache lost its slot".to_string(),
+                )
+            })?;
+            return Ok((texture, false));
+        }
+        let texture = create_pass_target_scratch_texture(self.device_raw(), key)?;
+        let raw = texture.as_raw();
+        cache.insert(key, bytes, texture);
+        self.pass_target_scratch_allocations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((raw, true))
+    }
+
+    /// Snapshots every sampled attachment alias of this pass before it opens.
+    ///
+    /// Runs immediately before the `MTLRenderCommandEncoder` exists: a blit
+    /// encoder on the same command buffer copies each aliasing attachment into
+    /// its cached scratch texture, the pass's converted descriptor tables are
+    /// rewritten to name the snapshot, and the snapshot is declared through
+    /// `useResource:` so the draw can read it. The live attachment is never
+    /// sampled in place.
+    fn snapshot_sampled_pass_targets(
+        &self,
+        cb: objc::Id,
+        descriptor: objc::Id,
+        ops: &mut [PreparedRenderOp],
+        stats: &mut EncoderStats,
+        residency: Option<&ResidencySet>,
+    ) -> Result<(), MetalError> {
+        let aliases = sampled_attachment_aliases(descriptor, ops);
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let mut blit: Option<objc::Id> = None;
+        for source in aliases {
+            let geometry = pass_target_snapshot_geometry(source)?;
+            let Some((key, bytes)) = geometry else {
+                self.pass_target_snapshot_skips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            };
+            let (snapshot, _allocated) = match self.acquire_pass_target_scratch(key, bytes) {
+                Ok(snapshot) => snapshot,
+                Err(MetalError::NotSupported(_)) => {
+                    self.pass_target_snapshot_skips
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let encoder = match blit {
+                Some(encoder) => encoder,
+                None => {
+                    // SAFETY: `cb` is a live uncommitted command buffer.
+                    let encoder =
+                        unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+                    if encoder.is_null() {
+                        return Err(MetalError::InternalError(
+                            "MTLCommandBuffer.blitCommandEncoder returned null for a \
+                             pass-target snapshot"
+                                .to_string(),
+                        ));
+                    }
+                    stats.blit_encoders += 1;
+                    if let Some(residency) = residency {
+                        residency.use_resources(encoder);
+                    }
+                    blit = Some(encoder);
+                    encoder
+                }
+            };
+            encode_pass_target_snapshot_copy(encoder, source, snapshot, key);
+            let from = resource_gpu_id(source);
+            let to = resource_gpu_id(snapshot);
+            let sampled = source as usize;
+            let mut replaced = 0usize;
+            for op in ops.iter_mut() {
+                let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op else {
+                    continue;
+                };
+                if !argument_buffer.sampled_textures.contains(&sampled) {
+                    continue;
+                }
+                replaced += substitute_table_texture(argument_buffer, from, to);
+                if !argument_buffer.resources.contains(&snapshot) {
+                    // The render encoder declares it through `useResource:`
+                    // exactly like every other resource the table names. Every
+                    // argument buffer that names this source is declared, even
+                    // when an earlier flush already rewrote a shared table.
+                    argument_buffer.resources.push(snapshot);
+                }
+            }
+            if replaced == 0 {
+                // The binding was described as a sample but no converted
+                // descriptor carries it; the live attachment is still sampled,
+                // so this is a skip, not a snapshot.
+                self.pass_target_snapshot_skips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            self.pass_target_snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.pass_target_snapshot_bytes
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(encoder) = blit {
+            // SAFETY: `encoder` is a live blit encoder awaiting its end.
+            unsafe { objc::msg_send_void_0(encoder, objc::sel(c"endEncoding")) };
+        }
+        Ok(())
     }
 }
 
@@ -16910,5 +17591,127 @@ mod plan_fallback_tests {
             descriptor_table_ladder(&table_abi, &wire),
             DescriptorTableLadder::Declared(_)
         ));
+    }
+}
+
+/// Pass-target snapshot accounting that does not need a GPU.
+#[cfg(test)]
+mod pass_target_snapshot_tests {
+    use super::*;
+
+    fn scratch_key(width: u32, height: u32) -> PassTargetScratchKey {
+        PassTargetScratchKey {
+            width,
+            height,
+            depth: 1,
+            pixel_format: 70,
+            texture_type: 2,
+            mip_levels: 1,
+            array_length: 1,
+            sample_count: 1,
+        }
+    }
+
+    #[test]
+    fn snapshot_bytes_count_every_mip_and_array_slice() {
+        // One 4K RGBA8 attachment is its full plane.
+        assert_eq!(snapshot_copy_bytes(3840, 2160, 1, 1, 1, 4), 33_177_600);
+        // A 3-level mip chain sums 16x16 + 8x8 + 4x4 texels.
+        assert_eq!(snapshot_copy_bytes(16, 16, 1, 3, 1, 4), 336 * 4);
+        // An array attachment copies every slice.
+        assert_eq!(snapshot_copy_bytes(16, 16, 1, 1, 4, 4), 4096);
+        // A 3D attachment copies every depth plane.
+        assert_eq!(snapshot_copy_bytes(16, 16, 4, 1, 1, 2), 2048);
+        // A zero mip count is treated as one level rather than copying nothing.
+        assert_eq!(snapshot_copy_bytes(16, 16, 1, 0, 1, 4), 1024);
+    }
+
+    #[test]
+    fn only_paired_handle_descriptors_are_rewritten() {
+        const FROM: u64 = 0x1234_5678;
+        const TO: u64 = 0x9abc_def0;
+        let mut bytes = Vec::new();
+        for descriptor in [
+            [FROM, FROM, 0],     // texture entry
+            [0x1000_0000, 0, 0], // address entry
+            [0x2000_0000, 0, 0], // sampler entry
+            [FROM, 0, 0],        // half a texture entry: never rewritten
+            [FROM, FROM, 0],     // texture entry
+        ] {
+            for word in descriptor {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+
+        assert_eq!(rewrite_texture_descriptors(&mut bytes, FROM, TO), 2);
+
+        let words: Vec<u64> = bytes
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes")))
+            .collect();
+        assert_eq!(words[0], TO);
+        assert_eq!(words[1], TO);
+        assert_eq!(words[3], 0x1000_0000, "address descriptors are untouched");
+        assert_eq!(words[6], 0x2000_0000, "sampler descriptors are untouched");
+        assert_eq!(words[9], FROM, "a single handle is not a texture entry");
+        assert_eq!(words[10], 0);
+        assert_eq!(words[12], TO);
+        assert_eq!(words[13], TO);
+    }
+
+    #[test]
+    fn the_scratch_cache_stays_within_its_bounds_and_reuses_a_key() {
+        // A dummy `NSObject` stands in for a scratch texture: the cache only
+        // stores and compares the `ObjcObject` here, never samples it.
+        fn dummy() -> ObjcObject {
+            // SAFETY: `NSObject` exists and `alloc` returns a +1 reference.
+            let raw = unsafe {
+                let alloc = objc::msg_send_id_0(objc::class(c"NSObject"), objc::sel(c"alloc"));
+                objc::msg_send_id_0(alloc, objc::sel(c"init"))
+            };
+            ObjcObject::from_retained(raw).expect("a dummy NSObject must allocate")
+        }
+
+        let mut cache = PassTargetScratchCache::new();
+        let key = scratch_key(3840, 2160);
+        assert!(cache.slot(key, 1024).expect("a small scratch fits"));
+        cache.insert(key, 1024, dummy());
+        assert_eq!(cache.bytes, 1024);
+        assert_eq!(cache.get(key), Some(cache.entries[0].texture.as_raw()));
+        assert!(
+            !cache.slot(key, 1024).expect("the same key is a reuse"),
+            "the second request for one key does not allocate"
+        );
+        assert_eq!(cache.bytes, 1024, "a reuse does not grow the budget");
+
+        // The entry cap evicts the oldest shape.
+        for index in 1..(MAX_PASS_TARGET_SNAPSHOT_SCRATCH + 4) {
+            let key = scratch_key(index as u32 + 1, 8);
+            assert!(cache.slot(key, 64).expect("a small scratch fits"));
+            cache.insert(key, 64, dummy());
+        }
+        assert_eq!(
+            cache.entries.len(),
+            MAX_PASS_TARGET_SNAPSHOT_SCRATCH,
+            "the cache never holds more shapes than its entry bound"
+        );
+
+        // The byte budget evicts until the new entry fits.
+        let mut cache = PassTargetScratchCache::new();
+        let half = MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES / 2 + 1;
+        for index in 0..2u32 {
+            let key = scratch_key(4096 + index, 2160);
+            assert!(cache.slot(key, half).expect("half the budget fits"));
+            cache.insert(key, half, dummy());
+        }
+        assert_eq!(cache.entries.len(), 1, "the byte budget evicts the old shape");
+        assert_eq!(cache.bytes, half);
+
+        let oversized =
+            cache.slot(scratch_key(128, 128), MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES + 1);
+        assert!(
+            matches!(oversized, Err(MetalError::NotSupported(_))),
+            "a request above the byte budget is refused: {oversized:?}"
+        );
     }
 }
