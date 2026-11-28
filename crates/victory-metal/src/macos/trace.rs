@@ -29,7 +29,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::wire_v3::{CommandV3, IndexBufferBinding, IndexFormat, LoadOp, VertexBuffer};
+use crate::root_arguments::{PlanArgumentKind, RootParameterPlan};
+use crate::wire_v3::{
+    CommandV3, DescriptorKind, IndexBufferBinding, IndexFormat, LoadOp, VertexBuffer,
+};
 
 /// Environment flag that arms the tracer. Off when unset.
 pub const DRAW_TRACE_ENV: &str = "VICTORY_METAL_DRAW_TRACE";
@@ -940,6 +943,455 @@ pub fn reset_descriptor_table_refusal_census() {
         .unwrap_or_else(|poison| poison.into_inner());
     *log = DescriptorTableRefusalLog::default();
     reset_stage_abi_telemetry();
+}
+
+/// Maximum distinct keys the root-argument census retains.
+///
+/// The device resolver names one identity per refused, inert or rerouted root
+/// argument; 64 covers every class a boot has shown with room to spare. Keys
+/// past the cap are counted in [`RootArgumentCensus::omitted`] instead of
+/// growing the ledger, and no title text, bytes or paths can reach a key.
+pub const MAX_ROOT_ARGUMENT_CENSUS_KEYS: usize = 64;
+
+/// Hard cap on the serialised `root_argument_census` object.
+///
+/// The pair to [`MAX_DESCRIPTOR_TABLE_REFUSAL_KEYS`]: a bounded key set still
+/// has to serialise under a byte cap, so rows are dropped from the end (and
+/// counted as `omitted`) when a maximal key violates it.
+pub const MAX_ROOT_ARGUMENT_CENSUS_JSON_BYTES: usize = 16 * 1024;
+
+/// Pipeline ids whose declared root shape the indexed-draw probe retains.
+///
+/// A boot registers a handful of pipelines; the probe and the census key read
+/// the shape by id, so the registry is bounded like the key set and a current
+/// id past the cap simply publishes `declared_root_known: false` rather than
+/// growing host memory.
+pub const MAX_ROOT_ARGUMENT_SHAPES: usize = 64;
+
+/// Domain word: the graphics/mesh root state machine.
+pub const ROOT_DOMAIN_GRAPHICS: &str = "graphics";
+
+/// Domain word: the compute root state machine.
+pub const ROOT_DOMAIN_COMPUTE: &str = "compute";
+
+/// Outcome word: a plan entry or wire argument was rerouted by the
+/// deterministic root ladder instead of refusing.
+pub const OUTCOME_FALLBACK: &str = "fallback";
+
+/// Plan-kind word: the plan carries no entry for the wire slot.
+pub const PLAN_KIND_NONE: &str = "none";
+
+/// Plan-kind word: a 32-bit-constants block.
+pub const PLAN_KIND_ROOT_CONSTANTS: &str = "root-constants";
+
+/// Plan-kind word: a root CBV/SRV/UAV view.
+pub const PLAN_KIND_ROOT_VIEW: &str = "root-view";
+
+/// Plan-kind word: a descriptor table of views.
+pub const PLAN_KIND_DESCRIPTOR_TABLE: &str = "descriptor-table";
+
+/// Plan-kind word: a descriptor table of samplers.
+pub const PLAN_KIND_SAMPLER_TABLE: &str = "sampler-table";
+
+/// Plan-kind word: the caller named a kind outside the fixed set.
+pub const PLAN_KIND_UNKNOWN: &str = "unknown";
+
+/// Every fixed plan-kind word, in publication order.
+pub const PLAN_KINDS: [&str; 6] = [
+    PLAN_KIND_NONE,
+    PLAN_KIND_ROOT_CONSTANTS,
+    PLAN_KIND_ROOT_VIEW,
+    PLAN_KIND_DESCRIPTOR_TABLE,
+    PLAN_KIND_SAMPLER_TABLE,
+    PLAN_KIND_UNKNOWN,
+];
+
+/// Command-kind word: the submission bound no wire root argument.
+pub const ROOT_COMMAND_NONE: &str = "none";
+
+/// Fixed plan/command decision: there is no plan entry to compare.
+pub const PLAN_MATCH_NONE: &str = "none";
+
+/// Fixed plan/command decision: the plan kind is the kind the command consumes.
+pub const PLAN_MATCH_MATCH: &str = "match";
+
+/// Fixed plan/command decision: the plan kind is another argument kind.
+pub const PLAN_MATCH_MISMATCH: &str = "mismatch";
+
+/// Fixed reason word: no declared parameter carries the wire argument.
+pub const ROOT_REASON_NO_DECLARED_PARAMETER: &str = "no-declared-parameter";
+
+/// Fixed reason word: a plan entry's translated identity is not declared.
+pub const ROOT_REASON_PLAN_IDENTITY_UNDECLARED: &str = "plan-identity-undeclared";
+
+/// Fixed reason word: the plan kind and the command kind disagree and the
+/// signature cannot express the command's kind.
+pub const ROOT_REASON_PLAN_KIND_MISMATCH: &str = "plan-kind-mismatch";
+
+/// Fixed reason word: a declared parameter is another kind than the command.
+pub const ROOT_REASON_DECLARED_PARAMETER_REJECTED: &str = "declared-parameter-rejected";
+
+/// Fixed reason word: the constants write widens past the declared block.
+pub const ROOT_REASON_DECLARED_SIZE_OVERRUN: &str = "declared-size-overrun";
+
+/// Fixed reason word: the diagnostic named no class in the fixed set.
+pub const ROOT_REASON_UNCLASSIFIED: &str = "unclassified";
+
+/// Every fixed root-argument reason word, in publication order.
+pub const ROOT_REASONS: [&str; 6] = [
+    ROOT_REASON_NO_DECLARED_PARAMETER,
+    ROOT_REASON_PLAN_IDENTITY_UNDECLARED,
+    ROOT_REASON_PLAN_KIND_MISMATCH,
+    ROOT_REASON_DECLARED_PARAMETER_REJECTED,
+    ROOT_REASON_DECLARED_SIZE_OVERRUN,
+    ROOT_REASON_UNCLASSIFIED,
+];
+
+/// The fixed word for one plan argument kind.
+///
+/// The words are hyphenated so they stay one token in a `key=value` log line;
+/// the census and the indexed-draw probe publish them under the same names.
+pub fn plan_kind_word(kind: PlanArgumentKind) -> &'static str {
+    match kind {
+        PlanArgumentKind::Constants => PLAN_KIND_ROOT_CONSTANTS,
+        PlanArgumentKind::RootView => PLAN_KIND_ROOT_VIEW,
+        PlanArgumentKind::DescriptorTable => PLAN_KIND_DESCRIPTOR_TABLE,
+        PlanArgumentKind::SamplerTable => PLAN_KIND_SAMPLER_TABLE,
+    }
+}
+
+/// Normalises one census input to the fixed plan-kind vocabulary.
+fn fixed_plan_kind(word: &'static str) -> &'static str {
+    if PLAN_KINDS.contains(&word) {
+        word
+    } else {
+        PLAN_KIND_UNKNOWN
+    }
+}
+
+/// Maps one existing fixed root-argument diagnostic to its fixed reason word.
+///
+/// The device resolver's refusals are `&'static str` sentences (for example
+/// `graphics root constants plan names a non-constant root argument`). This is
+/// the one place they become a bounded census word, so a boot can count reasons
+/// without an unbounded key space. A sentence outside the set is
+/// [`ROOT_REASON_UNCLASSIFIED`], never truncated free text.
+pub fn root_reason_word(reason: &str) -> &'static str {
+    if let Some(word) = ROOT_REASONS
+        .iter()
+        .copied()
+        .find(|word| word.eq_ignore_ascii_case(reason.trim()))
+    {
+        return word;
+    }
+    let reason = reason.to_ascii_lowercase();
+    let contains = |needle: &str| reason.contains(needle);
+    if contains("plan names a non") {
+        return ROOT_REASON_PLAN_KIND_MISMATCH;
+    }
+    if contains("exceed the declared parameter size") {
+        return ROOT_REASON_DECLARED_SIZE_OVERRUN;
+    }
+    if contains("name a non-constant root parameter")
+        || contains("names a non-constant root parameter")
+        || contains("name a non-buffer root parameter")
+        || contains("names a non-buffer root parameter")
+    {
+        return ROOT_REASON_DECLARED_PARAMETER_REJECTED;
+    }
+    if contains("does not declare") {
+        return ROOT_REASON_PLAN_IDENTITY_UNDECLARED;
+    }
+    if contains("no declared parameter") {
+        return ROOT_REASON_NO_DECLARED_PARAMETER;
+    }
+    ROOT_REASON_UNCLASSIFIED
+}
+
+/// Normalises one census input to the fixed reason vocabulary.
+fn fixed_root_reason(word: &'static str) -> &'static str {
+    if ROOT_REASONS.contains(&word) {
+        word
+    } else {
+        ROOT_REASON_UNCLASSIFIED
+    }
+}
+
+/// One bounded key of the root-argument census.
+///
+/// It is the same identity the device resolver decides on - the bound pipeline,
+/// its domain, the wire slot and the plan's kind - plus the bound pipeline's
+/// declared constants/views/tables counts and the fixed outcome/reason words.
+/// No shader bytes, register values, resource contents or title identifiers
+/// appear here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RootArgumentKey {
+    /// Host pipeline id the argument was bound (or refused) with.
+    pub pipeline_id: u64,
+    /// [`ROOT_DOMAIN_GRAPHICS`] or [`ROOT_DOMAIN_COMPUTE`].
+    pub domain: &'static str,
+    /// Wire root-parameter slot (a table's wire set) the argument named.
+    pub wire_slot: u16,
+    /// The plan's kind for this slot (one of [`PLAN_KINDS`]).
+    pub plan_kind: &'static str,
+    /// Fixed outcome word: [`OUTCOME_REFUSED`], [`OUTCOME_INERT`] or
+    /// [`OUTCOME_FALLBACK`].
+    pub outcome: &'static str,
+    /// Fixed reason word: one of [`ROOT_REASONS`].
+    pub reason: &'static str,
+    /// Constants parameters the bound pipeline declares, summed over stages.
+    pub declared_constants: u16,
+    /// CBV/SRV/UAV parameters the bound pipeline declares, summed over stages.
+    pub declared_views: u16,
+    /// Descriptor-table parameters the bound pipeline declares, summed over
+    /// stages.
+    pub declared_tables: u16,
+}
+
+/// One counted root-argument census key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootArgumentCount {
+    /// The bounded key.
+    pub key: RootArgumentKey,
+    /// How many events the key describes in this process.
+    pub count: u64,
+}
+
+impl RootArgumentKey {
+    /// Builds a key from the fixed words a resolver already holds.
+    ///
+    /// `declared` is `[constants, views, tables]` of the bound pipeline. The
+    /// pattern keeps a device-side census call to one statement: the resolver
+    /// passes the words it already decided on, and this crate normalises them.
+    pub fn new(
+        pipeline_id: u64,
+        domain: &'static str,
+        wire_slot: u16,
+        plan_kind: &'static str,
+        outcome: &'static str,
+        reason: &'static str,
+        declared: [u16; 3],
+    ) -> Self {
+        Self {
+            pipeline_id,
+            domain,
+            wire_slot,
+            plan_kind,
+            outcome,
+            reason,
+            declared_constants: declared[0],
+            declared_views: declared[1],
+            declared_tables: declared[2],
+        }
+    }
+}
+
+/// Declared root-parameter shape of one registered pipeline.
+///
+/// Recorded once per successful registration and read by the census and the
+/// indexed-draw probe, so both answer "what did the bound pipeline declare?"
+/// from one bounded registry instead of a second parse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipelineRootShape {
+    /// Host pipeline id.
+    pub pipeline_id: u64,
+    /// [`ROOT_DOMAIN_GRAPHICS`] or [`ROOT_DOMAIN_COMPUTE`].
+    pub domain: &'static str,
+    /// Constants parameters declared, summed over stages.
+    pub declared_constants: u16,
+    /// CBV/SRV/UAV parameters declared, summed over stages.
+    pub declared_views: u16,
+    /// Descriptor-table parameters declared, summed over stages.
+    pub declared_tables: u16,
+}
+
+/// Bounded per-process root-argument refusal/acceptance census.
+///
+/// It is the peer of [`DescriptorTableRefusalCensus`]: one keyed, capped answer
+/// to "which root argument did the bound pipeline refuse, accept inertly or
+/// reroute, with what plan kind and what declared shape?". Reading it never
+/// arms the draw tracer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RootArgumentCensus {
+    /// Distinct keys retained (`<= MAX_ROOT_ARGUMENT_CENSUS_KEYS` and, after
+    /// serialisation, `<= MAX_ROOT_ARGUMENT_CENSUS_JSON_BYTES`).
+    pub distinct_keys: u64,
+    /// Events whose key did not fit the cap or the serialised byte bound.
+    pub omitted: u64,
+    /// Retained keys in first-observed order.
+    pub entries: Vec<RootArgumentCount>,
+}
+
+impl RootArgumentCensus {
+    /// Whether no root argument was refused, accepted inertly or rerouted.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The census as the `root_argument_census` telemetry member.
+    ///
+    /// The caller appends this after a comma; it is exactly
+    /// `"root_argument_census": <json_value>`.
+    pub fn json_fields(&self) -> String {
+        format!("\"root_argument_census\": {}", self.json_value())
+    }
+
+    /// The census as the `root_argument_census` telemetry object.
+    ///
+    /// Field names, in emitted order: `distinct_keys`, `omitted`, `keys`; each
+    /// key carries `pipeline_id`, `domain`, `wire_slot`, `plan_kind`,
+    /// `outcome`, `reason`, `declared_constants`, `declared_views`,
+    /// `declared_tables` and `count`. Rows are dropped from the end when the
+    /// object would exceed [`MAX_ROOT_ARGUMENT_CENSUS_JSON_BYTES`], and each
+    /// dropped row increments `omitted`, so the bound is never a silent loss.
+    pub fn json_value(&self) -> String {
+        let mut entries: Vec<&RootArgumentCount> = self.entries.iter().collect();
+        let mut omitted = self.omitted;
+        loop {
+            let keys = entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{{\"pipeline_id\": {}, \"domain\": \"{}\", \"wire_slot\": {}, \
+                         \"plan_kind\": \"{}\", \"outcome\": \"{}\", \"reason\": \"{}\", \
+                         \"declared_constants\": {}, \"declared_views\": {}, \
+                         \"declared_tables\": {}, \"count\": {}}}",
+                        entry.key.pipeline_id,
+                        entry.key.domain,
+                        entry.key.wire_slot,
+                        entry.key.plan_kind,
+                        entry.key.outcome,
+                        entry.key.reason,
+                        entry.key.declared_constants,
+                        entry.key.declared_views,
+                        entry.key.declared_tables,
+                        entry.count
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let json = format!(
+                "{{\"distinct_keys\": {}, \"omitted\": {}, \"keys\": [{}]}}",
+                entries.len(),
+                omitted,
+                keys
+            );
+            if json.len() <= MAX_ROOT_ARGUMENT_CENSUS_JSON_BYTES || entries.is_empty() {
+                return json;
+            }
+            entries.pop();
+            omitted = omitted.saturating_add(1);
+        }
+    }
+}
+
+/// Process-wide root-argument ledger: counted keys plus the declared pipeline
+/// shapes both the census and the indexed-draw probe read.
+#[derive(Default)]
+struct RootArgumentLog {
+    entries: Vec<(RootArgumentKey, u64)>,
+    shapes: Vec<PipelineRootShape>,
+    omitted: u64,
+}
+
+static ROOT_ARGUMENTS: OnceLock<Mutex<RootArgumentLog>> = OnceLock::new();
+
+fn root_arguments() -> &'static Mutex<RootArgumentLog> {
+    ROOT_ARGUMENTS.get_or_init(|| Mutex::new(RootArgumentLog::default()))
+}
+
+/// Counts one root-argument census event under its bounded key.
+///
+/// Every outcome lands here - a refusal, an inert acceptance and a rerouted
+/// plan entry - so one boot attributes every class; `key.outcome` says which.
+/// The counters are cumulative over the process. An existing key only bumps its
+/// count (no allocation); a new key is retained until
+/// [`MAX_ROOT_ARGUMENT_CENSUS_KEYS`], past which only `omitted` moves. The
+/// input words are normalised to the fixed vocabularies, so no free text can
+/// reach telemetry.
+pub fn note_root_argument(key: RootArgumentKey) {
+    let key = RootArgumentKey {
+        plan_kind: fixed_plan_kind(key.plan_kind),
+        reason: fixed_root_reason(key.reason),
+        ..key
+    };
+    let mut log = root_arguments()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some((_, count)) = log.entries.iter_mut().find(|(known, _)| *known == key) {
+        *count = count.saturating_add(1);
+        return;
+    }
+    if log.entries.len() >= MAX_ROOT_ARGUMENT_CENSUS_KEYS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.entries.push((key, 1));
+}
+
+/// Records the declared root shape of one registered pipeline.
+///
+/// Called once per successful registration; an id already retained is updated
+/// in place (a re-registration must not consume a second slot). Ids past
+/// [`MAX_ROOT_ARGUMENT_SHAPES`] are not retained, and callers treat a missing
+/// id as "shape not recorded" rather than declaring zero parameters.
+pub fn note_pipeline_root_shape(shape: PipelineRootShape) {
+    let mut log = root_arguments()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(known) = log
+        .shapes
+        .iter_mut()
+        .find(|known| known.pipeline_id == shape.pipeline_id)
+    {
+        *known = shape;
+        return;
+    }
+    if log.shapes.len() < MAX_ROOT_ARGUMENT_SHAPES {
+        log.shapes.push(shape);
+    }
+}
+
+/// The declared root shape of `pipeline_id`, when registration recorded one.
+pub fn pipeline_root_shape(pipeline_id: u64) -> Option<PipelineRootShape> {
+    root_arguments()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .shapes
+        .iter()
+        .find(|shape| shape.pipeline_id == pipeline_id)
+        .copied()
+}
+
+/// A copy of the process-wide root-argument census.
+pub fn root_argument_census() -> RootArgumentCensus {
+    let log = root_arguments()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    RootArgumentCensus {
+        distinct_keys: log.entries.len() as u64,
+        omitted: log.omitted,
+        entries: log
+            .entries
+            .iter()
+            .map(|(key, count)| RootArgumentCount {
+                key: *key,
+                count: *count,
+            })
+            .collect(),
+    }
+}
+
+/// Clears the process-wide root-argument census and shape registry.
+///
+/// Test-only: a proof that runs several refusal shapes in one process starts
+/// each case from a clean ledger. Never called by the host.
+#[doc(hidden)]
+pub fn reset_root_argument_census() {
+    let mut log = root_arguments()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = RootArgumentLog::default();
 }
 
 /// Maximum bytes kept in the bounded [`TraceReport::failure`] string.
@@ -2652,6 +3104,38 @@ pub const CLEAR_FOLD_PASS_LOAD: &str = "pass-load";
 /// continuation render pass.
 pub const CLEAR_FOLD_CONTINUATION: &str = "continuation";
 
+/// Cycle 25: one indexed draw's root-argument ABI evidence.
+///
+/// The probe already answers "did the draw read zero geometry"; this answers
+/// "what did the bound pipeline's root signature declare, and did the plan's
+/// kind agree with the wire command kind that was bound last". `plan_kind` is
+/// [`PLAN_KIND_NONE`] when the plan carries no entry for that slot, and
+/// `plan_match` is [`PLAN_MATCH_NONE`] when there is nothing to compare. A
+/// pipeline whose shape was never recorded publishes `declared: None`, never a
+/// fabricated zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootArgumentEvidence {
+    /// Declared shape of the bound pipeline, when registration recorded one.
+    pub declared: Option<PipelineRootShape>,
+    /// Plan kind at the last wire root command before the draw.
+    pub plan_kind: &'static str,
+    /// Argument kind the last wire root command consumes.
+    pub root_command_kind: &'static str,
+    /// Fixed plan/command kind decision.
+    pub plan_match: &'static str,
+}
+
+impl Default for RootArgumentEvidence {
+    fn default() -> Self {
+        Self {
+            declared: None,
+            plan_kind: PLAN_KIND_NONE,
+            root_command_kind: ROOT_COMMAND_NONE,
+            plan_match: PLAN_MATCH_NONE,
+        }
+    }
+}
+
 /// One traced indexed draw's exact wire parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexedDrawDetail {
@@ -2680,16 +3164,22 @@ pub struct IndexedDrawDetail {
     pub vertex_buffer: IndexedBufferDetail,
     /// Bound index buffer of the draw.
     pub index_buffer: IndexedBufferDetail,
+    /// Cycle 25: root-argument ABI evidence of the bound pipeline and plan.
+    pub root: RootArgumentEvidence,
 }
 
 impl IndexedDrawDetail {
     /// One bounded log line: counts and fixed words only.
     pub fn line(&self) -> String {
+        let declared = self.root.declared.unwrap_or_default();
         format!(
             "draw_trace_indexed ordinal={} index_count={} instance_count={} \
              first_index={} base_vertex={} first_instance={} index_format={} \
              index_bytes={} pipeline={} vertex_bytes_nonzero={} \
-             index_bytes_nonzero={} vertex_probed={} index_probed={}",
+             index_bytes_nonzero={} vertex_probed={} index_probed={} \
+             plan_kind={} root_command_kind={} plan_match={} \
+             declared_root_known={} declared_constants={} declared_views={} \
+             declared_tables={}",
             self.ordinal,
             self.index_count,
             self.instance_count,
@@ -2702,7 +3192,14 @@ impl IndexedDrawDetail {
             self.vertex_buffer.bytes_nonzero(),
             self.index_buffer.bytes_nonzero(),
             self.vertex_buffer.was_probed(),
-            self.index_buffer.was_probed()
+            self.index_buffer.was_probed(),
+            self.root.plan_kind,
+            self.root.root_command_kind,
+            self.root.plan_match,
+            self.root.declared.is_some(),
+            declared.declared_constants,
+            declared.declared_views,
+            declared.declared_tables
         )
     }
 
@@ -2738,6 +3235,7 @@ impl IndexedDrawDetail {
 
     /// The detail as JSON members with the pass-level RT evidence stamped in.
     pub fn json_members_with_rt(&self, rt: &IndexedRtEvidence) -> String {
+        let declared = self.root.declared.unwrap_or_default();
         format!(
             "\"ordinal\": {}, \"index_count\": {}, \"instance_count\": {}, \
              \"first_index\": {}, \"base_vertex\": {}, \"first_instance\": {}, \
@@ -2745,7 +3243,11 @@ impl IndexedDrawDetail {
              \"pipeline\": {}, \
              \"vertex_bytes_nonzero\": {}, \"index_bytes_nonzero\": {}, \
              \"vertex_buffer\": {{{}}}, \"index_buffer\": {{{}}}, \
-             {}, \"zero_source\": \"{}\"",
+             {}, \"zero_source\": \"{}\", \
+             \"declared_root_known\": {}, \"declared_constants\": {}, \
+             \"declared_views\": {}, \"declared_tables\": {}, \
+             \"plan_kind\": \"{}\", \"root_command_kind\": \"{}\", \
+             \"plan_match\": \"{}\"",
             self.ordinal,
             self.index_count,
             self.instance_count,
@@ -2761,7 +3263,14 @@ impl IndexedDrawDetail {
             self.vertex_buffer.json_members(),
             self.index_buffer.json_members(),
             rt.json_members(),
-            self.zero_source(rt)
+            self.zero_source(rt),
+            self.root.declared.is_some(),
+            declared.declared_constants,
+            declared.declared_views,
+            declared.declared_tables,
+            self.root.plan_kind,
+            self.root.root_command_kind,
+            self.root.plan_match
         )
     }
 }
@@ -3339,6 +3848,7 @@ fn indexed_draw_detail(
     index_binding: Option<&IndexBufferBinding>,
     vertex_binding: Option<(u16, VertexBuffer)>,
     pipeline_id: u64,
+    root: RootArgumentEvidence,
     probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
 ) -> IndexedDrawDetail {
     let element_bytes = index_format.map_or(0, |format| format.1);
@@ -3404,6 +3914,42 @@ fn indexed_draw_detail(
         index_stride: element_bytes,
         vertex_buffer,
         index_buffer,
+        root,
+    }
+}
+
+/// The plan/command ABI evidence one indexed draw publishes.
+///
+/// `root_command` is the last wire root command before the draw in the same
+/// submission (`(wire slot, argument kind the command consumes)`) and `plan` is
+/// the submission's root-argument plan, when it carried one. `shape_of` reads
+/// the declared shape registration recorded for the bound pipeline id.
+fn root_argument_evidence(
+    pipeline_id: u64,
+    root_command: Option<(u16, PlanArgumentKind)>,
+    plan: Option<&RootParameterPlan>,
+    shape_of: &dyn Fn(u64) -> Option<PipelineRootShape>,
+) -> RootArgumentEvidence {
+    let declared = shape_of(pipeline_id);
+    let Some((slot, command_kind)) = root_command else {
+        return RootArgumentEvidence {
+            declared,
+            ..RootArgumentEvidence::default()
+        };
+    };
+    let plan_entry_kind = plan
+        .and_then(|plan| plan.entry(slot))
+        .map(|entry| entry.kind);
+    let (plan_kind, plan_match) = match plan_entry_kind {
+        None => (PLAN_KIND_NONE, PLAN_MATCH_NONE),
+        Some(kind) if kind == command_kind => (plan_kind_word(kind), PLAN_MATCH_MATCH),
+        Some(kind) => (plan_kind_word(kind), PLAN_MATCH_MISMATCH),
+    };
+    RootArgumentEvidence {
+        declared,
+        plan_kind,
+        root_command_kind: plan_kind_word(command_kind),
+        plan_match,
     }
 }
 
@@ -3422,22 +3968,45 @@ fn indexed_draw_detail(
 /// host passes a probe over its session mappings; a pure caller passes a
 /// closure returning `None`, and the rows then publish `probe_available: false`.
 fn submission_work_drafts(commands: &[CommandV3]) -> Vec<WorkDraft> {
-    submission_work_drafts_probed(commands, &mut |_, _, _, _| None)
+    submission_work_drafts_probed(commands, None, &mut |_, _, _, _| None, &|_| None)
 }
 
-/// [`submission_work_drafts`] with a per-buffer nonzero-byte probe.
+/// [`submission_work_drafts`] with a per-buffer nonzero-byte probe, the
+/// submission's root-argument plan and a declared-shape lookup.
 fn submission_work_drafts_probed(
     commands: &[CommandV3],
+    plan: Option<&RootParameterPlan>,
     probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
+    shape_of: &dyn Fn(u64) -> Option<PipelineRootShape>,
 ) -> Vec<WorkDraft> {
     let mut drafts = Vec::new();
     let mut index_format: Option<(&'static str, u32)> = None;
     let mut index_binding: Option<crate::wire_v3::IndexBufferBinding> = None;
     let mut vertex_binding: Option<(u16, VertexBuffer)> = None;
     let mut pipeline_id: u64 = 0;
+    // Cycle 25: the last wire root argument before the current draw, as
+    // `(wire slot, argument kind the command consumes)`. Root arguments persist
+    // until overwritten, so a draw publishes the identity the guest bound last.
+    let mut root_command: Option<(u16, PlanArgumentKind)> = None;
     let mut clear_group_open = false;
     for command in commands {
         match command {
+            CommandV3::SetRootConstants(constants) => {
+                root_command = Some((constants.slot, PlanArgumentKind::Constants));
+                clear_group_open = false;
+            }
+            CommandV3::SetRootBufferView(view) => {
+                root_command = Some((view.slot, PlanArgumentKind::RootView));
+                clear_group_open = false;
+            }
+            CommandV3::SetDescriptorTable(table) => {
+                let kind = match table.kind {
+                    DescriptorKind::Sampler => PlanArgumentKind::SamplerTable,
+                    _ => PlanArgumentKind::DescriptorTable,
+                };
+                root_command = Some((table.set, kind));
+                clear_group_open = false;
+            }
             CommandV3::SetGraphicsPipeline(selected) => {
                 pipeline_id = selected.pipeline_id;
                 clear_group_open = false;
@@ -3466,6 +4035,7 @@ fn submission_work_drafts_probed(
                 clear_group_open = false;
             }
             CommandV3::DrawIndexed(draw) => {
+                let root = root_argument_evidence(pipeline_id, root_command, plan, shape_of);
                 drafts.push(WorkDraft::Indexed(indexed_draw_detail(
                     draw.index_count,
                     draw.instance_count,
@@ -3476,10 +4046,12 @@ fn submission_work_drafts_probed(
                     index_binding.as_ref(),
                     vertex_binding,
                     pipeline_id,
+                    root,
                     probe,
                 )))
             }
             CommandV3::DrawIndexedInstanced(draw) => {
+                let root = root_argument_evidence(pipeline_id, root_command, plan, shape_of);
                 drafts.push(WorkDraft::Indexed(indexed_draw_detail(
                     draw.index_count_per_instance,
                     draw.instance_count,
@@ -3490,6 +4062,7 @@ fn submission_work_drafts_probed(
                     index_binding.as_ref(),
                     vertex_binding,
                     pipeline_id,
+                    root,
                     probe,
                 )))
             }
@@ -3659,7 +4232,28 @@ pub fn note_submission_work_with_probe(
     if commands.is_empty() || !work_details_enabled() {
         return;
     }
-    let drafts = submission_work_drafts_probed(commands, probe);
+    let drafts = submission_work_drafts_probed(commands, None, probe, &|_| None);
+    record_work_drafts(commands, drafts);
+}
+
+/// [`note_submission_work_with_probe`] with the submission's root-argument plan.
+///
+/// The plan is the guest's record of what each wire root slot feeds, so an
+/// indexed draw can publish its own slot's plan kind and whether that kind
+/// matches the wire command kind bound last - the pair that decides whether the
+/// bound signature can express the draw's root argument. Declared counts are
+/// read from the bounded shape registry registration recorded
+/// ([`note_pipeline_root_shape`]); a pipeline whose shape was never recorded
+/// publishes `declared_root_known: false` rather than a fabricated zero.
+pub fn note_submission_work_with_probe_and_plan(
+    commands: &[CommandV3],
+    plan: Option<&RootParameterPlan>,
+    probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
+) {
+    if commands.is_empty() || !work_details_enabled() {
+        return;
+    }
+    let drafts = submission_work_drafts_probed(commands, plan, probe, &pipeline_root_shape);
     record_work_drafts(commands, drafts);
 }
 
@@ -5165,6 +5759,7 @@ mod tests {
             index_stride: 4,
             vertex_buffer: IndexedBufferDetail::default(),
             index_buffer: IndexedBufferDetail::default(),
+            root: RootArgumentEvidence::default(),
         };
         let dispatch = DispatchDetail {
             ordinal: 1,
@@ -6349,6 +6944,7 @@ mod indexed_probe_tests {
             index_stride: 2,
             vertex_buffer: vertex,
             index_buffer: index,
+            root: RootArgumentEvidence::default(),
         }
     }
 
@@ -6502,6 +7098,7 @@ mod indexed_probe_tests {
                     probed(u32::MAX, u32::MAX),
                 ),
                 index_buffer: buffer(u64::MAX, u64::MAX, u64::MAX, 4, probed(u32::MAX, u32::MAX)),
+                root: RootArgumentEvidence::default(),
             })
             .collect();
         let evidence = IndexedProbeEvidence { rt, draws };
@@ -6598,5 +7195,382 @@ mod indexed_probe_tests {
             ZERO_SOURCE_NO_RT
         );
         reset();
+    }
+}
+
+/// Cycle 25: the bounded root-argument census and the indexed-draw ABI fields.
+///
+/// These proofs are synthetic: they build keys, plans and wire commands and
+/// pass a closure instead of a device, so they never arm the tracer, map memory
+/// or read asset bytes.
+#[cfg(test)]
+mod root_argument_census_tests {
+    use super::*;
+    use crate::root_arguments::{PlanArgumentKind, RootParameterPlan, RootPlanEntry};
+    use crate::wire_v3::{DrawIndexedState, PipelineRef, RootConstantsV3};
+
+    fn key(slot: u16) -> RootArgumentKey {
+        RootArgumentKey::new(
+            5,
+            ROOT_DOMAIN_GRAPHICS,
+            slot,
+            PLAN_KIND_ROOT_VIEW,
+            OUTCOME_REFUSED,
+            ROOT_REASON_NO_DECLARED_PARAMETER,
+            [1, 0, 2],
+        )
+    }
+
+    fn plan_with(slot: u16, kind: PlanArgumentKind) -> RootParameterPlan {
+        RootParameterPlan::from_entries(vec![RootPlanEntry {
+            root_parameter: slot,
+            space: 0,
+            kind,
+            register: 0,
+            offset: 0,
+            size: 8,
+        }])
+        .expect("the plan validates")
+    }
+
+    /// A repeated key bumps one count; a new key adds one row; the serialised
+    /// object carries every field and stays under the byte cap.
+    #[test]
+    fn the_census_counts_one_key_per_identity_and_serialises_every_field() {
+        reset_root_argument_census();
+        note_root_argument(key(1));
+        note_root_argument(key(1));
+        note_root_argument(RootArgumentKey {
+            wire_slot: 2,
+            plan_kind: PLAN_KIND_NONE,
+            outcome: OUTCOME_INERT,
+            reason: ROOT_REASON_DECLARED_PARAMETER_REJECTED,
+            ..key(2)
+        });
+
+        let census = root_argument_census();
+        assert_eq!(census.distinct_keys, 2, "{census:?}");
+        assert_eq!(census.omitted, 0, "{census:?}");
+        assert_eq!(census.entries[0].count, 2);
+        assert_eq!(census.entries[1].count, 1);
+
+        let json = census.json_value();
+        assert!(json.len() <= MAX_ROOT_ARGUMENT_CENSUS_JSON_BYTES, "{json}");
+        for expected in [
+            "\"distinct_keys\": 2",
+            "\"omitted\": 0",
+            "\"pipeline_id\": 5",
+            "\"domain\": \"graphics\"",
+            "\"wire_slot\": 1",
+            "\"plan_kind\": \"root-view\"",
+            "\"outcome\": \"refused\"",
+            "\"reason\": \"no-declared-parameter\"",
+            "\"declared_constants\": 1",
+            "\"declared_views\": 0",
+            "\"declared_tables\": 2",
+            "\"count\": 2",
+            "\"outcome\": \"inert\"",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        assert_eq!(
+            census.json_fields(),
+            format!("\"root_argument_census\": {json}")
+        );
+        reset_root_argument_census();
+        assert!(root_argument_census().is_empty());
+    }
+
+    /// Keys past the cap are counted, never retained: the ledger stays bounded
+    /// and `omitted` names exactly how many events it dropped.
+    #[test]
+    fn keys_past_the_cap_are_counted_as_omitted() {
+        reset_root_argument_census();
+        let overflow = 3u16;
+        for slot in 0..(MAX_ROOT_ARGUMENT_CENSUS_KEYS as u16 + overflow) {
+            note_root_argument(key(slot));
+        }
+        let census = root_argument_census();
+        assert_eq!(
+            census.distinct_keys, MAX_ROOT_ARGUMENT_CENSUS_KEYS as u64,
+            "{census:?}"
+        );
+        assert_eq!(census.entries.len(), MAX_ROOT_ARGUMENT_CENSUS_KEYS);
+        assert_eq!(census.omitted, u64::from(overflow), "{census:?}");
+        assert!(
+            census.json_value().len() <= MAX_ROOT_ARGUMENT_CENSUS_JSON_BYTES,
+            "the bounded key set still has to serialise under the byte cap"
+        );
+        reset_root_argument_census();
+    }
+
+    /// A maximal or oversized key set trims rows from the end and counts each
+    /// dropped row as `omitted`, so the byte bound is never a silent loss.
+    #[test]
+    fn the_json_cap_trims_rows_and_counts_them_as_omitted() {
+        let entries: Vec<RootArgumentCount> = (0..MAX_ROOT_ARGUMENT_CENSUS_KEYS * 3)
+            .map(|index| RootArgumentCount {
+                key: RootArgumentKey {
+                    pipeline_id: u64::MAX,
+                    wire_slot: index as u16,
+                    declared_constants: u16::MAX,
+                    declared_views: u16::MAX,
+                    declared_tables: u16::MAX,
+                    ..key(0)
+                },
+                count: u64::MAX,
+            })
+            .collect();
+        let requested = entries.len();
+        let census = RootArgumentCensus {
+            distinct_keys: requested as u64,
+            omitted: 0,
+            entries,
+        };
+        let json = census.json_value();
+        assert!(
+            json.len() <= MAX_ROOT_ARGUMENT_CENSUS_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        let retained = json.matches("\"pipeline_id\"").count();
+        assert!(retained < requested, "{retained} of {requested} retained");
+        assert_eq!(retained, json.matches("\"wire_slot\"").count());
+        let trimmed = requested - retained;
+        assert!(
+            json.contains(&format!("\"omitted\": {trimmed}")),
+            "every trimmed row is counted: {json}"
+        );
+        assert!(
+            json.contains(&format!("\"distinct_keys\": {retained}")),
+            "{json}"
+        );
+    }
+
+    /// Only the fixed reason words are published: a known diagnostic sentence
+    /// maps to its word, and any other string becomes `unclassified`.
+    #[test]
+    fn the_reason_vocabulary_is_fixed() {
+        for word in ROOT_REASONS {
+            assert_eq!(root_reason_word(word), word, "{word} is not a fixed word");
+        }
+        let sentences = [
+            (
+                "graphics root constants plan names a non-constant root argument",
+                ROOT_REASON_PLAN_KIND_MISMATCH,
+            ),
+            (
+                "compute root buffer view plan names a non-view root argument",
+                ROOT_REASON_PLAN_KIND_MISMATCH,
+            ),
+            (
+                "graphics root constants exceed the declared parameter size",
+                ROOT_REASON_DECLARED_SIZE_OVERRUN,
+            ),
+            (
+                "graphics root constants name a non-constant root parameter",
+                ROOT_REASON_DECLARED_PARAMETER_REJECTED,
+            ),
+            (
+                "compute root buffer view names a non-buffer root parameter",
+                ROOT_REASON_DECLARED_PARAMETER_REJECTED,
+            ),
+            (
+                "graphics root argument names a parameter the render signature does not declare",
+                ROOT_REASON_PLAN_IDENTITY_UNDECLARED,
+            ),
+            (
+                "compute root constants name no declared parameter in the compute root signature",
+                ROOT_REASON_NO_DECLARED_PARAMETER,
+            ),
+        ];
+        for (sentence, expected) in sentences {
+            let word = root_reason_word(sentence);
+            assert_eq!(word, expected, "{sentence}");
+            assert!(ROOT_REASONS.contains(&word), "{word}");
+        }
+        assert_eq!(
+            root_reason_word("a sentence the device never publishes"),
+            ROOT_REASON_UNCLASSIFIED
+        );
+
+        // The note path normalises too: no caller can smuggle free text in.
+        reset_root_argument_census();
+        note_root_argument(RootArgumentKey {
+            reason: "free title-supplied text",
+            plan_kind: "a title kind",
+            ..key(1)
+        });
+        let census = root_argument_census();
+        assert_eq!(census.entries[0].key.reason, ROOT_REASON_UNCLASSIFIED);
+        assert_eq!(census.entries[0].key.plan_kind, PLAN_KIND_UNKNOWN);
+        reset_root_argument_census();
+    }
+
+    /// The declared shape registry is keyed by pipeline id, bounded, and an
+    /// unrecorded id stays absent rather than declaring zero parameters.
+    #[test]
+    fn the_pipeline_root_shape_registry_is_bounded_and_keyed_by_id() {
+        reset_root_argument_census();
+        let shape = PipelineRootShape {
+            pipeline_id: 9,
+            domain: ROOT_DOMAIN_COMPUTE,
+            declared_constants: 2,
+            declared_views: 3,
+            declared_tables: 4,
+        };
+        note_pipeline_root_shape(shape);
+        assert_eq!(pipeline_root_shape(9), Some(shape));
+        assert_eq!(pipeline_root_shape(10), None);
+
+        // A re-registration of the same id updates in place.
+        note_pipeline_root_shape(PipelineRootShape {
+            declared_views: 5,
+            ..shape
+        });
+        assert_eq!(pipeline_root_shape(9).map(|known| known.declared_views), Some(5));
+
+        for id in 0..=(MAX_ROOT_ARGUMENT_SHAPES as u64 + 10) {
+            note_pipeline_root_shape(PipelineRootShape {
+                pipeline_id: id,
+                ..shape
+            });
+        }
+        assert_eq!(
+            pipeline_root_shape(MAX_ROOT_ARGUMENT_SHAPES as u64 + 10),
+            None,
+            "ids past the cap are not retained"
+        );
+        reset_root_argument_census();
+    }
+
+    /// A planned view bound by a root-constants command publishes a mismatch
+    /// with the declared shape; the same kind publishes a match.
+    #[test]
+    fn an_indexed_draw_publishes_the_root_argument_abi_fields() {
+        reset();
+        reset_root_argument_census();
+        set_work_details_only(true);
+        note_pipeline_root_shape(PipelineRootShape {
+            pipeline_id: 5,
+            domain: ROOT_DOMAIN_GRAPHICS,
+            declared_constants: 1,
+            declared_views: 2,
+            declared_tables: 1,
+        });
+        let plan = plan_with(3, PlanArgumentKind::RootView);
+        let commands = vec![
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 5 }),
+            CommandV3::SetRootConstants(RootConstantsV3 {
+                slot: 3,
+                bytes: vec![0u8; 8],
+            }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 6,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }),
+        ];
+        note_submission_work_with_probe_and_plan(&commands, Some(&plan), &mut |_, _, _, _| None);
+
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.indexed_probe.draws.len(), 1);
+        let detail = &evidence.indexed_probe.draws[0];
+        assert_eq!(detail.root.plan_kind, PLAN_KIND_ROOT_VIEW);
+        assert_eq!(detail.root.root_command_kind, PLAN_KIND_ROOT_CONSTANTS);
+        assert_eq!(detail.root.plan_match, PLAN_MATCH_MISMATCH);
+        let shape = detail.root.declared.expect("the registered shape is read");
+        assert_eq!(
+            (
+                shape.declared_constants,
+                shape.declared_views,
+                shape.declared_tables
+            ),
+            (1, 2, 1)
+        );
+        assert!(
+            detail.line().contains("declared_root_known=true"),
+            "{}",
+            detail.line()
+        );
+
+        let json = evidence.indexed_probe.json_value();
+        assert!(
+            json.len() <= MAX_INDEXED_PROBE_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        for expected in [
+            "\"declared_root_known\": true",
+            "\"declared_constants\": 1",
+            "\"declared_views\": 2",
+            "\"declared_tables\": 1",
+            "\"plan_kind\": \"root-view\"",
+            "\"root_command_kind\": \"root-constants\"",
+            "\"plan_match\": \"mismatch\"",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+
+        // The same plan kind as the command kind is a match, and a pipeline
+        // whose shape was never recorded publishes `declared_root_known: false`.
+        reset();
+        set_work_details_only(true);
+        let matching = plan_with(3, PlanArgumentKind::Constants);
+        let commands = vec![
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 6 }),
+            CommandV3::SetRootConstants(RootConstantsV3 {
+                slot: 3,
+                bytes: vec![0u8; 8],
+            }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 6,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }),
+        ];
+        note_submission_work_with_probe_and_plan(
+            &commands,
+            Some(&matching),
+            &mut |_, _, _, _| None,
+        );
+        let evidence = work_trace_evidence();
+        let detail = &evidence.indexed_probe.draws[0];
+        assert_eq!(detail.root.plan_match, PLAN_MATCH_MATCH);
+        assert_eq!(detail.root.declared, None);
+        assert!(
+            evidence
+                .indexed_probe
+                .json_value()
+                .contains("\"declared_root_known\": false")
+        );
+
+        // A submission with no root command publishes `none` for both kinds.
+        reset();
+        set_work_details_only(true);
+        let commands = vec![
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 5 }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 6,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }),
+        ];
+        note_submission_work_with_probe_and_plan(&commands, None, &mut |_, _, _, _| None);
+        let evidence = work_trace_evidence();
+        let detail = &evidence.indexed_probe.draws[0];
+        assert_eq!(detail.root.plan_kind, PLAN_KIND_NONE);
+        assert_eq!(detail.root.root_command_kind, ROOT_COMMAND_NONE);
+        assert_eq!(detail.root.plan_match, PLAN_MATCH_NONE);
+        assert!(detail.root.declared.is_some(), "pipeline 5 is registered");
+
+        reset();
+        reset_root_argument_census();
     }
 }

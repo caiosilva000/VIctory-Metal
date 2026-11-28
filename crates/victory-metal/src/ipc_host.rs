@@ -548,6 +548,16 @@ pub trait BatchExecutor {
     fn inert_undeclared_table_kind_count(&self) -> u64 {
         0
     }
+    /// Cycle 25: the bounded root-argument refusal/acceptance census.
+    ///
+    /// Published as `root_argument_census`, the peer of
+    /// `descriptor_table_refusal_census`. The ledger is process-wide and
+    /// cumulative over the boot, so the default forwards to the trace census the
+    /// device resolver writes; an executor that records no root argument still
+    /// publishes the bounded (empty) object. Reading it never arms the tracer.
+    fn root_argument_census(&self) -> crate::macos::trace::RootArgumentCensus {
+        crate::macos::trace::root_argument_census()
+    }
     /// Registers a live mapping as a zero-copy Metal buffer.
     fn register_window(&self, ptr: *mut u8, len: usize) -> Result<VmBufferId, MetalError>;
     /// Releases the Metal wrapper, not the backing mapping.
@@ -2608,6 +2618,17 @@ impl<E: BatchExecutor> IpcHost<E> {
         self.last_error.as_deref()
     }
 
+    /// Cycle 25: the bounded root-argument refusal/acceptance census.
+    ///
+    /// The peer object of `descriptor_table_refusal_census`: one keyed, capped
+    /// answer to which root argument the bound pipeline refused, accepted
+    /// inertly or rerouted. It is process-wide and cumulative over the boot
+    /// (every session of the daemon sees the same ledger), and reading it never
+    /// arms the draw tracer.
+    pub fn root_argument_census(&self) -> crate::macos::trace::RootArgumentCensus {
+        self.executor.root_argument_census()
+    }
+
     /// The executor this host serves.
     ///
     /// A test reads its own device-side state after the session ends (the
@@ -3471,8 +3492,9 @@ impl<E: BatchExecutor> IpcHost<E> {
         // carried without any unbounded cost. Cycle 24 adds the bounded
         // nonzero-byte probe over the session mappings, so a uniform frame can
         // name `zero_vertices`/`zero_indices` without a device readback.
-        crate::macos::trace::note_submission_work_with_probe(
+        crate::macos::trace::note_submission_work_with_probe_and_plan(
             &submission.commands,
+            plan,
             &mut |allocation_id, generation, offset, length| {
                 self.probe_bound_buffer(allocation_id, generation, offset, length)
             },
@@ -4529,6 +4551,10 @@ impl<E: BatchExecutor> IpcHost<E> {
             })
             .collect();
         let handle = self.allocate_content_pipeline_handle();
+        // Cycle 25: read the translated signature's declared root shape before
+        // the ABI moves into registration, so the census and the indexed-draw
+        // probe can name what the pipeline declared without a second parse.
+        let declared = declared_root_counts(&abi);
         let outcome = match request.kind {
             PIPELINE_KIND_COMPUTE => self.executor.register_compute_pipeline_stages(
                 handle,
@@ -4567,6 +4593,21 @@ impl<E: BatchExecutor> IpcHost<E> {
 
         self.host_pipeline_translations_ok = self.host_pipeline_translations_ok.saturating_add(1);
         self.host_pipeline_cache_hits = self.host_pipeline_cache_hits.saturating_add(cache_hits);
+        // Cycle 25: register the translated signature's declared root shape once,
+        // so the root-argument census and the indexed-draw probe can name what
+        // the bound pipeline declared without a second parse or a device read.
+        let domain = if compute {
+            crate::macos::trace::ROOT_DOMAIN_COMPUTE
+        } else {
+            crate::macos::trace::ROOT_DOMAIN_GRAPHICS
+        };
+        crate::macos::trace::note_pipeline_root_shape(crate::macos::trace::PipelineRootShape {
+            pipeline_id: handle,
+            domain,
+            declared_constants: declared[0],
+            declared_views: declared[1],
+            declared_tables: declared[2],
+        });
         for stage in &request.stages {
             if let Some(index) = stage_kind_index(stage.stage) {
                 self.host_translated_stages[index] =
@@ -4599,6 +4640,42 @@ impl<E: BatchExecutor> IpcHost<E> {
         self.last_pipeline_rejection = Some(reason.clone());
         pipeline_reply_rejected(&reason)
     }
+}
+
+/// Declared root-parameter counts of one translated pipeline signature.
+///
+/// The three words are the constants, view (CBV/SRV/UAV) and descriptor-table
+/// parameters converter reflection recorded for every stage, summed over the
+/// signature. The root-argument census and the indexed-draw probe publish them
+/// beside the argument whose kind the wire addressed, so one boot can say
+/// whether the bound signature declared that kind at all. Counts only: no
+/// register values, sizes or shader bytes.
+fn declared_root_counts(abi: &PipelineAbi) -> [u16; 3] {
+    use crate::macos::bindings::RootParameterKind;
+
+    let mut counts = [0u16; 3];
+    for layout in [
+        abi.vertex.as_ref(),
+        abi.fragment.as_ref(),
+        abi.mesh.as_ref(),
+        abi.object.as_ref(),
+        abi.compute.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for parameter in layout.parameters() {
+            let count = match parameter.kind() {
+                RootParameterKind::Constants => &mut counts[0],
+                RootParameterKind::ConstantBufferView
+                | RootParameterKind::ShaderResourceView
+                | RootParameterKind::UnorderedAccessView => &mut counts[1],
+                RootParameterKind::DescriptorTable(_) => &mut counts[2],
+            };
+            *count = count.saturating_add(1);
+        }
+    }
+    counts
 }
 
 fn pipeline_reply_ok(id: u64) -> Vec<u8> {
@@ -10238,5 +10315,39 @@ exit 0
         assert_eq!(telemetry.published, 0, "the allocation is not registered");
         assert_eq!(telemetry.missing_allocations, 1);
         assert!(host.last_title_map_refusal().is_some());
+    }
+
+    /// Cycle 25: the host accessor forwards the process-wide root-argument
+    /// census, so the transport path publishes the same bounded ledger the
+    /// device resolver writes.
+    #[test]
+    fn the_root_argument_census_accessor_returns_the_process_census() {
+        crate::macos::trace::reset_root_argument_census();
+        let dir = TestDir::new();
+        let host = host(&dir, StubExecutor::new(4096));
+        assert!(host.root_argument_census().is_empty());
+
+        crate::macos::trace::note_root_argument(crate::macos::trace::RootArgumentKey::new(
+            3,
+            crate::macos::trace::ROOT_DOMAIN_GRAPHICS,
+            1,
+            crate::macos::trace::PLAN_KIND_ROOT_VIEW,
+            crate::macos::trace::OUTCOME_REFUSED,
+            crate::macos::trace::ROOT_REASON_NO_DECLARED_PARAMETER,
+            [0, 1, 0],
+        ));
+
+        let census = host.root_argument_census();
+        assert_eq!(census.distinct_keys, 1);
+        assert_eq!(census.omitted, 0);
+        assert_eq!(census.entries[0].key.pipeline_id, 3);
+        assert_eq!(census.entries[0].key.wire_slot, 1);
+        assert_eq!(census.entries[0].count, 1);
+        assert!(
+            census
+                .json_value()
+                .contains("\"reason\": \"no-declared-parameter\"")
+        );
+        crate::macos::trace::reset_root_argument_census();
     }
 }
