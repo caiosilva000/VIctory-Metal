@@ -1016,6 +1016,46 @@ pub(crate) mod census {
             assert_eq!(counts.noop, 0);
         }
 
+        /// A batch whose group kind the classification does not know stays
+        /// lost work: the settlement keeps it in `dropped`, never in
+        /// `barriers_noop`.
+        #[test]
+        fn an_unknown_barrier_group_kind_stays_a_drop() {
+            let _guard = fresh();
+            let class = super::super::classify_barrier_groups(
+                1,
+                &[super::super::BarrierGroupHeader {
+                    kind: 9,
+                    count: 1,
+                }],
+            );
+            assert_eq!(class.reason, "unknown_group_kind");
+            assert!(class.unknown > 0);
+            super::super::count_barrier_groups(1, 1, &class);
+            let census = snapshot();
+            let counts = census.method(Method::BarrierGroups);
+            assert_eq!(counts.calls, 1);
+            assert_eq!(counts.dropped, 1, "an unknown kind is never benign");
+            assert_eq!(counts.noop, 0, "it must not join barriers_noop");
+            assert_eq!(census.noops(), 0);
+
+            // A known batch through the same settlement is a no-op.
+            let known = super::super::classify_barrier_groups(
+                1,
+                &[super::super::BarrierGroupHeader {
+                    kind: super::super::BARRIER_GROUP_GLOBAL,
+                    count: 1,
+                }],
+            );
+            super::super::count_barrier_groups(1, 1, &known);
+            let census = snapshot();
+            let counts = census.method(Method::BarrierGroups);
+            assert_eq!(counts.calls, 2);
+            assert_eq!(counts.dropped, 1);
+            assert_eq!(counts.noop, 1);
+            assert_eq!(census.noop_reason_count("global_order"), 1);
+        }
+
         /// A call that lands on the list's unknown stub is reported by slot
         /// index and count only (slot 5 is the first slot no handler fills).
         #[test]
@@ -5848,9 +5888,11 @@ pub(crate) const BARRIER_GROUP_BUFFER: u32 = 2;
 ///   descriptor is complete enough to lower without guessing at its layout.
 ///   None is lowered.
 ///
-/// Every call is therefore understood: it is counted as a no-op with the
-/// reason below and never as a silent drop. A group with a kind this list
-/// does not know is named `unknown_group_kind` rather than assumed benign.
+/// A known call is counted as a no-op with the reason below, never as a silent
+/// drop. A group with a kind this list does not know is named
+/// `unknown_group_kind` and the whole call stays a **drop**: an unrecognised
+/// group may carry a synchronisation the host cannot express, so it is never
+/// assumed benign.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn classify_barrier_groups(count: u32, groups: &[BarrierGroupHeader]) -> BarrierClass {
     let mut class = BarrierClass {
@@ -5911,6 +5953,30 @@ fn barrier_group_header(groups: *const u8, index: u32) -> BarrierGroupHeader {
     }
 }
 
+/// Settles one enhanced-barrier batch in the census.
+///
+/// A batch whose groups are all recognised produced no command but is fully
+/// accounted for: it counts as a no-op with its named reason. A batch that
+/// carries a group kind the classification does not know stays a **drop**: the
+/// host cannot prove it ordered nothing, so it must never look benign.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn count_barrier_groups(count: u32, scanned: u32, class: &BarrierClass) {
+    let entry = census::enter(
+        census::Method::BarrierGroups,
+        [
+            u64::from(count),
+            u64::from(scanned),
+            class.barriers,
+            u64::from(class.unknown),
+        ],
+    );
+    if class.unknown > 0 {
+        entry.dropped();
+    } else {
+        entry.noop(class.reason);
+    }
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -5918,9 +5984,9 @@ fn barrier_group_header(groups: *const u8, index: u32) -> BarrierGroupHeader {
 /// write (the title's buffer barriers order compute passes).
 ///
 /// The native producer has no command that expresses an enhanced barrier, so
-/// each call is classified by [`classify_barrier_groups`] and counted as a
-/// no-op with its reason. It is never counted as a drop: a barrier produces
-/// no GPU work of its own, and the batch's semantics are accounted for.
+/// each call is classified by [`classify_barrier_groups`] and settled by
+/// [`count_barrier_groups`]: a known batch is a no-op with its reason, an
+/// unrecognised group kind is still lost work and stays a drop.
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -5935,16 +6001,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             scanned as usize
         };
         let class = classify_barrier_groups(count, &headers[..read]);
-        census::enter(
-            census::Method::BarrierGroups,
-            [
-                u64::from(count),
-                u64::from(scanned),
-                class.barriers,
-                u64::from(class.unknown),
-            ],
-        )
-        .noop(class.reason);
+        count_barrier_groups(count, scanned, &class);
     }
     #[cfg(windows)]
     if count > 0
