@@ -4555,15 +4555,29 @@ pub(crate) fn note_pending_texture_upload_for_test(handle: u64) {
     });
 }
 
-/// The formats the xmem -> host texture seam can carry (ADR-069): RGBA8,
-/// RGBA16F and BC1/BC3, in their typed, typeless and sRGB spellings. Every
-/// other DXGI format is a named refusal, never a guessed byte layout.
+/// The formats the xmem -> host texture seam can carry (ADR-069): every
+/// single-plane texel format the console layout table knows, because the seam
+/// carries one pitched range of whole elements and [`element`] already says
+/// how large one element is.
+///
+/// The earlier form was a hand-picked list (RGBA8, RGBA16F, BC1/BC3), so Boot
+/// #48 refused an A8_UNORM (`65`) and an RGBA32F (`2`) write for a reason that
+/// was the list's, not the seam's. Depth/stencil formats (two planes for the
+/// stencil ones) and the packed 4:2:2 / video rows have no one-texel-per-element
+/// linear range, so both stay named refusals.
 #[cfg(any(windows, test, target_os = "macos"))]
 fn upload_texel_layout(format: u32) -> Option<(u64, u64)> {
-    match format {
-        10 | 28 | 29 | 87 | 88 | 70..=72 | 76..=78 => element(format),
-        _ => None,
+    /// Depth/stencil formats: the stencil families are two planes and the
+    /// rest are depth planes, so none is one pitched row range of sampled
+    /// colour. They stay named refusals.
+    const DEPTH_FORMATS: [u32; 13] =
+        [19, 20, 21, 22, 40, 44, 45, 46, 47, 55, 118, 119, 120];
+    /// R8G8_B8G8_UNORM, G8R8_G8B8_UNORM (packed 4:2:2 texel pairs) and AYUV.
+    const NO_LINEAR_ROW: [u32; 3] = [67, 68, 99];
+    if DEPTH_FORMATS.contains(&format) || NO_LINEAR_ROW.contains(&format) {
+        return None;
     }
+    element(format)
 }
 
 /// Why one CPU write could not become a host texture upload.
@@ -4575,10 +4589,51 @@ enum TextureWriteRefusal {
     Named(&'static str),
 }
 
+#[cfg(any(windows, test, target_os = "macos"))]
+impl TextureWriteRefusal {
+    /// The fixed census reason this write refusal is counted under.
+    ///
+    /// The `Named` strings stay the log's detail; this is the bounded
+    /// vocabulary the cumulative census publishes, so a boot can sum the
+    /// classes instead of matching free text.
+    fn census_reason(&self) -> crate::list::census::UploadRefusal {
+        use crate::list::census::UploadRefusal as Reason;
+        match self {
+            Self::Format(_) => Reason::FormatUnsupported,
+            Self::Named(why) => {
+                if why.starts_with("the texture's console layout is not linear") {
+                    Reason::LayoutNotLinear
+                } else if *why == "the pending upload registry is full" {
+                    Reason::RegistryFull
+                } else if why.contains("overflow")
+                    || why.contains("does not fit the host address size")
+                {
+                    Reason::RangeOverflow
+                } else if why.contains("no texel range")
+                    || why.contains("not a texture")
+                    || why.contains("no console layout")
+                    || why.contains("no guest memory range")
+                    || why.contains("no resource")
+                {
+                    Reason::NoGuestRange
+                } else if why.contains("box")
+                    || why.contains("pitch")
+                    || why.contains("depth")
+                    || why.contains("block")
+                {
+                    Reason::ShapeUnsupported
+                } else {
+                    Reason::RangeInvalid
+                }
+            }
+        }
+    }
+}
+
 /// Counts and (once per named reason or format) logs one refused CPU write.
 #[cfg(any(windows, test, target_os = "macos"))]
 fn refuse_texture_write(refusal: TextureWriteRefusal) {
-    crate::list::census::note_texture_upload_refused();
+    crate::list::census::note_texture_upload_refused(refusal.census_reason());
     match refusal {
         TextureWriteRefusal::Format(format) => {
             static SEEN: std::sync::Mutex<Option<std::collections::BTreeSet<u32>>> =
@@ -6901,7 +6956,9 @@ mod texture_upload_tests {
 
         let (memory, layout) = guest_memory(PAGE as usize);
         let mut desc = linear_rgba8(8, 8);
-        desc.format = 1; // DXGI_FORMAT_R32G32B32A32_FLOAT: no seam layout
+        // DXGI_FORMAT_YUY2: no element layout in this backend's table, so no
+        // one-pitched-row copy can name it.
+        desc.format = 100;
         let resource = test_texture_at_address(desc, memory as u64);
         let source = [0u8; 64];
         let box6 = [0u32, 0, 0, 2, 2, 1];
@@ -6920,11 +6977,65 @@ mod texture_upload_tests {
             2,
             "each refused write is counted"
         );
+        assert_eq!(
+            crate::list::census::texture_upload_refusals_by_reason(),
+            vec![("format-unsupported", 2)],
+            "the refusal says which class it is, not just that it happened"
+        );
         assert_eq!(pending_texture_upload_count(), 0, "no silent upload");
 
         release(resource);
         // SAFETY: freed once, after the resource is gone.
         unsafe { std::alloc::dealloc(memory, layout) };
+        reset_dirty_texture_uploads();
+    }
+
+    /// The seam carries every single-plane texel layout the console table
+    /// knows: Boot #48's refused A8_UNORM (`65`) and RGBA32F (`2`) writes
+    /// become uploads, while two-plane depth/stencil formats stay refusals.
+    #[test]
+    fn an_a8_and_a_float_rgba_write_plan_an_upload_instead_of_a_refusal() {
+        assert_eq!(upload_texel_layout(65), Some((1, 1)), "A8_UNORM");
+        assert_eq!(upload_texel_layout(2), Some((16, 1)), "RGBA32F");
+        assert_eq!(upload_texel_layout(45), None, "D24_UNORM_S8_UINT is two planes");
+        assert_eq!(upload_texel_layout(100), None, "YUY2 has no texel row");
+
+        for (format, row_pitch) in [(65u32, 2u32), (2, 32)] {
+            reset_dirty_texture_uploads();
+            crate::list::census::reset_texture_uploads_for_test();
+
+            let (memory, layout) = guest_memory(PAGE as usize);
+            let mut desc = linear_rgba8(8, 8);
+            desc.format = format;
+            let resource = test_texture_at_address(desc, memory as u64);
+            let source = [0x5Au8; 128];
+            let box6 = [0u32, 0, 0, 2, 2, 1];
+            write_to_subresource(
+                resource,
+                0,
+                box6.as_ptr().cast(),
+                source.as_ptr(),
+                row_pitch,
+                0,
+            );
+            assert_eq!(
+                crate::list::census::texture_upload_counts()[2],
+                0,
+                "format {format} is no longer a counted refusal"
+            );
+            assert_eq!(
+                pending_texture_upload_count(),
+                1,
+                "format {format} leaves one pending upload for the next bind"
+            );
+            let batch = take_dirty_texture_uploads(&[memory as u64], 64);
+            assert_eq!(batch.uploads.len(), 1);
+            assert_eq!(batch.uploads[0].extent, [2, 2, 1]);
+
+            release(resource);
+            // SAFETY: freed once, after the resource is gone.
+            unsafe { std::alloc::dealloc(memory, layout) };
+        }
         reset_dirty_texture_uploads();
     }
 

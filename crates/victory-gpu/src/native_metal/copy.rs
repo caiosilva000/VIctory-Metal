@@ -107,6 +107,91 @@ impl std::fmt::Display for GuestTextureUploadError {
 
 impl std::error::Error for GuestTextureUploadError {}
 
+impl GuestTextureUploadError {
+    /// The fixed census reason this refusal is counted under.
+    ///
+    /// The vocabulary lives in [`crate::list::census::UploadRefusal`] so one
+    /// cumulative line can say *why* every refused upload was refused: Boot
+    /// #48 carried three refusals and no name for any of them.
+    pub(crate) fn refusal(&self) -> crate::list::census::UploadRefusal {
+        use crate::list::census::UploadRefusal as Reason;
+        match self {
+            Self::UnregisteredRange { .. } => Reason::NoXmemBacking,
+            Self::InvalidRange(why) => invalid_range_reason(why),
+            Self::Registration(error) => registration_reason(error),
+            Self::Producer(_) => Reason::ProducerRefused,
+        }
+    }
+}
+
+/// The census name of one [`GuestTextureUploadError::InvalidRange`] reason.
+fn invalid_range_reason(why: &'static str) -> crate::list::census::UploadRefusal {
+    use crate::list::census::UploadRefusal as Reason;
+    match why {
+        "the guest upload address is zero" => Reason::ZeroAddress,
+        "the guest upload byte range is empty" => Reason::ZeroLength,
+        "the guest upload row pitch is zero" => Reason::ZeroPitch,
+        "the guest upload box has a zero extent" => Reason::ZeroExtent,
+        "a guest upload covers exactly one destination depth slice" => Reason::DepthNotOne,
+        "the destination texture identity is zero" => Reason::DestinationUnbound,
+        "the guest range leaves the backing window it resolved to" => Reason::SizeExceedsRange,
+        "the guest upload offset is not 4-byte aligned" => Reason::OffsetMisaligned,
+        "the guest upload range overflows" | "the guest upload offset overflows" => {
+            Reason::RangeOverflow
+        }
+        _ => Reason::RangeInvalid,
+    }
+}
+
+/// The census name of one failed share registration.
+///
+/// A missing share file is `no-xmem-backing`; a share table that knows the
+/// range but refuses it is split into the two measured share-table reasons:
+/// `fragmented-xmem` (not one contiguous allocation) and `backend-committed`
+/// (memory this backend committed with no host-visible backing).
+fn registration_reason(
+    error: &BufferRegistrationError,
+) -> crate::list::census::UploadRefusal {
+    use crate::list::census::UploadRefusal as Reason;
+    use crate::native_metal::bindings::ResolveError;
+    match error {
+        BufferRegistrationError::NoResolver => Reason::NoResolver,
+        BufferRegistrationError::InvalidBinding { .. } => Reason::RangeInvalid,
+        BufferRegistrationError::Unresolved { reason, .. } => match reason {
+            ResolveError::Unmapped { .. } => Reason::NoXmemBacking,
+            // The share provider reports a fragmented allocation as
+            // `Invalid("... not one contiguous shared allocation")` and
+            // committed title memory as `Unsupported("... host-visible ...")`.
+            ResolveError::Unsupported(why) | ResolveError::Invalid(why)
+                if why.contains("contiguous") =>
+            {
+                Reason::FragmentedXmem
+            }
+            ResolveError::Unsupported(why) | ResolveError::Invalid(why)
+                if why.contains("host-visible") =>
+            {
+                Reason::BackendCommitted
+            }
+            ResolveError::Unsupported(_) => Reason::RangeNotShared,
+            ResolveError::Invalid(_) | ResolveError::Retain(_) | ResolveError::Retire(_) => {
+                Reason::RangeInvalid
+            }
+        },
+        BufferRegistrationError::InvalidRange { reason, .. } => {
+            if reason.contains("no backing bytes") {
+                Reason::NoXmemBacking
+            } else {
+                Reason::RangeInvalid
+            }
+        }
+        BufferRegistrationError::ShareDirectory(_)
+        | BufferRegistrationError::MissingShareBacking { .. }
+        | BufferRegistrationError::EmptyShareBacking { .. } => Reason::NoXmemBacking,
+        BufferRegistrationError::Decreasing { .. } => Reason::RangeInvalid,
+        BufferRegistrationError::Queue(_) => Reason::ProducerRefused,
+    }
+}
+
 impl From<BufferRegistrationError> for GuestTextureUploadError {
     fn from(error: BufferRegistrationError) -> Self {
         Self::Registration(error)
@@ -419,5 +504,56 @@ mod tests {
                 .expect_err("the destination texture must be named"),
             GuestTextureUploadError::InvalidRange("the destination texture identity is zero")
         );
+    }
+
+    /// Every refusal carries one fixed census name: the boot's per-reason
+    /// counters can only be read if an empty range is never counted as a
+    /// missing backing or the other way round.
+    #[test]
+    fn every_upload_refusal_has_one_fixed_census_reason() {
+        use crate::list::census::UploadRefusal as Reason;
+        use crate::native_metal::bindings::ResolveError;
+        use crate::native_metal::queue::BufferRegistrationError as Registration;
+
+        let unregistered = plan_guest_texture_upload(None, &request(0x1000, 4096))
+            .expect_err("an unregistered range cannot be uploaded");
+        assert_eq!(unregistered.refusal(), Reason::NoXmemBacking);
+
+        let range = registered(0);
+        let empty = plan_guest_texture_upload(Some(&range), &request(0x40, 0))
+            .expect_err("an empty range is not a copy");
+        assert_eq!(empty.refusal(), Reason::ZeroLength);
+
+        let too_wide = plan_guest_texture_upload(Some(&range), &request(PAGE - 4, 16))
+            .expect_err("the range must stay inside its window");
+        assert_eq!(too_wide.refusal(), Reason::SizeExceedsRange);
+
+        let fragmented = GuestTextureUploadError::Registration(Registration::Unresolved {
+            address: 0x1000,
+            len: 4096,
+            reason: ResolveError::Invalid(
+                "the range is not one contiguous shared allocation",
+            ),
+        });
+        assert_eq!(fragmented.refusal(), Reason::FragmentedXmem);
+
+        let committed = GuestTextureUploadError::Registration(Registration::Unresolved {
+            address: 0x1000,
+            len: 4096,
+            reason: ResolveError::Unsupported(
+                "the range is committed title memory with no host-visible share backing",
+            ),
+        });
+        assert_eq!(committed.refusal(), Reason::BackendCommitted);
+
+        let missing = GuestTextureUploadError::Registration(Registration::MissingShareBacking {
+            allocation_id: 7,
+            path: "share".to_string(),
+        });
+        assert_eq!(missing.refusal(), Reason::NoXmemBacking);
+
+        let no_resolver =
+            GuestTextureUploadError::Registration(Registration::NoResolver);
+        assert_eq!(no_resolver.refusal(), Reason::NoResolver);
     }
 }
