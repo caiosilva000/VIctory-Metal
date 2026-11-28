@@ -4286,6 +4286,9 @@ enum PreparedRenderOp {
         base_vertex: isize,
         instance_count: usize,
         base_instance: usize,
+        /// Wire pipeline handle selected when this draw was prepared, for the
+        /// opt-in visibility probe's per-pipeline attribution.
+        pipeline_id: u64,
     },
     /// One mesh draw with the per-stage threadgroup sizes recorded on the
     /// registered mesh pipeline.
@@ -4408,6 +4411,448 @@ fn draw_op_count(ops: &[PreparedRenderOp]) -> u32 {
             )
         })
         .count() as u32
+}
+
+/// One vertex buffer a prepared draw has bound, for the opt-in draw probe.
+#[derive(Clone, Copy)]
+struct ProbeVertexBuffer {
+    /// Live `MTLBuffer` the wire bound.
+    buffer: objc::Id,
+    /// Byte offset of vertex zero in that buffer.
+    offset: usize,
+    /// Metal vertex buffer index the wire bound it at.
+    slot: usize,
+    /// Wire stride in bytes.
+    stride: u32,
+}
+
+/// Copies a bounded byte window out of a CPU-readable `MTLBuffer`.
+///
+/// Only shared storage has a valid `contents` pointer on the CPU; any other
+/// storage mode, a null buffer or a range past the buffer length yields `None`
+/// so the probe reports "not decoded", never a fabricated value. The window is
+/// at most a few dozen bytes at every call site.
+fn copy_readable_bytes(buffer: objc::Id, offset: usize, len: usize) -> Option<Vec<u8>> {
+    if buffer.is_null() || len == 0 {
+        return None;
+    }
+    // SAFETY: `buffer` is a live `MTLBuffer`; `storageMode` and `length` are
+    // immutable properties and create no GPU work.
+    unsafe {
+        if objc::msg_send_usize_0(buffer, objc::sel(c"storageMode"))
+            != MTL_RESOURCE_STORAGE_MODE_SHARED
+        {
+            return None;
+        }
+        let total = objc::msg_send_usize_0(buffer, objc::sel(c"length"));
+        if offset.checked_add(len)? > total {
+            return None;
+        }
+        let ptr = objc::msg_send_ptr_0(buffer, objc::sel(c"contents"));
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), len).to_vec())
+    }
+}
+
+/// The fixed telemetry word for one `MTLVertexFormat`.
+fn vertex_format_word(format: crate::macos::vertex_layout::VertexFormat) -> &'static str {
+    macro_rules! word {
+        ($base:literal) => {
+            match format.components() {
+                1 => concat!($base, ""),
+                2 => concat!($base, "2"),
+                3 => concat!($base, "3"),
+                _ => concat!($base, "4"),
+            }
+        };
+    }
+    match format.mtl_format() {
+        28..=31 => word!("float"),
+        53 | 25..=27 => word!("half"),
+        45 | 1..=3 => word!("uchar"),
+        46 | 4..=6 => word!("char"),
+        47 | 7..=9 => word!("uchar_norm"),
+        48 | 10..=12 => word!("char_norm"),
+        49 | 13..=15 => word!("ushort"),
+        50 | 16..=18 => word!("short"),
+        51 | 19..=21 => word!("ushort_norm"),
+        52 | 22..=24 => word!("short_norm"),
+        36..=39 => word!("uint"),
+        _ => word!("sint"),
+    }
+}
+
+/// Records the `MTLVertexDescriptor` a pipeline installs, through the shared
+/// numeric draw-probe contract.
+fn note_vmvd_layout(pipeline_id: u64, layout: &crate::macos::vertex_layout::VertexLayout) {
+    use crate::macos::draw_probe::{
+        self, StepFunction as ProbeStep, VmvdSlot, VmvdSummary,
+    };
+    use crate::macos::vertex_layout::VertexStepFunction;
+    if !trace::enabled() || pipeline_id == 0 {
+        return;
+    }
+    let slots: Vec<VmvdSlot> = layout
+        .slots()
+        .iter()
+        .map(|slot| VmvdSlot {
+            buffer_index: u32::from(slot.buffer_index),
+            stride: slot.stride,
+            step: match slot.step_function {
+                VertexStepFunction::PerVertex => ProbeStep::PerVertex,
+                VertexStepFunction::PerInstance => ProbeStep::PerInstance,
+            },
+            attributes: u32::try_from(
+                layout
+                    .attributes()
+                    .iter()
+                    .filter(|attribute| attribute.buffer_index == slot.buffer_index)
+                    .count(),
+            )
+            .unwrap_or(u32::MAX),
+        })
+        .collect();
+    let formats: Vec<&'static str> = layout
+        .attributes()
+        .iter()
+        .map(|attribute| vertex_format_word(attribute.format))
+        .collect();
+    draw_probe::note_vmvd(
+        pipeline_id,
+        VmvdSummary {
+            attributes: u32::try_from(layout.attributes().len()).unwrap_or(u32::MAX),
+            slots,
+            formats,
+        },
+    );
+}
+
+/// Records the numeric evidence one traced indexed draw can produce without the
+/// GPU: its index range, the vertex extent decoded through the installed
+/// `MTLVertexDescriptor`, its bound root views and its blend/cull/winding/
+/// viewport state. Every field is bounded and numeric; no guest byte reaches
+/// the published object.
+#[allow(clippy::too_many_arguments)]
+fn note_indexed_draw_probe(
+    pending: &AbiPending,
+    pipeline_id: u64,
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    vertex_buffers: &[ProbeVertexBuffer],
+    index_buffer: objc::Id,
+    index_offset: usize,
+    index_type: IndexType,
+    index_count: usize,
+    base_vertex: isize,
+    rasterizer: crate::wire_v3::RasterizerState,
+    blend: Option<&crate::wire_v3::BlendState>,
+    viewport_depth: (f32, f32),
+) {
+    use crate::macos::draw_probe::{
+        self, CullMode as ProbeCull, DrawState, VertexBounds, Winding as ProbeWinding,
+    };
+    use crate::wire_v3::{CullMode as WireCull, FrontFaceWinding};
+    if !trace::enabled() || pipeline_id == 0 {
+        return;
+    }
+
+    // Index range and the first sixteen vertex indices the draw reaches.
+    let width = index_type.stride();
+    let steps = index_count.min(16);
+    let mut reached: Vec<u32> = Vec::with_capacity(steps);
+    if let Some(bytes) = copy_readable_bytes(index_buffer, index_offset, steps * width) {
+        let mut min = u32::MAX;
+        let mut max = 0u32;
+        for chunk in bytes.chunks_exact(width) {
+            let index = match index_type {
+                IndexType::Uint16 => u32::from(u16::from_le_bytes([chunk[0], chunk[1]])),
+                IndexType::Uint32 => {
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                }
+            };
+            min = min.min(index);
+            max = max.max(index);
+            if reached.len() < 16 {
+                reached.push(index);
+            }
+        }
+        if !reached.is_empty() {
+            draw_probe::note_index_range(pipeline_id, min, max);
+        }
+    }
+
+    // Vertex extent through the installed descriptor: the first float attribute
+    // with at least two components is the position stream.
+    if let Some(layout) = layout.filter(|_| !reached.is_empty()) {
+        let position = layout.attributes().iter().find(|attribute| {
+            (28..=31).contains(&attribute.format.mtl_format()) && attribute.format.components() >= 2
+        });
+        if let Some(attribute) = position {
+            let stride = layout
+                .slots()
+                .iter()
+                .find(|slot| slot.buffer_index == attribute.buffer_index)
+                .map_or(0, |slot| slot.stride);
+            if let Some(bound) = vertex_buffers
+                .iter()
+                .find(|bound| bound.slot == usize::from(attribute.buffer_index))
+                .filter(|bound| stride != 0 && bound.stride != 0)
+            {
+                let components = usize::from(attribute.format.components());
+                let component_bytes = usize::from(attribute.format.component_size());
+                let read_len = components * component_bytes;
+                let mut min = [f32::INFINITY; 3];
+                let mut max = [f32::NEG_INFINITY; 3];
+                let mut decoded = 0u32;
+                for index in &reached {
+                    let vertex = base_vertex.saturating_add(*index as isize);
+                    if vertex < 0 {
+                        continue;
+                    }
+                    let Some(at) = (vertex as usize)
+                        .checked_mul(stride as usize)
+                        .and_then(|at| at.checked_add(bound.offset))
+                        .and_then(|at| at.checked_add(attribute.offset as usize))
+                    else {
+                        continue;
+                    };
+                    let Some(bytes) = copy_readable_bytes(bound.buffer, at, read_len) else {
+                        break;
+                    };
+                    let mut xyz = [0.0f32; 3];
+                    for (component, slot) in xyz.iter_mut().enumerate().take(3) {
+                        if component >= components {
+                            break;
+                        }
+                        let start = component * component_bytes;
+                        let raw = &bytes[start..start + component_bytes];
+                        *slot = match component_bytes {
+                            4 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                            _ => half_to_f32(u16::from_le_bytes([raw[0], raw[1]])),
+                        };
+                    }
+                    if !xyz.iter().all(|value| value.is_finite()) {
+                        continue;
+                    }
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(xyz[axis]);
+                        max[axis] = max[axis].max(xyz[axis]);
+                    }
+                    decoded = decoded.saturating_add(1);
+                }
+                if decoded > 0 {
+                    draw_probe::note_vertex_bounds(
+                        pipeline_id,
+                        VertexBounds {
+                            min,
+                            max,
+                            vertices: decoded,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Root buffer views this draw binds, and how many hold a non-zero byte.
+    let mut bound_views = 0u32;
+    let mut nonzero_views = 0u32;
+    for binding in &pending.bindings {
+        if let PendingAbiBinding::RootView { resource, .. } = binding {
+            bound_views = bound_views.saturating_add(1);
+            let readable = unsafe {
+                // SAFETY: `resource` is the live buffer the binding names;
+                // `length` is immutable.
+                objc::msg_send_usize_0(*resource, objc::sel(c"length"))
+            };
+            // Bounded at 4 KiB per root view, so a long frame cannot turn the
+            // probe into a scan of every bound allocation.
+            let scan = readable.min(4096);
+            if let Some(bytes) = copy_readable_bytes(*resource, 0, scan) {
+                if bytes.iter().any(|byte| *byte != 0) {
+                    nonzero_views = nonzero_views.saturating_add(1);
+                }
+            }
+        }
+    }
+    draw_probe::note_root_views(pipeline_id, bound_views, nonzero_views);
+
+    // Blend/write/cull/winding/viewport the draw was encoded under.
+    let attachment = blend.and_then(|blend| blend.attachments.first());
+    // The wire carries D3D12's mask order (`R=1,G=2,B=4,A=8`); the probe's
+    // contract publishes `MTLColorWriteMask` order (`R=8,G=4,B=2,A=1`).
+    let wire_mask = attachment.map_or(0x0F, |attachment| attachment.write_mask) & 0x0F;
+    let color_write_mask = u32::from(
+        ((wire_mask & 0b0001) << 3)
+            | ((wire_mask & 0b0010) << 1)
+            | ((wire_mask & 0b0100) >> 1)
+            | ((wire_mask & 0b1000) >> 3),
+    );
+    draw_probe::note_draw_state(
+        pipeline_id,
+        DrawState {
+            blend_enabled: attachment.is_some_and(|attachment| attachment.enable),
+            color_write_mask,
+            cull_mode: match rasterizer.cull {
+                WireCull::None => ProbeCull::None,
+                WireCull::Front => ProbeCull::Front,
+                WireCull::Back => ProbeCull::Back,
+            },
+            winding: match rasterizer.front_face {
+                FrontFaceWinding::Clockwise => ProbeWinding::Clockwise,
+                FrontFaceWinding::CounterClockwise => ProbeWinding::CounterClockwise,
+            },
+            viewport_depth_min: viewport_depth.0,
+            viewport_depth_max: viewport_depth.1,
+        },
+    );
+}
+
+/// Decodes an IEEE-754 binary16 value to `f32`.
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = (bits >> 10) & 0x1F;
+    let mantissa = f32::from(bits & 0x03FF);
+    match exponent {
+        0 => sign * mantissa * 2.0f32.powi(-24),
+        0x1F if mantissa == 0.0 => sign * f32::INFINITY,
+        0x1F => f32::NAN,
+        _ => sign * (1.0 + mantissa / 1024.0) * 2.0f32.powi(i32::from(exponent) - 15),
+    }
+}
+
+/// Maximum visibility-counter slots one traced pass may arm.
+///
+/// One 8-byte slot per traced `DrawIndexed`, capped so a long pass cannot grow
+/// the buffer or the published row without a bound. The draw tracer only
+/// samples `MAX_TRACED_PASSES` passes per process, so the process-wide cost is
+/// at most `MAX_TRACED_PASSES * 32 * 8` bytes.
+const VISIBILITY_MAX_SLOTS: usize = 32;
+/// `MTLVisibilityResultModeDisabled`.
+const MTL_VISIBILITY_RESULT_MODE_DISABLED: usize = 0;
+/// `MTLVisibilityResultModeCounting`: counts the samples that pass the
+/// depth/stencil/cull/clip tests. The enumerators are `Disabled = 0`,
+/// `Boolean = 1`, `Counting = 2`; `Boolean` only reports that some sample
+/// passed, so the probe needs `Counting`.
+const MTL_VISIBILITY_RESULT_MODE_COUNTING: usize = 2;
+
+/// One pass's hardware visibility-counter buffer.
+///
+/// The buffer is attached to the `MTLRenderPassDescriptor` before the render
+/// encoder is created, so the encoder can count samples into one 8-byte slot
+/// per traced draw. `arm` is called immediately before each `DrawIndexed` and
+/// the caller disables counting immediately after it, so each slot belongs to
+/// exactly one draw. The buffer is retained here and read only after the
+/// command buffer completes; encoding never waits.
+struct VisibilityProbe {
+    /// `MTLBuffer` with `slots * 8` shared bytes; +1 retained.
+    buffer: objc::Id,
+    /// How many 8-byte slots the buffer holds.
+    slots: usize,
+    /// Next slot to arm.
+    next: usize,
+    /// Wire pipeline handle per armed slot, in slot order.
+    pipelines: Vec<u64>,
+}
+
+impl VisibilityProbe {
+    /// Allocates a counter buffer for the `DrawIndexed` ops of one pass and
+    /// attaches it to the pass descriptor. `None` when the pass encodes no
+    /// indexed draw or Metal refuses the allocation.
+    fn new(device: objc::Id, descriptor: objc::Id, ops: &[PreparedRenderOp]) -> Option<Self> {
+        let slots = ops
+            .iter()
+            .filter(|op| matches!(op, PreparedRenderOp::DrawIndexed { .. }))
+            .count()
+            .min(VISIBILITY_MAX_SLOTS);
+        if slots == 0 {
+            return None;
+        }
+        let len = slots.checked_mul(8)?;
+        // SAFETY: `device` is live and `len` is a positive multiple of 8;
+        // storage mode `0` is shared, so the CPU can read the counters once the
+        // command buffer completes.
+        let buffer = unsafe { objc::msg_send_new_buffer(device, len, MTL_RESOURCE_STORAGE_MODE_SHARED) };
+        if buffer.is_null() {
+            return None;
+        }
+        // SAFETY: `descriptor` is the live, not-yet-consumed render pass
+        // descriptor for this pass and `buffer` outlives the encoder because
+        // this probe keeps a retain on it.
+        unsafe {
+            objc::msg_send_void_1(
+                descriptor,
+                objc::sel(c"setVisibilityResultBuffer:"),
+                buffer,
+            );
+        }
+        Some(Self {
+            buffer,
+            slots,
+            next: 0,
+            pipelines: Vec::with_capacity(slots),
+        })
+    }
+
+    /// Arms the next slot for one draw and returns its index.
+    fn arm(&mut self, pipeline_id: u64) -> Option<usize> {
+        if self.next >= self.slots {
+            return None;
+        }
+        let slot = self.next;
+        self.next = self.next.saturating_add(1);
+        self.pipelines.push(pipeline_id);
+        Some(slot)
+    }
+
+    /// Releases the buffer without publishing anything.
+    fn release(&self) {
+        if !self.buffer.is_null() {
+            // SAFETY: `buffer` was retained by `new` and is released once.
+            unsafe { objc::msg_send_void_0(self.buffer, objc::sel(c"release")) };
+        }
+    }
+
+    /// Hands the armed counters to the post-completion reader.
+    fn into_pending(mut self) -> PendingVisibility {
+        PendingVisibility {
+            buffer: self.buffer,
+            pipelines: std::mem::take(&mut self.pipelines),
+        }
+    }
+}
+
+/// A visibility-counter buffer waiting for its command buffer to complete.
+struct PendingVisibility {
+    /// `MTLBuffer` of `pipelines.len() * 8` shared bytes; +1 retained.
+    buffer: objc::Id,
+    /// Wire pipeline handle per slot, in slot order.
+    pipelines: Vec<u64>,
+}
+
+impl PendingVisibility {
+    /// Reads every slot after completion and records it through the shared
+    /// draw-probe contract, then releases the buffer.
+    fn publish(self) {
+        if self.buffer.is_null() {
+            return;
+        }
+        // SAFETY: the command buffer that counts into `buffer` completed before
+        // this call (`commit_async` waited), so the shared contents are stable;
+        // the buffer holds `pipelines.len() * 8` bytes.
+        unsafe {
+            let ptr = objc::msg_send_ptr_0(self.buffer, objc::sel(c"contents"));
+            if !ptr.is_null() {
+                for (slot, pipeline_id) in self.pipelines.iter().enumerate() {
+                    let at = ptr.cast::<u8>().add(slot * 8);
+                    let value = std::ptr::read_unaligned(at.cast::<u64>());
+                    crate::macos::draw_probe::note_visibility(*pipeline_id, value);
+                }
+            }
+            objc::msg_send_void_0(self.buffer, objc::sel(c"release"));
+        }
+    }
 }
 
 /// Counts rect-list draws the host could not expand (ADR-065).
@@ -9797,6 +10242,15 @@ fn build_render_ops(
     // against the selected pipeline so a mismatch is an explicit error.
     let mut current_blend: Option<crate::wire_v3::BlendState> = None;
     let mut selected_blend: Option<Option<crate::wire_v3::BlendState>> = None;
+    // Opt-in numeric draw probe (`VICTORY_METAL_DRAW_TRACE=1`): the exact
+    // bindings and encoder state a traced indexed draw runs with, so the
+    // producer can publish the vertex descriptor, the decoded vertex extent,
+    // the index range and the blend/cull/winding/viewport it was drawn under.
+    let mut probe_layout: Option<crate::macos::vertex_layout::VertexLayout> = None;
+    let mut probe_vertex_buffers: Vec<ProbeVertexBuffer> = Vec::new();
+    let mut probe_rasterizer = state::METAL_DEFAULT_RASTERIZER;
+    let mut probe_blend: Option<crate::wire_v3::BlendState> = None;
+    let mut probe_viewport_depth = (0.0f32, 1.0f32);
     for index in carried.iter().copied().chain(emit.clone()) {
         // Carried state is always recorded before the pass and is applied in
         // recording order; only body commands before this sub-pass's own work
@@ -9846,8 +10300,20 @@ fn build_render_ops(
                     // The content key's carried rasterizer is authoritative for
                     // this pipeline; it is queued after the pipeline bind.
                     carried_rasterizer = entry.state().rasterizer;
+                    if let Some(raster) = carried_rasterizer {
+                        probe_rasterizer = raster;
+                    }
                     selected_blend = Some(None);
                     state_raw = entry.raw();
+                    // Opt-in draw probe: the installed `MTLVertexDescriptor`
+                    // and the pipeline-baked blend state this draw uses.
+                    if trace::enabled() {
+                        probe_layout = entry.state().vertex_layout.clone();
+                        probe_blend = entry.state().blend.clone();
+                        if let Some(layout) = probe_layout.as_ref() {
+                            note_vmvd_layout(pipeline.pipeline_id, layout);
+                        }
+                    }
                     if !depth_overridden && entry.state().depth_format.is_some() {
                         // The wire depth/stencil state carried in the content
                         // key is authoritative. No carried state means no gate
@@ -9916,8 +10382,20 @@ fn build_render_ops(
                     // The content key's carried rasterizer is authoritative for
                     // this pipeline; it is queued after the pipeline bind.
                     carried_rasterizer = entry.state().rasterizer;
+                    if let Some(raster) = carried_rasterizer {
+                        probe_rasterizer = raster;
+                    }
                     selected_blend = Some(None);
                     state_raw = entry.raw();
+                    // Opt-in draw probe: the installed `MTLVertexDescriptor`
+                    // and the pipeline-baked blend state this draw uses.
+                    if trace::enabled() {
+                        probe_layout = entry.state().vertex_layout.clone();
+                        probe_blend = entry.state().blend.clone();
+                        if let Some(layout) = probe_layout.as_ref() {
+                            note_vmvd_layout(pipeline.pipeline_id, layout);
+                        }
+                    }
                     if !depth_overridden && entry.state().depth_format.is_some() {
                         // The wire depth/stencil state carried in the content
                         // key is authoritative. No carried state means no gate
@@ -9976,6 +10454,15 @@ fn build_render_ops(
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     selected_blend = Some(None);
                     state_raw = entry.raw();
+                    // Opt-in draw probe: the installed `MTLVertexDescriptor`
+                    // and the pipeline-baked blend state this draw uses.
+                    if trace::enabled() {
+                        probe_layout = entry.state().vertex_layout.clone();
+                        probe_blend = entry.state().blend.clone();
+                        if let Some(layout) = probe_layout.as_ref() {
+                            note_vmvd_layout(pipeline.pipeline_id, layout);
+                        }
+                    }
                     if !depth_overridden && entry.state().depth_format.is_some() {
                         // The wire depth/stencil state carried in the content
                         // key is authoritative. No carried state means no gate
@@ -10001,6 +10488,7 @@ fn build_render_ops(
             }
             CommandV3::SetBlendState(blend) => {
                 current_blend = Some(blend.clone());
+                probe_blend = Some(blend.clone());
                 // The pipeline is validated when it is selected; if one is
                 // already bound, check the new state against it now.
                 if selected_blend.is_some() {
@@ -10018,6 +10506,7 @@ fn build_render_ops(
                 }
             }
             CommandV3::SetRasterizerState(raster) => {
+                probe_rasterizer = *raster;
                 if let Some(op) = wire_rasterizer_op(&mut last_rasterizer, *raster) {
                     ops.push(op);
                 }
@@ -10034,6 +10523,7 @@ fn build_render_ops(
             }
             CommandV3::SetViewport(viewport) => {
                 let validated = validate_viewport(viewport, width, height)?;
+                probe_viewport_depth = (validated.znear as f32, validated.zfar as f32);
                 viewport_rect = Some([
                     validated.origin_x as u32,
                     validated.origin_y as u32,
@@ -10109,6 +10599,16 @@ fn build_render_ops(
                         .first()
                         .map(|(raw, byte_offset, _)| (*raw, *byte_offset, set.buffers[0].stride));
                 }
+                probe_vertex_buffers = bindings
+                    .iter()
+                    .zip(&set.buffers)
+                    .map(|((raw, byte_offset, slot), wire)| ProbeVertexBuffer {
+                        buffer: *raw,
+                        offset: *byte_offset,
+                        slot: *slot,
+                        stride: wire.stride,
+                    })
+                    .collect();
                 ops.push(PreparedRenderOp::VertexBuffers(bindings));
             }
             CommandV3::SetIndexBuffer(binding) => {
@@ -10551,6 +11051,20 @@ fn build_render_ops(
                     abi_bindings,
                     trace_target,
                 );
+                note_indexed_draw_probe(
+                    &pending,
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    buffer,
+                    offset,
+                    index_type,
+                    index_count,
+                    draw.base_vertex as isize,
+                    probe_rasterizer,
+                    probe_blend.as_ref(),
+                    probe_viewport_depth,
+                );
                 ops.push(PreparedRenderOp::DrawIndexed {
                     primitive: topology,
                     index_count,
@@ -10560,6 +11074,7 @@ fn build_render_ops(
                     base_vertex: draw.base_vertex as isize,
                     instance_count: draw.instance_count as usize,
                     base_instance: draw.start_instance as usize,
+                    pipeline_id: current_pipeline_id,
                 });
             }
             CommandV3::DrawIndexedInstanced(draw) => {
@@ -10605,6 +11120,20 @@ fn build_render_ops(
                     abi_bindings,
                     trace_target,
                 );
+                note_indexed_draw_probe(
+                    &pending,
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    buffer,
+                    offset,
+                    index_type,
+                    index_count,
+                    draw.base_vertex as isize,
+                    probe_rasterizer,
+                    probe_blend.as_ref(),
+                    probe_viewport_depth,
+                );
                 ops.push(PreparedRenderOp::DrawIndexed {
                     primitive: topology,
                     index_count,
@@ -10614,6 +11143,7 @@ fn build_render_ops(
                     base_vertex: draw.base_vertex as isize,
                     instance_count: draw.instance_count as usize,
                     base_instance: draw.start_instance as usize,
+                    pipeline_id: current_pipeline_id,
                 });
             }
             CommandV3::ExecuteIndirectDraw(draw) => {
@@ -12147,8 +12677,12 @@ impl DirectMetalTransport {
         self.sync_residency(&mut state)?;
         // Encoding errors (including a null encoder) are reported before any
         // commit, so nothing is published for a rejected submission.
-        let encoded = match self.encode_v3_segments(prepared, &mut stats, state.residency.as_ref())
-        {
+        let (encoded, visibility) = match self.encode_v3_segments(
+            prepared,
+            &mut stats,
+            state.residency.as_ref(),
+            trace_sample.is_some(),
+        ) {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.note_refusal();
@@ -12174,9 +12708,22 @@ impl DirectMetalTransport {
             .map(segment_failure_site)
             .unwrap_or(("command buffer", 0));
         let trace_wait = trace_sample.is_some() || !texture_samples.is_empty();
-        self.commit_async(encoded, submission.sequence, site, trace_wait)?;
+        if let Err(error) = self.commit_async(encoded, submission.sequence, site, trace_wait) {
+            if let Some(visibility) = visibility {
+                // SAFETY: the buffer was retained by the probe and the
+                // submission never ran, so nothing else will read it.
+                unsafe { objc::msg_send_void_0(visibility.buffer, objc::sel(c"release")) };
+            }
+            return Err(error);
+        }
         if let Some(target) = trace_sample {
             self.trace_sample_target(&target);
+        }
+        // The visibility counters live in the same command buffer as the RT
+        // sample above, whose completion `commit_async` already waited for; the
+        // read adds no second wait.
+        if let Some(visibility) = visibility {
+            visibility.publish();
         }
         if !texture_samples.is_empty() {
             crate::macos::trace::note_texture_submission();
@@ -12205,7 +12752,8 @@ impl DirectMetalTransport {
         segments: Vec<PreparedSegment>,
         stats: &mut EncoderStats,
         residency: Option<&ResidencySet>,
-    ) -> Result<EncodedSubmission, MetalError> {
+        visibility_wanted: bool,
+    ) -> Result<(EncodedSubmission, Option<PendingVisibility>), MetalError> {
         let _pool = AutoreleasePool::new();
         // SAFETY: `queue_raw()` is a valid `MTLCommandQueue`; the command buffer
         // is autoreleased and stays alive for this pool.
@@ -12217,6 +12765,10 @@ impl DirectMetalTransport {
         }
         stats.command_buffers = 1;
         let mut staged: Vec<ObjcObject> = Vec::new();
+        // One visibility buffer per submission, on the same pass the draw trace
+        // samples; every later drawn pass skips it.
+        let mut visibility_available = visibility_wanted;
+        let mut visibility_pending: Option<PendingVisibility> = None;
 
         for segment in segments {
             match segment {
@@ -12382,6 +12934,7 @@ impl DirectMetalTransport {
                             mut ops,
                             draws,
                             attachment_class,
+                            trace_target,
                             ..
                         } = pass;
                         if draws > 0 {
@@ -12392,7 +12945,22 @@ impl DirectMetalTransport {
                                 cb, descriptor, &mut ops, stats, residency,
                             )?;
                         }
+                        // The draw tracer selects the first drawn pass whose
+                        // attachment it samples; attach the visibility counter
+                        // buffer to that same pass, before any encoder exists.
+                        let mut visibility = if visibility_available
+                            && draws > 0
+                            && trace_target.is_some()
+                        {
+                            visibility_available = false;
+                            VisibilityProbe::new(self.device_raw(), descriptor, &ops)
+                        } else {
+                            None
+                        };
                         if ops.iter().any(PreparedRenderOp::is_indirect) {
+                            if let Some(probe) = visibility.take() {
+                                probe.release();
+                            }
                             encode_indirect_render_segment(
                                 cb, descriptor, width, height, &ops, stats, residency,
                             )?;
@@ -12556,7 +13124,20 @@ impl DirectMetalTransport {
                                     base_vertex,
                                     instance_count,
                                     base_instance,
+                                    pipeline_id,
                                 } => {
+                                    // Arm this draw's own visibility slot, then
+                                    // stop counting so the next draw cannot add
+                                    // to it. Both calls are encoder state only.
+                                    let slot = visibility
+                                        .as_mut()
+                                        .and_then(|probe| probe.arm(*pipeline_id));
+                                    if let Some(slot) = slot {
+                                        encoder.set_visibility_result_mode(
+                                            MTL_VISIBILITY_RESULT_MODE_COUNTING,
+                                            slot * 8,
+                                        );
+                                    }
                                     // SAFETY: index buffer is registry-held for the
                                     // whole synchronous submission and the index
                                     // window was validated.
@@ -12571,6 +13152,12 @@ impl DirectMetalTransport {
                                             *base_vertex,
                                             *base_instance,
                                         )?;
+                                    }
+                                    if slot.is_some() {
+                                        encoder.set_visibility_result_mode(
+                                            MTL_VISIBILITY_RESULT_MODE_DISABLED,
+                                            0,
+                                        );
                                     }
                                 }
                                 PreparedRenderOp::DispatchMesh {
@@ -12602,6 +13189,16 @@ impl DirectMetalTransport {
                             }
                         }
                         encoder.end_encoding();
+                        // Hand the armed counters to the post-completion
+                        // reader; a probe that never armed a slot (no indexed
+                        // draw reached it) is released unread.
+                        if let Some(probe) = visibility.take() {
+                            if probe.slots > 0 && !probe.pipelines.is_empty() {
+                                visibility_pending = Some(probe.into_pending());
+                            } else {
+                                probe.release();
+                            }
+                        }
                         // Staging: the GPU reads it after `commit` returns.
                         for op in ops {
                             if let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op {
@@ -12731,10 +13328,13 @@ impl DirectMetalTransport {
                 .ok_or_else(|| {
                     MetalError::InternalError("command buffer retain returned null".to_string())
                 })?;
-        Ok(EncodedSubmission {
-            command_buffer,
-            staged,
-        })
+        Ok((
+            EncodedSubmission {
+                command_buffer,
+                staged,
+            },
+            visibility_pending,
+        ))
     }
 }
 
@@ -13881,6 +14481,7 @@ fn encode_indirect_render_segment(
                 base_vertex,
                 instance_count,
                 base_instance,
+                pipeline_id: _,
             } => {
                 // SAFETY: the index window was validated in prepare.
                 unsafe {
