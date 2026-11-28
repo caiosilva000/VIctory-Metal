@@ -1746,6 +1746,10 @@ fn write_telemetry(
         victory_metal::macos::trace::descriptor_table_refusal_census().json_value();
     let root_argument_census = stats.root_argument_census.json_value();
     let pipeline_census = victory_metal::macos::trace::pipeline_census().json_value();
+    // Cycle 27: the shared numeric draw-probe member. It is the single
+    // hardware-visibility answer (rasterized vs rasterized-and-wrote-zero), and
+    // it is bounded by `MAX_DRAW_PROBE_JSON_BYTES`.
+    let draw_probe = victory_metal::macos::trace::draw_probe_member();
     // Cycle 26 wave 26B: which pipeline rendered into which attachment class.
     let pass_classes = victory_metal::macos::render::state_trace::pass_classes_json();
     let snapshot_reasons = {
@@ -1857,6 +1861,7 @@ fn write_telemetry(
             "  \"descriptor_table_refusal_census\": {descriptor_table_census},\n",
             "  \"root_argument_census\": {root_argument_census},\n",
             "  \"pipeline_census\": {pipeline_census},\n",
+            "  {draw_probe},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
             "  \"state_trace\": {state_trace},\n",
@@ -1963,6 +1968,7 @@ fn write_telemetry(
         descriptor_table_census = descriptor_table_census,
         root_argument_census = root_argument_census,
         pipeline_census = pipeline_census,
+        draw_probe = draw_probe,
         present_trace = present_trace,
         images = images,
         loaded = !d3dmetal.is_empty(),
@@ -2762,6 +2768,7 @@ mod draw_trace_json_tests {
             "descriptor_table_refusal_census",
             "root_argument_census",
             "pipeline_census",
+            "draw_probe",
             "present_trace",
             "draw_trace",
             "state_trace",

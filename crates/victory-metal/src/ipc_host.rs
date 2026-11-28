@@ -2688,6 +2688,18 @@ impl<E: BatchExecutor> IpcHost<E> {
         self.executor.root_argument_census()
     }
 
+    /// Cycle 27: the shared numeric draw-probe member for the telemetry writer.
+    ///
+    /// [`crate::macos::draw_probe`] is the single registry: the producer notes
+    /// hardware visibility counts there and this only reads them back, so a boot
+    /// can separate "no fragment was rasterized" from "fragments were rasterized
+    /// and wrote zero". The member is bounded
+    /// ([`crate::macos::trace::MAX_DRAW_PROBE_JSON_BYTES`]); reading it never
+    /// arms the tracer, allocates on the encode path or waits on a submission.
+    pub fn draw_probe_fields(&self) -> String {
+        crate::macos::trace::draw_probe_member()
+    }
+
     /// The executor this host serves.
     ///
     /// A test reads its own device-side state after the session ends (the
