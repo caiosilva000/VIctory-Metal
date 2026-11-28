@@ -6126,6 +6126,13 @@ impl PendingAbiBinding {
     /// A split mixed table carries every partition at the same wire set, so the
     /// partition ordinal is part of the identity; a single table keeps
     /// partition `0`.
+    ///
+    /// Root constants are keyed by the *declared parameter* instead of the wire
+    /// slot: several title root parameters can feed one translated user-data
+    /// block at different dword offsets (Cycle 23's packing contract), and every
+    /// write must land in the one block its translated identity collects. The
+    /// wire slot is still carried on the binding for the guarded legacy lookup
+    /// and for diagnostics.
     fn key(&self) -> (PendingAbiKind, usize, u8) {
         match self {
             Self::Table {
@@ -6133,9 +6140,21 @@ impl PendingAbiBinding {
                 partition,
                 ..
             } => (PendingAbiKind::Table, *wire_slot, *partition),
+            Self::Constants { slot, .. } => {
+                (PendingAbiKind::Constants, constants_block_key(slot), 0)
+            }
             _ => (self.kind(), self.wire_slot(), 0),
         }
     }
+}
+
+/// The persistent-root-state key of one declared constants block.
+///
+/// The wire plan names both fields as 16-bit values; the two are packed into
+/// one key word so two title slots that feed the same translated parameter
+/// share one block while two different parameters never collide.
+fn constants_block_key(slot: &RootParameterSlot) -> usize {
+    ((slot.space() & 0xffff) as usize) << 16 | (slot.register() & 0xffff) as usize
 }
 
 /// Which D3D12 root-argument kind one pending binding names.
@@ -6289,7 +6308,7 @@ fn planned_root_parameter(
         );
         return Err(MetalError::InvalidArg(site.mismatched).into());
     }
-    if let Some(slot) = abi.root_parameter_for_argument(entry.space, entry.register, site.kind) {
+    if let Some(slot) = declared_root_argument(abi, entry.space, entry.register, site.kind) {
         return Ok(slot);
     }
     transport.count_abi_refusal();
@@ -6302,6 +6321,70 @@ fn planned_root_parameter(
         reason,
     );
     Err(MetalError::InvalidArg(reason).into())
+}
+
+/// The declaration a translated `(space, register, kind)` identity names,
+/// unioned across the stages that declare it.
+///
+/// The authoritative root-parameter map wins when the pipeline carries one: it
+/// *is* the translated signature, one declaration per root-parameter slot, so
+/// the first slot in slot order that declares the identity is the answer. When
+/// the map is absent (a pipeline registered from converter reflection) or does
+/// not carry the identity, every stage layout is searched in registration
+/// order.
+///
+/// A translated signature can declare the same constants identity in several
+/// stages with different sizes (Boot #43's render signature declares the same
+/// user-data block for vertex and fragment). The identity is the declaration
+/// and the *widest* declared size is the block, so a write the title sized for
+/// one stage is never truncated or refused by another stage's narrower
+/// declaration. The first matching slot fixes the identity and the search
+/// order; only the size widens. Two *different* identities that both match (a
+/// descriptor table's reflected `u32::MAX` wildcard) keep the first, which is
+/// deterministic and never a guess between them.
+fn declared_root_argument(
+    abi: &PipelineAbi,
+    space: u16,
+    register: u16,
+    kind: PlanArgumentKind,
+) -> Option<RootParameterSlot> {
+    if let Some(map) = abi.root_parameters.as_ref()
+        && let Some(slot) = map
+            .slots()
+            .iter()
+            .copied()
+            .find(|slot| root_slot_declares_argument(slot, space, register, kind))
+    {
+        return Some(slot);
+    }
+    let mut found: Option<RootParameterSlot> = None;
+    for layout in abi.layouts() {
+        for parameter in layout.parameters() {
+            let slot = parameter_slot(parameter);
+            if !root_slot_declares_argument(&slot, space, register, kind) {
+                continue;
+            }
+            match found {
+                None => found = Some(slot),
+                Some(existing)
+                    if existing.space() == slot.space()
+                        && existing.register() == slot.register()
+                        && existing.kind() == slot.kind() =>
+                {
+                    if slot.size() > existing.size() {
+                        found = Some(RootParameterSlot::new(
+                            existing.space(),
+                            existing.register(),
+                            existing.kind(),
+                            slot.size(),
+                        ));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    found
 }
 
 /// Which root argument a `SetRoot...` command names, and the refusals that
@@ -6387,6 +6470,96 @@ fn non_buffer_root_refusal(domain: RootDomain) -> &'static str {
         RootDomain::Graphics => "graphics root buffer view names a non-buffer root parameter",
         RootDomain::Compute => "compute root buffer view names a non-buffer root parameter",
     }
+}
+
+/// The refusal a root-constants write reports when its bytes would widen the
+/// declared parameter block.
+///
+/// A plan entry names the dword inside the parameter its bytes start at; the
+/// declared size is the block's bound, so a write past it is a named refusal
+/// instead of a silent truncation or an overrun of the next parameter.
+fn root_constants_overrun_refusal(domain: RootDomain) -> &'static str {
+    match domain {
+        RootDomain::Graphics => "graphics root constants exceed the declared parameter size",
+        RootDomain::Compute => "compute root constants exceed the declared parameter size",
+    }
+}
+
+/// The dword offset a plan entry names for one wire root-constants command.
+///
+/// The wire command carries no offset: the guest's plan records it. `0` (and a
+/// submission with no plan entry) is the whole-block write.
+fn planned_constants_offset(plan: Option<&RootParameterPlan>, wire_slot: u16) -> u32 {
+    plan.and_then(|plan| plan.entry(wire_slot))
+        .filter(|entry| entry.kind == PlanArgumentKind::Constants)
+        .map_or(0, |entry| entry.offset)
+}
+
+/// Writes one wire root-constants command into its declared parameter's block.
+///
+/// A plan entry with `offset > 0` names a dword *inside* the parameter's block:
+/// the bytes merge into the block already collected for that declared parameter
+/// instead of replacing it, so a title that feeds one packed block from several
+/// commands (or from several title slots) keeps the words written earlier.
+/// `offset == 0` replaces the block, which is the whole-block contract.
+///
+/// The block never widens past the declared parameter size: a write whose
+/// `offset * 4 + bytes.len()` exceeds it is refused by name (`refusal`). A
+/// partial write with no earlier block starts from a zero-filled block, so the
+/// words before it read zero rather than an unwritten pattern.
+fn set_root_constants_block(
+    pending: &mut AbiPending,
+    slot: RootParameterSlot,
+    wire_slot: usize,
+    bytes: &[u8],
+    offset_dwords: u32,
+    refusal: &'static str,
+) -> Result<(), PrepareAbort> {
+    let start = usize::try_from(offset_dwords)
+        .ok()
+        .and_then(|offset| offset.checked_mul(4))
+        .ok_or(MetalError::InvalidArg(refusal))?;
+    let end = start
+        .checked_add(bytes.len())
+        .ok_or(MetalError::InvalidArg(refusal))?;
+    if end > slot.size() {
+        return Err(MetalError::InvalidArg(refusal).into());
+    }
+    let key = (PendingAbiKind::Constants, constants_block_key(&slot), 0);
+    if start == 0 {
+        pending.set(PendingAbiBinding::Constants {
+            slot,
+            wire_slot,
+            bytes: bytes.to_vec(),
+        });
+        return Ok(());
+    }
+    if let Some(PendingAbiBinding::Constants {
+        slot: block_slot,
+        bytes: block,
+        ..
+    }) = pending
+        .bindings
+        .iter_mut()
+        .find(|known| known.key() == key)
+    {
+        // The union size is the block's declared extent; a merged write also
+        // widens the recorded declaration to the union it resolved to.
+        *block_slot = slot;
+        if block.len() < end {
+            block.resize(end, 0);
+        }
+        block[start..end].copy_from_slice(bytes);
+        return Ok(());
+    }
+    let mut block = vec![0u8; end];
+    block[start..end].copy_from_slice(bytes);
+    pending.set(PendingAbiBinding::Constants {
+        slot,
+        wire_slot,
+        bytes: block,
+    });
+    Ok(())
 }
 
 /// The wire `(space, register)` identity of a resolved slot, clamped to the
@@ -6525,11 +6698,16 @@ pub fn root_argument_refusals() -> root_refusal_census::RootArgumentRefusals {
 /// kind)`; a plan entry that names no declared parameter is a counted ABI
 /// refusal. Without a plan entry the legacy wire-slot lookup is kept, exactly as
 /// a guest that predates the plan expects, and counted separately through
-/// [`DirectMetalTransport::count_legacy_root_binding`].
+/// [`DirectMetalTransport::count_legacy_root_binding`]. `pipeline_id` is the
+/// bound pipeline of the active encoder domain; it is named, with the first
+/// [`ROOT_REFUSAL_DECLARED_SLOTS`] declared slots of that pipeline's signature,
+/// in the bounded stderr line of the final refusal so an operator can read the
+/// signature against the wire slot without any title text.
 fn resolve_wire_root_argument(
     transport: &DirectMetalTransport,
     abi: &PipelineAbi,
     plan: Option<&RootParameterPlan>,
+    pipeline_id: u64,
     wire_slot: u16,
     site: RootArgumentSite,
 ) -> Result<RootParameterSlot, PrepareAbort> {
@@ -6552,21 +6730,17 @@ fn resolve_wire_root_argument(
                 parameter.register() == u32::from(wire_slot)
                     && root_kind_matches(parameter.kind(), site.kind)
             })
-            .map(|parameter| {
-                RootParameterSlot::new(
-                    parameter.space(),
-                    parameter.register(),
-                    parameter.kind(),
-                    parameter.size(),
-                )
-            })
+            .map(parameter_slot)
     }) {
         return Ok(slot);
     }
     // A descriptor table names its base register, not the title's root index,
     // so the register search above cannot map it. When the translated signature
     // declares exactly one parameter of the command's kind, that parameter is
-    // the binding: unambiguous, and never a guess between two tables.
+    // the binding: unambiguous, and never a guess between two tables. Stages
+    // that declare the same `(space, register)` identity are one declaration;
+    // the widest declared size is kept, so the resolved block is never narrower
+    // than a stage's own declaration.
     let mut only: Option<RootParameterSlot> = None;
     let mut several = false;
     for layout in abi.layouts() {
@@ -6574,17 +6748,23 @@ fn resolve_wire_root_argument(
             if !root_kind_matches(parameter.kind(), site.kind) {
                 continue;
             }
-            let slot = RootParameterSlot::new(
-                parameter.space(),
-                parameter.register(),
-                parameter.kind(),
-                parameter.size(),
-            );
+            let slot = parameter_slot(parameter);
             match &only {
                 None => only = Some(slot),
                 Some(existing)
                     if existing.space() == slot.space()
-                        && existing.register() == slot.register() => {}
+                        && existing.register() == slot.register()
+                        && existing.kind() == slot.kind() =>
+                {
+                    if slot.size() > existing.size() {
+                        only = Some(RootParameterSlot::new(
+                            existing.space(),
+                            existing.register(),
+                            existing.kind(),
+                            slot.size(),
+                        ));
+                    }
+                }
                 Some(_) => several = true,
             }
         }
@@ -6593,15 +6773,19 @@ fn resolve_wire_root_argument(
         return Ok(slot);
     }
     transport.count_legacy_root_binding();
-    // Bounded stderr (the daemon installs no tracing subscriber): names whether
-    // the guest sent a plan at all and how many entries it carried.
+    // Bounded stderr (the daemon installs no tracing subscriber): the pipeline,
+    // the domain, the wire slot and the first declared slots of the bound
+    // signature are what an operator needs; no title text and no signature
+    // bytes are reproduced.
     use std::sync::atomic::{AtomicU64, Ordering};
     static NOTES: AtomicU64 = AtomicU64::new(0);
     if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
         eprintln!(
-            "victory-metal-host: legacy root binding wire_slot={wire_slot} plan_present={} plan_entries={}",
+            "victory-metal-host: legacy root binding pipeline={pipeline_id} domain={} wire_slot={wire_slot} plan_present={} plan_entries={} declared=[{}]",
+            site.domain.noun(),
             plan.is_some(),
             plan.map_or(0, |plan| plan.len()),
+            declared_slot_summary(abi),
         );
     }
     abi.root_parameter(usize::from(wire_slot)).ok_or_else(|| {
@@ -6612,6 +6796,69 @@ fn resolve_wire_root_argument(
         root_refusal_census::note(site.domain, wire_slot, None, None, site.undeclared);
         MetalError::InvalidArg(site.undeclared).into()
     })
+}
+
+/// Declared root-parameter slots named in one bounded refusal line.
+const ROOT_REFUSAL_DECLARED_SLOTS: usize = 16;
+
+/// The fixed name of one translated root-parameter kind, for refusal evidence.
+fn root_parameter_kind_name(kind: RootParameterKind) -> &'static str {
+    match kind {
+        RootParameterKind::Constants => "constants",
+        RootParameterKind::ConstantBufferView => "cbv",
+        RootParameterKind::ShaderResourceView => "srv",
+        RootParameterKind::UnorderedAccessView => "uav",
+        RootParameterKind::DescriptorTable(kind) => kind.name(),
+    }
+}
+
+/// A bounded, asset-free summary of the first declared slots of `abi`.
+///
+/// The authoritative map is used when present and the stage layouts' flattened
+/// parameters otherwise, so the line describes the signature the wire slot was
+/// resolved against. At most [`ROOT_REFUSAL_DECLARED_SLOTS`] `(index: space,
+/// register, kind, bytes)` triples are formatted; the total count follows as
+/// `+N more` so a truncated list is never mistaken for a short signature.
+fn declared_slot_summary(abi: &PipelineAbi) -> String {
+    let format_slot = |index: usize, space: u32, register: u32, kind, size: usize| {
+        format!(
+            "{index}:s{space}r{register}/{}/{}",
+            root_parameter_kind_name(kind),
+            size
+        )
+    };
+    let (total, mut slots) = match abi.root_parameters.as_ref() {
+        Some(map) => (
+            map.len(),
+            map.slots()
+                .iter()
+                .take(ROOT_REFUSAL_DECLARED_SLOTS)
+                .enumerate()
+                .map(|(index, slot)| {
+                    format_slot(index, slot.space(), slot.register(), slot.kind(), slot.size())
+                })
+                .collect::<Vec<String>>(),
+        ),
+        None => {
+            let widest = abi
+                .layouts()
+                .map(|layout| layout.parameters().len())
+                .max()
+                .unwrap_or(0);
+            let slots = (0..widest.min(ROOT_REFUSAL_DECLARED_SLOTS))
+                .filter_map(|index| {
+                    abi.root_parameter(index).map(|slot| {
+                        format_slot(index, slot.space(), slot.register(), slot.kind(), slot.size())
+                    })
+                })
+                .collect::<Vec<String>>();
+            (widest, slots)
+        }
+    };
+    if total > slots.len() {
+        slots.push(format!("+{} more", total - slots.len()));
+    }
+    slots.join(", ")
 }
 
 
@@ -7064,9 +7311,21 @@ fn flush_abi(
                         )
                         .into());
                     }
+                    // A translated signature may declare the same constants
+                    // identity in several stages with different sizes; the
+                    // resolved block is the union, so this stage receives the
+                    // words its own declaration covers. The shader cannot read
+                    // past its declared size, so clipping is exact placement,
+                    // never a silent drop of a word this stage declares.
+                    let declared = layout.parameters()[index].size();
+                    let write = if bytes.len() > declared {
+                        &bytes[..declared]
+                    } else {
+                        bytes.as_slice()
+                    };
                     match layout.root_constants_metal_index() {
-                        Some(metal_index) => stage_bytes = Some((metal_index, bytes.clone())),
-                        None => builder.set_root_constants(index, bytes)?,
+                        Some(metal_index) => stage_bytes = Some((metal_index, write.to_vec())),
+                        None => builder.set_root_constants(index, write)?,
                     }
                 }
                 PendingAbiBinding::RootView {
@@ -7971,6 +8230,7 @@ fn prepare_compute_segment(
                         transport,
                         active,
                         root_plan,
+                        current_pipeline_id,
                         constants.slot,
                         RootArgumentSite::constants(RootDomain::Compute),
                     )?;
@@ -7987,11 +8247,27 @@ fn prepare_compute_segment(
                         );
                         return Err(MetalError::InvalidArg(reason).into());
                     }
-                    pending.set(PendingAbiBinding::Constants {
+                    let offset = planned_constants_offset(root_plan, constants.slot);
+                    let overrun = root_constants_overrun_refusal(RootDomain::Compute);
+                    if let Err(abort) = set_root_constants_block(
+                        &mut pending,
                         slot,
-                        wire_slot: usize::from(constants.slot),
-                        bytes: constants.bytes.clone(),
-                    });
+                        usize::from(constants.slot),
+                        &constants.bytes,
+                        offset,
+                        overrun,
+                    ) {
+                        transport.count_abi_refusal();
+                        let (space, register) = wire_slot_identity(&slot);
+                        root_refusal_census::note(
+                            RootDomain::Compute,
+                            constants.slot,
+                            space,
+                            register,
+                            overrun,
+                        );
+                        return Err(abort);
+                    }
                 } else {
                     ops.push(PreparedComputeOp::Bytes {
                         slot: usize::from(constants.slot),
@@ -8081,6 +8357,7 @@ fn prepare_compute_segment(
                         transport,
                         active,
                         root_plan,
+                        current_pipeline_id,
                         view.slot,
                         RootArgumentSite::root_view(RootDomain::Compute),
                     )?;
@@ -9057,6 +9334,7 @@ fn build_render_ops(
                         transport,
                         active,
                         root_plan,
+                        current_pipeline_id,
                         constants.slot,
                         RootArgumentSite::constants(RootDomain::Graphics),
                     )?;
@@ -9073,11 +9351,27 @@ fn build_render_ops(
                         );
                         return Err(MetalError::InvalidArg(reason).into());
                     }
-                    pending.set(PendingAbiBinding::Constants {
+                    let offset = planned_constants_offset(root_plan, constants.slot);
+                    let overrun = root_constants_overrun_refusal(RootDomain::Graphics);
+                    if let Err(abort) = set_root_constants_block(
+                        &mut pending,
                         slot,
-                        wire_slot: usize::from(constants.slot),
-                        bytes: constants.bytes.clone(),
-                    });
+                        usize::from(constants.slot),
+                        &constants.bytes,
+                        offset,
+                        overrun,
+                    ) {
+                        transport.count_abi_refusal();
+                        let (space, register) = wire_slot_identity(&slot);
+                        root_refusal_census::note(
+                            RootDomain::Graphics,
+                            constants.slot,
+                            space,
+                            register,
+                            overrun,
+                        );
+                        return Err(abort);
+                    }
                 } else {
                     ops.push(PreparedRenderOp::VertexBytes {
                         slot: usize::from(constants.slot),
@@ -9175,6 +9469,7 @@ fn build_render_ops(
                         transport,
                         active,
                         root_plan,
+                        current_pipeline_id,
                         view.slot,
                         RootArgumentSite::root_view(RootDomain::Graphics),
                     )?;
@@ -12483,6 +12778,184 @@ mod tests {
         self, BufferBinding, Command, Dispatch1d, DrawIndexed, Reply, ReplyStatus, RootConstants,
         SetPipeline, Submission,
     };
+
+    /// Cycle 23 root-constant placement: a whole-block write replaces the
+    /// collected block, an offset write merges into it at that dword, and a
+    /// write past the declared size is refused by name instead of widening the
+    /// parameter.
+    #[test]
+    fn root_constant_placement_is_offset_aware_and_bounded() {
+        use super::{
+            AbiPending, PendingAbiBinding, RootDomain, root_constants_overrun_refusal,
+            set_root_constants_block,
+        };
+        use crate::macos::bindings::{RootParameterKind, RootParameterSlot};
+
+        let refusal = root_constants_overrun_refusal(RootDomain::Graphics);
+        let slot = RootParameterSlot::new(0, 0, RootParameterKind::Constants, 16);
+        let words = |values: &[u32]| -> Vec<u8> {
+            values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        };
+        let blocks = |pending: &AbiPending| -> Vec<Vec<u8>> {
+            pending
+                .bindings
+                .iter()
+                .map(|binding| match binding {
+                    PendingAbiBinding::Constants { bytes, .. } => bytes.clone(),
+                    _ => panic!("only constants are pending"),
+                })
+                .collect()
+        };
+
+        // Whole block: offset 0 replaces the parameter's bytes.
+        let mut pending = AbiPending::default();
+        set_root_constants_block(&mut pending, slot, 1, &words(&[1, 2, 3, 4]), 0, refusal)
+            .unwrap_or_else(|_| panic!("a whole block fits the declared size"));
+        assert_eq!(blocks(&pending), vec![words(&[1, 2, 3, 4])]);
+
+        // Offset merge: dwords 2..3 of the same wire slot are replaced and the
+        // words before them survive.
+        set_root_constants_block(&mut pending, slot, 1, &words(&[30, 40]), 2, refusal)
+            .unwrap_or_else(|_| panic!("a merge inside the declared size fits"));
+        assert_eq!(blocks(&pending), vec![words(&[1, 2, 30, 40])]);
+
+        // A merge with no earlier block starts from zero-filled words.
+        let mut partial = AbiPending::default();
+        set_root_constants_block(&mut partial, slot, 1, &words(&[7]), 3, refusal)
+            .unwrap_or_else(|_| panic!("a partial write inside the declared size fits"));
+        assert_eq!(blocks(&partial), vec![words(&[0, 0, 0, 7])]);
+
+        // Two title slots feeding one declared block merge at their plan
+        // offsets: the wire slots differ, the parameter identity is the block.
+        let wide = RootParameterSlot::new(0, 0, RootParameterKind::Constants, 24);
+        let mut packed = AbiPending::default();
+        set_root_constants_block(&mut packed, wide, 0, &words(&[1, 2]), 0, refusal)
+            .unwrap_or_else(|_| panic!("the packed block's head fits"));
+        set_root_constants_block(&mut packed, wide, 1, &words(&[3, 4, 5, 6]), 2, refusal)
+            .unwrap_or_else(|_| panic!("the packed block's tail fits"));
+        assert_eq!(blocks(&packed), vec![words(&[1, 2, 3, 4, 5, 6])]);
+        // A different declared identity keeps its own block.
+        let other = RootParameterSlot::new(0, 1, RootParameterKind::Constants, 24);
+        set_root_constants_block(&mut packed, other, 2, &words(&[8]), 0, refusal)
+            .unwrap_or_else(|_| panic!("another parameter is its own block"));
+        assert_eq!(
+            blocks(&packed),
+            vec![words(&[1, 2, 3, 4, 5, 6]), words(&[8])]
+        );
+
+        // Overrun: 12 + 8 bytes would widen a 16-byte parameter to 20.
+        let mut overrun = AbiPending::default();
+        let error =
+            set_root_constants_block(&mut overrun, slot, 1, &words(&[9, 9]), 3, refusal)
+                .expect_err("a write past the declared size is refused");
+        let super::PrepareAbort::Error(error) = error else {
+            panic!("an overrun is a named error");
+        };
+        match error {
+            crate::transport::MetalError::InvalidArg(reason) => assert_eq!(reason, refusal),
+            other => panic!("an overrun is an invalid argument: {other:?}"),
+        }
+        assert!(overrun.bindings.is_empty(), "a refused write records nothing");
+        // A whole block past the declared size is refused the same way.
+        assert!(
+            set_root_constants_block(&mut overrun, slot, 2, &vec![0u8; 20], 0, refusal).is_err(),
+            "a whole block never widens the parameter either"
+        );
+        // The declared size is the block's bound even for a dword write.
+        assert!(
+            set_root_constants_block(&mut overrun, slot, 3, &words(&[1]), 4, refusal).is_err(),
+            "offset 4 starts past a 16-byte block"
+        );
+    }
+
+    /// The same constants identity declared by two stages of different sizes
+    /// resolves to the widest declaration, so a render signature that declares
+    /// the block for both stages never truncates it.
+    #[test]
+    fn a_constants_identity_declared_by_two_stages_resolves_to_the_widest() {
+        use super::{PipelineAbi, declared_root_argument};
+        use crate::macos::bindings::{
+            ReflectedStage, RootParameterKind, RootParameterMap, RootParameterSlot,
+            RootParameterSpec, RootSignatureLayout,
+        };
+        use crate::root_arguments::PlanArgumentKind;
+
+        let layout = |stage, size| {
+            RootSignatureLayout::from_parameters(
+                stage,
+                &[RootParameterSpec {
+                    kind: RootParameterKind::Constants,
+                    size,
+                    register: 0,
+                    space: 0,
+                }],
+            )
+            .expect("one constants parameter")
+        };
+        let abi = PipelineAbi::graphics(
+            Some(layout(ReflectedStage::Vertex, 16)),
+            Some(layout(ReflectedStage::Fragment, 8)),
+        );
+        let union = declared_root_argument(&abi, 0, 0, PlanArgumentKind::Constants)
+            .expect("the translated identity is declared");
+        assert_eq!(union.size(), 16, "the widest declared block is the union");
+        assert_eq!((union.space(), union.register()), (0, 0));
+        // A different space is not the declared identity.
+        assert!(declared_root_argument(&abi, 1, 0, PlanArgumentKind::Constants).is_none());
+
+        // The authoritative map wins when it declares the identity: it *is* the
+        // translated signature, so its size is the block's.
+        let map = RootParameterMap::from_slots(vec![
+            RootParameterSlot::new(0, 0, RootParameterKind::Constants, 12),
+            RootParameterSlot::new(0, 1, RootParameterKind::Constants, 4),
+        ]);
+        let mapped = PipelineAbi::default().with_root_parameters(map);
+        assert_eq!(
+            declared_root_argument(&mapped, 0, 0, PlanArgumentKind::Constants).map(|slot| slot.size()),
+            Some(12)
+        );
+        // A map that does not carry the identity falls back to the stages
+        // instead of refusing an entry that names a declared parameter.
+        let elsewhere = RootParameterMap::from_slots(vec![RootParameterSlot::new(3, 7, RootParameterKind::Constants, 4)]);
+        let fallback = PipelineAbi::graphics(
+            Some(layout(ReflectedStage::Vertex, 8)),
+            Some(layout(ReflectedStage::Fragment, 16)),
+        )
+        .with_root_parameters(elsewhere);
+        assert_eq!(
+            declared_root_argument(&fallback, 0, 0, PlanArgumentKind::Constants).map(|slot| slot.size()),
+            Some(16),
+            "the stage union answers when the map has no such slot"
+        );
+    }
+
+    /// The bounded refusal summary names the first 16 declared slots and says
+    /// how many it omitted; no signature bytes, no title text.
+    #[test]
+    fn the_declared_slot_summary_is_bounded() {
+        use super::{declared_slot_summary, PipelineAbi};
+        use crate::macos::bindings::{
+            ReflectedStage, RootParameterKind, RootParameterSpec, RootSignatureLayout,
+        };
+
+        let specs: Vec<RootParameterSpec> = (0..20)
+            .map(|index| RootParameterSpec {
+                kind: RootParameterKind::Constants,
+                size: 4,
+                register: index,
+                space: 0,
+            })
+            .collect();
+        let abi = PipelineAbi::compute(
+            RootSignatureLayout::from_parameters(ReflectedStage::Compute, &specs)
+                .expect("twenty constants parameters"),
+        );
+        let summary = declared_slot_summary(&abi);
+        assert!(summary.contains("0:s0r0/constants/4"), "{summary}");
+        assert!(summary.contains("15:s0r15/constants/4"), "{summary}");
+        assert!(!summary.contains("16:s0r16"), "{summary}");
+        assert!(summary.contains("+4 more"), "{summary}");
+    }
 
     /// A wire descriptor-table `set` is an ordinal among the pipeline's
     /// tables, not a flattened root-parameter index: a signature with root
