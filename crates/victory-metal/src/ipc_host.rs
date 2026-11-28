@@ -1199,6 +1199,11 @@ pub struct SessionStats {
     /// Compute-pipeline counters (ADR-067 diag): translated stages,
     /// registered PSOs, threadgroup parsed/missing and dispatch counts.
     pub compute: ComputeTelemetry,
+    /// Every refused submission by fixed class and command family.
+    pub refusals: SubmissionRefusalTelemetry,
+    /// Named classes of host pipeline-step refusals (translation, registration,
+    /// stage file, reflection, vertex layout, protocol).
+    pub pipeline_refusal_classes: BTreeMap<&'static str, u64>,
     /// Graphics pipelines whose descriptor came from the guest's `VMVD` v2
     /// layout.
     pub vertex_layout_guest: u64,
@@ -1359,6 +1364,393 @@ impl ComputeTelemetry {
     }
 }
 
+/// Fixed refusal class: a command was prepared for the wrong encoder domain.
+pub const REFUSAL_CLASS_SEGMENT: &str = "segment-domain";
+
+/// Fixed refusal class: the submission names no usable pipeline.
+pub const REFUSAL_CLASS_PIPELINE: &str = "missing-pipeline";
+
+/// Fixed refusal class: a count, range, format or ordering check failed.
+pub const REFUSAL_CLASS_INVALID_ARGUMENT: &str = "invalid-argument";
+
+/// Fixed refusal class: the backend does not support the requested feature.
+pub const REFUSAL_CLASS_UNSUPPORTED: &str = "unsupported";
+
+/// Fixed refusal class: an allocation, texture, sampler or surface handle did
+/// not resolve.
+pub const REFUSAL_CLASS_UNKNOWN_HANDLE: &str = "unknown-handle";
+
+/// Fixed refusal class: a translation, registration, stage-file, reflection or
+/// vertex-layout step failed.
+pub const REFUSAL_CLASS_REGISTRATION: &str = "registration";
+
+/// Fixed refusal class: the list ledger refused the claim (replay or capacity).
+pub const REFUSAL_CLASS_LEDGER: &str = "ledger";
+
+/// Fixed refusal class: the frame sequence is not the next expected one.
+pub const REFUSAL_CLASS_SEQUENCE: &str = "sequence";
+
+/// Fixed refusal class: the frame envelope could not be decoded.
+pub const REFUSAL_CLASS_PROTOCOL: &str = "protocol";
+
+/// Fixed refusal class: any other executor failure.
+///
+/// This is the one named fallback. A refusal is never published with no class,
+/// so an unrecognised diagnostic is attributed to this word - a defect the boot
+/// can see and count, never an empty map.
+pub const REFUSAL_CLASS_EXECUTION: &str = "execution";
+
+/// Every fixed refusal class, in publication order.
+pub const REFUSAL_CLASSES: [&str; 10] = [
+    REFUSAL_CLASS_SEGMENT,
+    REFUSAL_CLASS_PIPELINE,
+    REFUSAL_CLASS_INVALID_ARGUMENT,
+    REFUSAL_CLASS_UNSUPPORTED,
+    REFUSAL_CLASS_UNKNOWN_HANDLE,
+    REFUSAL_CLASS_REGISTRATION,
+    REFUSAL_CLASS_LEDGER,
+    REFUSAL_CLASS_SEQUENCE,
+    REFUSAL_CLASS_PROTOCOL,
+    REFUSAL_CLASS_EXECUTION,
+];
+
+/// Fixed command-family word: a non-indexed draw.
+pub const REFUSAL_FAMILY_DRAW: &str = "draw";
+
+/// Fixed command-family word: an indexed draw.
+pub const REFUSAL_FAMILY_DRAW_INDEXED: &str = "draw_indexed";
+
+/// Fixed command-family word: a compute or mesh dispatch.
+pub const REFUSAL_FAMILY_DISPATCH: &str = "dispatch";
+
+/// Fixed command-family word: a colour or depth/stencil clear.
+pub const REFUSAL_FAMILY_CLEAR: &str = "clear";
+
+/// Fixed command-family word: a copy or resolve.
+pub const REFUSAL_FAMILY_COPY: &str = "copy";
+
+/// Fixed command-family word: a render pass.
+pub const REFUSAL_FAMILY_PASS: &str = "pass";
+
+/// Fixed command-family word: a present.
+pub const REFUSAL_FAMILY_PRESENT: &str = "present";
+
+/// Fixed command-family word: the refusal carried no work command.
+pub const REFUSAL_FAMILY_NONE: &str = "none";
+
+/// Every fixed command-family word, in publication order.
+pub const REFUSAL_FAMILIES: [&str; 8] = [
+    REFUSAL_FAMILY_DRAW,
+    REFUSAL_FAMILY_DRAW_INDEXED,
+    REFUSAL_FAMILY_DISPATCH,
+    REFUSAL_FAMILY_CLEAR,
+    REFUSAL_FAMILY_COPY,
+    REFUSAL_FAMILY_PASS,
+    REFUSAL_FAMILY_PRESENT,
+    REFUSAL_FAMILY_NONE,
+];
+
+/// The command families one refused frame carried.
+///
+/// A mixed D3D12 list can carry draws and dispatches together, so attribution
+/// counts every family present. `primary` names the single family a boot should
+/// read first when it needs one word; the map keeps the exact set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WorkFamilies {
+    draw: u64,
+    draw_indexed: u64,
+    dispatch: u64,
+    clear: u64,
+    copy: u64,
+    pass: u64,
+    present: u64,
+}
+
+impl WorkFamilies {
+    /// Counts the work commands of one version 3 submission.
+    fn from_v3(commands: &[CommandV3]) -> Self {
+        let mut families = Self::default();
+        for command in commands {
+            match command {
+                CommandV3::Draw(_) | CommandV3::DrawInstanced(_) => families.draw += 1,
+                CommandV3::DrawIndexed(_)
+                | CommandV3::DrawIndexedInstanced(_)
+                | CommandV3::ExecuteIndirectDrawIndexed(_) => families.draw_indexed += 1,
+                CommandV3::Dispatch1d(_)
+                | CommandV3::Dispatch3d(_)
+                | CommandV3::DispatchMesh(_)
+                | CommandV3::ExecuteIndirectDispatch(_)
+                | CommandV3::ExecuteIndirectDispatchMesh(_) => families.dispatch += 1,
+                CommandV3::ClearRenderTargetView(_) | CommandV3::ClearDepthStencilView(_) => {
+                    families.clear += 1
+                }
+                CommandV3::CopyBuffer(_)
+                | CommandV3::CopyTexture(_)
+                | CommandV3::CopyTextureRegion(_)
+                | CommandV3::CopyBufferToTexture(_)
+                | CommandV3::ResolveSubresource(_) => families.copy += 1,
+                CommandV3::BeginRenderPass(_) => families.pass += 1,
+                CommandV3::Present(_) => families.present += 1,
+                CommandV3::ExecuteIndirectDraw(_) => families.draw += 1,
+                _ => {}
+            }
+        }
+        families
+    }
+
+    /// Counts the work commands of one legacy submission.
+    fn from_v1(commands: &[crate::wire::Command]) -> Self {
+        let mut families = Self::default();
+        for command in commands {
+            match command {
+                crate::wire::Command::Draw(_) => families.draw += 1,
+                crate::wire::Command::DrawIndexed(_) => families.draw_indexed += 1,
+                crate::wire::Command::Dispatch1d(_)
+                | crate::wire::Command::Dispatch3d(_)
+                | crate::wire::Command::DispatchMesh(_) => families.dispatch += 1,
+                _ => {}
+            }
+        }
+        families
+    }
+
+    /// Whether the frame carried no work command at all.
+    fn is_empty(&self) -> bool {
+        self.counts().iter().all(|(_, count)| *count == 0)
+    }
+
+    /// The seven counted families in fixed publication order.
+    fn counts(&self) -> [(&'static str, u64); 7] {
+        [
+            (REFUSAL_FAMILY_DRAW, self.draw),
+            (REFUSAL_FAMILY_DRAW_INDEXED, self.draw_indexed),
+            (REFUSAL_FAMILY_DISPATCH, self.dispatch),
+            (REFUSAL_FAMILY_CLEAR, self.clear),
+            (REFUSAL_FAMILY_COPY, self.copy),
+            (REFUSAL_FAMILY_PASS, self.pass),
+            (REFUSAL_FAMILY_PRESENT, self.present),
+        ]
+    }
+
+    /// The one family a single-word reading should name.
+    ///
+    /// Indexed draws outrank plain draws because Boot #41's black attachment
+    /// came from indexed geometry; a frame with no work command is `none`.
+    fn primary(&self) -> &'static str {
+        for (family, count) in [
+            (REFUSAL_FAMILY_DRAW_INDEXED, self.draw_indexed),
+            (REFUSAL_FAMILY_DRAW, self.draw),
+            (REFUSAL_FAMILY_DISPATCH, self.dispatch),
+            (REFUSAL_FAMILY_CLEAR, self.clear),
+            (REFUSAL_FAMILY_COPY, self.copy),
+            (REFUSAL_FAMILY_PASS, self.pass),
+            (REFUSAL_FAMILY_PRESENT, self.present),
+        ] {
+            if count > 0 {
+                return family;
+            }
+        }
+        REFUSAL_FAMILY_NONE
+    }
+}
+
+/// Classifies one refusal diagnostic into a fixed, non-empty class word.
+///
+/// The words are a fixed vocabulary, never title-supplied text: a boot can
+/// count them without an unbounded key space. Ordering matters - a reason that
+/// names the wrong encoder domain is classified by that cause even when it also
+/// mentions a pipeline. The last arm is the named `execution` fallback, so no
+/// refusal is ever published without a class.
+pub fn classify_refusal(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    let contains = |needle: &str| reason.contains(needle);
+    if contains("not valid in a compute segment")
+        || contains("not valid in a render segment")
+        || contains("not valid in a blit segment")
+        || contains("inside an open render pass")
+        || contains("requires an open render pass")
+        || contains("command is not valid")
+    {
+        return REFUSAL_CLASS_SEGMENT;
+    }
+    if contains("not supported") || contains("unsupported") {
+        return REFUSAL_CLASS_UNSUPPORTED;
+    }
+    if contains("unknownhandle")
+        || contains("unregistered allocation")
+        || contains("unregistered texture")
+        || contains("unregistered sampler")
+        || contains("unknown handle")
+        || contains("unknown pipeline")
+    {
+        return REFUSAL_CLASS_UNKNOWN_HANDLE;
+    }
+    if contains("envelope")
+        || contains("malformed")
+        || contains("trailing byte")
+        || contains("protocol")
+        || contains("decod")
+    {
+        return REFUSAL_CLASS_PROTOCOL;
+    }
+    if contains("sequence") {
+        return REFUSAL_CLASS_SEQUENCE;
+    }
+    if contains("ledger") || contains("already executed") {
+        return REFUSAL_CLASS_LEDGER;
+    }
+    if contains("translat")
+        || contains("registration")
+        || contains("reflection")
+        || contains("stage-file")
+        || contains("stage file")
+        || contains("entry point")
+        || contains("vertex layout")
+    {
+        return REFUSAL_CLASS_REGISTRATION;
+    }
+    if contains("pipeline") {
+        return REFUSAL_CLASS_PIPELINE;
+    }
+    if contains("requires a preceding")
+        || contains("must be")
+        || contains("must not")
+        || contains("exceeds")
+        || contains("overflow")
+        || contains("nonzero")
+        || contains("out of range")
+        || contains("aligned")
+        || contains("range")
+        || contains("invalid")
+        || contains("clear")
+        || contains("dispatch")
+        || contains("draw")
+        || contains("copy")
+    {
+        return REFUSAL_CLASS_INVALID_ARGUMENT;
+    }
+    REFUSAL_CLASS_EXECUTION
+}
+
+/// Classifies one host pipeline-step refusal.
+///
+/// Translation, registration, stage-file, reflection and vertex-layout failures
+/// all share the `registration` class; the two classes that change what an
+/// operator should read first are `unsupported` (the backend cannot do it) and
+/// `protocol` (the frame itself was malformed). Never empty.
+pub fn classify_pipeline_refusal(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    if reason.contains("not supported") || reason.contains("unsupported") {
+        REFUSAL_CLASS_UNSUPPORTED
+    } else if reason.contains("envelope")
+        || reason.contains("malformed")
+        || reason.contains("validation")
+        || reason.contains("decod")
+        || reason.contains("truncated")
+        || reason.contains("unknown pipeline kind")
+    {
+        REFUSAL_CLASS_PROTOCOL
+    } else {
+        REFUSAL_CLASS_REGISTRATION
+    }
+}
+
+/// Per-class refusal accounting for one host session.
+///
+/// Unlike [`ComputeTelemetry`], this covers *every* refused submission and
+/// pipeline step, not only frames that carry a compute dispatch. Boot #41
+/// reported 4,166 refusals as `{"pipeline": 4166}` even though the reason was
+/// `command is not valid in a compute segment`; that class came from the
+/// dispatch path alone, and a graphics-only refusal had no class at all. Every
+/// refusal now advances `refusals` and names exactly one class, and `unnamed`
+/// must stay zero (`refusals_are_classified`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubmissionRefusalTelemetry {
+    /// Refusals recorded by a named class.
+    pub refusals: u64,
+    /// Refusals that could not be named. Always zero; a nonzero value is a bug.
+    pub unnamed: u64,
+    /// Refusals per fixed class word.
+    pub classes: BTreeMap<&'static str, u64>,
+    /// Refused frames per command family the frame carried.
+    ///
+    /// A mixed frame counts in every family it carried, so these counts can sum
+    /// to more than `refusals`. [`Self::last_family`] names the single family to
+    /// read first.
+    pub families: BTreeMap<&'static str, u64>,
+    /// Class of the last refusal.
+    pub last_class: Option<&'static str>,
+    /// Primary family of the last refusal.
+    pub last_family: Option<&'static str>,
+    /// The bounded text of the last refusal.
+    pub last_reason: Option<String>,
+}
+
+impl SubmissionRefusalTelemetry {
+    /// True when every counted refusal also has a named class.
+    pub fn refusals_are_classified(&self) -> bool {
+        self.refusals == 0 || (self.unnamed == 0 && !self.classes.is_empty())
+    }
+
+    /// Adds another session's counts into this one.
+    pub fn merge(&mut self, other: &Self) {
+        self.refusals = self.refusals.saturating_add(other.refusals);
+        self.unnamed = self.unnamed.saturating_add(other.unnamed);
+        for (class, count) in &other.classes {
+            let slot = self.classes.entry(class).or_insert(0);
+            *slot = slot.saturating_add(*count);
+        }
+        for (family, count) in &other.families {
+            let slot = self.families.entry(family).or_insert(0);
+            *slot = slot.saturating_add(*count);
+        }
+        if let Some(class) = other.last_class {
+            self.last_class = Some(class);
+        }
+        if let Some(family) = other.last_family {
+            self.last_family = Some(family);
+        }
+        if let Some(reason) = &other.last_reason {
+            self.last_reason = Some(reason.clone());
+        }
+    }
+
+    /// The counters as `telemetry.json` members (no trailing comma).
+    pub fn json_fields(&self) -> String {
+        let classes = self
+            .classes
+            .iter()
+            .map(|(class, count)| format!("\"{class}\": {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let families = self
+            .families
+            .iter()
+            .map(|(family, count)| format!("\"{family}\": {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let class = self
+            .last_class
+            .map_or_else(|| "null".to_string(), |class| format!("\"{class}\""));
+        let family = self
+            .last_family
+            .map_or_else(|| "null".to_string(), |family| format!("\"{family}\""));
+        let reason = self.last_reason.as_deref().map_or_else(
+            || "null".to_string(),
+            |reason| format!("\"{}\"", reason.replace('"', "'")),
+        );
+        format!(
+            "\"refusals_classified\": {},\n  \"unnamed_refusals\": {},\n  \
+             \"refusal_classes\": {{{classes}}},\n  \
+             \"refusal_families\": {{{families}}},\n  \
+             \"last_refusal_class\": {class},\n  \
+             \"last_refusal_family\": {family},\n  \
+             \"last_refusal_reason\": {reason}",
+            self.refusals, self.unnamed
+        )
+    }
+}
+
 /// Synchronous single-peer host session.
 ///
 /// The caller accepts one loopback stream and passes it to
@@ -1453,6 +1845,20 @@ pub struct IpcHost<E: BatchExecutor> {
     host_compute_refusal_classes: BTreeMap<&'static str, u64>,
     /// The bounded text of the last compute refusal.
     host_compute_refusal_reason: Option<String>,
+    /// Every refused submission by fixed class word.
+    host_refusal_classes: BTreeMap<&'static str, u64>,
+    /// Refused submissions per command family they carried.
+    host_refusal_families: BTreeMap<&'static str, u64>,
+    /// Refusals that had no class. Always zero.
+    host_refusal_unnamed: u64,
+    /// Class of the last refusal.
+    host_refusal_last_class: Option<&'static str>,
+    /// Primary family of the last refusal.
+    host_refusal_last_family: Option<&'static str>,
+    /// The bounded text of the last refusal.
+    host_refusal_reason: Option<String>,
+    /// Named classes of host pipeline-step refusals.
+    host_pipeline_refusal_classes: BTreeMap<&'static str, u64>,
     /// Graphics pipelines whose descriptor came from the guest's layout.
     vertex_layout_guest: u64,
     /// Graphics pipelines whose descriptor came from the `ISG1` signature.
@@ -1550,6 +1956,13 @@ impl<E: BatchExecutor> IpcHost<E> {
             host_compute_dispatch_refused: 0,
             host_compute_refusal_classes: BTreeMap::new(),
             host_compute_refusal_reason: None,
+            host_refusal_classes: BTreeMap::new(),
+            host_refusal_families: BTreeMap::new(),
+            host_refusal_unnamed: 0,
+            host_refusal_last_class: None,
+            host_refusal_last_family: None,
+            host_refusal_reason: None,
+            host_pipeline_refusal_classes: BTreeMap::new(),
             vertex_layout_guest: 0,
             vertex_layout_signature: 0,
             vertex_layout_ia_stride_unknown: 0,
@@ -1662,6 +2075,8 @@ impl<E: BatchExecutor> IpcHost<E> {
             host_pipeline_translations_refused: self.host_pipeline_translations_refused,
             host_pipeline_cache_hits: self.host_pipeline_cache_hits,
             compute: self.compute_telemetry(),
+            refusals: self.refusal_telemetry(),
+            pipeline_refusal_classes: self.host_pipeline_refusal_classes.clone(),
             vertex_layout_guest: self.vertex_layout_guest,
             vertex_layout_signature: self.vertex_layout_signature,
             vertex_layout_ia_stride_unknown: self.vertex_layout_ia_stride_unknown,
@@ -1815,15 +2230,89 @@ impl<E: BatchExecutor> IpcHost<E> {
         &self.executor
     }
 
-    /// Records one answered frame whose status was not `Ok`.
+    /// Every refused submission by fixed class and command family.
     ///
-    /// The wire reason is never raw guest memory: callers pass either Metal's
-    /// own diagnostic or a host-built protocol description, and it is bounded
-    /// and flattened here before it can reach telemetry.
-    fn note_refusal(&mut self, status: ReplyStatus, reason: impl AsRef<str>) {
+    /// Satisfies the Cycle 22 invariant: a boot that reports refusals always
+    /// reports at least one named class and a non-empty last reason. The
+    /// `debug_assert` fires in a test build if a future path refuses without
+    /// naming why; `unnamed_refusals` stays published in release builds.
+    pub fn refusal_telemetry(&self) -> SubmissionRefusalTelemetry {
+        let telemetry = SubmissionRefusalTelemetry {
+            refusals: self.host_refusal_classes.values().copied().sum(),
+            unnamed: self.host_refusal_unnamed,
+            classes: self.host_refusal_classes.clone(),
+            families: self.host_refusal_families.clone(),
+            last_class: self.host_refusal_last_class,
+            last_family: self.host_refusal_last_family,
+            last_reason: self.host_refusal_reason.clone(),
+        };
+        debug_assert!(
+            telemetry.refusals_are_classified(),
+            "a refused submission was published without a named class"
+        );
+        telemetry
+    }
+
+    /// Records one refused frame under a fixed class and its command families.
+    ///
+    /// The reason is sanitized and bounded here, exactly like `last_error`; if
+    /// it sanitizes to nothing the named fallback keeps the refusal diagnosable
+    /// instead of publishing an empty string. `class` must be one of the
+    /// `REFUSAL_CLASS_*` constants (a `&'static str`, never title text).
+    fn note_refusal(
+        &mut self,
+        status: ReplyStatus,
+        class: &'static str,
+        families: WorkFamilies,
+        reason: impl AsRef<str>,
+    ) {
         debug_assert_ne!(status, ReplyStatus::Ok, "a refusal cannot be Ok");
+        debug_assert!(!class.is_empty(), "a refusal class is never empty");
+        let reason = bounded_gpu_reason(reason.as_ref());
+        let reason = if reason.is_empty() {
+            "the host refused the submission without a diagnostic".to_string()
+        } else {
+            reason
+        };
         self.refused_submissions = self.refused_submissions.saturating_add(1);
-        self.last_error = Some(bounded_gpu_reason(reason.as_ref()));
+        self.last_error = Some(reason.clone());
+        let class = if class.is_empty() {
+            // Unreachable through the debug assertion, but a release build must
+            // still publish a named class rather than an empty one.
+            self.host_refusal_unnamed = self.host_refusal_unnamed.saturating_add(1);
+            REFUSAL_CLASS_EXECUTION
+        } else {
+            class
+        };
+        let slot = self.host_refusal_classes.entry(class).or_insert(0);
+        *slot = slot.saturating_add(1);
+        if families.is_empty() {
+            let slot = self
+                .host_refusal_families
+                .entry(REFUSAL_FAMILY_NONE)
+                .or_insert(0);
+            *slot = slot.saturating_add(1);
+        } else {
+            for (family, count) in families.counts() {
+                if count == 0 {
+                    continue;
+                }
+                let slot = self.host_refusal_families.entry(family).or_insert(0);
+                *slot = slot.saturating_add(1);
+            }
+        }
+        self.host_refusal_last_class = Some(class);
+        self.host_refusal_last_family = Some(families.primary());
+        self.host_refusal_reason = Some(reason);
+    }
+
+    /// Counts one named host pipeline-step refusal class.
+    ///
+    /// Pipeline translation/registration is not a submission, so it keeps its
+    /// own count (`host_pipeline_translations_refused`); this map names why.
+    fn note_pipeline_refusal(&mut self, class: &'static str) {
+        let slot = self.host_pipeline_refusal_classes.entry(class).or_insert(0);
+        *slot = slot.saturating_add(1);
     }
 
     /// Serves exactly one authenticated peer until clean disconnect or a
@@ -2376,7 +2865,12 @@ impl<E: BatchExecutor> IpcHost<E> {
         let request = match decode_v3_request(payload) {
             Ok(request) => request,
             Err(V3RequestError::Rejected { sequence, reason }) => {
-                self.note_refusal(ReplyStatus::ExecutionFailed, &reason);
+                self.note_refusal(
+                    ReplyStatus::ExecutionFailed,
+                    REFUSAL_CLASS_PROTOCOL,
+                    WorkFamilies::default(),
+                    &reason,
+                );
                 write_v3_reply(
                     stream,
                     Reply {
@@ -2390,7 +2884,12 @@ impl<E: BatchExecutor> IpcHost<E> {
             }
             Err(V3RequestError::Unsequenced) => {
                 let reason = "version 3 request has no recoverable envelope sequence";
-                self.note_refusal(ReplyStatus::ExecutionFailed, reason);
+                self.note_refusal(
+                    ReplyStatus::ExecutionFailed,
+                    REFUSAL_CLASS_PROTOCOL,
+                    WorkFamilies::default(),
+                    reason,
+                );
                 write_v3_reply(
                     stream,
                     Reply {
@@ -2410,7 +2909,12 @@ impl<E: BatchExecutor> IpcHost<E> {
                 "submission sequence mismatch: expected {}, got {}",
                 self.next_sequence, submission.sequence
             );
-            self.note_refusal(ReplyStatus::ExecutionFailed, &reason);
+            self.note_refusal(
+                ReplyStatus::ExecutionFailed,
+                REFUSAL_CLASS_SEQUENCE,
+                WorkFamilies::from_v3(&submission.commands),
+                &reason,
+            );
             write_v3_reply(
                 stream,
                 Reply {
@@ -2426,6 +2930,16 @@ impl<E: BatchExecutor> IpcHost<E> {
         }
 
         let reply = self.execute_or_refuse_v3(submission, request.plan.as_ref());
+        // A non-Ok reply without a recorded detail would publish an unnamed
+        // refusal: name it here so the class map can never be empty.
+        if reply.status != ReplyStatus::Ok && self.last_error.is_none() {
+            self.note_refusal(
+                reply.status,
+                REFUSAL_CLASS_EXECUTION,
+                WorkFamilies::from_v3(&submission.commands),
+                "the host refused the submission with no recorded detail",
+            );
+        }
         let reason = (reply.status != ReplyStatus::Ok).then(|| {
             self.last_error.clone().unwrap_or_else(|| {
                 format!(
@@ -2456,6 +2970,8 @@ impl<E: BatchExecutor> IpcHost<E> {
         let request = decode_v3_request(payload).map_err(|_| {
             self.note_refusal(
                 ReplyStatus::ExecutionFailed,
+                REFUSAL_CLASS_PROTOCOL,
+                WorkFamilies::default(),
                 "asynchronous version 3 request has no decodable envelope",
             );
             HostError::Protocol("asynchronous version 3 request has no decodable envelope")
@@ -2464,6 +2980,8 @@ impl<E: BatchExecutor> IpcHost<E> {
         if submission.sequence != self.next_sequence {
             self.note_refusal(
                 ReplyStatus::ExecutionFailed,
+                REFUSAL_CLASS_SEQUENCE,
+                WorkFamilies::from_v3(&submission.commands),
                 format!(
                     "submission sequence mismatch: expected {}, got {}",
                     self.next_sequence, submission.sequence
@@ -2511,6 +3029,12 @@ impl<E: BatchExecutor> IpcHost<E> {
             status,
         };
         let dispatches = Self::v3_dispatch_count(submission);
+        let families = WorkFamilies::from_v3(&submission.commands);
+        // Cycle 22: record the exact indexed-draw/dispatch/clear parameters of
+        // this frame before the executor sees it. The trace is off unless armed
+        // and bounded per family, so a refused frame still names the work it
+        // carried without any unbounded cost.
+        crate::macos::trace::note_submission_work(&submission.commands);
 
         if !self.v3_references_valid(submission) {
             if let Some((class, allocation_id, generation)) = submission
@@ -2534,7 +3058,12 @@ impl<E: BatchExecutor> IpcHost<E> {
             let reason =
                 "version 3 submission references an unregistered allocation, texture or sampler";
             self.note_compute_dispatch_refusal("registration", dispatches, reason);
-            self.note_refusal(ReplyStatus::UnknownHandle, reason);
+            self.note_refusal(
+                ReplyStatus::UnknownHandle,
+                REFUSAL_CLASS_UNKNOWN_HANDLE,
+                families,
+                reason,
+            );
             return response(ReplyStatus::UnknownHandle);
         }
 
@@ -2565,13 +3094,23 @@ impl<E: BatchExecutor> IpcHost<E> {
                     identity.list_id, identity.list_generation
                 );
                 self.note_compute_dispatch_refusal("ledger", dispatches, &reason);
-                self.note_refusal(ReplyStatus::AlreadyExecuted, reason);
+                self.note_refusal(
+                    ReplyStatus::AlreadyExecuted,
+                    REFUSAL_CLASS_LEDGER,
+                    families,
+                    reason,
+                );
                 response(ReplyStatus::AlreadyExecuted)
             }
             Err(_) => {
                 let reason = "the list ledger refused a claim (capacity)";
                 self.note_compute_dispatch_refusal("ledger", dispatches, reason);
-                self.note_refusal(ReplyStatus::ExecutionFailed, reason);
+                self.note_refusal(
+                    ReplyStatus::ExecutionFailed,
+                    REFUSAL_CLASS_LEDGER,
+                    families,
+                    reason,
+                );
                 response(ReplyStatus::ExecutionFailed)
             }
         }
@@ -2634,7 +3173,12 @@ impl<E: BatchExecutor> IpcHost<E> {
                 let reason = (reply.status != ReplyStatus::Ok)
                     .then(|| format!("the executor answered {:?}", reply.status));
                 if let Some(reason) = &reason {
-                    self.note_refusal(reply.status, reason);
+                    self.note_refusal(
+                        reply.status,
+                        classify_refusal(reason),
+                        WorkFamilies::from_v3(&submission.commands),
+                        reason,
+                    );
                 }
                 (reply, reason)
             }
@@ -2644,7 +3188,12 @@ impl<E: BatchExecutor> IpcHost<E> {
                 // kept for telemetry; the guest status stays ExecutionFailed.
                 let reason = format!("Metal execution failed: {error}");
                 tracing::error!(sequence = submission.sequence, reason = %reason, "Metal submission failed");
-                self.note_refusal(ReplyStatus::ExecutionFailed, &reason);
+                self.note_refusal(
+                    ReplyStatus::ExecutionFailed,
+                    classify_refusal(&reason),
+                    WorkFamilies::from_v3(&submission.commands),
+                    &reason,
+                );
                 (
                     Reply {
                         sequence: submission.sequence,
@@ -2899,10 +3448,13 @@ impl<E: BatchExecutor> IpcHost<E> {
             sequence: submission.sequence,
             status,
         };
+        let families = WorkFamilies::from_v1(&submission.commands);
 
         if !self.submission_bindings_valid(submission) {
             self.note_refusal(
                 ReplyStatus::UnknownHandle,
+                REFUSAL_CLASS_UNKNOWN_HANDLE,
+                families,
                 "submission references an unregistered allocation or range",
             );
             return response(ReplyStatus::UnknownHandle);
@@ -2928,6 +3480,8 @@ impl<E: BatchExecutor> IpcHost<E> {
             Err(RingError::AlreadyExecuted) => {
                 self.note_refusal(
                     ReplyStatus::AlreadyExecuted,
+                    REFUSAL_CLASS_LEDGER,
+                    families,
                     format!(
                         "list {} generation {} was already executed",
                         identity.list_id, identity.list_generation
@@ -2940,6 +3494,8 @@ impl<E: BatchExecutor> IpcHost<E> {
             Err(_) => {
                 self.note_refusal(
                     ReplyStatus::ExecutionFailed,
+                    REFUSAL_CLASS_LEDGER,
+                    families,
                     "the list ledger refused a claim (capacity)",
                 );
                 response(ReplyStatus::ExecutionFailed)
@@ -2960,13 +3516,17 @@ impl<E: BatchExecutor> IpcHost<E> {
             .iter()
             .map(|(&id, allocation)| ((id, BASE_GENERATION), allocation.buffer_id))
             .collect();
+        let families = WorkFamilies::from_v1(&submission.commands);
 
         match self.executor.submit_batch(submission, &allocations) {
             Ok(reply) => {
                 if reply.status != ReplyStatus::Ok {
+                    let reason = format!("the executor answered {:?}", reply.status);
                     self.note_refusal(
                         reply.status,
-                        format!("the executor answered {:?}", reply.status),
+                        classify_refusal(&reason),
+                        families,
+                        reason,
                     );
                 }
                 reply
@@ -2976,7 +3536,12 @@ impl<E: BatchExecutor> IpcHost<E> {
                 // The wire carries a status only; this tracing error and
                 // telemetry `last_error` carry the bounded Metal text.
                 tracing::error!(sequence = submission.sequence, reason = %reason, "Metal batch failed");
-                self.note_refusal(ReplyStatus::ExecutionFailed, reason);
+                self.note_refusal(
+                    ReplyStatus::ExecutionFailed,
+                    classify_refusal(&reason),
+                    families,
+                    reason,
+                );
                 Reply {
                     sequence: submission.sequence,
                     status: ReplyStatus::ExecutionFailed,
@@ -3025,10 +3590,39 @@ impl<E: BatchExecutor> IpcHost<E> {
                 {
                     self.reject_host_translation("version 3 pipeline frame failed validation")
                 } else {
-                    vec![PIPELINE_REPLY_REJECTED]
+                    self.reject_pipeline_frame(
+                        REFUSAL_CLASS_PROTOCOL,
+                        "the pipeline frame is malformed or has no recognisable version",
+                    )
                 }
             }
         }
+    }
+
+    /// Records and answers one pipeline-step refusal whose wire reply is the
+    /// legacy single status byte.
+    ///
+    /// Version 1 and version 2 replies cannot carry a reason, so before Cycle 22
+    /// a rejected frame left no host-side class at all. The class and the
+    /// bounded reason are recorded here; the wire stays exactly one byte, so no
+    /// existing guest decodes a different shape.
+    fn reject_pipeline_frame(
+        &mut self,
+        class: &'static str,
+        reason: impl Into<String>,
+    ) -> Vec<u8> {
+        let reason = bounded_gpu_reason(&reason.into());
+        let reason = if reason.is_empty() {
+            "the host refused the pipeline frame without a diagnostic".to_string()
+        } else {
+            reason
+        };
+        self.host_pipeline_translations_refused =
+            self.host_pipeline_translations_refused.saturating_add(1);
+        self.note_pipeline_refusal(class);
+        self.host_translation_reason = Some(reason.clone());
+        self.last_pipeline_rejection = Some(reason);
+        vec![PIPELINE_REPLY_REJECTED]
     }
 
     /// The original kind 4 form: one ticket, one entry, a compute pipeline.
@@ -3036,15 +3630,28 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// The bytes on the wire are unchanged, so an old guest keeps working.
     fn register_compute_pipeline_v1(&mut self, ticket: u64, entry: &str) -> Vec<u8> {
         if ticket <= self.last_pipeline_ticket {
-            return vec![PIPELINE_REPLY_REJECTED];
+            return self.reject_pipeline_frame(
+                REFUSAL_CLASS_REGISTRATION,
+                "a version 1 pipeline ticket is not greater than the last accepted ticket",
+            );
         }
         let metallib = match read_pipeline_file(&self.share_dir, ticket) {
             Ok(metallib) => metallib,
-            Err(_) => return vec![PIPELINE_REPLY_REJECTED],
+            Err(_) => {
+                return self.reject_pipeline_frame(
+                    REFUSAL_CLASS_REGISTRATION,
+                    "the version 1 pipeline file is missing or unreadable",
+                );
+            }
         };
         let pipeline = match self.executor.load_pipeline(&metallib, entry) {
             Ok(pipeline) if pipeline.0 != 0 => pipeline,
-            _ => return vec![PIPELINE_REPLY_REJECTED],
+            _ => {
+                return self.reject_pipeline_frame(
+                    REFUSAL_CLASS_REGISTRATION,
+                    "the version 1 pipeline could not be loaded",
+                );
+            }
         };
 
         self.last_pipeline_ticket = ticket;
@@ -3067,9 +3674,10 @@ impl<E: BatchExecutor> IpcHost<E> {
         let abi = match validate_pipeline_v2(request) {
             Ok(abi) => abi,
             Err(()) => {
-                self.last_pipeline_rejection =
-                    Some("version 2 pipeline frame failed validation".to_string());
-                return vec![PIPELINE_REPLY_REJECTED];
+                return self.reject_pipeline_frame(
+                    REFUSAL_CLASS_PROTOCOL,
+                    "version 2 pipeline frame failed validation",
+                );
             }
         };
         if request
@@ -3077,11 +3685,13 @@ impl<E: BatchExecutor> IpcHost<E> {
             .iter()
             .any(|stage| stage.ticket <= self.last_pipeline_ticket)
         {
-            self.last_pipeline_rejection = Some(format!(
-                "a stage ticket is not greater than the last accepted ticket {}",
-                self.last_pipeline_ticket
-            ));
-            return vec![PIPELINE_REPLY_REJECTED];
+            return self.reject_pipeline_frame(
+                REFUSAL_CLASS_REGISTRATION,
+                format!(
+                    "a stage ticket is not greater than the last accepted ticket {}",
+                    self.last_pipeline_ticket
+                ),
+            );
         }
 
         // Read every per-stage library before creating anything: a missing
@@ -3091,11 +3701,13 @@ impl<E: BatchExecutor> IpcHost<E> {
             match read_pipeline_file(&self.share_dir, stage.ticket) {
                 Ok(metallib) => metallibs.push(metallib),
                 Err(_) => {
-                    self.last_pipeline_rejection = Some(format!(
-                        "the {} stage file is missing or unreadable",
-                        pipeline_stage_label(stage.stage)
-                    ));
-                    return vec![PIPELINE_REPLY_REJECTED];
+                    return self.reject_pipeline_frame(
+                        REFUSAL_CLASS_REGISTRATION,
+                        format!(
+                            "the {} stage file is missing or unreadable",
+                            pipeline_stage_label(stage.stage)
+                        ),
+                    );
                 }
             }
         }
@@ -3147,19 +3759,23 @@ impl<E: BatchExecutor> IpcHost<E> {
             ),
             _ => {
                 self.release_content_pipeline_handle(handle);
-                self.last_pipeline_rejection = Some("unknown pipeline kind".to_string());
-                return vec![PIPELINE_REPLY_REJECTED];
+                return self.reject_pipeline_frame(
+                    REFUSAL_CLASS_PROTOCOL,
+                    "unknown pipeline kind",
+                );
             }
         };
         let id = match outcome {
             Ok(()) => handle,
             Err(error) => {
                 self.release_content_pipeline_handle(handle);
-                self.last_pipeline_rejection = Some(format!(
-                    "{} pipeline registration failed: {error}",
-                    pipeline_kind_label(request.kind)
-                ));
-                return vec![PIPELINE_REPLY_REJECTED];
+                return self.reject_pipeline_frame(
+                    REFUSAL_CLASS_REGISTRATION,
+                    format!(
+                        "{} pipeline registration failed: {error}",
+                        pipeline_kind_label(request.kind)
+                    ),
+                );
             }
         };
 
@@ -3504,6 +4120,7 @@ impl<E: BatchExecutor> IpcHost<E> {
         };
         self.host_pipeline_translations_refused =
             self.host_pipeline_translations_refused.saturating_add(1);
+        self.note_pipeline_refusal(classify_pipeline_refusal(&reason));
         self.host_translation_reason = Some(reason.clone());
         self.last_pipeline_rejection = Some(reason.clone());
         pipeline_reply_rejected(&reason)
@@ -8353,6 +8970,292 @@ exit 0
         );
         telemetry.refusal_classes.insert("ledger", 3);
         assert!(telemetry.refusals_are_classified());
+    }
+
+    /// Cycle 22: every refusal diagnostic maps to one fixed, non-empty class.
+    /// Boot #41's 4,166 refusals all carried `command is not valid in a compute
+    /// segment` and were published as `{"pipeline": 4166}`, which named the
+    /// compute-dispatch path instead of the actual cause.
+    #[test]
+    fn the_refusal_classifier_names_the_boot_41_reason_by_cause() {
+        for reason in [
+            "Metal execution failed: draw_indexed #3: command is not valid in a compute segment",
+            "command is not valid in a compute segment",
+            "command is not valid in a render segment",
+            "compute dispatch inside an open render pass",
+            "clear requires an open render pass; use the pass load action outside one",
+        ] {
+            assert_eq!(
+                classify_refusal(reason),
+                REFUSAL_CLASS_SEGMENT,
+                "{reason:?}"
+            );
+        }
+        assert_eq!(
+            classify_refusal("Metal execution failed: not supported: partial-rect clears"),
+            REFUSAL_CLASS_UNSUPPORTED
+        );
+        assert_eq!(
+            classify_refusal("version 3 submission references an unregistered allocation"),
+            REFUSAL_CLASS_UNKNOWN_HANDLE
+        );
+        assert_eq!(
+            classify_refusal("list 3 generation 1 was already executed"),
+            REFUSAL_CLASS_LEDGER
+        );
+        assert_eq!(
+            classify_refusal("submission sequence mismatch: expected 7, got 9"),
+            REFUSAL_CLASS_SEQUENCE
+        );
+        assert_eq!(
+            classify_refusal("version 3 request has no recoverable envelope sequence"),
+            REFUSAL_CLASS_PROTOCOL
+        );
+        assert_eq!(
+            classify_refusal("draw requires a selected graphics pipeline in its render pass"),
+            REFUSAL_CLASS_PIPELINE
+        );
+        // The named fallback: no diagnostic is ever left without a class.
+        let unknown = classify_refusal("a diagnostic nobody has seen before");
+        assert_eq!(unknown, REFUSAL_CLASS_EXECUTION);
+        for reason in ["", "   ", "a diagnostic nobody has seen before"] {
+            assert!(
+                !classify_refusal(reason).is_empty(),
+                "{reason:?} must still name a class"
+            );
+        }
+        // Every fixed class word is in the published vocabulary.
+        for class in [
+            REFUSAL_CLASS_SEGMENT,
+            REFUSAL_CLASS_PIPELINE,
+            REFUSAL_CLASS_INVALID_ARGUMENT,
+            REFUSAL_CLASS_UNSUPPORTED,
+            REFUSAL_CLASS_UNKNOWN_HANDLE,
+            REFUSAL_CLASS_REGISTRATION,
+            REFUSAL_CLASS_LEDGER,
+            REFUSAL_CLASS_SEQUENCE,
+            REFUSAL_CLASS_PROTOCOL,
+            REFUSAL_CLASS_EXECUTION,
+        ] {
+            assert!(REFUSAL_CLASSES.contains(&class), "{class} is published");
+        }
+    }
+
+    /// Host pipeline-step refusals are classified too, so a translation failure
+    /// is not an unnamed count beside the submission census.
+    #[test]
+    fn pipeline_step_refusals_are_classified() {
+        assert_eq!(
+            classify_pipeline_refusal("a graphics pipeline needs a vertex stage"),
+            REFUSAL_CLASS_REGISTRATION
+        );
+        assert_eq!(
+            classify_pipeline_refusal("the vertex stage entry point was not found"),
+            REFUSAL_CLASS_REGISTRATION
+        );
+        assert_eq!(
+            classify_pipeline_refusal("version 3 pipeline frame failed validation"),
+            REFUSAL_CLASS_PROTOCOL
+        );
+        assert_eq!(
+            classify_pipeline_refusal("not supported: unsupported pipeline kind"),
+            REFUSAL_CLASS_UNSUPPORTED
+        );
+    }
+
+    /// Refused frames are attributed to every command family they carried, and
+    /// a graphics-only frame is classified instead of being invisible.
+    #[test]
+    fn a_refused_graphics_only_frame_is_classified_and_attributed() {
+        use crate::wire_v3::{
+            BeginRenderPass, ClearRenderTargetView, ColorAttachment, DrawIndexedState,
+            IndexBufferBinding, IndexFormat, LoadOp, StoreOp,
+        };
+
+        let dir = TestDir::new();
+        dir.write_allocation(ALLOCATION_ID, &vec![0u8; BYTES]);
+        let executor = StubExecutor::new(4096);
+        executor.state().v3_failure_reasons.push(
+            "draw_indexed #3: command is not valid in a compute segment".to_string(),
+        );
+        let server = start(host(&dir, executor));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
+        expect_ack(&mut client, true);
+
+        let refused = SubmissionV3 {
+            sequence: 1,
+            list: None,
+            commands: vec![
+                CommandV3::BeginRenderPass(BeginRenderPass {
+                    colors: vec![ColorAttachment {
+                        allocation_id: ALLOCATION_ID,
+                        generation: 1,
+                        mip_level: 0,
+                        slice: 0,
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                        clear_color: [0.0; 4],
+                    }],
+                    depth_stencil: None,
+                }),
+                CommandV3::SetIndexBuffer(IndexBufferBinding {
+                    allocation_id: ALLOCATION_ID,
+                    generation: 1,
+                    offset: 0,
+                    length: 1024,
+                    format: IndexFormat::Uint16,
+                }),
+                CommandV3::DrawIndexed(DrawIndexedState {
+                    index_count: 6,
+                    instance_count: 1,
+                    start_index: 2,
+                    base_vertex: 4,
+                    start_instance: 0,
+                }),
+                CommandV3::ClearRenderTargetView(ClearRenderTargetView {
+                    slot: 0,
+                    rect: None,
+                    color: [1.0, 0.0, 0.0, 1.0],
+                }),
+                CommandV3::EndRenderPass,
+            ],
+        };
+        assert_eq!(
+            roundtrip_v3(&mut client, &refused),
+            Reply {
+                sequence: 1,
+                status: ReplyStatus::ExecutionFailed,
+            }
+        );
+
+        drop(client);
+        let (result, host) = server.handle.join().expect("server thread");
+        result.expect("session succeeds");
+        let stats = host.session_stats();
+        let refusals = &stats.refusals;
+        assert_eq!(refusals.refusals, 1, "{refusals:?}");
+        assert_eq!(refusals.unnamed, 0, "{refusals:?}");
+        assert_eq!(
+            refusals.classes.get(REFUSAL_CLASS_SEGMENT),
+            Some(&1),
+            "the cause, not the dispatch path, names the class: {refusals:?}"
+        );
+        assert_eq!(
+            refusals.families.get(REFUSAL_FAMILY_DRAW_INDEXED),
+            Some(&1),
+            "{refusals:?}"
+        );
+        assert_eq!(
+            refusals.families.get(REFUSAL_FAMILY_CLEAR),
+            Some(&1),
+            "the frame's clear is attributed too: {refusals:?}"
+        );
+        assert_eq!(
+            refusals.last_class,
+            Some(REFUSAL_CLASS_SEGMENT),
+            "{refusals:?}"
+        );
+        assert_eq!(
+            refusals.last_family,
+            Some(REFUSAL_FAMILY_DRAW_INDEXED),
+            "the indexed draw is the primary family: {refusals:?}"
+        );
+        assert!(
+            refusals
+                .last_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("draw_indexed #3"),
+            "{refusals:?}"
+        );
+        assert!(refusals.refusals_are_classified());
+
+        let json = refusals.json_fields();
+        for key in [
+            "\"refusals_classified\": 1",
+            "\"unnamed_refusals\": 0",
+            "\"refusal_classes\": {\"segment-domain\": 1}",
+            "\"refusal_families\":",
+            "\"last_refusal_class\": \"segment-domain\"",
+            "\"last_refusal_family\": \"draw_indexed\"",
+            "\"last_refusal_reason\": \"Metal execution failed: internal Metal error: draw_indexed #3",
+        ] {
+            assert!(json.contains(key), "{key} missing from {json}");
+        }
+    }
+
+    /// An empty or unrecognised reason still publishes a class and a non-empty
+    /// last reason: the historical fallbacks are closed.
+    #[test]
+    fn a_refusal_with_no_reason_still_publishes_a_class_and_reason() {
+        let dir = TestDir::new();
+        let host = host(&dir, StubExecutor::new(4096));
+        // The test module can reach the private recorder; a boot cannot.
+        let mut host = host;
+        host.note_refusal(
+            ReplyStatus::ExecutionFailed,
+            REFUSAL_CLASS_EXECUTION,
+            WorkFamilies::default(),
+            "",
+        );
+        let refusals = host.refusal_telemetry();
+        assert_eq!(refusals.refusals, 1);
+        assert_eq!(refusals.classes.get(REFUSAL_CLASS_EXECUTION), Some(&1));
+        assert_eq!(refusals.families.get(REFUSAL_FAMILY_NONE), Some(&1));
+        assert_eq!(
+            refusals.last_family,
+            Some(REFUSAL_FAMILY_NONE),
+            "a frame with no work command is `none`, never absent"
+        );
+        assert!(
+            refusals
+                .last_reason
+                .as_deref()
+                .is_some_and(|reason| !reason.is_empty()),
+            "{refusals:?}"
+        );
+        assert!(refusals.refusals_are_classified());
+    }
+
+    /// A mixed list is attributed to every family it carries.
+    #[test]
+    fn a_mixed_frame_is_attributed_to_each_family_it_carries() {
+        use crate::wire::Dispatch3d;
+        use crate::wire_v3::{ClearRenderTargetView, DrawState};
+        let commands = vec![
+            CommandV3::Draw(DrawState {
+                vertex_count: 3,
+                instance_count: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            }),
+            CommandV3::ClearRenderTargetView(ClearRenderTargetView {
+                slot: 0,
+                rect: None,
+                color: [0.0; 4],
+            }),
+            CommandV3::Dispatch3d(Dispatch3d {
+                pipeline_id: 1,
+                group_counts: [2, 3, 4],
+                threads_per_group: [8, 8, 1],
+                bindings: Vec::new(),
+            }),
+        ];
+        let families = WorkFamilies::from_v3(&commands);
+        assert_eq!(families.draw, 1);
+        assert_eq!(families.clear, 1);
+        assert_eq!(families.dispatch, 1);
+        assert_eq!(families.primary(), REFUSAL_FAMILY_DRAW);
+        assert!(!families.is_empty());
+        assert!(WorkFamilies::default().is_empty());
+        assert_eq!(WorkFamilies::default().primary(), REFUSAL_FAMILY_NONE);
     }
 
     /// An executor refusal of a list carrying a compute dispatch is counted and
