@@ -31,6 +31,11 @@
 # hands the directory over to the launcher and restores it if free.
 #
 # Usage: tools/macos/metal-poc/aaa-preboot-gate.sh [--out DIR] [--runs N]
+#        [--keep-artifacts]
+#
+#   --keep-artifacts (alias --keep) leaves each launcher session directory in
+#   place and prints its path. The default removes every session this run
+#   created, after copying report.txt, frames.csv and pipelines/ into --out.
 #
 # Environment overrides: WINE, DXC_DIR, VICTORY_METAL_IRCONVERTER,
 # VICTORY_FRAME_WARMUP (20), VICTORY_FRAME_MEASURED (120).
@@ -53,6 +58,10 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 OUT=""
 RUNS=2
+# Default: remove the launcher sessions this run created (the launcher is told
+# `--keep` only so the gate can copy its artifacts first). `--keep-artifacts`
+# preserves the sessions and prints their paths for debugging.
+KEEP_SESSIONS=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --out)
@@ -65,8 +74,12 @@ while [ "$#" -gt 0 ]; do
             RUNS="$2"
             shift 2
             ;;
+        --keep-artifacts|--keep)
+            KEEP_SESSIONS=1
+            shift
+            ;;
         -h|--help)
-            sed -n '2,40p' "$0"
+            sed -n '2,48p' "$0"
             exit 0
             ;;
         *)
@@ -100,9 +113,82 @@ WINEPREFIX_DIR="$WORK/wineprefix"
 mkdir -p "$HLSL_DIR" "$DXIL_DIR" "$METALLIB_DIR"
 victory_hygiene_work "$WORK"
 
+# Run-owned list of the launcher sessions this run caused to be kept. One
+# absolute path per line; it lives in WORK and disappears with it.
+KEPT_SESSIONS="$WORK/kept-sessions.txt"
+: >"$KEPT_SESSIONS"
+
 LOCK="/tmp/victory-gpu.lock"
 CALLER_LOCK=0
 LOCK_RESTORED=0
+
+# 1 when a recorded path is safe to remove: non-empty, absolute, the expected
+# `victory-title.*` session basename, a direct child of the session root, and
+# not the caller's --out. Canonicalisation makes the root check symlink-proof
+# on macOS, where $TMPDIR is /var/... and resolves under /private/var.
+session_dir_owned_by_run() {
+    _sdo_dir="${1:-}"
+    case "$_sdo_dir" in
+        ''|/|.|..) return 1 ;;
+    esac
+    case "$_sdo_dir" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ -d "$_sdo_dir" ] || return 1
+    case "${_sdo_dir##*/}" in
+        victory-title.*) ;;
+        *) return 1 ;;
+    esac
+    _sdo_root="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" || return 1
+    [ -n "$_sdo_root" ] || return 1
+    _sdo_real="$(cd "$_sdo_dir" 2>/dev/null && pwd -P)" || return 1
+    [ -n "$_sdo_real" ] || return 1
+    [ "${_sdo_real%/*}" = "$_sdo_root" ] || return 1
+    _sdo_out="$(cd "$OUT" 2>/dev/null && pwd -P)" || _sdo_out=""
+    if [ -n "$_sdo_out" ] && [ "$_sdo_real" = "$_sdo_out" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Remove exactly the sessions this run recorded, after run_once copied
+# report.txt, frames.csv and pipelines/ out of them. The list file is the
+# ownership proof; the predicate above bounds every path before `rm -rf`.
+# Idempotent: a missing directory is skipped, and the function always returns 0
+# so cleanup still reaches victory_hygiene_finalize with the run's real status.
+remove_kept_sessions() {
+    if [ "$KEEP_SESSIONS" = 1 ]; then
+        _rks_kept=0
+        if [ -s "$KEPT_SESSIONS" ]; then
+            while IFS= read -r _rks_dir; do
+                [ -n "$_rks_dir" ] || continue
+                echo "aaa-preboot-gate.sh: kept session (--keep-artifacts): $_rks_dir"
+                _rks_kept=$((_rks_kept + 1))
+            done <"$KEPT_SESSIONS"
+        fi
+        echo "aaa-preboot-gate.sh: kept sessions preserved=$_rks_kept"
+        return 0
+    fi
+    _rks_removed=0
+    if [ -s "$KEPT_SESSIONS" ]; then
+        while IFS= read -r _rks_dir; do
+            [ -n "$_rks_dir" ] || continue
+            [ -d "$_rks_dir" ] || continue
+            if ! session_dir_owned_by_run "$_rks_dir"; then
+                echo "aaa-preboot-gate.sh: WARN: not removing unowned session path: $_rks_dir" >&2
+                continue
+            fi
+            if rm -rf -- "$_rks_dir" 2>/dev/null && [ ! -e "$_rks_dir" ]; then
+                _rks_removed=$((_rks_removed + 1))
+            else
+                echo "aaa-preboot-gate.sh: WARN: session survived removal: $_rks_dir" >&2
+            fi
+        done <"$KEPT_SESSIONS"
+    fi
+    echo "aaa-preboot-gate.sh: kept sessions removed=$_rks_removed"
+    return 0
+}
 
 cleanup() {
     status=$?
@@ -124,6 +210,9 @@ cleanup() {
         fi
         LOCK_RESTORED=1
     fi
+    # Remove the sessions this run recorded before the ownership list (which
+    # lives in WORK) disappears. run_once already copied the gate's artifacts.
+    remove_kept_sessions
     victory_hygiene_remove_work
     victory_hygiene_finalize "$status"
 }
@@ -697,10 +786,41 @@ run_once() {
     RUN_RC="$rc"
 
     kept="$(sed -n 's/.*kept session files in //p' "$log" | tail -1)"
+    if [ -n "$kept" ]; then
+        case "$kept" in
+            /*) printf '%s\n' "$kept" >>"$KEPT_SESSIONS" ;;
+            *) echo "aaa-preboot-gate.sh: WARN: ignoring a relative kept session path: $kept" >&2 ;;
+        esac
+    fi
+    # Copy the gate's artifacts out of the kept session BEFORE cleanup removes
+    # it: report.txt and frames.csv are what the evaluator reads, pipelines/ is
+    # the captured evidence. A copy the gate depends on must not fail silently.
+    copy_rc=0
     if [ -n "$kept" ] && [ -d "$kept/share" ]; then
-        cp "$kept/share/live-gate.report" "$run_out/report.txt" 2>/dev/null || true
-        cp "$kept/share/live-gate.frames.csv" "$run_out/frames.csv" 2>/dev/null || true
-        cp -R "$kept/share/pipelines" "$run_out/pipelines" 2>/dev/null || true
+        if [ -f "$kept/share/live-gate.report" ]; then
+            cp "$kept/share/live-gate.report" "$run_out/report.txt" 2>/dev/null || copy_rc=1
+        fi
+        if [ -f "$kept/share/live-gate.frames.csv" ]; then
+            cp "$kept/share/live-gate.frames.csv" "$run_out/frames.csv" 2>/dev/null || copy_rc=1
+        fi
+        if [ -d "$kept/share/pipelines" ]; then
+            mkdir -p "$run_out/pipelines"
+            cp -R "$kept/share/pipelines/." "$run_out/pipelines/" 2>/dev/null || copy_rc=1
+        fi
+        if [ -f "$kept/share/live-gate.report" ] && [ ! -f "$run_out/report.txt" ]; then
+            copy_rc=1
+        fi
+        if [ -f "$kept/share/live-gate.frames.csv" ] && [ ! -f "$run_out/frames.csv" ]; then
+            copy_rc=1
+        fi
+        if [ -d "$kept/share/pipelines" ] && [ ! -d "$run_out/pipelines" ]; then
+            copy_rc=1
+        fi
+    fi
+    if [ "$copy_rc" -ne 0 ]; then
+        echo "aaa-preboot-gate.sh: FAIL: could not copy the gate artifacts out of $kept; keeping the session for recovery" >&2
+        KEEP_SESSIONS=1
+        exit 3
     fi
     if [ -f "$run_out/summary.txt" ]; then
         cp "$run_out/summary.txt" "$OUT/launcher-run$n-summary.txt"
