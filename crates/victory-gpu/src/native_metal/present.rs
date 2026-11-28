@@ -492,6 +492,10 @@ pub fn present_surface(
         swapchain.in_flight = None;
         return Err(error);
     }
+    // ADR-071: the title's frames take this path, not the DXGI `Present`
+    // vtable slot, so the guest command census is published here. The counters
+    // are cumulative; the line is bounded to power-of-two frame indexes.
+    crate::list::census::log_at_frame(swapchain.frame_index);
     Ok(frame)
 }
 

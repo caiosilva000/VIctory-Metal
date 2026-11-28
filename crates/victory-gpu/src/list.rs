@@ -544,6 +544,54 @@ pub(crate) mod census {
         }
     }
 
+    /// Publishes the cumulative census at a bounded rate.
+    ///
+    /// The caller names the frame it reached. It must be the frame boundary the
+    /// title's own path takes: the DXGI `Present` vtable slot is not the only
+    /// one, so the native present path calls this too (ADR-071).
+    ///
+    /// Field names match the host counters one for one (`draws_encoded`,
+    /// `draw_indexed_encoded`, ...), so a boot log compares without a mapping.
+    pub(crate) fn log_at_frame(frame: u64) {
+        if !frame.is_power_of_two() {
+            return;
+        }
+        let census = snapshot();
+        let forwarded = |method| census.method(method).forwarded;
+        tracing::info!(
+            frame,
+            draws = forwarded(Method::DrawInstanced),
+            draw_indexed = forwarded(Method::DrawIndexed),
+            dispatch = forwarded(Method::Dispatch),
+            dispatch_mesh = forwarded(Method::DispatchMesh),
+            indirect = forwarded(Method::ExecuteIndirect),
+            copy_tex = forwarded(Method::CopyTexture),
+            copy_res = forwarded(Method::CopyResource),
+            copy_buf = forwarded(Method::CopyBuffer),
+            resolve = forwarded(Method::Resolve),
+            clear_rtv = forwarded(Method::ClearRtv),
+            clear_dsv = forwarded(Method::ClearDsv),
+            calls = census.calls(),
+            dropped = census.dropped(),
+            refused = census.refused(),
+            "guest command census (cumulative; forwarded commands per entry point, and calls dropped or refused by name)"
+        );
+        if !census.sentinels.is_empty() {
+            tracing::info!(
+                frame,
+                sentinel_slots = ?census.sentinels,
+                "guest command census: list slots that reached a sentinel handler"
+            );
+        }
+        if !census.signature_misses.is_empty() {
+            tracing::info!(
+                frame,
+                signature_misses = ?census.signature_misses,
+                "guest command census: ExecuteIndirect signature layouts no command can express, by kind"
+            );
+        }
+    }
+
     /// Zeroes every counter. Tests only: the counters are process-wide.
     #[cfg(test)]
     pub(crate) fn reset_for_test() {

@@ -715,43 +715,9 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
-        // Cumulative guest command census: one field for each host counter
-        // (`draws_encoded`, `draw_indexed_encoded`, ...), plus the calls that
-        // never became a command. A forwarded value here and a matching
-        // `*_encoded` value on the host are the same command.
-        let census = crate::list::census::snapshot();
-        let forwarded = |method| census.method(method).forwarded;
-        tracing::info!(
-            frame,
-            draws = forwarded(crate::list::census::Method::DrawInstanced),
-            draw_indexed = forwarded(crate::list::census::Method::DrawIndexed),
-            dispatch = forwarded(crate::list::census::Method::Dispatch),
-            dispatch_mesh = forwarded(crate::list::census::Method::DispatchMesh),
-            indirect = forwarded(crate::list::census::Method::ExecuteIndirect),
-            copy_tex = forwarded(crate::list::census::Method::CopyTexture),
-            copy_res = forwarded(crate::list::census::Method::CopyResource),
-            copy_buf = forwarded(crate::list::census::Method::CopyBuffer),
-            resolve = forwarded(crate::list::census::Method::Resolve),
-            clear_rtv = forwarded(crate::list::census::Method::ClearRtv),
-            clear_dsv = forwarded(crate::list::census::Method::ClearDsv),
-            dropped = census.dropped(),
-            refused = census.refused(),
-            "guest command census (cumulative; forwarded commands per entry point, and calls dropped or refused by name)"
-        );
-        if !census.sentinels.is_empty() {
-            tracing::info!(
-                frame,
-                sentinel_slots = ?census.sentinels,
-                "guest command census: list slots that reached a sentinel handler"
-            );
-        }
-        if !census.signature_misses.is_empty() {
-            tracing::info!(
-                frame,
-                signature_misses = ?census.signature_misses,
-                "guest command census: ExecuteIndirect signature layouts no command can express, by kind"
-            );
-        }
+        // Cumulative guest command census, published from the one frame
+        // boundary that runs on every backend (ADR-071).
+        crate::list::census::log_at_frame(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
@@ -1119,7 +1085,7 @@ mod tests {
     /// and the rest.
     #[test]
     fn the_command_census_line_names_the_host_counters() {
-        let source = include_str!("queue.rs");
+        let source = include_str!("list.rs");
         let message = "guest command census (cumulative";
         let at = source.find(message).expect("the census line exists");
         let start = source[..at]
@@ -1138,6 +1104,7 @@ mod tests {
             "resolve",
             "clear_rtv",
             "clear_dsv",
+            "calls",
             "dropped",
             "refused",
         ] {
@@ -1146,5 +1113,14 @@ mod tests {
                 "the census line is missing the `{field}` field"
             );
         }
+        assert!(
+            include_str!("queue.rs").contains("crate::list::census::log_at_frame(frame)"),
+            "the DXGI present path publishes the census"
+        );
+        assert!(
+            include_str!("native_metal/present.rs")
+                .contains("census::log_at_frame"),
+            "the native present path publishes the census"
+        );
     }
 }
