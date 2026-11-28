@@ -73,6 +73,10 @@ const ALLOC_DEPTH: u64 = 3;
 const ALLOC_SAMPLED: u64 = 4;
 const ALLOC_VERTICES: u64 = 10;
 const ALLOC_UPLOAD: u64 = 11;
+const ALLOC_PROMOTE_COLOUR: u64 = 20;
+const ALLOC_PROMOTE_DEPTH: u64 = 21;
+const ALLOC_CONTROL_COLOUR: u64 = 22;
+const ALLOC_CONTROL_DEPTH: u64 = 23;
 
 /// One vertex position in clip space (`float4`).
 type Position = [f32; 4];
@@ -400,14 +404,22 @@ fn colour_attachment(allocation_id: u64, load: LoadOp, clear: [f64; 4]) -> Color
 }
 
 fn depth_attachment(load: LoadOp) -> DepthStencilAttachment {
+    depth_attachment_for(ALLOC_DEPTH, load, 1.0)
+}
+
+fn depth_attachment_for(
+    allocation_id: u64,
+    load: LoadOp,
+    clear_depth: f32,
+) -> DepthStencilAttachment {
     DepthStencilAttachment {
-        allocation_id: ALLOC_DEPTH,
+        allocation_id,
         generation: 1,
         mip_level: 0,
         slice: 0,
         depth_load: load,
         depth_store: StoreOp::Store,
-        clear_depth: 1.0,
+        clear_depth,
         stencil_load: LoadOp::DontCare,
         stencil_store: StoreOp::DontCare,
         clear_stencil: 0,
@@ -1836,4 +1848,307 @@ fn invented_depth_default_never_gates_a_4k_draw() {
         "the draw wrote colour into the 4K attachment: {report:?}"
     );
     eprintln!("state_trace_depth_4k: {}", pass.line());
+}
+
+/// An undefined depth `Load` is promoted to `Clear(1.0)`, so both fragments
+/// reach colour; a control pass whose depth a previous pass stored keeps its
+/// `Load` and still rejects the farther fragment.
+#[test]
+fn undefined_depth_load_is_promoted_and_a_defined_load_still_rejects_far() {
+    // Arm both traces. `trace::reset` returns its arming state to unread so this
+    // proof works even if an earlier submission in this binary ran unarmed.
+    // SAFETY: the GPU proofs run with `--test-threads=1`.
+    unsafe {
+        std::env::set_var(
+            victory_metal::macos::render::state_trace::STATE_TRACE_ENV,
+            "1",
+        );
+        std::env::set_var(victory_metal::macos::trace::DRAW_TRACE_ENV, "1");
+    }
+    victory_metal::macos::render::state_trace::reset();
+    victory_metal::macos::trace::reset();
+    victory_metal::macos::trace::reset_draw_depth();
+
+    let transport = DirectMetalTransport::new().expect("Metal device should open");
+    let promote_colour = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Rgba8Unorm)
+        .expect("promotion colour target");
+    let promote_depth = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32Float)
+        .expect("promotion depth target");
+    let control_colour = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Rgba8Unorm)
+        .expect("control colour target");
+    let control_depth = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32Float)
+        .expect("control depth target");
+
+    let mut allocations = HashMap::new();
+    allocations.insert(
+        (ALLOC_PROMOTE_COLOUR, 1),
+        VmBufferId(
+            transport
+                .register_render_target(&promote_colour)
+                .expect("promotion colour registers")
+                .0,
+        ),
+    );
+    allocations.insert(
+        (ALLOC_PROMOTE_DEPTH, 1),
+        VmBufferId(
+            transport
+                .register_render_target(&promote_depth)
+                .expect("promotion depth registers")
+                .0,
+        ),
+    );
+    allocations.insert(
+        (ALLOC_CONTROL_COLOUR, 1),
+        VmBufferId(
+            transport
+                .register_render_target(&control_colour)
+                .expect("control colour registers")
+                .0,
+        ),
+    );
+    allocations.insert(
+        (ALLOC_CONTROL_DEPTH, 1),
+        VmBufferId(
+            transport
+                .register_render_target(&control_depth)
+                .expect("control depth registers")
+                .0,
+        ),
+    );
+
+    // Two full quads at different depths: the near one is the only survivor
+    // once the depth plane is defined; both survive an all-zero plane only if
+    // the `Load` is replaced with `Clear(1.0)`.
+    let mut positions = Vec::new();
+    let near = positions.len();
+    push_quad(&mut positions, [-1.0, -1.0, 1.0, 1.0], 0.25, true);
+    let far = positions.len();
+    push_quad(&mut positions, [-1.0, -1.0, 1.0, 1.0], 0.75, true);
+    let position_bytes = position_bytes(&positions);
+    let mut page = HostPage::new(16 * 1024);
+    page.write(0, &position_bytes);
+    // SAFETY: the page is 16 KiB aligned and outlives every submission.
+    let vertex_handle = unsafe { transport.register_zerocopy(page.raw(), 16 * 1024) }
+        .expect("position page must register");
+    allocations.insert((ALLOC_VERTICES, 1), vertex_handle);
+    let offset = |start: usize| (start * 16) as u64;
+
+    let pipeline = GraphicsPipeline::compile_mrt_with_state(
+        &transport,
+        STATE_MSL,
+        "state_vertex",
+        "state_fragment",
+        &[PixelFormat::Rgba8Unorm],
+        Some(PixelFormat::Depth32Float),
+        None,
+        Some(&depth_state(CompareFunction::Less)),
+    )
+    .expect("depth-promotion pipeline should compile");
+    let handle = transport
+        .register_graphics_pipeline_state(pipeline)
+        .expect("depth-promotion pipeline should register")
+        .0;
+
+    let green = [0.0f32, 1.0, 0.0, 1.0];
+    let blue = [0.0f32, 0.0, 1.0, 1.0];
+    let draw = CommandV3::Draw(DrawState {
+        vertex_count: 6,
+        instance_count: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    });
+
+    // ---- promotion case: depth Load on a never-written texture -------------
+    let promote_commands = vec![
+        CommandV3::BeginRenderPass(BeginRenderPass {
+            colors: vec![colour_attachment(
+                ALLOC_PROMOTE_COLOUR,
+                LoadOp::Clear,
+                [0.0, 0.0, 0.0, 0.0],
+            )],
+            depth_stencil: Some(depth_attachment_for(
+                ALLOC_PROMOTE_DEPTH,
+                LoadOp::Load,
+                1.0,
+            )),
+        }),
+        CommandV3::SetGraphicsPipeline(PipelineRef {
+            pipeline_id: handle,
+        }),
+        CommandV3::SetViewport(full_viewport()),
+        CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
+        // Near quad clipped to exactly one pixel.
+        CommandV3::SetScissor(scissor(0, 0, 1, 1)),
+        vertex_buffer(offset(near), QUAD_BYTES),
+        constants(1, green),
+        constants(2, green),
+        draw.clone(),
+        // Far quad clipped to exactly one pixel.
+        CommandV3::SetScissor(scissor(EDGE - 1, 0, 1, 1)),
+        vertex_buffer(offset(far), QUAD_BYTES),
+        constants(1, blue),
+        constants(2, blue),
+        draw.clone(),
+        CommandV3::EndRenderPass,
+    ];
+    let (reply, _) = transport
+        .submit_v3_with_stats(
+            &SubmissionV3 {
+                sequence: 501,
+                list: Some(list(51)),
+                commands: promote_commands,
+            },
+            &allocations,
+        )
+        .expect("the promotion submission must execute");
+    assert_eq!(reply.status, ReplyStatus::Ok, "promotion status");
+    transport.wait_for_gpu().expect("the promotion pass completes");
+
+    let promoted = transport
+        .read_render_target_rgba8(&promote_colour)
+        .expect("promotion colour readback");
+    assert_pixel(
+        &promoted,
+        0,
+        0,
+        [0, 255, 0, 255],
+        "undefined-depth near fragment",
+    );
+    assert_pixel(
+        &promoted,
+        EDGE - 1,
+        0,
+        [0, 0, 255, 255],
+        "undefined-depth far fragment",
+    );
+    let delivered = promoted.iter().filter(|p| **p != [0, 0, 0, 0]).count();
+    assert_eq!(
+        delivered, 2,
+        "both fragments must reach colour after the promotion (2 of 2 pixels)"
+    );
+
+    // ---- control case: a stored depth plane keeps Load and still tests -----
+    let control_commands = vec![
+        // Define the depth plane with an explicit clear and a store.
+        CommandV3::BeginRenderPass(BeginRenderPass {
+            colors: vec![colour_attachment(
+                ALLOC_CONTROL_COLOUR,
+                LoadOp::Clear,
+                [0.0, 0.0, 0.0, 0.0],
+            )],
+            depth_stencil: Some(depth_attachment_for(
+                ALLOC_CONTROL_DEPTH,
+                LoadOp::Clear,
+                1.0,
+            )),
+        }),
+        CommandV3::EndRenderPass,
+        // A later pass legitimately loads that defined plane.
+        CommandV3::BeginRenderPass(BeginRenderPass {
+            colors: vec![colour_attachment(
+                ALLOC_CONTROL_COLOUR,
+                LoadOp::Clear,
+                [0.0, 0.0, 0.0, 0.0],
+            )],
+            depth_stencil: Some(depth_attachment_for(
+                ALLOC_CONTROL_DEPTH,
+                LoadOp::Load,
+                1.0,
+            )),
+        }),
+        CommandV3::SetGraphicsPipeline(PipelineRef {
+            pipeline_id: handle,
+        }),
+        CommandV3::SetViewport(full_viewport()),
+        CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
+        vertex_buffer(offset(near), QUAD_BYTES),
+        constants(1, green),
+        constants(2, green),
+        draw.clone(),
+        vertex_buffer(offset(far), QUAD_BYTES),
+        constants(1, blue),
+        constants(2, blue),
+        draw,
+        CommandV3::EndRenderPass,
+    ];
+    let (reply, _) = transport
+        .submit_v3_with_stats(
+            &SubmissionV3 {
+                sequence: 502,
+                list: Some(list(52)),
+                commands: control_commands,
+            },
+            &allocations,
+        )
+        .expect("the control submission must execute");
+    assert_eq!(reply.status, ReplyStatus::Ok, "control status");
+    transport.wait_for_gpu().expect("the control pass completes");
+
+    let control = transport
+        .read_render_target_rgba8(&control_colour)
+        .expect("control colour readback");
+    assert_pixel(
+        &control,
+        EDGE / 2,
+        EDGE / 2,
+        [0, 255, 0, 255],
+        "a defined depth plane must reject the farther fragment",
+    );
+    let far_survivors = control
+        .iter()
+        .filter(|p| **p == [0, 0, 255, 255])
+        .count();
+    assert_eq!(
+        far_survivors, 0,
+        "the farther fragment must be depth-rejected, not painted last"
+    );
+
+    let report = victory_metal::macos::render::state_trace::report();
+    assert!(report.enabled, "{report:?}");
+    assert_eq!(
+        report.depth_load_promoted_to_clear, 1,
+        "only the undefined Load may be promoted: {report:?}"
+    );
+    assert!(
+        report.depth_load[2] >= 2,
+        "the promoted clear and the control clear both count: {report:?}"
+    );
+
+    let depth = victory_metal::macos::trace::last_draw_depth()
+        .expect("the depth decision is published per traced draw");
+    assert!(depth.enabled, "depth test enable: {depth:?}");
+    assert!(depth.write, "depth write: {depth:?}");
+    assert_eq!(depth.func, "less", "depth compare: {depth:?}");
+    assert!(depth.attachment_bound, "depth attachment: {depth:?}");
+
+    let rt = victory_metal::macos::trace::rt_write_evidence();
+    assert!(
+        rt.rts
+            .iter()
+            .any(|row| row.depth_seen && row.depth_func == "less" && row.depth_attachment),
+        "the bounded RT evidence JSON must carry the depth decision: {rt:?}"
+    );
+    assert!(
+        rt.json_value().contains("\"depth_func\": \"less\""),
+        "the RT evidence JSON names the compare: {}",
+        rt.json_value()
+    );
+    eprintln!(
+        "depth_promotion: delivered_pixels=2 far_survivors=0 promotions={} \
+         depth_enable={} depth_write={} depth_func={} depth_attachment={}",
+        report.depth_load_promoted_to_clear,
+        u8::from(depth.enabled),
+        u8::from(depth.write),
+        depth.func,
+        u8::from(depth.attachment_bound)
+    );
+
+    transport
+        .unregister_buffer(vertex_handle)
+        .expect("unregister the position page");
 }

@@ -22,6 +22,7 @@
 //! mapping functions here are total and panic-free.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use crate::macos::device::DirectMetalTransport;
 use crate::macos::objc::{self, ObjcObject};
@@ -225,6 +226,78 @@ pub(crate) const fn mtl_compare_function(function: CompareFunction) -> usize {
     }
 }
 
+/// Fixed name of a decoded D3D12 compare function, for bounded evidence only.
+pub(crate) const fn compare_function_name(function: CompareFunction) -> &'static str {
+    match function {
+        CompareFunction::Never => "never",
+        CompareFunction::Less => "less",
+        CompareFunction::Equal => "equal",
+        CompareFunction::LessEqual => "less_equal",
+        CompareFunction::Greater => "greater",
+        CompareFunction::NotEqual => "not_equal",
+        CompareFunction::GreaterEqual => "greater_equal",
+        CompareFunction::Always => "always",
+    }
+}
+
+/// Depth decision a bound `MTLDepthStencilState` was built from.
+///
+/// The values are copied from the state `new_depth_stencil_state` (or the
+/// harness's invented `Less` default) actually built, so a traced draw can
+/// publish `depth_enable`/`depth_write`/`depth_func` without asking the guest
+/// again at draw time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DepthTestParams {
+    /// `DepthStencilState::depth_enable` the state was built from.
+    pub enabled: bool,
+    /// `DepthStencilState::depth_write` the state was built from.
+    pub write: bool,
+    /// Fixed name of the compare function the state was built with.
+    pub func: &'static str,
+}
+
+/// `MTLDepthStencilState` handles whose build parameters are still known.
+///
+/// Bounded so a long boot cannot grow it without limit; an evicted handle is
+/// simply unknown, never assumed to test depth.
+const MAX_DEPTH_TEST_STATES: usize = 4096;
+
+/// Process-wide `(raw handle, parameters)` ring, oldest first.
+static DEPTH_TEST_STATES: OnceLock<Mutex<Vec<(usize, DepthTestParams)>>> = OnceLock::new();
+
+fn depth_test_states() -> &'static Mutex<Vec<(usize, DepthTestParams)>> {
+    DEPTH_TEST_STATES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Records the parameters one `MTLDepthStencilState` was built from.
+pub(crate) fn note_depth_test_state(raw: objc::Id, params: DepthTestParams) {
+    if raw.is_null() {
+        return;
+    }
+    let mut states = depth_test_states()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if states.len() >= MAX_DEPTH_TEST_STATES {
+        states.remove(0);
+    }
+    states.push((raw as usize, params));
+}
+
+/// Parameters recorded for `raw`, newest entry first, when still retained.
+pub(crate) fn depth_test_state(raw: objc::Id) -> Option<DepthTestParams> {
+    if raw.is_null() {
+        return None;
+    }
+    let states = depth_test_states()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    states
+        .iter()
+        .rev()
+        .find(|(handle, _)| *handle == raw as usize)
+        .map(|(_, params)| *params)
+}
+
 /// Maps a D3D12 stencil operation onto `MTLStencilOperation`.
 ///
 /// D3D12's saturating `INCR_SAT`/`DECR_SAT` clamp at the mask boundary and map
@@ -384,6 +457,13 @@ pub(crate) fn new_depth_stencil_state(
             &state.back,
         )?;
     }
+    // The decision this state is built from, captured before the local
+    // `state` binding below shadows the wire value.
+    let test = DepthTestParams {
+        enabled: state.depth_enable,
+        write: state.depth_write,
+        func: compare_function_name(state.depth_func),
+    };
     // SAFETY: `descriptor` is a live depth-stencil descriptor. The device
     // selector returns a retained state or nil.
     let state_raw = unsafe {
@@ -404,6 +484,7 @@ pub(crate) fn new_depth_stencil_state(
         state.as_raw(),
         crate::macos::render::state_trace::DepthClass::Explicit,
     );
+    note_depth_test_state(state.as_raw(), test);
     Ok(state)
 }
 

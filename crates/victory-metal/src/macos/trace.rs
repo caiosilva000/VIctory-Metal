@@ -26,7 +26,7 @@
 //! history keyed by texture handle; no readback, allocation or state grows with
 //! the pass count.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Environment flag that arms the tracer. Off when unset.
@@ -109,10 +109,24 @@ pub const TEXTURE_UNREADABLE_NON_COLOR_FORMAT: &str = "non-color-format";
 /// ADR-069 unreadable reason: the texture exceeds [`MAX_SAMPLED_TEXTURE_BYTES`].
 pub const TEXTURE_UNREADABLE_TOO_LARGE: &str = "too-large";
 
-/// Environment flag that arms the tracer, read once.
+/// Cached arming state: `0` unread, `1` off, `2` on.
+static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Environment flag that arms the tracer. Off when unset.
+///
+/// Cached after the first read like [`crate::macos::render::state_trace`], but a
+/// test-only [`reset`] returns it to the unread state so a hardware proof can
+/// arm the trace in a process whose earlier submissions ran unarmed.
 pub fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled_from(std::env::var(DRAW_TRACE_ENV).ok().as_deref()))
+    match ENABLED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let value = enabled_from(std::env::var(DRAW_TRACE_ENV).ok().as_deref());
+            ENABLED.store(if value { 2 } else { 1 }, Ordering::Relaxed);
+            value
+        }
+    }
 }
 
 /// Pure form of [`enabled`]: `1`, `true`, `on` or `yes` arm the tracer.
@@ -1350,6 +1364,7 @@ pub fn note_failure(message: &str) {
 /// starts from a clean report. Never called by the host.
 #[doc(hidden)]
 pub fn reset() {
+    ENABLED.store(0, Ordering::Relaxed);
     with_log(|log| *log = TraceLog::default());
 }
 
@@ -1983,6 +1998,188 @@ impl SampledTextureLog {
         }
         evidence
     }
+}
+
+/// One traced draw's depth test decision.
+///
+/// Published at encode time, when the render encoder actually holds the bound
+/// pipeline/depth state and the pass's depth attachment. Values are copied from
+/// the state the host built, never re-derived from the guest at draw time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawDepth {
+    /// The state's decoded `depth_enable`.
+    pub enabled: bool,
+    /// The state's decoded `depth_write`.
+    pub write: bool,
+    /// Fixed name of the bound compare function.
+    pub func: &'static str,
+    /// Whether the pass carried a depth attachment.
+    pub attachment_bound: bool,
+}
+
+impl Default for DrawDepth {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            write: false,
+            func: "none",
+            attachment_bound: false,
+        }
+    }
+}
+
+impl DrawDepth {
+    /// One bounded log line for draw ordinal `ordinal` (counts and names only).
+    pub fn line(&self, ordinal: usize) -> String {
+        format!(
+            "draw_trace_depth ordinal={} depth_enable={} depth_write={} depth_func={} \
+             depth_attachment={}",
+            ordinal,
+            u8::from(self.enabled),
+            u8::from(self.write),
+            self.func,
+            u8::from(self.attachment_bound)
+        )
+    }
+
+    /// The decision as `draw_trace` JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        format!(
+            "\"depth_enable\": {}, \"depth_write\": {}, \"depth_func\": \"{}\", \
+             \"depth_attachment\": {}",
+            self.enabled, self.write, self.func, self.attachment_bound
+        )
+    }
+}
+
+/// Depth decisions the tracer retains (one per traced draw).
+pub const MAX_DEPTH_ROWS: usize = MAX_TRACED_WORK;
+
+/// Bounded per-draw depth evidence published with `draw_trace`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawDepthEvidence {
+    /// Retained decisions, in encode order.
+    pub rows: Vec<DrawDepth>,
+    /// Decisions past [`MAX_DEPTH_ROWS`], counted but not retained.
+    pub dropped: u64,
+}
+
+impl DrawDepthEvidence {
+    /// The evidence as the `draw_trace` members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        let rows = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, depth)| {
+                format!(
+                    "{{\"ordinal\": {}, {}}}",
+                    index + 1,
+                    depth.json_members()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "\"depth_rows\": {}, \"depth_dropped\": {}, \"depths\": [{}]",
+            self.rows.len(),
+            self.dropped,
+            rows
+        )
+    }
+
+    /// The evidence as one JSON object.
+    pub fn json_value(&self) -> String {
+        format!("{{{}}}", self.json_members())
+    }
+}
+
+#[derive(Default)]
+struct DepthRows {
+    rows: Vec<DrawDepth>,
+    dropped: u64,
+}
+
+static DEPTH_ROWS: OnceLock<Mutex<DepthRows>> = OnceLock::new();
+
+fn depth_rows() -> &'static Mutex<DepthRows> {
+    DEPTH_ROWS.get_or_init(|| Mutex::new(DepthRows::default()))
+}
+
+/// Records one encoded draw's depth decision when the trace is armed.
+///
+/// Bounded at [`MAX_DEPTH_ROWS`]: past the cap the decision is counted in
+/// [`DrawDepthEvidence::dropped`] and never retained. The log line is counts and
+/// fixed names only.
+pub fn note_draw_depth(depth: DrawDepth) {
+    if !enabled() {
+        return;
+    }
+    let ordinal = {
+        let mut rows = depth_rows()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if rows.rows.len() >= MAX_DEPTH_ROWS {
+            rows.dropped = rows.dropped.saturating_add(1);
+            None
+        } else {
+            rows.rows.push(depth);
+            Some(rows.rows.len())
+        }
+    };
+    if let Some(ordinal) = ordinal {
+        eprintln!("{}", depth.line(ordinal));
+    }
+}
+
+/// The most recent retained depth decision, when the trace is armed.
+pub fn last_draw_depth() -> Option<DrawDepth> {
+    if !enabled() {
+        return None;
+    }
+    depth_rows()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .rows
+        .last()
+        .copied()
+}
+
+/// Records one encoded draw's depth decision against its colour target.
+///
+/// The per-RT evidence row is created during prepare by
+/// [`RtHistory::note_draw_target`]; a texture the history never retained is
+/// ignored, so this can never create an unbounded row.
+pub fn note_draw_target_depth(texture: usize, depth: DrawDepth) {
+    if !enabled() || texture == 0 {
+        return;
+    }
+    with_log(|log| {
+        log.rts.note_depth(texture, depth);
+    });
+}
+
+/// The bounded per-draw depth evidence; empty while the tracer is off.
+pub fn draw_depth_evidence() -> DrawDepthEvidence {
+    if !enabled() {
+        return DrawDepthEvidence::default();
+    }
+    let rows = depth_rows()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    DrawDepthEvidence {
+        rows: rows.rows.clone(),
+        dropped: rows.dropped,
+    }
+}
+
+/// Clears the bounded depth evidence. Test-only.
+#[doc(hidden)]
+pub fn reset_draw_depth() {
+    let mut rows = depth_rows()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *rows = DepthRows::default();
 }
 
 /// One traced draw or dispatch.
@@ -2727,6 +2924,8 @@ struct RtWriteRecord {
     last_nonzero_bytes_after_draws: u64,
     /// Distinct RGBA texels of the last sample.
     last_distinct_pixels_after_draws: u32,
+    /// Depth decision of the last traced draw into this target.
+    last_depth: Option<DrawDepth>,
     /// A sample read back non-zero bytes drawn after a clear.
     written_after_clear: bool,
     /// Samples that read back all zero after a clear.
@@ -2819,6 +3018,20 @@ impl RtHistory {
         let index = self.upsert(target)?;
         let entry = &mut self.entries[index];
         entry.draw_notes = entry.draw_notes.saturating_add(1);
+        Some(entry.rt)
+    }
+
+    /// Records the depth decision of one draw encoded into `texture`.
+    ///
+    /// The target row is created by [`Self::note_draw_target`] during prepare,
+    /// before the encoder runs; a texture the history never retained is
+    /// ignored, so this can never create an unbounded row.
+    pub fn note_depth(&mut self, texture: usize, depth: DrawDepth) -> Option<u32> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.target.is_some_and(|target| target.texture == texture))?;
+        entry.last_depth = Some(depth);
         Some(entry.rt)
     }
 
@@ -2931,6 +3144,16 @@ pub struct RtWriteEntry {
     pub nonzero_bytes_after_draws: u64,
     /// Distinct RGBA texels of the last sample.
     pub distinct_pixels_after_draws: u32,
+    /// Whether a traced draw into this target published a depth decision.
+    pub depth_seen: bool,
+    /// Depth test enable of that decision.
+    pub depth_enable: bool,
+    /// Depth write of that decision.
+    pub depth_write: bool,
+    /// Fixed bound compare-function name of that decision.
+    pub depth_func: &'static str,
+    /// Whether the pass carried a depth attachment.
+    pub depth_attachment: bool,
     /// A sample read back non-zero bytes drawn after a clear.
     pub written_after_clear: bool,
     /// A later cleared pass followed a written sample.
@@ -2957,6 +3180,13 @@ impl RtWriteEntry {
             nonzero_bytes_after_clear: record.last_nonzero_bytes_after_clear,
             nonzero_bytes_after_draws: record.last_nonzero_bytes_after_draws,
             distinct_pixels_after_draws: record.last_distinct_pixels_after_draws,
+            depth_seen: record.last_depth.is_some(),
+            depth_enable: record.last_depth.is_some_and(|depth| depth.enabled),
+            depth_write: record.last_depth.is_some_and(|depth| depth.write),
+            depth_func: record.last_depth.map_or("none", |depth| depth.func),
+            depth_attachment: record
+                .last_depth
+                .is_some_and(|depth| depth.attachment_bound),
             written_after_clear: record.written_after_clear,
             erased_by_later_clear: record.erased_by_later_clear,
             class: record.class(),
@@ -3023,7 +3253,10 @@ impl RtWriteEvidence {
                      \"sampled\": {}, \"clears\": {}, \"clear_color\": {}, \
                      \"draws_since_clear\": {}, \"nonzero_bytes_after_clear\": {}, \
                      \"nonzero_bytes_after_draws\": {}, \
-                     \"distinct_pixels_after_draws\": {}, \"class\": \"{}\"}}",
+                     \"distinct_pixels_after_draws\": {}, \
+                     \"depth_seen\": {}, \"depth_enable\": {}, \"depth_write\": {}, \
+                     \"depth_func\": \"{}\", \"depth_attachment\": {}, \
+                     \"class\": \"{}\"}}",
                     entry.rt,
                     entry.width,
                     entry.height,
@@ -3038,6 +3271,11 @@ impl RtWriteEvidence {
                     nonzero_after_clear,
                     entry.nonzero_bytes_after_draws,
                     entry.distinct_pixels_after_draws,
+                    entry.depth_seen,
+                    entry.depth_enable,
+                    entry.depth_write,
+                    entry.depth_func,
+                    entry.depth_attachment,
                     entry.class,
                 )
             })
@@ -4100,5 +4338,113 @@ mod tests {
         assert_eq!(stats.sampled_bytes, 8 * 8 * 4);
         assert_eq!(stats.nonzero_bytes, 4);
         assert_eq!(stats.class(), TEXTURE_CLASS_PARTIAL);
+    }
+
+    /// The per-draw depth decision publishes every requested field.
+    #[test]
+    fn draw_depth_row_names_enable_write_func_and_attachment() {
+        let depth = DrawDepth {
+            enabled: true,
+            write: true,
+            func: "less",
+            attachment_bound: true,
+        };
+        let line = depth.line(3);
+        for expected in [
+            "draw_trace_depth ordinal=3",
+            "depth_enable=1",
+            "depth_write=1",
+            "depth_func=less",
+            "depth_attachment=1",
+        ] {
+            assert!(line.contains(expected), "{expected} missing from {line}");
+        }
+        let json = depth.json_members();
+        for expected in [
+            "\"depth_enable\": true",
+            "\"depth_write\": true",
+            "\"depth_func\": \"less\"",
+            "\"depth_attachment\": true",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+
+        let default = DrawDepth::default();
+        assert!(!default.enabled);
+        assert!(!default.write);
+        assert_eq!(default.func, "none");
+        assert!(!default.attachment_bound);
+    }
+
+    /// The depth evidence JSON is bounded, ordinaled and balanced.
+    #[test]
+    fn draw_depth_evidence_json_is_bounded_and_balanced() {
+        let evidence = DrawDepthEvidence {
+            rows: vec![
+                DrawDepth {
+                    enabled: true,
+                    write: true,
+                    func: "less",
+                    attachment_bound: true,
+                },
+                DrawDepth {
+                    enabled: false,
+                    write: false,
+                    func: "always",
+                    attachment_bound: true,
+                },
+            ],
+            dropped: 4,
+        };
+        let json = evidence.json_value();
+        for expected in [
+            "\"depth_rows\": 2",
+            "\"depth_dropped\": 4",
+            "\"ordinal\": 1",
+            "\"ordinal\": 2",
+            "\"depth_func\": \"less\"",
+            "\"depth_func\": \"always\"",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        assert_eq!(
+            json.matches('{').count(),
+            json.matches('}').count(),
+            "balanced braces: {json}"
+        );
+    }
+
+    /// The per-RT evidence JSON publishes the last depth decision for a target.
+    #[test]
+    fn rt_evidence_publishes_the_last_depth_decision() {
+        let mut history = RtHistory::default();
+        assert_eq!(history.note_draw_target(target(0x5000)), Some(1));
+        let depth = DrawDepth {
+            enabled: true,
+            write: true,
+            func: "less",
+            attachment_bound: true,
+        };
+        assert_eq!(history.note_depth(0x5000, depth), Some(1));
+        // An RT the history never retained is ignored, not published.
+        assert_eq!(history.note_depth(0x9999, depth), None);
+
+        let evidence = history.evidence();
+        let entry = &evidence.rts[0];
+        assert!(entry.depth_seen);
+        assert!(entry.depth_enable);
+        assert!(entry.depth_write);
+        assert_eq!(entry.depth_func, "less");
+        assert!(entry.depth_attachment);
+        let json = evidence.json_value();
+        for expected in [
+            "\"depth_seen\": true",
+            "\"depth_enable\": true",
+            "\"depth_write\": true",
+            "\"depth_func\": \"less\"",
+            "\"depth_attachment\": true",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
     }
 }

@@ -1926,6 +1926,7 @@ impl TextureRegistry {
 
         verify_texture_attributes(&texture, &desc, self.support)?;
         note_texture_object_for(id, texture.as_raw() as usize, TextureObjectOrigin::Creation);
+        let raw = texture.as_raw();
         self.textures.insert(
             id,
             TextureEntry {
@@ -1934,15 +1935,20 @@ impl TextureRegistry {
                 external_writes: ExternalWriteCounter::default(),
             },
         );
+        // A freshly allocated object starts undefined even when its address was
+        // previously recorded as written by an older, freed texture.
+        crate::macos::render::state_trace::forget_attachment(raw);
         Ok(())
     }
 
     /// Releases the texture registered under `id`.
     pub fn destroy(&mut self, id: u64) -> Result<(), RegistryError> {
-        self.textures
+        let entry = self
+            .textures
             .remove(&id)
-            .map(|_| ())
-            .ok_or(RegistryError::UnknownTexture(id))
+            .ok_or(RegistryError::UnknownTexture(id))?;
+        crate::macos::render::state_trace::forget_attachment(entry.raw());
+        Ok(())
     }
 
     /// Borrows the entry registered under `id`.
@@ -2198,7 +2204,13 @@ impl TextureRegistry {
             objc::msg_send_void_0(cb, objc::sel(c"commit"));
         }
         result.map_err(RegistryError::Metal)?;
-        wait_for_completion(cb, "texture upload")
+        let completion = wait_for_completion(cb, "texture upload");
+        if completion.is_ok()
+            && let Some(entry) = self.get(id)
+        {
+            crate::macos::render::state_trace::note_attachment_defined(entry.raw());
+        }
+        completion
     }
 
     /// Reads one texel box of a registered texture back as pitched raw bytes.
@@ -2365,7 +2377,13 @@ impl TextureRegistry {
             objc::msg_send_void_0(cb, objc::sel(c"commit"));
         }
         result.map_err(RegistryError::Metal)?;
-        wait_for_completion(cb, "texture region copy")
+        let completion = wait_for_completion(cb, "texture region copy");
+        if completion.is_ok()
+            && let Some(entry) = self.get(destination.0)
+        {
+            crate::macos::render::state_trace::note_attachment_defined(entry.raw());
+        }
+        completion
     }
 
     /// Notes that `id`'s contents may have been written in guest RAM (ADR-069).
