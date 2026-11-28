@@ -960,13 +960,23 @@ fn an_srv_table_skips_a_sampler_at_the_wire_ordinal_without_a_map() {
 // ----- Cycle 18B: mixed resource tables -------------------------------------
 
 /// A mixed resource table (texture range then buffer range) is legal D3D12.
-/// When the declared layout has no consecutive per-shape table slots, the host
-/// accepts it inertly: the submission encodes, the draw still runs, the
-/// `mixed_table_unrepresentable` counter advances, `abi_refusals` stays 0, and
-/// the mix census records `buffer+texture` / `inert`.
+/// When the declared layout has one `Texture` table slot, the texture partition
+/// binds there and the buffer partition has no consecutive slot: the table is
+/// bound partially, the draw still runs, `mixed_table_unrepresentable` stays 0,
+/// `abi_refusals` stays 0, and the mix census records `buffer+texture` /
+/// `partial`.
+///
+/// The texture entry must resolve: a partially bound table fails closed with
+/// `UnknownHandle` if its bound partition names an unregistered texture. That is
+/// the production contract this case pins (the older expectation of an inert
+/// acceptance predates the partial-binding rule and used a synthetic handle).
 #[test]
 fn an_unrepresentable_mixed_table_is_inert_and_encodes() {
-    use victory_metal::macos::trace::{OUTCOME_INERT, descriptor_table_refusal_census};
+    use victory_metal::macos::trace::{
+        OUTCOME_PARTIAL, descriptor_table_refusal_census,
+    };
+
+    const MIXED_TEXTURE: u64 = 0x3000;
 
     let Some(_lock) = GpuLock::acquire() else {
         eprintln!("PARTIAL: another GPU run holds /tmp/victory-gpu.lock; proof skipped");
@@ -985,6 +995,14 @@ fn an_unrepresentable_mixed_table_is_inert_and_encodes() {
             rgba8_desc(EDGE, EDGE, TextureUsage::color_attachment(), "target"),
         )
         .expect("registry texture must create");
+    // The mixed table's texture partition must resolve to a live object: it is
+    // the partition the declared Texture slot can carry.
+    transport
+        .register_registry_texture(
+            MIXED_TEXTURE,
+            rgba8_desc(EDGE, EDGE, TextureUsage::sampled(), "mixed-source"),
+        )
+        .expect("the mixed table's texture must create");
     let side = HostPage::new(PAGE_BYTES);
     // SAFETY: the page is a live, 16 KiB-aligned allocation that outlives the
     // synchronous submissions and is unregistered before it drops.
@@ -1029,17 +1047,27 @@ fn an_unrepresentable_mixed_table_is_inert_and_encodes() {
     assert_eq!(
         transport.abi_refusal_count(),
         0,
-        "an inert mixed table is not an ABI refusal"
+        "a partially bound mixed table is not an ABI refusal"
     );
     assert_eq!(
         transport.descriptor_table_mixed_unrepresentable_count(),
-        1,
-        "the unrepresentable mix is counted"
+        0,
+        "the declared Texture slot carries the texture partition"
     );
     assert_eq!(
         transport.descriptor_table_inert_acceptance_count(),
+        0,
+        "the texture partition is bound, not accepted inertly"
+    );
+    assert_eq!(
+        transport.descriptor_table_partial_binding_count(),
         1,
-        "the inert acceptance counter accounts for it too"
+        "the table is bound partially"
+    );
+    assert_eq!(
+        transport.descriptor_table_partition_residue_entry_count(),
+        1,
+        "the buffer partition is one residue entry"
     );
     let census = descriptor_table_refusal_census();
     assert!(
@@ -1053,7 +1081,7 @@ fn an_unrepresentable_mixed_table_is_inert_and_encodes() {
     assert_eq!(entry.key.pipeline_id, HANDLE);
     assert_eq!(entry.key.wire_set, 0);
     assert_eq!(entry.key.mix_class, "buffer+texture");
-    assert_eq!(entry.key.outcome, OUTCOME_INERT);
+    assert_eq!(entry.key.outcome, OUTCOME_PARTIAL);
 
     transport
         .wait_for_gpu()
@@ -1070,10 +1098,12 @@ fn an_unrepresentable_mixed_table_is_inert_and_encodes() {
         .unregister_buffer(side_id)
         .expect("unregister the side page");
     eprintln!(
-        "mixed inert proof on {}: draws=1, mixed_unrepresentable={}, inert={}, census={}",
+        "mixed partial proof on {}: draws=1, mixed_unrepresentable={}, inert={}, partial={}, residues={}, census={}",
         info.name_str(),
         transport.descriptor_table_mixed_unrepresentable_count(),
         transport.descriptor_table_inert_acceptance_count(),
+        transport.descriptor_table_partial_binding_count(),
+        transport.descriptor_table_partition_residue_entry_count(),
         census.json_value()
     );
     reset_descriptor_table_refusal_census();

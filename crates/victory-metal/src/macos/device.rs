@@ -33,7 +33,7 @@ use crate::macos::render::{
 };
 use crate::macos::residency::ResidencySet;
 use crate::macos::retire::{BackpressureBudget, RetireQueue};
-use crate::macos::state::{self, DepthStencilCache};
+use crate::macos::state::{self, DepthStencilCache, RasterizerSource};
 use crate::macos::texture::VmTextureId;
 use crate::macos::{blit, indirect};
 use crate::root_arguments::{PlanArgumentKind, RootParameterPlan, RootPlanEntry};
@@ -4018,8 +4018,13 @@ enum PreparedRenderOp {
     DepthStencil(objc::Id),
     Viewport(RenderViewport),
     Scissor(RenderScissorRect),
-    /// Encoder-level rasterizer state (cull, winding, fill, depth bias).
-    Rasterizer(RasterizerState),
+    /// Encoder-level rasterizer state (cull, winding, fill, depth bias) and the
+    /// source that decided it: a wire `SetRasterizerState` or the state carried
+    /// by a content-hashed pipeline.
+    Rasterizer {
+        state: RasterizerState,
+        source: RasterizerSource,
+    },
     /// Stencil reference value (`OMSetStencilRef`).
     StencilRef(u8),
     /// Blend colour constant (`OMSetBlendFactor`).
@@ -8370,6 +8375,38 @@ impl<T: Copy + PartialEq> StateDedup<T> {
     }
 }
 
+/// Builds the encoder op for a wire `SetRasterizerState`.
+///
+/// The source tag is carried into the prepared stream so the execution path can
+/// call the wire entry point and the state trace can label `.../wire`.
+fn wire_rasterizer_op(
+    last: &mut StateDedup<RasterizerState>,
+    raster: RasterizerState,
+) -> Option<PreparedRenderOp> {
+    last.should_emit(raster).then_some(PreparedRenderOp::Rasterizer {
+        state: raster,
+        source: RasterizerSource::Wire,
+    })
+}
+
+/// Builds the encoder op for a content-hashed pipeline's carried rasterizer.
+///
+/// A pipeline that carries no rasterizer emits nothing: the encoder keeps
+/// Metal's default, which the state trace records as the explicit `default`
+/// source at draw time. An identical carried state is deduplicated, while a
+/// changed state is re-emitted, so consecutive draws that switch pipelines run
+/// with their own carried cull/winding.
+fn pipeline_rasterizer_op(
+    last: &mut StateDedup<RasterizerState>,
+    carried: Option<RasterizerState>,
+) -> Option<PreparedRenderOp> {
+    let state = carried?;
+    last.should_emit(state).then_some(PreparedRenderOp::Rasterizer {
+        state,
+        source: RasterizerSource::Pipeline,
+    })
+}
+
 /// Builds the replayed ops of one render sub-pass.
 ///
 /// `state_from` is the first command of the pass; commands in
@@ -8436,6 +8473,7 @@ fn build_render_ops(
             CommandV3::ClearRenderTargetView(_) | CommandV3::ClearDepthStencilView(_) => continue,
             CommandV3::SetGraphicsPipeline(pipeline) => {
                 let mut depth_state = None;
+                let mut carried_rasterizer: Option<RasterizerState> = None;
                 let state_raw;
                 if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
                     if graphics.color_formats() != color_formats {
@@ -8466,6 +8504,9 @@ fn build_render_ops(
                         resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Graphics)?;
                     check_pipeline_attachments(entry, color_formats, depth_format)?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
+                    // The content key's carried rasterizer is authoritative for
+                    // this pipeline; it is queued after the pipeline bind.
+                    carried_rasterizer = entry.state().rasterizer;
                     selected_blend = Some(None);
                     state_raw = entry.raw();
                     if !depth_overridden && entry.state().depth_format.is_some() {
@@ -8486,12 +8527,19 @@ fn build_render_ops(
                     state: state_raw,
                     depth_state,
                 });
+                // The carried rasterizer applies after the pipeline bind and
+                // before the draw. A pipeline without one emits no op: the
+                // trace records Metal's encoder default explicitly at draw time.
+                if let Some(op) = pipeline_rasterizer_op(&mut last_rasterizer, carried_rasterizer) {
+                    ops.push(op);
+                }
                 current_pipeline = true;
                 mesh_pipeline = None;
                 current_pipeline_id = pipeline.pipeline_id;
             }
             CommandV3::SetPipeline(pipeline) => {
                 let mut depth_state = None;
+                let mut carried_rasterizer: Option<RasterizerState> = None;
                 let state_raw;
                 if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
                     if graphics.color_formats() != color_formats {
@@ -8522,6 +8570,9 @@ fn build_render_ops(
                         resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Graphics)?;
                     check_pipeline_attachments(entry, color_formats, depth_format)?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
+                    // The content key's carried rasterizer is authoritative for
+                    // this pipeline; it is queued after the pipeline bind.
+                    carried_rasterizer = entry.state().rasterizer;
                     selected_blend = Some(None);
                     state_raw = entry.raw();
                     if !depth_overridden && entry.state().depth_format.is_some() {
@@ -8542,6 +8593,12 @@ fn build_render_ops(
                     state: state_raw,
                     depth_state,
                 });
+                // The carried rasterizer applies after the pipeline bind and
+                // before the draw. A pipeline without one emits no op: the
+                // trace records Metal's encoder default explicitly at draw time.
+                if let Some(op) = pipeline_rasterizer_op(&mut last_rasterizer, carried_rasterizer) {
+                    ops.push(op);
+                }
                 current_pipeline = true;
                 mesh_pipeline = None;
                 current_pipeline_id = pipeline.pipeline_id;
@@ -8618,8 +8675,8 @@ fn build_render_ops(
                 }
             }
             CommandV3::SetRasterizerState(raster) => {
-                if last_rasterizer.should_emit(*raster) {
-                    ops.push(PreparedRenderOp::Rasterizer(*raster));
+                if let Some(op) = wire_rasterizer_op(&mut last_rasterizer, *raster) {
+                    ops.push(op);
                 }
             }
             CommandV3::SetStencilRef(reference) => {
@@ -10935,8 +10992,18 @@ impl DirectMetalTransport {
                                 PreparedRenderOp::DepthStencil(raw) => {
                                     encoder.set_depth_stencil_state(*raw)?;
                                 }
-                                PreparedRenderOp::Rasterizer(raster) => {
-                                    encoder.apply_rasterizer_state(raster)?;
+                                PreparedRenderOp::Rasterizer { state: raster, source } => {
+                                    match source {
+                                        RasterizerSource::Wire => {
+                                            encoder.apply_rasterizer_state(raster)?;
+                                        }
+                                        RasterizerSource::Pipeline => {
+                                            encoder.apply_pipeline_rasterizer_state(raster)?;
+                                        }
+                                        // A default source is never emitted; the
+                                        // encoder keeps Metal's own default.
+                                        RasterizerSource::Default => {}
+                                    }
                                 }
                                 PreparedRenderOp::StencilRef(value) => {
                                     encoder.apply_stencil_ref(*value)?;
@@ -11348,9 +11415,17 @@ fn encode_indirect_render_segment(
                     objc::msg_send_void_1(enc, objc::sel(c"setDepthStencilState:"), *raw);
                 }
             }
-            PreparedRenderOp::Rasterizer(raster) => {
+            PreparedRenderOp::Rasterizer { state: raster, source } => {
                 // SAFETY: `enc` is a live render encoder.
-                unsafe { state::apply_rasterizer(enc, raster)? };
+                unsafe {
+                    match source {
+                        RasterizerSource::Wire => state::apply_rasterizer(enc, raster)?,
+                        RasterizerSource::Pipeline => {
+                            state::apply_pipeline_rasterizer(enc, raster)?
+                        }
+                        RasterizerSource::Default => {}
+                    }
+                }
             }
             PreparedRenderOp::StencilRef(value) => {
                 // SAFETY: `enc` is a live render encoder.
@@ -12739,6 +12814,68 @@ mod tests {
         assert!(!dedup.should_emit([1, 2]));
         assert!(dedup.should_emit([1, 3]));
         assert!(dedup.should_emit([1, 2]));
+    }
+
+    fn rasterizer_state(cull: crate::wire_v3::CullMode) -> crate::wire_v3::RasterizerState {
+        crate::wire_v3::RasterizerState {
+            fill: crate::wire_v3::FillMode::Solid,
+            cull,
+            front_face: crate::wire_v3::FrontFaceWinding::Clockwise,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_clip: true,
+        }
+    }
+
+    /// A wire and a pipeline-carried rasterizer are tagged with different
+    /// sources, a pipeline without one never emits an op, and consecutive
+    /// pipelines that switch state are re-emitted while an identical state is
+    /// deduplicated.
+    #[test]
+    fn rasterizer_ops_tag_wire_pipeline_and_default_sources() {
+        let back = rasterizer_state(crate::wire_v3::CullMode::Back);
+        let front = rasterizer_state(crate::wire_v3::CullMode::Front);
+        let mut last = super::StateDedup::<crate::wire_v3::RasterizerState>::default();
+
+        match super::wire_rasterizer_op(&mut last, back).expect("the first wire state emits") {
+            super::PreparedRenderOp::Rasterizer { state, source } => {
+                assert_eq!(state, back);
+                assert_eq!(source, crate::macos::state::RasterizerSource::Wire);
+            }
+            _ => panic!("expected a rasterizer op"),
+        }
+        assert!(
+            super::wire_rasterizer_op(&mut last, back).is_none(),
+            "a repeated wire state is deduplicated"
+        );
+        assert!(
+            super::pipeline_rasterizer_op(&mut last, None).is_none(),
+            "a pipeline with no carried state must not invent a default"
+        );
+
+        match super::pipeline_rasterizer_op(&mut last, Some(front))
+            .expect("a carried state emits after the pipeline")
+        {
+            super::PreparedRenderOp::Rasterizer { state, source } => {
+                assert_eq!(state, front);
+                assert_eq!(source, crate::macos::state::RasterizerSource::Pipeline);
+            }
+            _ => panic!("expected a rasterizer op"),
+        }
+        assert!(
+            super::pipeline_rasterizer_op(&mut last, Some(front)).is_none(),
+            "the same carried state is deduplicated"
+        );
+        match super::pipeline_rasterizer_op(&mut last, Some(back))
+            .expect("switching pipelines re-emits the changed state")
+        {
+            super::PreparedRenderOp::Rasterizer { state, source } => {
+                assert_eq!(state, back);
+                assert_eq!(source, crate::macos::state::RasterizerSource::Pipeline);
+            }
+            _ => panic!("expected a rasterizer op"),
+        }
     }
 
     /// Original synthetic compute source. Two entry points prove that a named
