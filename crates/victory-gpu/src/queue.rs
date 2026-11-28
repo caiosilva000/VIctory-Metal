@@ -1106,6 +1106,7 @@ mod tests {
             "clear_dsv",
             "calls",
             "dropped",
+            "barriers_noop",
             "refused",
         ] {
             assert!(
