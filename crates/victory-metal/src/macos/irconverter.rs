@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{NonNull, null_mut};
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::VmDxilCompileOutput;
 use crate::macos::cache::{
@@ -65,8 +65,11 @@ pub const MAX_METALLIB_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 /// `libmetalirconverter.dylib` file itself. Deployments that replace the dylib
 /// must set `VICTORY_IRCONVERTER_VERSION` (or pass an explicit
 /// [`ProcessWorker::with_version`]) so cached output is invalidated.
-pub const DEFAULT_CONVERTER_VERSION: &str =
-    concat!("victory-metal/", env!("CARGO_PKG_VERSION"), "/irconverter-protocol-1");
+pub const DEFAULT_CONVERTER_VERSION: &str = concat!(
+    "victory-metal/",
+    env!("CARGO_PKG_VERSION"),
+    "/irconverter-protocol-1"
+);
 
 /// One translation request handed to a [`TranslationBackend`].
 ///
@@ -156,8 +159,7 @@ enum IRShaderReflection {}
 type FnIRCompilerCreate = unsafe extern "C" fn() -> *mut IRCompiler;
 type FnIRCompilerDestroy = unsafe extern "C" fn(*mut IRCompiler);
 type FnIRCompilerSetEntryPointName = unsafe extern "C" fn(*mut IRCompiler, *const c_char);
-type FnIRObjectCreateFromDXIL =
-    unsafe extern "C" fn(*const u8, usize, c_int) -> *mut IRObject;
+type FnIRObjectCreateFromDXIL = unsafe extern "C" fn(*const u8, usize, c_int) -> *mut IRObject;
 type FnIRObjectDestroy = unsafe extern "C" fn(*mut IRObject);
 type FnIRObjectGetMetalIRShaderStage = unsafe extern "C" fn(*const IRObject) -> c_int;
 type FnIRCompilerAllocCompileAndLink = unsafe extern "C" fn(
@@ -550,9 +552,8 @@ fn compile_to_binary<'a>(
     let stage = unsafe { (api.get_stage)(input.ptr) };
     let mut err_raw: *mut IRError = null_mut();
     // SAFETY: `compiler.ptr`, `entry_c`, `input.ptr`, and `&mut err_raw` are valid pointers.
-    let air_raw = unsafe {
-        (api.compile_and_link)(compiler.ptr, entry_c.as_ptr(), input.ptr, &mut err_raw)
-    };
+    let air_raw =
+        unsafe { (api.compile_and_link)(compiler.ptr, entry_c.as_ptr(), input.ptr, &mut err_raw) };
     let _err_guard = Scoped {
         ptr: err_raw,
         drop_fn: api.err_destroy,
@@ -612,25 +613,14 @@ fn compile_to_binary<'a>(
 /// object, and it takes the stage reported by `IRObjectGetMetalIRShaderStage`.
 /// The JSON is copied into an owned `String` before the reflection object is
 /// destroyed.
-fn copy_reflection_json(
-    api: &Api,
-    air: *const IRObject,
-    stage: i32,
-) -> Result<String, MetalError> {
-    let (
-        Some(get_reflection),
-        Some(create),
-        Some(destroy),
-        Some(copy_json),
-        Some(free_string),
-    ) = (
+fn copy_reflection_json(api: &Api, air: *const IRObject, stage: i32) -> Result<String, MetalError> {
+    let (Some(get_reflection), Some(create), Some(destroy), Some(copy_json), Some(free_string)) = (
         api.reflection_get,
         api.reflection_create,
         api.reflection_destroy,
         api.reflection_json,
         api.reflection_free,
-    )
-    else {
+    ) else {
         return Err(MetalError::CompileFailed(
             "IRConverter build does not expose the reflection symbols".to_string(),
         ));
@@ -883,8 +873,7 @@ fn verify_output(
             "translation backend reflection entry does not match the request".to_string(),
         ));
     }
-    if reflection.dxil_hash != key.dxil_hash
-        || reflection.root_layout_hash != key.root_layout_hash
+    if reflection.dxil_hash != key.dxil_hash || reflection.root_layout_hash != key.root_layout_hash
     {
         return Err(MetalError::CompileFailed(
             "translation backend reflection hashes do not match the request".to_string(),
@@ -928,8 +917,7 @@ fn global_cache() -> Option<&'static DiskCache> {
                 .map(PathBuf::from)
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| {
-                        PathBuf::from(home)
-                            .join("Library/Caches/victory-metal/shader-cache")
+                        PathBuf::from(home).join("Library/Caches/victory-metal/shader-cache")
                     })
                 })
                 .unwrap_or_else(|| std::env::temp_dir().join("victory-metal-shader-cache"));
@@ -1119,11 +1107,7 @@ impl ProcessWorker {
             )));
         }
 
-        let metallib = read_limited(
-            &output,
-            MAX_METALLIB_OUTPUT_BYTES,
-            "worker metallib output",
-        )?;
+        let metallib = read_limited(&output, MAX_METALLIB_OUTPUT_BYTES, "worker metallib output")?;
         let reflection_bytes = fs::read(&reflection_path).map_err(|err| {
             MetalError::CompileFailed(format!(
                 "IRConverter worker did not write a reflection payload: {err}"
@@ -1342,8 +1326,8 @@ mod tests {
     }
 
     use crate::macos::cache::{BindingKind, TempDir, blake3_bytes, root_layout_hash};
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     #[derive(Default)]
     struct CountingBackend {
@@ -1371,10 +1355,7 @@ mod tests {
             &self.version
         }
 
-        fn translate(
-            &self,
-            request: &TranslationRequest<'_>,
-        ) -> Result<WorkerOutput, MetalError> {
+        fn translate(&self, request: &TranslationRequest<'_>) -> Result<WorkerOutput, MetalError> {
             let call = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
             if self.fail_first.load(AtomicOrdering::SeqCst) && call == 0 {
                 return Err(MetalError::CompileFailed(
@@ -1460,25 +1441,42 @@ mod tests {
         };
 
         let calls = [
-            (b"dxil-a".as_slice(), "main", Some(b"root-a".as_slice()), &options),
-            (b"dxil-b".as_slice(), "main", Some(b"root-a".as_slice()), &options),
-            (b"dxil-a".as_slice(), "other", Some(b"root-a".as_slice()), &options),
-            (b"dxil-a".as_slice(), "main", Some(b"root-b".as_slice()), &options),
+            (
+                b"dxil-a".as_slice(),
+                "main",
+                Some(b"root-a".as_slice()),
+                &options,
+            ),
+            (
+                b"dxil-b".as_slice(),
+                "main",
+                Some(b"root-a".as_slice()),
+                &options,
+            ),
+            (
+                b"dxil-a".as_slice(),
+                "other",
+                Some(b"root-a".as_slice()),
+                &options,
+            ),
+            (
+                b"dxil-a".as_slice(),
+                "main",
+                Some(b"root-b".as_slice()),
+                &options,
+            ),
             (b"dxil-a".as_slice(), "main", None, &options),
-            (b"dxil-a".as_slice(), "main", Some(b"root-a".as_slice()), &other_options),
+            (
+                b"dxil-a".as_slice(),
+                "main",
+                Some(b"root-a".as_slice()),
+                &other_options,
+            ),
         ];
         for (index, (dxil, entry, root, options)) in calls.iter().enumerate() {
-            let outcome = translate_dxil_with(
-                Some(&cache),
-                &backend,
-                dxil,
-                entry,
-                8,
-                *root,
-                options,
-                &[],
-            )
-            .unwrap_or_else(|err| panic!("translation {index} failed: {err}"));
+            let outcome =
+                translate_dxil_with(Some(&cache), &backend, dxil, entry, 8, *root, options, &[])
+                    .unwrap_or_else(|err| panic!("translation {index} failed: {err}"));
             assert!(!outcome.cache_hit, "input {index} must not be a cache hit");
             assert_eq!(backend.calls(), index + 1);
         }
@@ -1490,7 +1488,14 @@ mod tests {
         let cache = DiskCache::open(dir.path()).expect("open cache");
         let backend = CountingBackend::new();
         let options = sample_options();
-        let key = TranslationKey::new(b"dxil-corrupt", Some(b"root"), "main", 8, DEFAULT_CONVERTER_VERSION, &options);
+        let key = TranslationKey::new(
+            b"dxil-corrupt",
+            Some(b"root"),
+            "main",
+            8,
+            DEFAULT_CONVERTER_VERSION,
+            &options,
+        );
         translate_dxil_with(
             Some(&cache),
             &backend,
@@ -1724,23 +1729,18 @@ mod tests {
         let backend = CountingBackend::new();
         let options = sample_options();
         let dxil = b"dxil-hash-check";
-        let outcome = translate_dxil_with(
-            Some(&cache),
-            &backend,
-            dxil,
-            "main",
-            8,
-            None,
-            &options,
-            &[],
-        )
-        .expect("translation");
+        let outcome =
+            translate_dxil_with(Some(&cache), &backend, dxil, "main", 8, None, &options, &[])
+                .expect("translation");
         assert_eq!(outcome.reflection.dxil_hash, blake3_bytes(dxil));
         assert_eq!(outcome.reflection.root_layout_hash, root_layout_hash(None));
         assert_eq!(
             outcome.reflection.metallib_hash,
             blake3_bytes(&outcome.metallib)
         );
-        assert_eq!(outcome.reflection.metallib_bytes, outcome.metallib.len() as u64);
+        assert_eq!(
+            outcome.reflection.metallib_bytes,
+            outcome.metallib.len() as u64
+        );
     }
 }

@@ -47,18 +47,20 @@ use victory_metal::macos::bindings::{ReflectedStage, RootParameterMap, RootSigna
 use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
 use victory_metal::macos::memory_space_bind;
 use victory_metal::macos::registry::{
-    FunctionRole, PipelineStage as RegistryPipelineStage, PipelineState, StageLibrary, TextureFormat,
+    FunctionRole, PipelineStage as RegistryPipelineStage, PipelineState, StageLibrary,
+    TextureFormat,
 };
 use victory_metal::macos::title_memory::TitleRange;
 use victory_metal::macos::vertex_layout::VertexLayout;
 use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
-    BeginRenderPass, ColorAttachment, CommandV3, DrawState, LoadOp, PipelineRef,
-    PrimitiveTopology, RootConstantsV3, ScissorRect, StoreOp, SubmissionV3, VertexBuffer,
-    VertexBufferSet, Viewport,
+    BeginRenderPass, ColorAttachment, CommandV3, DrawState, LoadOp, PipelineRef, PrimitiveTopology,
+    RootConstantsV3, ScissorRect, StoreOp, SubmissionV3, VertexBuffer, VertexBufferSet, Viewport,
 };
 use victory_shader::emit::{HostShader, SignatureFlags, emit, translated_pipeline_root_signature};
-use victory_shader::native::{HwStage, NativeProgram, RootParam, RootType, StageIo, Usage, VsInput};
+use victory_shader::native::{
+    HwStage, NativeProgram, RootParam, RootType, StageIo, Usage, VsInput,
+};
 use victory_shader::{Container, FourCC, ShaderError, io, ir, resource, structure};
 
 const EDGE: u32 = 8;
@@ -342,7 +344,10 @@ impl Drop for GpuLock {
 
 fn lock_is_stale(path: &Path) -> bool {
     let owner = std::fs::read_to_string(path.join("owner")).unwrap_or_default();
-    let pid = owner.split_whitespace().next().and_then(|pid| pid.parse::<u32>().ok());
+    let pid = owner
+        .split_whitespace()
+        .next()
+        .and_then(|pid| pid.parse::<u32>().ok());
     let Some(pid) = pid else {
         // No parseable owner: reclaim only an old directory.
         return std::fs::metadata(path)
@@ -468,7 +473,10 @@ impl HostPage {
     }
 
     fn write(&mut self, offset: usize, bytes: &[u8]) {
-        assert!(offset + bytes.len() <= self.len, "host page write out of bounds");
+        assert!(
+            offset + bytes.len() <= self.len,
+            "host page write out of bounds"
+        );
         // SAFETY: the range is in bounds and `self.ptr` is live.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -546,7 +554,9 @@ fn translated_vs_draws_a_constant_pixel() {
         },
     )
     .expect("root signature");
-    let blob = signature.to_versioned_blob().expect("serialize root signature");
+    let blob = signature
+        .to_versioned_blob()
+        .expect("serialize root signature");
     let map = RootParameterMap::from_versioned_blob(&blob).expect("parse slot map");
     let vertex_container = embed_root_signature(&vertex.dxil, &blob);
     let pixel_container = embed_root_signature(&pixel.dxil, &blob);
@@ -583,9 +593,15 @@ fn translated_vs_draws_a_constant_pixel() {
 
     let transport = DirectMetalTransport::new().expect("Metal device should open");
     let target = transport
-        .create_render_target_2d(EDGE, EDGE, victory_metal::macos::render::PixelFormat::Rgba8Unorm)
+        .create_render_target_2d(
+            EDGE,
+            EDGE,
+            victory_metal::macos::render::PixelFormat::Rgba8Unorm,
+        )
         .expect("colour target");
-    let target_id = transport.register_render_target(&target).expect("register target");
+    let target_id = transport
+        .register_render_target(&target)
+        .expect("register target");
     let state = PipelineState {
         color_formats: vec![TextureFormat::Rgba8Unorm],
         depth_format: None,
@@ -653,7 +669,9 @@ fn translated_vs_draws_a_constant_pixel() {
                 }],
                 depth_stencil: None,
             }),
-            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: HANDLE }),
+            CommandV3::SetGraphicsPipeline(PipelineRef {
+                pipeline_id: HANDLE,
+            }),
             CommandV3::SetViewport(full_viewport()),
             CommandV3::SetScissor(full_scissor()),
             CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
@@ -686,14 +704,18 @@ fn translated_vs_draws_a_constant_pixel() {
         .expect("colour readback");
     for (index, pixel) in pixels.iter().enumerate() {
         assert_eq!(
-            *pixel, [255, 255, 255, 255],
+            *pixel,
+            [255, 255, 255, 255],
             "control pixel {index}: the emitted VS must rasterize"
         );
     }
     transport
         .unregister_buffer(vertex_id)
         .expect("unregister vertex page");
-    eprintln!("MEMORY_SPACE control: the emitted VS rasterized {} pixels", EDGE * EDGE);
+    eprintln!(
+        "MEMORY_SPACE control: the emitted VS rasterized {} pixels",
+        EDGE * EDGE
+    );
 }
 
 #[test]
@@ -728,7 +750,9 @@ fn translated_vs_ps_reads_guest_memory_through_the_live_page_table() {
         },
     )
     .expect("graphics root signature");
-    let blob = signature.to_versioned_blob().expect("serialize root signature");
+    let blob = signature
+        .to_versioned_blob()
+        .expect("serialize root signature");
     let map = RootParameterMap::from_versioned_blob(&blob).expect("parse slot map");
     assert_eq!(map.len(), 3, "constants b0, page table t0, bitmap u0");
 
@@ -777,16 +801,23 @@ fn translated_vs_ps_reads_guest_memory_through_the_live_page_table() {
         .expect("the emitted vertex signature lays out");
     assert_eq!(vertex_layout.attributes().len(), 1);
     assert_eq!(
-        vertex_layout.attributes()[0].index, 11,
+        vertex_layout.attributes()[0].index,
+        11,
         "the converter numbers the position input at attribute 11"
     );
     let stride = vertex_layout.attributes()[0].stride;
 
     let transport = DirectMetalTransport::new().expect("Metal device should open");
     let target = transport
-        .create_render_target_2d(EDGE, EDGE, victory_metal::macos::render::PixelFormat::Rgba8Unorm)
+        .create_render_target_2d(
+            EDGE,
+            EDGE,
+            victory_metal::macos::render::PixelFormat::Rgba8Unorm,
+        )
         .expect("colour target");
-    let target_id = transport.register_render_target(&target).expect("register target");
+    let target_id = transport
+        .register_render_target(&target)
+        .expect("register target");
 
     let state = PipelineState {
         color_formats: vec![TextureFormat::Rgba8Unorm],
@@ -884,7 +915,9 @@ fn translated_vs_ps_reads_guest_memory_through_the_live_page_table() {
                 }],
                 depth_stencil: None,
             }),
-            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: HANDLE }),
+            CommandV3::SetGraphicsPipeline(PipelineRef {
+                pipeline_id: HANDLE,
+            }),
             CommandV3::SetViewport(full_viewport()),
             CommandV3::SetScissor(full_scissor()),
             CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
@@ -911,7 +944,9 @@ fn translated_vs_ps_reads_guest_memory_through_the_live_page_table() {
             }),
             // A second pipeline selection clears the pending root arguments;
             // the draw must still re-bind the live table (the flush gate).
-            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: HANDLE }),
+            CommandV3::SetGraphicsPipeline(PipelineRef {
+                pipeline_id: HANDLE,
+            }),
             CommandV3::Draw(DrawState {
                 vertex_count: 3,
                 instance_count: 1,
@@ -939,7 +974,8 @@ fn translated_vs_ps_reads_guest_memory_through_the_live_page_table() {
         .count();
     for (index, pixel) in pixels.iter().enumerate() {
         assert_eq!(
-            *pixel, [255, 255, 255, 255],
+            *pixel,
+            [255, 255, 255, 255],
             "pixel {index}: the guest page holds 1.0f"
         );
     }

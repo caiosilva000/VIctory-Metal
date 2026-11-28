@@ -371,11 +371,7 @@ fn sampler_table() -> DescriptorTableV3 {
 }
 
 /// One full-screen draw of `pipeline` over `A` with the given tables.
-fn draw_commands(
-    pipeline: u64,
-    load: LoadOp,
-    texture: Option<u64>,
-) -> Vec<CommandV3> {
+fn draw_commands(pipeline: u64, load: LoadOp, texture: Option<u64>) -> Vec<CommandV3> {
     let mut commands = vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![color_attachment(load)],
@@ -411,7 +407,9 @@ fn self_sampled_pass_target_is_snapshotted_exactly() {
     let transport = match DirectMetalTransport::new() {
         Ok(transport) => transport,
         Err(MetalError::DeviceUnavailable) => {
-            eprintln!("SKIP: no Metal device is available; the pass-target snapshot proof did not run");
+            eprintln!(
+                "SKIP: no Metal device is available; the pass-target snapshot proof did not run"
+            );
             return;
         }
         Err(error) => panic!("Metal transport must open: {error}"),
@@ -504,7 +502,9 @@ fn self_sampled_pass_target_is_snapshotted_exactly() {
         0,
         "a pass that samples nothing is never snapshotted"
     );
-    transport.wait_for_gpu().expect("the fill pass must complete");
+    transport
+        .wait_for_gpu()
+        .expect("the fill pass must complete");
     let filled = transport
         .read_registered_texture_rgba8(TARGET)
         .expect("target readback");
@@ -622,7 +622,11 @@ fn self_sampled_pass_target_is_snapshotted_exactly() {
             &allocations,
         )
         .expect("the repeated self-sampled pass must execute");
-    assert_eq!(reply.status, ReplyStatus::Ok, "repeated self-sampled status");
+    assert_eq!(
+        reply.status,
+        ReplyStatus::Ok,
+        "repeated self-sampled status"
+    );
     assert_eq!(
         stats.blit_encoders, 1,
         "the repeated pass snapshots through one blit encoder"

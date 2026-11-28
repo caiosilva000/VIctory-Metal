@@ -940,14 +940,13 @@ fn record_present_trace_targets(
         .iter()
         .find(|event| event.destination == surface_key)
         .map_or(0, |event| event.source);
-    let (composition_source, composition_rt, composition_rt_class) =
-        classify_composition_source(
-            !source.is_null(),
-            target_is_surface,
-            copy_into_surface,
-            copy_source,
-            surface_key,
-        );
+    let (composition_source, composition_rt, composition_rt_class) = classify_composition_source(
+        !source.is_null(),
+        target_is_surface,
+        copy_into_surface,
+        copy_source,
+        surface_key,
+    );
     trace.composition_source = composition_source;
     trace.composition_source_rt = composition_rt;
     trace.composition_source_rt_class = composition_rt_class;
@@ -6117,10 +6116,7 @@ mod tests {
         let surface = token(0xA400);
         record_present_trace(surface, token(0xA500), None, false, None, None);
         let report = present_trace_report();
-        assert_eq!(
-            report.composition_source,
-            COMPOSITION_SOURCE_NEVER_SAMPLED
-        );
+        assert_eq!(report.composition_source, COMPOSITION_SOURCE_NEVER_SAMPLED);
         assert_eq!(report.composition_source_never_sampled, 1);
         assert_eq!(report.composition_source_copy, 1, "kept per class");
         assert_eq!(report.composition_source_rt, 0, "no traced RT");

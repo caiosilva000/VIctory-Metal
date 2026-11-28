@@ -106,10 +106,7 @@ pub unsafe extern "C" fn vm_register_zerocopy(
 /// # Safety
 /// `engine` must be valid and live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_unregister_buffer(
-    engine: *const VmEngine,
-    id: VmBufferId,
-) -> VmStatus {
+pub unsafe extern "C" fn vm_unregister_buffer(engine: *const VmEngine, id: VmBufferId) -> VmStatus {
     if engine.is_null() {
         return VmStatus::InvalidArg;
     }

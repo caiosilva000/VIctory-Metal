@@ -187,12 +187,13 @@ pub fn build(targets: &[Target]) -> Result<Built, BuildError> {
     let mut pages = 0u64;
     let mut previous_end: Option<u64> = None;
     for target in &sorted {
-        let end = target
-            .guest_address
-            .checked_add(target.length)
-            .ok_or(BuildError::InvalidRange {
-                guest_address: target.guest_address,
-            })?;
+        let end =
+            target
+                .guest_address
+                .checked_add(target.length)
+                .ok_or(BuildError::InvalidRange {
+                    guest_address: target.guest_address,
+                })?;
         if target.guest_address == 0
             || target.length == 0
             || !target.guest_address.is_multiple_of(PAGE_BYTES)
@@ -314,7 +315,11 @@ mod tests {
         );
         // The neighbouring page stays null.
         assert_eq!(
-            entry(&built.bytes, 1, (((address >> 16) & 0xFFF) as usize + 1) & 0xFFF),
+            entry(
+                &built.bytes,
+                1,
+                (((address >> 16) & 0xFFF) as usize + 1) & 0xFFF
+            ),
             (0, 0)
         );
     }
@@ -327,7 +332,10 @@ mod tests {
         // Both addresses share 256 MiB region 0, so the region has a block;
         // the unmapped page itself is still the null entry.
         assert_eq!(dword(&built.bytes, (unmapped >> 28) as usize), 1);
-        assert_eq!(entry(&built.bytes, 1, ((unmapped >> 16) & 0xFFF) as usize), (0, 0));
+        assert_eq!(
+            entry(&built.bytes, 1, ((unmapped >> 16) & 0xFFF) as usize),
+            (0, 0)
+        );
         // A region with no target at all keeps its level-1 entry 0, which the
         // shader turns into block 0's null entry.
         assert_eq!(dword(&built.bytes, 0x100), 0);
@@ -343,7 +351,11 @@ mod tests {
             length: PAGE_BYTES,
         };
         let built = build(&[Target::for_range(&range, 2)]).expect("build");
-        let (heap, start) = entry(&built.bytes, 1, ((range.guest_address >> 16) & 0xFFF) as usize);
+        let (heap, start) = entry(
+            &built.bytes,
+            1,
+            ((range.guest_address >> 16) & 0xFFF) as usize,
+        );
         assert_eq!(heap, 2);
         assert_eq!(
             start,

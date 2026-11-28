@@ -67,9 +67,10 @@ use victory_metal::macos::vertex_layout::{
 use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
     BeginRenderPass, ClearDepthStencilView, ClearRenderTargetView, ColorAttachment, CommandV3,
-    CompareFunction, DepthStencilAttachment, DepthStencilState, DrawIndexedState, IndexBufferBinding,
-    DrawState, IndexFormat, LoadOp, PipelineRef, PrimitiveTopology, ScissorRect, StencilFaceState,
-    StencilOperation, StoreOp, SubmissionV3, VertexBuffer, VertexBufferSet, Viewport,
+    CompareFunction, DepthStencilAttachment, DepthStencilState, DrawIndexedState, DrawState,
+    IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, PrimitiveTopology, ScissorRect,
+    StencilFaceState, StencilOperation, StoreOp, SubmissionV3, VertexBuffer, VertexBufferSet,
+    Viewport,
 };
 
 const EDGE: u32 = 64;
@@ -396,7 +397,10 @@ fn encoded_state(
 }
 
 fn bytes_of(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 /// Builds `count` interleaved vertices from `(position, colour)` pairs.
@@ -726,9 +730,7 @@ struct IndexedCase {
 /// The quadrants leave a cross-shaped gap so a pixel in the gap proves no
 /// extra geometry (a junk prefix triangle) was drawn when `first_index` is
 /// honoured.
-fn quadrant_vertices(
-    colors: [[f32; 4]; 4],
-) -> Vec<([f32; 2], [f32; 4])> {
+fn quadrant_vertices(colors: [[f32; 4]; 4]) -> Vec<([f32; 2], [f32; 4])> {
     let quadrants = [
         // bottom-left, bottom-right, top-left, top-right (Metal NDC, y up).
         ([-0.9f32, -0.9], [-0.1f32, -0.1]),
@@ -758,7 +760,10 @@ fn quadrant_indices_u16(prefix: &[u16]) -> Vec<u8> {
         let base = quad * 4;
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    indices.iter().flat_map(|index| index.to_le_bytes()).collect()
+    indices
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect()
 }
 
 fn quadrant_indices_u32(prefix: &[u32]) -> Vec<u8> {
@@ -767,7 +772,10 @@ fn quadrant_indices_u32(prefix: &[u32]) -> Vec<u8> {
         let base = quad * 4;
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    indices.iter().flat_map(|index| index.to_le_bytes()).collect()
+    indices
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect()
 }
 
 fn indexed_case(format: IndexFormat) -> IndexedCase {
@@ -781,10 +789,10 @@ fn indexed_case(format: IndexFormat) -> IndexedCase {
                 ([5.0f32, 5.0], [1.0f32, 0.0, 1.0, 1.0]),
             ];
             vertices.extend(quadrant_vertices([
-                [1.0, 0.0, 0.0, 1.0],   // red
-                [0.0, 1.0, 0.0, 1.0],   // green
-                [0.0, 0.0, 1.0, 1.0],   // blue
-                [1.0, 1.0, 0.0, 1.0],   // yellow
+                [1.0, 0.0, 0.0, 1.0], // red
+                [0.0, 1.0, 0.0, 1.0], // green
+                [0.0, 0.0, 1.0, 1.0], // blue
+                [1.0, 1.0, 0.0, 1.0], // yellow
             ]));
             IndexedCase {
                 index_bytes: quadrant_indices_u16(&[0, 5, 10]),
@@ -802,10 +810,10 @@ fn indexed_case(format: IndexFormat) -> IndexedCase {
             // 32-bit case is not a copy of the 16-bit one.
             let mut vertices = vec![([5.0f32, 5.0], [1.0f32, 1.0, 1.0, 1.0])];
             vertices.extend(quadrant_vertices([
-                [1.0, 0.0, 1.0, 1.0],   // magenta
-                [0.0, 1.0, 1.0, 1.0],   // cyan
-                [1.0, 0.5, 0.0, 1.0],   // orange
-                [1.0, 1.0, 1.0, 1.0],   // white
+                [1.0, 0.0, 1.0, 1.0], // magenta
+                [0.0, 1.0, 1.0, 1.0], // cyan
+                [1.0, 0.5, 0.0, 1.0], // orange
+                [1.0, 1.0, 1.0, 1.0], // white
             ]));
             IndexedCase {
                 index_bytes: quadrant_indices_u32(&[0]),
@@ -887,10 +895,7 @@ fn assert_quadrants(pixels: &[[u8; 4]], colors: [&[u8; 4]; 4], label: &str) {
     }
 }
 
-fn install_pipelines(
-    transport: &DirectMetalTransport,
-    metallib: &[u8],
-) {
+fn install_pipelines(transport: &DirectMetalTransport, metallib: &[u8]) {
     transport
         .register_content_hashed_graphics_pipeline(
             HANDLE_INDEXED,

@@ -292,9 +292,7 @@ fn dependent_dispatches_pipeline_three_deep() {
     );
 
     wait_until(|| fence_page.completed() >= 6, "the final fence value");
-    transport
-        .wait_for_gpu()
-        .expect("the pipeline should drain");
+    transport.wait_for_gpu().expect("the pipeline should drain");
 
     // Every dispatch incremented the counter exactly once and the last one wrote
     // the whole work buffer; nothing was lost, replayed or reordered.
@@ -324,7 +322,10 @@ fn dependent_dispatches_pipeline_three_deep() {
     );
     let after = transport.async_submit_stats();
     assert_eq!(after.in_flight, 0);
-    assert_eq!(after.retire_depth, 0, "retire queue must be empty after Present");
+    assert_eq!(
+        after.retire_depth, 0,
+        "retire queue must be empty after Present"
+    );
     assert_eq!(after.completed, 6);
     assert_eq!(after.failed, 0);
 
@@ -532,11 +533,10 @@ fn completion_is_published_only_after_the_gpu_finishes() {
         "the published completion must name the last submitted sequence exactly"
     );
     assert_eq!(transport.completed_fence(), u64::from(SUBMISSIONS));
-    transport
-        .wait_for_gpu()
-        .expect("the pipeline should drain");
+    transport.wait_for_gpu().expect("the pipeline should drain");
     assert_eq!(
-        counter.words()[0], SUBMISSIONS,
+        counter.words()[0],
+        SUBMISSIONS,
         "every submission must increment the counter exactly once"
     );
     let last = BIG_THREADS as usize - 1;
@@ -583,12 +583,7 @@ fn refused_submissions_never_publish() {
         sequence: 1,
         list: None,
         commands: vec![
-            dispatch(
-                pipeline.0,
-                1,
-                1,
-                vec![binding(STAGING_ALLOCATION, 4)],
-            ),
+            dispatch(pipeline.0, 1, 1, vec![binding(STAGING_ALLOCATION, 4)]),
             CommandV3::BeginRenderPass(victory_metal::wire_v3::BeginRenderPass {
                 colors: vec![victory_metal::wire_v3::ColorAttachment {
                     allocation_id: COUNTER_ALLOCATION,

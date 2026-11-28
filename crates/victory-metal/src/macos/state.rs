@@ -373,7 +373,11 @@ pub(crate) unsafe fn apply_blend_attachment(
     // SAFETY: the caller guarantees a live attachment descriptor; every value
     // is a documented `MTLBlendFactor`/`MTLBlendOperation`/mask encoding.
     unsafe {
-        objc::msg_send_void_u8(attachment, objc::sel(c"setBlendingEnabled:"), u8::from(state.enable));
+        objc::msg_send_void_u8(
+            attachment,
+            objc::sel(c"setBlendingEnabled:"),
+            u8::from(state.enable),
+        );
         objc::msg_send_void_usize(
             attachment,
             objc::sel(c"setSourceRGBBlendFactor:"),
@@ -649,11 +653,7 @@ pub(crate) unsafe fn apply_blend_color(enc: objc::Id, color: [f32; 4]) -> Result
     }
     // SAFETY: the caller guarantees a live render encoder.
     unsafe {
-        msg_send_void_color4_f32(
-            enc,
-            objc::sel(c"setBlendColorRed:green:blue:alpha:"),
-            color,
-        );
+        msg_send_void_color4_f32(enc, objc::sel(c"setBlendColorRed:green:blue:alpha:"), color);
     }
     Ok(())
 }

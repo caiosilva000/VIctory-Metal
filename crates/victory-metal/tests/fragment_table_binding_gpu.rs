@@ -50,8 +50,8 @@ use victory_metal::macos::trace::{
     OUTCOME_MERGED, descriptor_table_refusal_census, reset_abi_binding_telemetry,
     reset_descriptor_table_refusal_census, stage_abi_telemetry,
 };
-use victory_metal::wire::ReplyStatus;
 use victory_metal::wire::BufferBinding;
+use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
     BeginRenderPass, ColorAttachment, CommandV3, CopyBufferToTexture, DescriptorKind,
     DescriptorTableEntryV3, DescriptorTableV3, DrawState, LoadOp, PipelineRef, PrimitiveTopology,
@@ -326,11 +326,7 @@ fn assert_uniform(pixels: &[[u8; 4]], expected: [u8; 4], label: &str) {
     }
 }
 
-fn copy_to_texture(
-    allocation_id: u64,
-    destination_allocation_id: u64,
-    offset: u64,
-) -> CommandV3 {
+fn copy_to_texture(allocation_id: u64, destination_allocation_id: u64, offset: u64) -> CommandV3 {
     CommandV3::CopyBufferToTexture(CopyBufferToTexture {
         allocation_id,
         generation: 1,
@@ -427,7 +423,8 @@ fn a_reflected_fragment_table_binds_a_buffer_texture_set_exactly() {
     )
     .expect("one reflected fragment table must build");
     assert_eq!(
-        fragment.declared_tables()[0].field_bytes, 24,
+        fragment.declared_tables()[0].field_bytes,
+        24,
         "the converter's descriptor extent is carried from registration"
     );
 

@@ -972,9 +972,7 @@ fn an_srv_table_skips_a_sampler_at_the_wire_ordinal_without_a_map() {
 /// acceptance predates the partial-binding rule and used a synthetic handle).
 #[test]
 fn an_unrepresentable_mixed_table_is_inert_and_encodes() {
-    use victory_metal::macos::trace::{
-        OUTCOME_PARTIAL, descriptor_table_refusal_census,
-    };
+    use victory_metal::macos::trace::{OUTCOME_PARTIAL, descriptor_table_refusal_census};
 
     const MIXED_TEXTURE: u64 = 0x3000;
 
@@ -1114,9 +1112,7 @@ fn an_unrepresentable_mixed_table_is_inert_and_encodes() {
 /// stays 0 (the table already named a declared parameter).
 #[test]
 fn an_illegal_sampler_mix_stays_a_named_counted_refusal() {
-    use victory_metal::macos::trace::{
-        OUTCOME_REFUSED, descriptor_table_refusal_census,
-    };
+    use victory_metal::macos::trace::{OUTCOME_REFUSED, descriptor_table_refusal_census};
 
     let Some(_lock) = GpuLock::acquire() else {
         eprintln!("PARTIAL: another GPU run holds /tmp/victory-gpu.lock; proof skipped");

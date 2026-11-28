@@ -311,12 +311,11 @@ fn build(
     ranges: &[TitleRange],
     buffers: &HashMap<u64, RegisteredBuffer>,
 ) -> Result<Option<Built>, MetalError> {
-    let Some(Resolved { pairs, targets }) =
-        resolve(ranges, |id| {
-            buffers
-                .get(&id)
-                .map(|registered| (registered.len, registered.buffer.as_raw()))
-        })?
+    let Some(Resolved { pairs, targets }) = resolve(ranges, |id| {
+        buffers
+            .get(&id)
+            .map(|registered| (registered.len, registered.buffer.as_raw()))
+    })?
     else {
         return Ok(None);
     };
@@ -395,11 +394,7 @@ fn create_buffer_with(device: Id, bytes: &[u8]) -> Result<ObjcObject, MetalError
     }
     if !bytes.is_empty() {
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                contents.cast::<u8>(),
-                bytes.len(),
-            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), bytes.len());
         }
     }
     Ok(raw)
@@ -410,7 +405,9 @@ fn create_buffer_with(device: Id, bytes: &[u8]) -> Result<ObjcObject, MetalError
 /// on every device).
 fn create_zero_buffer(device: Id, len: usize) -> Result<Option<ObjcObject>, MetalError> {
     if len == 0 {
-        return Err(MetalError::InvalidArg("a title-memory buffer names no bytes"));
+        return Err(MetalError::InvalidArg(
+            "a title-memory buffer names no bytes",
+        ));
     }
     let raw = unsafe { objc::msg_send_new_buffer(device, len, 0) };
     let Some(buffer) = ObjcObject::from_retained(raw) else {
@@ -476,15 +473,10 @@ mod tests {
 
     #[test]
     fn one_unregistered_allocation_refuses_the_whole_map() {
-        let ranges = [
-            range(0x1_0000, 1, 0, PAGE),
-            range(0x2_0000, 2, 0, PAGE),
-        ];
+        let ranges = [range(0x1_0000, 1, 0, PAGE), range(0x2_0000, 2, 0, PAGE)];
         let raw = 0x1000usize as Id;
-        let resolved = resolve(&ranges, |id| {
-            (id == 1).then_some((PAGE as usize, raw))
-        })
-        .expect("resolution");
+        let resolved =
+            resolve(&ranges, |id| (id == 1).then_some((PAGE as usize, raw))).expect("resolution");
         assert!(resolved.is_none(), "no partial table is ever built");
     }
 
@@ -504,9 +496,17 @@ mod tests {
         assert_eq!(memory.stats().updates, 1);
         assert_eq!(memory.stats().ranges, 1);
         memory.set_map(1, ranges.clone());
-        assert_eq!(memory.stats().updates, 1, "an identical application is a no-op");
+        assert_eq!(
+            memory.stats().updates,
+            1,
+            "an identical application is a no-op"
+        );
         memory.set_map(2, ranges.clone());
-        assert_eq!(memory.stats().updates, 2, "a changed generation is an update");
+        assert_eq!(
+            memory.stats().updates,
+            2,
+            "a changed generation is an update"
+        );
         memory.set_map(1, Vec::new());
         assert_eq!(memory.stats().updates, 2, "an older generation is ignored");
         assert_eq!(memory.stats().ranges, 1);
@@ -529,7 +529,11 @@ mod tests {
             "no map leaves the zero fallback"
         );
         let after = crate::macos::memory_space_bind::telemetry();
-        assert_eq!(after.requests, before.requests + 1, "the flush asked for a table");
+        assert_eq!(
+            after.requests,
+            before.requests + 1,
+            "the flush asked for a table"
+        );
         assert_eq!(after.no_map, before.no_map + 1, "and there was no map");
         assert_eq!(after.misses, before.misses, "no map is not a refused build");
         assert_eq!(after.bindings, before.bindings, "nothing was bound");

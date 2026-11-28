@@ -477,7 +477,6 @@ fn a_zero_draw_over_a_nonzero_clear_is_drew_zeros() {
     let _ = target;
 }
 
-
 // ---------------------------------------------------------------------------
 // Cycle 18B: the encoder-state trace (`VICTORY_METAL_STATE_TRACE=1`).
 //
@@ -721,7 +720,8 @@ impl Drop for SampledTextureTemp {
 }
 
 fn sampled_texture_metallib(dir: &Path, source_text: &str) -> Vec<u8> {
-    let metal = sampled_texture_tool("metal").expect("the Metal toolchain (metal) must be installed");
+    let metal =
+        sampled_texture_tool("metal").expect("the Metal toolchain (metal) must be installed");
     let metallib =
         sampled_texture_tool("metallib").expect("the Metal toolchain (metallib) must be installed");
     let source = dir.join("sampled_texture.metal");
@@ -918,7 +918,9 @@ fn a_nonzero_bound_texture_is_classified_nonzero_with_exact_counts() {
                 }],
                 depth_stencil: None,
             }),
-            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: HANDLE }),
+            CommandV3::SetGraphicsPipeline(PipelineRef {
+                pipeline_id: HANDLE,
+            }),
             CommandV3::SetViewport(Viewport {
                 x: 0.0,
                 y: 0.0,
@@ -957,7 +959,8 @@ fn a_nonzero_bound_texture_is_classified_nonzero_with_exact_counts() {
 
     let record = trace::last_record().expect("the draw was described");
     assert_eq!(
-        record.texture_bindings.len, 1,
+        record.texture_bindings.len,
+        1,
         "the fragment bound one texture: {}",
         record.line()
     );

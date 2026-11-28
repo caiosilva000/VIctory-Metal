@@ -253,7 +253,7 @@ use crate::wire::{
     self, BufferBinding, Command, ListIdentity, Reply, ReplyStatus, Submission, WireError,
 };
 use crate::wire_v3::{
-    decode_submission_v3, CommandV3, DescriptorTableEntryV3, SubmissionV3, PROTOCOL_VERSION_V3,
+    CommandV3, DescriptorTableEntryV3, PROTOCOL_VERSION_V3, SubmissionV3, decode_submission_v3,
 };
 
 /// Maximum payload length accepted by the transport envelope.
@@ -272,12 +272,10 @@ pub const V3_REQUEST_HEADER_LEN: usize = 16;
 pub const MAX_SUBMISSION_V3_LEN: usize = 4 * 1024 * 1024;
 /// Largest root-argument plan section a version 3 request may carry: the
 /// `plan_len: u32 LE` prefix followed by [`crate::root_arguments::MAX_ROOT_PLAN_LEN`].
-pub const MAX_ROOT_PLAN_SECTION_LEN: usize =
-    4 + crate::root_arguments::MAX_ROOT_PLAN_LEN;
+pub const MAX_ROOT_PLAN_SECTION_LEN: usize = 4 + crate::root_arguments::MAX_ROOT_PLAN_LEN;
 /// Maximum transport payload length accepted for a version 3 frame.
-pub const MAX_PAYLOAD_LEN_V3: u32 = V3_REQUEST_HEADER_LEN as u32
-    + MAX_SUBMISSION_V3_LEN as u32
-    + MAX_ROOT_PLAN_SECTION_LEN as u32;
+pub const MAX_PAYLOAD_LEN_V3: u32 =
+    V3_REQUEST_HEADER_LEN as u32 + MAX_SUBMISSION_V3_LEN as u32 + MAX_ROOT_PLAN_SECTION_LEN as u32;
 /// Frame kind of the first, authentication frame.
 pub const KIND_AUTH: u8 = 1;
 /// Frame kind for allocation registration.
@@ -896,7 +894,12 @@ impl BatchExecutor for DirectMetalTransport {
         abi: PipelineAbi,
     ) -> Result<(), MetalError> {
         DirectMetalTransport::register_content_hashed_graphics_pipeline(
-            self, handle, metallib, vertex_entry, state, abi,
+            self,
+            handle,
+            metallib,
+            vertex_entry,
+            state,
+            abi,
         )
     }
 
@@ -1070,9 +1073,7 @@ impl FileMapping {
         if !(ptr as usize).is_multiple_of(page_size) {
             // SAFETY: `ptr` is the live mapping returned by `mmap` above.
             unsafe { munmap(ptr, map_len) };
-            return Err(HostError::Config(
-                "file mapping is not device-page aligned",
-            ));
+            return Err(HostError::Config("file mapping is not device-page aligned"));
         }
 
         Ok(Self {
@@ -1252,9 +1253,7 @@ fn read_stage_file(share_dir: &Path, name: &str) -> Result<Vec<u8>, HostError> {
 static SHARED_COMPILER_POOL: OnceLock<Arc<CompilerPool>> = OnceLock::new();
 
 fn shared_compiler_pool() -> Arc<CompilerPool> {
-    Arc::clone(
-        SHARED_COMPILER_POOL.get_or_init(|| Arc::new(CompilerPool::from_env())),
-    )
+    Arc::clone(SHARED_COMPILER_POOL.get_or_init(|| Arc::new(CompilerPool::from_env())))
 }
 
 /// The shared pool's statistics, without creating it.
@@ -2878,7 +2877,10 @@ impl<E: BatchExecutor> IpcHost<E> {
                     let status = reply.status;
                     if reply.wants_reason {
                         let reason = reply.reason.as_deref().unwrap_or("").as_bytes();
-                        let len = reason.len().min(TEXTURE_REG_REASON_MAX).min(u16::MAX as usize);
+                        let len = reason
+                            .len()
+                            .min(TEXTURE_REG_REASON_MAX)
+                            .min(u16::MAX as usize);
                         let mut body = Vec::with_capacity(1 + 2 + len);
                         body.push(status);
                         body.extend_from_slice(&(len as u16).to_le_bytes());
@@ -2902,8 +2904,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                     match self.apply_title_map(&payload) {
                         Ok(()) => write_frame(&mut stream, KIND_ACK, &[0])?,
                         Err(reason) => {
-                            self.title_map_refusals =
-                                self.title_map_refusals.saturating_add(1);
+                            self.title_map_refusals = self.title_map_refusals.saturating_add(1);
                             self.last_title_refusal = Some(reason.to_string());
                             write_frame(&mut stream, KIND_ACK, &[1])?;
                         }
@@ -2942,7 +2943,11 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// deterministic point before process teardown.
     pub fn release_all(&mut self) {
         for (_, allocation) in std::mem::take(&mut self.allocations) {
-            if self.executor.unregister_window(allocation.buffer_id).is_ok() {
+            if self
+                .executor
+                .unregister_window(allocation.buffer_id)
+                .is_ok()
+            {
                 drop(allocation);
             } else {
                 // Never unmap a range whose Metal wrapper may still exist. The
@@ -3095,7 +3100,9 @@ impl<E: BatchExecutor> IpcHost<E> {
         }
 
         let mapping = FileMapping::open(&self.share_dir, id, byte_len, self.page_size)?;
-        let buffer_id = self.executor.register_window(mapping.ptr(), mapping.map_len())?;
+        let buffer_id = self
+            .executor
+            .register_window(mapping.ptr(), mapping.map_len())?;
         self.allocations.insert(
             id,
             RegisteredAllocation {
@@ -3282,7 +3289,11 @@ impl<E: BatchExecutor> IpcHost<E> {
                 REGISTRATION_REJECTED
             };
         }
-        if self.executor.register_sampler(request.id, request.desc).is_err() {
+        if self
+            .executor
+            .register_sampler(request.id, request.desc)
+            .is_err()
+        {
             return REGISTRATION_REJECTED;
         }
         self.samplers.insert(request.id, request.desc);
@@ -3305,7 +3316,11 @@ impl<E: BatchExecutor> IpcHost<E> {
         if self.surfaces.contains_key(&surface_id) || !self.textures.contains_key(&texture_id) {
             return REGISTRATION_REJECTED;
         }
-        if self.executor.register_surface(surface_id, texture_id).is_err() {
+        if self
+            .executor
+            .register_surface(surface_id, texture_id)
+            .is_err()
+        {
             return REGISTRATION_REJECTED;
         }
         self.surfaces.insert(surface_id, texture_id);
@@ -3861,31 +3876,34 @@ impl<E: BatchExecutor> IpcHost<E> {
 
     /// The first reference in `command` that fails validation, for the bounded
     /// ADR-054 diagnostic. `None` when the command is valid.
-    fn v3_first_invalid_reference(
-        &self,
-        command: &CommandV3,
-    ) -> Option<(&'static str, u64, u32)> {
+    fn v3_first_invalid_reference(&self, command: &CommandV3) -> Option<(&'static str, u64, u32)> {
         match command {
             CommandV3::Dispatch1d(dispatch) => self.first_invalid_binding(&dispatch.bindings),
             CommandV3::Dispatch3d(dispatch) => self.first_invalid_binding(&dispatch.bindings),
             CommandV3::DispatchMesh(dispatch) => self.first_invalid_binding(&dispatch.bindings),
-            CommandV3::SetDescriptorTable(table) => table.bindings.iter().find_map(|entry| {
-                match entry {
-                    DescriptorTableEntryV3::Buffer(binding) => {
-                        (!self.range_valid(
-                            binding.allocation_id,
-                            binding.generation,
-                            binding.offset,
-                            binding.length,
-                        ))
-                        .then_some(("table-buffer", binding.allocation_id, binding.generation))
-                    }
-                    DescriptorTableEntryV3::Texture(handle) => (!self.textures.contains_key(handle))
-                        .then_some(("table-texture", *handle, BASE_GENERATION)),
-                    DescriptorTableEntryV3::Sampler(handle) => (!self.samplers.contains_key(handle))
-                        .then_some(("table-sampler", *handle, BASE_GENERATION)),
-                }
-            }),
+            CommandV3::SetDescriptorTable(table) => {
+                table.bindings.iter().find_map(|entry| match entry {
+                    DescriptorTableEntryV3::Buffer(binding) => (!self.range_valid(
+                        binding.allocation_id,
+                        binding.generation,
+                        binding.offset,
+                        binding.length,
+                    ))
+                    .then_some((
+                        "table-buffer",
+                        binding.allocation_id,
+                        binding.generation,
+                    )),
+                    DescriptorTableEntryV3::Texture(handle) => (!self
+                        .textures
+                        .contains_key(handle))
+                    .then_some(("table-texture", *handle, BASE_GENERATION)),
+                    DescriptorTableEntryV3::Sampler(handle) => (!self
+                        .samplers
+                        .contains_key(handle))
+                    .then_some(("table-sampler", *handle, BASE_GENERATION)),
+                })
+            }
             CommandV3::BeginRenderPass(pass) => pass
                 .colors
                 .iter()
@@ -3897,9 +3915,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                         .filter(|depth| {
                             !self.reference_valid(depth.allocation_id, depth.generation)
                         })
-                        .map(|depth| {
-                            ("depth-attachment", depth.allocation_id, depth.generation)
-                        })
+                        .map(|depth| ("depth-attachment", depth.allocation_id, depth.generation))
                 }),
             CommandV3::SetVertexBuffers(set) => set.buffers.iter().find_map(|buffer| {
                 (!self.range_valid(
@@ -3908,7 +3924,11 @@ impl<E: BatchExecutor> IpcHost<E> {
                     buffer.offset,
                     buffer.length,
                 ))
-                .then_some(("vertex-buffer", buffer.allocation_id, buffer.generation))
+                .then_some((
+                    "vertex-buffer",
+                    buffer.allocation_id,
+                    buffer.generation,
+                ))
             }),
             CommandV3::SetIndexBuffer(binding) => (!self.range_valid(
                 binding.allocation_id,
@@ -3939,11 +3959,16 @@ impl<E: BatchExecutor> IpcHost<E> {
                 binding.offset,
                 binding.length,
             ))
-            .then_some(("dispatch-binding", binding.allocation_id, binding.generation))
+            .then_some((
+                "dispatch-binding",
+                binding.allocation_id,
+                binding.generation,
+            ))
         })
     }
 
-    fn reference_valid(&self, allocation_id: u64, generation: u32) -> bool {        if self.allocations.contains_key(&allocation_id) {
+    fn reference_valid(&self, allocation_id: u64, generation: u32) -> bool {
+        if self.allocations.contains_key(&allocation_id) {
             return generation == BASE_GENERATION;
         }
         self.textures
@@ -4080,12 +4105,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             Ok(reply) => {
                 if reply.status != ReplyStatus::Ok {
                     let reason = format!("the executor answered {:?}", reply.status);
-                    self.note_refusal(
-                        reply.status,
-                        classify_refusal(&reason),
-                        families,
-                        reason,
-                    );
+                    self.note_refusal(reply.status, classify_refusal(&reason), families, reason);
                 }
                 reply
             }
@@ -4164,11 +4184,7 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// a rejected frame left no host-side class at all. The class and the
     /// bounded reason are recorded here; the wire stays exactly one byte, so no
     /// existing guest decodes a different shape.
-    fn reject_pipeline_frame(
-        &mut self,
-        class: &'static str,
-        reason: impl Into<String>,
-    ) -> Vec<u8> {
+    fn reject_pipeline_frame(&mut self, class: &'static str, reason: impl Into<String>) -> Vec<u8> {
         let reason = bounded_gpu_reason(&reason.into());
         let reason = if reason.is_empty() {
             "the host refused the pipeline frame without a diagnostic".to_string()
@@ -4297,30 +4313,23 @@ impl<E: BatchExecutor> IpcHost<E> {
             }
         }
         let outcome = match request.kind {
-            PIPELINE_KIND_COMPUTE => self.executor.register_compute_pipeline_stages(
-                handle,
-                &stages,
-                &request.state,
-                abi,
-            ),
+            PIPELINE_KIND_COMPUTE => {
+                self.executor
+                    .register_compute_pipeline_stages(handle, &stages, &request.state, abi)
+            }
             PIPELINE_KIND_GRAPHICS => self.executor.register_graphics_pipeline_stages(
                 handle,
                 &stages,
                 &request.state,
                 abi,
             ),
-            PIPELINE_KIND_MESH => self.executor.register_mesh_pipeline_stages(
-                handle,
-                &stages,
-                &request.state,
-                abi,
-            ),
+            PIPELINE_KIND_MESH => {
+                self.executor
+                    .register_mesh_pipeline_stages(handle, &stages, &request.state, abi)
+            }
             _ => {
                 self.release_content_pipeline_handle(handle);
-                return self.reject_pipeline_frame(
-                    REFUSAL_CLASS_PROTOCOL,
-                    "unknown pipeline kind",
-                );
+                return self.reject_pipeline_frame(REFUSAL_CLASS_PROTOCOL, "unknown pipeline kind");
             }
         };
         let id = match outcome {
@@ -4463,8 +4472,9 @@ impl<E: BatchExecutor> IpcHost<E> {
                 .iter()
                 .filter(|stage| stage.stage == PIPELINE_STAGE_COMPUTE)
                 .count() as u64;
-            self.host_compute_stages_translated =
-                self.host_compute_stages_translated.saturating_add(translated);
+            self.host_compute_stages_translated = self
+                .host_compute_stages_translated
+                .saturating_add(translated);
         }
         let reflections: Vec<&[u8]> = results
             .iter()
@@ -4492,9 +4502,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                     // A root signature this host cannot parse is not a reason to
                     // lose an otherwise valid PSO: keep the title-index binding
                     // path, which is what Cycle 14 shipped, and record the gap.
-                    eprintln!(
-                        "victory-metal-host: root_signature_map_fallback reason=unparsable"
-                    );
+                    eprintln!("victory-metal-host: root_signature_map_fallback reason=unparsable");
                     self.host_translation_reason =
                         Some("root-signature map fallback: unparsable".to_string());
                     abi
@@ -4615,24 +4623,15 @@ impl<E: BatchExecutor> IpcHost<E> {
         // probe can name what the pipeline declared without a second parse.
         let declared = declared_root_counts(&abi);
         let outcome = match request.kind {
-            PIPELINE_KIND_COMPUTE => self.executor.register_compute_pipeline_stages(
-                handle,
-                &stages,
-                &state,
-                abi,
-            ),
-            PIPELINE_KIND_GRAPHICS => self.executor.register_graphics_pipeline_stages(
-                handle,
-                &stages,
-                &state,
-                abi,
-            ),
-            PIPELINE_KIND_MESH => self.executor.register_mesh_pipeline_stages(
-                handle,
-                &stages,
-                &state,
-                abi,
-            ),
+            PIPELINE_KIND_COMPUTE => self
+                .executor
+                .register_compute_pipeline_stages(handle, &stages, &state, abi),
+            PIPELINE_KIND_GRAPHICS => self
+                .executor
+                .register_graphics_pipeline_stages(handle, &stages, &state, abi),
+            PIPELINE_KIND_MESH => self
+                .executor
+                .register_mesh_pipeline_stages(handle, &stages, &state, abi),
             _ => {
                 self.release_content_pipeline_handle(handle);
                 return self.reject_host_translation("unknown pipeline kind");
@@ -4890,10 +4889,9 @@ fn abi_from_converter_reflections(
         if text.trim().is_empty() {
             return Err(format!("the {label} stage reflection is empty"));
         }
-        let layout = RootSignatureLayout::from_converter_reflection_json_detailed(text)
-            .map_err(|error| {
-                format!("the {label} stage reflection is not a usable root layout: {error}")
-            })?;
+        let layout = RootSignatureLayout::from_converter_reflection_json_detailed(text).map_err(
+            |error| format!("the {label} stage reflection is not a usable root layout: {error}"),
+        )?;
         if !layout.entry_point().is_empty() && layout.entry_point() != stage.entry {
             return Err(format!(
                 "the {label} stage reflection names a different entry point"
@@ -4907,7 +4905,9 @@ fn abi_from_converter_reflections(
                 abi.fragment = Some(layout)
             }
             PIPELINE_STAGE_MESH if request.kind == PIPELINE_KIND_MESH => abi.mesh = Some(layout),
-            PIPELINE_STAGE_OBJECT if request.kind == PIPELINE_KIND_MESH => abi.object = Some(layout),
+            PIPELINE_STAGE_OBJECT if request.kind == PIPELINE_KIND_MESH => {
+                abi.object = Some(layout)
+            }
             PIPELINE_STAGE_COMPUTE if request.kind == PIPELINE_KIND_COMPUTE => {
                 abi.compute = Some(layout)
             }
@@ -5065,10 +5065,11 @@ fn decode_v3_request(payload: &[u8]) -> Result<V3Request, V3RequestError> {
         });
     }
 
-    let declared = usize::try_from(read_u32(payload, 12)).map_err(|_| V3RequestError::Rejected {
-        sequence,
-        reason: "version 3 request length does not fit the host address space".to_string(),
-    })?;
+    let declared =
+        usize::try_from(read_u32(payload, 12)).map_err(|_| V3RequestError::Rejected {
+            sequence,
+            reason: "version 3 request length does not fit the host address space".to_string(),
+        })?;
     if declared > MAX_SUBMISSION_V3_LEN {
         return Err(V3RequestError::Rejected {
             sequence,
@@ -5088,17 +5089,14 @@ fn decode_v3_request(payload: &[u8]) -> Result<V3Request, V3RequestError> {
         });
     }
     let (submission_frame, section) = frame.split_at(declared);
-    let plan = decode_root_plan_section(section, declared).map_err(|reason| {
-        V3RequestError::Rejected {
-            sequence,
-            reason,
-        }
-    })?;
+    let plan = decode_root_plan_section(section, declared)
+        .map_err(|reason| V3RequestError::Rejected { sequence, reason })?;
 
-    let submission = decode_submission_v3(submission_frame).map_err(|error| V3RequestError::Rejected {
-        sequence,
-        reason: format!("version 3 submission frame was refused: {error}"),
-    })?;
+    let submission =
+        decode_submission_v3(submission_frame).map_err(|error| V3RequestError::Rejected {
+            sequence,
+            reason: format!("version 3 submission frame was refused: {error}"),
+        })?;
     if submission.sequence != sequence {
         return Err(V3RequestError::Rejected {
             sequence,
@@ -5132,9 +5130,7 @@ fn decode_root_plan_section(
     }
     let plan_len = usize::try_from(read_u32(section, 0)).unwrap_or(usize::MAX);
     if plan_len == 0 {
-        return Err(
-            "version 3 request carries an empty root-argument plan section".to_string(),
-        );
+        return Err("version 3 request carries an empty root-argument plan section".to_string());
     }
     if plan_len > crate::root_arguments::MAX_ROOT_PLAN_LEN {
         return Err(format!(
@@ -5510,11 +5506,10 @@ fn validate_pipeline_v3(request: &PipelineRequestV3) -> Result<(), &'static str>
                 return Err("a graphics pipeline needs vertex and pixel stages");
             }
             index_of(PIPELINE_STAGE_VERTEX).ok_or("a graphics pipeline needs a vertex stage")?;
-            let pixel = index_of(PIPELINE_STAGE_PIXEL)
-                .ok_or("a graphics pipeline needs a pixel stage")?;
-            let state =
-                PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
-                    .map_err(|_| "the graphics pipeline state is not a valid VPS1 blob")?;
+            let pixel =
+                index_of(PIPELINE_STAGE_PIXEL).ok_or("a graphics pipeline needs a pixel stage")?;
+            let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
+                .map_err(|_| "the graphics pipeline state is not a valid VPS1 blob")?;
             if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str())
                 || state.object_entry.is_some()
                 || state.color_formats.is_empty()
@@ -5535,8 +5530,8 @@ fn validate_pipeline_v3(request: &PipelineRequestV3) -> Result<(), &'static str>
                 return Err("a mesh pipeline needs mesh and pixel stages, optionally object");
             }
             index_of(PIPELINE_STAGE_MESH).ok_or("a mesh pipeline needs a mesh stage")?;
-            let pixel = index_of(PIPELINE_STAGE_PIXEL)
-                .ok_or("a mesh pipeline needs a pixel stage")?;
+            let pixel =
+                index_of(PIPELINE_STAGE_PIXEL).ok_or("a mesh pipeline needs a pixel stage")?;
             let object = index_of(PIPELINE_STAGE_OBJECT);
             let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Mesh)
                 .map_err(|_| "the mesh pipeline state is not a valid VPS1 blob")?;
@@ -5617,11 +5612,8 @@ fn validate_pipeline_v2(request: &PipelineRequestV2) -> Result<PipelineAbi, ()> 
             }
             index_of(PIPELINE_STAGE_VERTEX).ok_or(())?;
             let pixel = index_of(PIPELINE_STAGE_PIXEL).ok_or(())?;
-            let state = PipelineState::decode_for(
-                &request.state,
-                RegistryPipelineStage::Graphics,
-            )
-            .map_err(|_| ())?;
+            let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
+                .map_err(|_| ())?;
             if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str())
                 || state.object_entry.is_some()
                 || state.color_formats.is_empty()
@@ -5644,9 +5636,8 @@ fn validate_pipeline_v2(request: &PipelineRequestV2) -> Result<PipelineAbi, ()> 
             index_of(PIPELINE_STAGE_MESH).ok_or(())?;
             let pixel = index_of(PIPELINE_STAGE_PIXEL).ok_or(())?;
             let object = index_of(PIPELINE_STAGE_OBJECT);
-            let state =
-                PipelineState::decode_for(&request.state, RegistryPipelineStage::Mesh)
-                    .map_err(|_| ())?;
+            let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Mesh)
+                .map_err(|_| ())?;
             if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str()) {
                 return Err(());
             }
@@ -5723,7 +5714,9 @@ fn decode_pipeline_abi(bytes: &[u8], request: &PipelineRequestV2) -> Option<Pipe
                 abi.fragment = Some(layout)
             }
             PIPELINE_STAGE_MESH if request.kind == PIPELINE_KIND_MESH => abi.mesh = Some(layout),
-            PIPELINE_STAGE_OBJECT if request.kind == PIPELINE_KIND_MESH => abi.object = Some(layout),
+            PIPELINE_STAGE_OBJECT if request.kind == PIPELINE_KIND_MESH => {
+                abi.object = Some(layout)
+            }
             PIPELINE_STAGE_COMPUTE if request.kind == PIPELINE_KIND_COMPUTE => {
                 abi.compute = Some(layout)
             }
@@ -5774,7 +5767,9 @@ struct TextureRequest {
 fn decode_texture_request(payload: &[u8]) -> Option<TextureRequest> {
     let wants_reason = match payload.len() {
         TEXTURE_REG_PAYLOAD_LEN => false,
-        TEXTURE_REG_PAYLOAD_LEN_V2 => payload[TEXTURE_REG_PAYLOAD_LEN] & TEXTURE_REG_WANT_REASON != 0,
+        TEXTURE_REG_PAYLOAD_LEN_V2 => {
+            payload[TEXTURE_REG_PAYLOAD_LEN] & TEXTURE_REG_WANT_REASON != 0
+        }
         _ => return None,
     };
     let id = read_u64(payload, 0);
@@ -5976,7 +5971,11 @@ fn texture_usage_from_code(code: u8) -> Option<TextureUsage> {
 /// (colour attachment), so the host adds the shader-write bit those formats
 /// need for a compute write and keeps the render-target bit for an RTV. A
 /// sampled or depth use is left exactly as sent.
-fn texture_usage_for_format(code: u8, format: TextureFormat, dimension: u8) -> Option<TextureUsage> {
+fn texture_usage_for_format(
+    code: u8,
+    format: TextureFormat,
+    dimension: u8,
+) -> Option<TextureUsage> {
     let usage = texture_usage_from_code(code)?;
     if (!usage.render_target && !usage.shader_write) || format.is_depth_stencil() {
         return Some(usage);
@@ -6438,8 +6437,8 @@ mod tests {
                         _ => continue,
                     };
                     for binding in bindings {
-                        let Some(buffer) = allocations
-                            .get(&(binding.allocation_id, binding.generation))
+                        let Some(buffer) =
+                            allocations.get(&(binding.allocation_id, binding.generation))
                         else {
                             continue;
                         };
@@ -6501,10 +6500,9 @@ mod tests {
             plan: Option<&RootParameterPlan>,
         ) -> Result<Reply, MetalError> {
             let reply = self.submit_v3(submission, allocations)?;
-            self.state().v3_plans.push(
-                plan.map(|plan| plan.entries().to_vec())
-                    .unwrap_or_default(),
-            );
+            self.state()
+                .v3_plans
+                .push(plan.map(|plan| plan.entries().to_vec()).unwrap_or_default());
             Ok(reply)
         }
 
@@ -6776,8 +6774,8 @@ mod tests {
         submission: &Submission,
         list: Option<ListIdentity>,
     ) -> Reply {
-        let encoded = wire::encode_submission_with_list(submission, list)
-            .expect("encode list submission");
+        let encoded =
+            wire::encode_submission_with_list(submission, list).expect("encode list submission");
         write_frame(client, KIND_SUBMISSION, &encoded).expect("send submission");
         let (kind, payload) = read_frame(client)
             .expect("read submission reply")
@@ -6834,10 +6832,7 @@ mod tests {
         }
     }
 
-    fn roundtrip_v3(
-        client: &mut TcpStream,
-        submission: &SubmissionV3,
-    ) -> Reply {
+    fn roundtrip_v3(client: &mut TcpStream, submission: &SubmissionV3) -> Reply {
         roundtrip_v3_detail(client, submission).without_reason()
     }
 
@@ -6951,8 +6946,12 @@ mod tests {
         let mut client = connect(&server);
 
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let request = submission(1, full_binding(BYTES as u64));
@@ -7102,8 +7101,12 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("register");
         expect_ack(&mut client, true);
 
         // One byte past the exact file length is rejected without GPU work even
@@ -7172,8 +7175,12 @@ mod tests {
         let server = start(host(&dir, executor));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let identity = list_identity(10, 1);
@@ -7220,7 +7227,11 @@ mod tests {
         );
         assert_eq!(host.next_sequence, 3, "one sequence per submission");
         let state = host.executor.state();
-        assert_eq!(state.submissions, vec![first], "replay reached the executor");
+        assert_eq!(
+            state.submissions,
+            vec![first],
+            "replay reached the executor"
+        );
         assert_eq!(state.executions, 1, "replay executed GPU work");
     }
 
@@ -7233,8 +7244,12 @@ mod tests {
         let server = start(host(&dir, executor));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let identity = list_identity(11, 1);
@@ -7276,7 +7291,11 @@ mod tests {
         result.expect("session succeeds");
         assert_eq!(host.next_sequence, 3, "one sequence per submission");
         let state = host.executor.state();
-        assert_eq!(state.submissions.len(), 1, "refused list reached the executor");
+        assert_eq!(
+            state.submissions.len(),
+            1,
+            "refused list reached the executor"
+        );
         assert_eq!(state.submissions[0].sequence, 2);
         assert_eq!(state.executions, 1);
     }
@@ -7292,8 +7311,12 @@ mod tests {
         let server = start(host(&dir, executor));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         for sequence in 1..=2 {
@@ -7325,8 +7348,12 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let list_a = list_identity(21, 1);
@@ -7386,8 +7413,12 @@ mod tests {
 
         // Existing registration and submission frames still work in the same
         // session after the new opcode.
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
         let request = submission(1, full_binding(BYTES as u64));
         write_frame(
@@ -7503,7 +7534,10 @@ mod tests {
             host.executor.state().pipelines,
             vec![
                 (b"valid synthetic metallib".to_vec(), "vm_entry".to_string()),
-                (b"valid synthetic metallib".to_vec(), "vm_entry_b".to_string()),
+                (
+                    b"valid synthetic metallib".to_vec(),
+                    "vm_entry_b".to_string()
+                ),
             ],
             "only tickets 7 and 8 reached the executor"
         );
@@ -7547,15 +7581,26 @@ mod tests {
         result.expect("session succeeds");
         assert!(host.last_pipeline_rejection().is_none());
         let state = host.executor.state();
-        assert!(state.pipelines.is_empty(), "no compute load for a graphics PSO");
+        assert!(
+            state.pipelines.is_empty(),
+            "no compute load for a graphics PSO"
+        );
         assert_eq!(state.graphics_pipelines.len(), 1);
         let (handle, stages, captured_state, abi) = &state.graphics_pipelines[0];
         assert_eq!(*handle, 1);
         assert_eq!(
             stages,
             &vec![
-                (PIPELINE_STAGE_VERTEX, b"vertex metallib".to_vec(), "vs_main".to_string()),
-                (PIPELINE_STAGE_PIXEL, b"pixel metallib".to_vec(), "ps_main".to_string()),
+                (
+                    PIPELINE_STAGE_VERTEX,
+                    b"vertex metallib".to_vec(),
+                    "vs_main".to_string()
+                ),
+                (
+                    PIPELINE_STAGE_PIXEL,
+                    b"pixel metallib".to_vec(),
+                    "ps_main".to_string()
+                ),
             ],
             "the vertex and pixel functions come from their own libraries"
         );
@@ -7687,8 +7732,16 @@ mod tests {
         assert_eq!(
             stages,
             &vec![
-                (PIPELINE_STAGE_MESH, b"mesh metallib".to_vec(), "ms_main".to_string()),
-                (PIPELINE_STAGE_PIXEL, b"pixel metallib".to_vec(), "ps_main".to_string()),
+                (
+                    PIPELINE_STAGE_MESH,
+                    b"mesh metallib".to_vec(),
+                    "ms_main".to_string()
+                ),
+                (
+                    PIPELINE_STAGE_PIXEL,
+                    b"pixel metallib".to_vec(),
+                    "ps_main".to_string()
+                ),
             ]
         );
         assert_eq!(captured_state, &mesh_state());
@@ -7723,12 +7776,19 @@ mod tests {
         let (result, host) = server.handle.join().expect("server thread");
         result.expect("session succeeds");
         let state = host.executor.state();
-        assert!(state.pipelines.is_empty(), "v2 compute keeps a content handle");
+        assert!(
+            state.pipelines.is_empty(),
+            "v2 compute keeps a content handle"
+        );
         assert_eq!(state.compute_pipelines.len(), 1);
         let (_, stages, _, _) = &state.compute_pipelines[0];
         assert_eq!(
             stages,
-            &vec![(PIPELINE_STAGE_COMPUTE, b"compute metallib".to_vec(), "cs_main".to_string())]
+            &vec![(
+                PIPELINE_STAGE_COMPUTE,
+                b"compute metallib".to_vec(),
+                "cs_main".to_string()
+            )]
         );
     }
 
@@ -7988,8 +8048,7 @@ mod tests {
     #[test]
     fn idle_peer_hits_bounded_read_timeout() {
         let dir = TestDir::new();
-        let host = host(&dir, StubExecutor::new(4096))
-            .with_io_timeout(Duration::from_millis(50));
+        let host = host(&dir, StubExecutor::new(4096)).with_io_timeout(Duration::from_millis(50));
         let server = start(host);
         let client = connect(&server);
         let (result, _host) = server.handle.join().expect("server thread");
@@ -8082,8 +8141,8 @@ mod tests {
         let submission = v3_submission(7, None, full_binding(BYTES as u64));
         let frame =
             crate::wire_v3::encode_submission_v3(&submission).expect("encode v3 submission");
-        let plan = crate::root_arguments::encode_root_plan(&root_view_plan())
-            .expect("the plan encodes");
+        let plan =
+            crate::root_arguments::encode_root_plan(&root_view_plan()).expect("the plan encodes");
         let payload = v3_envelope_with_plan(7, &frame, Some(&plan));
 
         // The declared length still names exactly the submission.
@@ -8117,8 +8176,8 @@ mod tests {
         let submission = v3_submission(9, None, full_binding(BYTES as u64));
         let frame =
             crate::wire_v3::encode_submission_v3(&submission).expect("encode v3 submission");
-        let plan = crate::root_arguments::encode_root_plan(&root_view_plan())
-            .expect("the plan encodes");
+        let plan =
+            crate::root_arguments::encode_root_plan(&root_view_plan()).expect("the plan encodes");
 
         // A plan length prefix split across fewer than four bytes.
         let mut short_prefix = v3_envelope_with_plan(9, &frame, Some(&plan));
@@ -8172,16 +8231,21 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let planned = v3_submission(1, None, full_binding(BYTES as u64));
         let frame = crate::wire_v3::encode_submission_v3(&planned).expect("encode");
         let plan =
             crate::root_arguments::encode_root_plan(&root_view_plan()).expect("plan encodes");
-        let reply = roundtrip_v3_payload(&mut client, &v3_envelope_with_plan(1, &frame, Some(&plan)))
-            .without_reason();
+        let reply =
+            roundtrip_v3_payload(&mut client, &v3_envelope_with_plan(1, &frame, Some(&plan)))
+                .without_reason();
         assert_eq!(
             reply,
             Reply {
@@ -8220,8 +8284,12 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let identity = list_identity(31, 1);
@@ -8340,8 +8408,12 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
         write_frame(
             &mut client,
@@ -8433,8 +8505,12 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let identity = list_identity(32, 1);
@@ -8481,8 +8557,12 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let submission = v3_submission(1, None, full_binding(BYTES as u64));
@@ -8524,8 +8604,12 @@ mod tests {
         let server = start(host(&dir, executor));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let submission = v3_submission(1, None, full_binding(BYTES as u64));
@@ -8574,7 +8658,10 @@ mod tests {
         expect_ack(&mut client, true);
 
         for (sequence, expected_prefix) in [
-            (1u32, "Metal execution failed: internal Metal error: target texture"),
+            (
+                1u32,
+                "Metal execution failed: internal Metal error: target texture",
+            ),
             (2, "Metal execution failed: internal Metal error: aaa"),
             (3, "Metal execution failed: internal Metal error: bbb"),
             (4, "Metal execution failed: internal Metal error: ééé"),
@@ -8637,8 +8724,9 @@ mod tests {
         assert_eq!(detail.sequence, 1, "sequence echo is unchanged");
         assert_eq!(detail.status, ReplyStatus::UnknownHandle);
         assert!(
-            detail.reason.as_deref().is_some_and(|reason| reason
-                .contains("unregistered allocation, texture or sampler")),
+            detail.reason.as_deref().is_some_and(
+                |reason| reason.contains("unregistered allocation, texture or sampler")
+            ),
             "the host's validation text is carried"
         );
 
@@ -8681,8 +8769,8 @@ mod tests {
         expect_ack(&mut client, true);
 
         let submission = v3_submission(1, None, full_binding(BYTES as u64));
-        let mut frame = crate::wire_v3::encode_submission_v3(&submission)
-            .expect("encode the frame to corrupt");
+        let mut frame =
+            crate::wire_v3::encode_submission_v3(&submission).expect("encode the frame to corrupt");
         // Frame header (20) + list block (12) is the first command's opcode.
         assert!(frame.len() >= 34, "encoded frame is too short");
         frame[32..34].copy_from_slice(&0x00FFu16.to_le_bytes());
@@ -8886,7 +8974,10 @@ mod tests {
             assert!(request.desc.usage.shader_read);
             assert!(request.desc.usage.shader_write);
             assert!(request.desc.usage.render_target);
-            assert!(request.desc.validate().is_ok(), "the descriptor is accepted");
+            assert!(
+                request.desc.validate().is_ok(),
+                "the descriptor is accepted"
+            );
         }
     }
 
@@ -8923,7 +9014,10 @@ mod tests {
             decode_texture_request(&payload).expect("an 8x8x40 R32_UINT storage volume decodes");
         assert!(request.desc.usage.shader_write);
         assert!(!request.desc.usage.render_target);
-        assert!(request.desc.validate().is_ok(), "the volume descriptor is accepted");
+        assert!(
+            request.desc.validate().is_ok(),
+            "the volume descriptor is accepted"
+        );
     }
 
     /// ADR-033: every canonical table row is decodable by its kind 8 wire code,
@@ -8975,7 +9069,10 @@ mod tests {
         assert!(request.desc.usage.shader_read);
         assert!(request.desc.usage.shader_write);
         assert!(request.desc.usage.render_target);
-        assert!(request.desc.validate().is_ok(), "the descriptor is accepted");
+        assert!(
+            request.desc.validate().is_ok(),
+            "the descriptor is accepted"
+        );
     }
 
     /// A GPU `ExecutionFailed` is a per-submission refusal, not a protocol
@@ -8990,8 +9087,12 @@ mod tests {
         let server = start(host(&dir, executor));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         let first = v3_submission(1, None, full_binding(BYTES as u64));
@@ -9038,8 +9139,12 @@ mod tests {
         let server = start(host(&dir, StubExecutor::new(4096)));
         let mut client = connect(&server);
         authenticate(&mut client);
-        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64))
-            .expect("send register");
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
         expect_ack(&mut client, true);
 
         // The host expects sequence 1.
@@ -9127,8 +9232,7 @@ exit 0
     fn write_stage(dir: &TestDir, dxil: &[u8]) -> String {
         let name = stage_name(dxil);
         let path = dir.0.join(&name);
-        std::fs::create_dir_all(path.parent().expect("stage parent"))
-            .expect("create stages dir");
+        std::fs::create_dir_all(path.parent().expect("stage parent")).expect("create stages dir");
         std::fs::write(&path, dxil).expect("write stage");
         name
     }
@@ -9184,8 +9288,7 @@ exit 0
                 if reply.len() == 1 {
                     return (PIPELINE_REPLY_REJECTED, None, None);
                 }
-                let reason_len =
-                    usize::from(u16::from_le_bytes([reply[1], reply[2]]));
+                let reason_len = usize::from(u16::from_le_bytes([reply[1], reply[2]]));
                 assert_eq!(reply.len(), 3 + reason_len);
                 let reason = String::from_utf8(reply[3..].to_vec()).expect("utf8 reason");
                 assert!(reason.len() <= MAX_PIPELINE_REJECTION_REASON);
@@ -9204,7 +9307,10 @@ exit 0
         ));
         let v2 = pipeline_request_v2(
             PIPELINE_KIND_GRAPHICS,
-            &[(PIPELINE_STAGE_VERTEX, 1, "vs_main"), (PIPELINE_STAGE_PIXEL, 2, "ps_main")],
+            &[
+                (PIPELINE_STAGE_VERTEX, 1, "vs_main"),
+                (PIPELINE_STAGE_PIXEL, 2, "ps_main"),
+            ],
             &graphics_state(),
             &abi_container(&[(PIPELINE_STAGE_VERTEX, VERTEX_REFLECTION)]),
             b"{}",
@@ -9223,9 +9329,7 @@ exit 0
         let vertex_name = write_stage(&dir, vertex);
         let pixel_name = write_stage(&dir, pixel);
         let pool = host_translation_pool(&dir);
-        let server = start(
-            host(&dir, StubExecutor::new(4096)).with_compiler_pool(pool),
-        );
+        let server = start(host(&dir, StubExecutor::new(4096)).with_compiler_pool(pool));
         let mut client = connect(&server);
         authenticate(&mut client);
 
@@ -9241,7 +9345,10 @@ exit 0
         let (status, id, reason) = send_v3_pipeline(&mut client, &request);
         assert_eq!(status, PIPELINE_REPLY_OK, "reason: {reason:?}");
         let id = id.expect("registered pipeline id");
-        assert_ne!(id, 0, "a successful version 3 registration returns a real id");
+        assert_ne!(
+            id, 0,
+            "a successful version 3 registration returns a real id"
+        );
         assert!(reason.is_none());
 
         drop(client);
@@ -9278,7 +9385,11 @@ exit 0
             PIPELINE_KIND_GRAPHICS,
             &[
                 (PIPELINE_STAGE_VERTEX, "stages/not-a-hash.bin", "vs_main"),
-                (PIPELINE_STAGE_PIXEL, "stages/also-not-a-hash.bin", "ps_main"),
+                (
+                    PIPELINE_STAGE_PIXEL,
+                    "stages/also-not-a-hash.bin",
+                    "ps_main",
+                ),
             ],
             &graphics_state(),
             None,
@@ -9373,8 +9484,14 @@ exit 0
         assert!(id.is_none());
         let reason = reason.expect("bounded refusal reason");
         assert!(reason.len() <= MAX_PIPELINE_REJECTION_REASON);
-        assert!(!reason.contains('/'), "reason must not carry a path: {reason}");
-        assert!(!reason.contains("stages"), "reason must not name a file: {reason}");
+        assert!(
+            !reason.contains('/'),
+            "reason must not carry a path: {reason}"
+        );
+        assert!(
+            !reason.contains("stages"),
+            "reason must not name a file: {reason}"
+        );
 
         drop(client);
         let (result, host) = server.handle.join().expect("server thread");
@@ -9419,10 +9536,7 @@ exit 0
         malformed.pop();
         let error = validate_pipeline_v3(&request(&malformed))
             .expect_err("a truncated VCTG record is a named refusal");
-        assert!(
-            error.contains("threadgroup record is malformed"),
-            "{error}"
-        );
+        assert!(error.contains("threadgroup record is malformed"), "{error}");
     }
 
     /// A rejected reply always carries a non-empty bounded reason, even when the
@@ -9434,7 +9548,10 @@ exit 0
         let reply = host.reject_host_translation("");
         assert_eq!(reply.first().copied(), Some(PIPELINE_REPLY_REJECTED));
         let len = usize::from(u16::from_le_bytes([reply[1], reply[2]]));
-        assert!(len > 0, "a rejection carries a named reason, not zero bytes");
+        assert!(
+            len > 0,
+            "a rejection carries a named reason, not zero bytes"
+        );
         let reason = std::str::from_utf8(&reply[3..]).expect("the reason is UTF-8");
         assert!(!reason.trim().is_empty(), "the reason is not whitespace");
         assert_eq!(host.session_stats().host_pipeline_translations_refused, 1);
@@ -9547,7 +9664,10 @@ exit 0
         assert_eq!(status, PIPELINE_REPLY_REJECTED);
         assert!(id.is_none());
         let reason = reason.expect("a named reason");
-        assert!(reason.contains("threadgroup record is malformed"), "{reason}");
+        assert!(
+            reason.contains("threadgroup record is malformed"),
+            "{reason}"
+        );
 
         drop(client);
         let (result, host) = server.handle.join().expect("server thread");
@@ -9740,7 +9860,9 @@ exit 0
         );
         // A compute reason keeps the compute family.
         assert_eq!(
-            classify_refusal("compute root constants name no declared parameter in the compute root signature"),
+            classify_refusal(
+                "compute root constants name no declared parameter in the compute root signature"
+            ),
             REFUSAL_CLASS_COMPUTE_ROOT_SIGNATURE
         );
         // A neutral root reason keeps the compute family it had before the
@@ -9845,7 +9967,10 @@ exit 0
         result.expect("session succeeds");
         let stats = host.session_stats();
         assert_eq!(
-            stats.refusals.classes.get(REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE),
+            stats
+                .refusals
+                .classes
+                .get(REFUSAL_CLASS_GRAPHICS_ROOT_SIGNATURE),
             Some(&1),
             "{:?}",
             stats.refusals
@@ -9866,7 +9991,8 @@ exit 0
     /// Host pipeline-step refusals are classified too, so a translation failure
     /// is not an unnamed count beside the submission census.
     #[test]
-    fn pipeline_step_refusals_are_classified() {        assert_eq!(
+    fn pipeline_step_refusals_are_classified() {
+        assert_eq!(
             classify_pipeline_refusal("a graphics pipeline needs a vertex stage"),
             REFUSAL_CLASS_REGISTRATION
         );
@@ -9896,9 +10022,10 @@ exit 0
         let dir = TestDir::new();
         dir.write_allocation(ALLOCATION_ID, &vec![0u8; BYTES]);
         let executor = StubExecutor::new(4096);
-        executor.state().v3_failure_reasons.push(
-            "draw_indexed #3: command is not valid in a compute segment".to_string(),
-        );
+        executor
+            .state()
+            .v3_failure_reasons
+            .push("draw_indexed #3: command is not valid in a compute segment".to_string());
         let server = start(host(&dir, executor));
         let mut client = connect(&server);
         authenticate(&mut client);
@@ -10318,7 +10445,10 @@ exit 0
         assert_eq!(stats.title_map_received, 0, "a direct apply is not a frame");
         assert_eq!(stats.title_map_applied, 1);
         assert_eq!(stats.title_map_missing, 1, "allocation 9 is not registered");
-        assert_eq!(stats.title_map_published, 1, "the registered range publishes");
+        assert_eq!(
+            stats.title_map_published, 1,
+            "the registered range publishes"
+        );
         assert_eq!(stats.title_map_published_ranges, 1);
         let maps = host.executor.state().title_maps.clone();
         assert_eq!(maps.len(), 1);
@@ -10330,11 +10460,18 @@ exit 0
         host.register(&registration(9, BYTES as u64))
             .expect("register the second allocation");
         let stats = host.session_stats();
-        assert_eq!(stats.title_map_published, 2, "the later registration republishes");
+        assert_eq!(
+            stats.title_map_published, 2,
+            "the later registration republishes"
+        );
         assert_eq!(stats.title_map_published_ranges, 2);
         assert_eq!(stats.title_map_missing, 0);
         let maps = host.executor.state().title_maps.clone();
-        assert_eq!(maps.len(), 2, "the wider application replaces the narrower one");
+        assert_eq!(
+            maps.len(),
+            2,
+            "the wider application replaces the narrower one"
+        );
         assert_eq!(maps[1].0, 1, "the same generation is replaced, not bumped");
         assert_eq!(maps[1].1.len(), 2);
         assert_eq!(host.title_map_telemetry().published_ranges, 2);

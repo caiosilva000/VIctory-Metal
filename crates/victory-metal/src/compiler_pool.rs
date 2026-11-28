@@ -1156,7 +1156,9 @@ impl CompilerPool {
     ) -> Result<(WorkerReply, TranslationPath), PoolError> {
         match self.dispatch(job) {
             Ok(reply) => {
-                self.stats.legacy_translations.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .legacy_translations
+                    .fetch_add(1, Ordering::Relaxed);
                 self.remember_translation(job, TranslationPath::Legacy, None, None);
                 Ok((reply, TranslationPath::Legacy))
             }
@@ -1636,10 +1638,7 @@ fn bounded_legacy_failure(error: &PoolError) -> String {
 fn combined_fallback_reason(legacy: &str, msc: &str) -> String {
     let legacy = truncate_chars_head(legacy, 70);
     let msc = truncate_chars_head(msc, 90);
-    escape_worker_stderr(
-        format!("legacy: {legacy}; msc: {msc}").as_bytes(),
-        false,
-    )
+    escape_worker_stderr(format!("legacy: {legacy}; msc: {msc}").as_bytes(), false)
 }
 
 /// Keeps the first `max` bytes of `text` without splitting a character.
@@ -1812,13 +1811,12 @@ impl ChildIo {
                     job_id: job.id,
                     detail: "response status is not a decimal u32".to_string(),
                 })?;
-        let metallib_len: usize =
-            metallib_len
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| PoolError::Protocol {
-                    job_id: job.id,
-                    detail: "response metallib length is not a decimal usize".to_string(),
-                })?;
+        let metallib_len: usize = metallib_len
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| PoolError::Protocol {
+                job_id: job.id,
+                detail: "response metallib length is not a decimal usize".to_string(),
+            })?;
         if metallib_len > MAX_RESULT_BYTES {
             return Err(PoolError::Protocol {
                 job_id: job.id,
@@ -2855,8 +2853,7 @@ cp "$input" "$out"
             let dir = Scratch::new("legacy-wins");
             let worker = legacy_worker(dir.path());
             let msc = msc_ok(dir.path());
-            let pool =
-                CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
+            let pool = CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
 
             let dxil = b"dxil-bytes-for-legacy";
             let compiled = pool
@@ -2885,11 +2882,14 @@ cp "$input" "$out"
             let dir = Scratch::new("fallback");
             let worker = legacy_worker(dir.path());
             let msc = msc_ok(dir.path());
-            let pool =
-                CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
+            let pool = CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
 
             for (id, entry, dxil) in [
-                (1u64, "fail", &b"container-bytes-for-a-crashing-converter"[..]),
+                (
+                    1u64,
+                    "fail",
+                    &b"container-bytes-for-a-crashing-converter"[..],
+                ),
                 (2, "die", &b"container-bytes-for-a-dead-worker"[..]),
             ] {
                 let compiled = pool
@@ -2929,14 +2929,20 @@ cp "$input" "$out"
             let dir = Scratch::new("both-fail");
             let worker = legacy_worker(dir.path());
             let msc = msc_failing(dir.path());
-            let pool =
-                CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
+            let pool = CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
 
             let err = pool
                 .compile_with_reflection(&job(7, "fail", b"dxil"))
                 .expect_err("both translators failed");
             assert!(
-                matches!(err, PoolError::WorkerFailed { job_id: 7, status: 1, .. }),
+                matches!(
+                    err,
+                    PoolError::WorkerFailed {
+                        job_id: 7,
+                        status: 1,
+                        ..
+                    }
+                ),
                 "the legacy error variant must stay unchanged: {err:?}"
             );
 
@@ -2947,12 +2953,18 @@ cp "$input" "$out"
             assert!(reason.contains("msc:"), "{reason}");
             assert!(reason.contains("signal 11"), "{reason}");
             assert!(reason.contains("exit code 1"), "{reason}");
-            assert!(!reason.contains("/Users"), "paths must be scrubbed: {reason}");
+            assert!(
+                !reason.contains("/Users"),
+                "paths must be scrubbed: {reason}"
+            );
             assert!(
                 reason.chars().count() <= MAX_WORKER_STDERR_TELEMETRY_CHARS,
                 "both reasons must fit one telemetry line: {reason}"
             );
-            assert_eq!(pool.worker_stderr_for_telemetry().as_deref(), Some(reason.as_str()));
+            assert_eq!(
+                pool.worker_stderr_for_telemetry().as_deref(),
+                Some(reason.as_str())
+            );
 
             let report = pool.last_translation().expect("failure report");
             assert!(report.legacy_failure.is_some());
@@ -2969,8 +2981,7 @@ cp "$input" "$out"
             let dir = Scratch::new("unavailable");
             let worker = legacy_worker(dir.path());
             let missing = dir.path().join("metal-shaderconverter-does-not-exist");
-            let pool =
-                CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(missing));
+            let pool = CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(missing));
             assert!(pool.msc_tool_path().is_none());
 
             let err = pool
@@ -2993,8 +3004,7 @@ cp "$input" "$out"
             let dir = Scratch::new("no-reflection");
             let worker = legacy_worker(dir.path());
             let msc = msc_without_reflection(dir.path());
-            let pool =
-                CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
+            let pool = CompilerPool::new_with_msc(config(dir.path()), Some(worker), Some(msc));
 
             let err = pool
                 .compile_with_reflection(&job(4, "fail", b"dxil"))

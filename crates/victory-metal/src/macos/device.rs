@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use crate::abi::{VmBufferId, VmDeviceInfo, VmDxilCompileOutput, VmPipelineId};
 use crate::fence_page::{FencePage, FencePageMapping};
 use crate::macos::bindings::{
-    ArgumentBufferBuilder, DescriptorTableBuilder, DescriptorTableKind, ReflectedStage,
-    RootParameter, RootParameterKind, RootParameterMap, RootParameterSlot, RootSignatureLayout,
-    DEVICE_ADDRESS_BYTES, TEXTURE_DESCRIPTOR_BYTES,
+    ArgumentBufferBuilder, DEVICE_ADDRESS_BYTES, DescriptorTableBuilder, DescriptorTableKind,
+    ReflectedStage, RootParameter, RootParameterKind, RootParameterMap, RootParameterSlot,
+    RootSignatureLayout, TEXTURE_DESCRIPTOR_BYTES,
 };
 use crate::macos::irconverter;
 use crate::macos::mesh::{MeshPipeline, MeshPipelineSpec};
@@ -22,7 +22,7 @@ use crate::macos::msc::{self, MscUavDispatch};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::registry::{
     PipelineKey, PipelineRegistry, PipelineStage, RegistryError, StageLibrary, TextureDesc,
-    TextureFormat, TextureRegistry,
+    TextureFormat, TextureRegistry, TextureSubresource, TextureViewKind,
 };
 use crate::macos::render::{
     GraphicsPipeline, IndexType, LoadAction, MTL_BARRIER_SCOPE_BUFFERS, MTL_BARRIER_SCOPE_TEXTURES,
@@ -281,6 +281,11 @@ pub(crate) struct DeviceState {
     /// transport handle that is also the registry id. A handle here resolves
     /// through the registry, never through the legacy `textures` map.
     registry_textures: HashMap<u64, u64>,
+    /// Distinct `MTLTexture` view objects registered over another handle's
+    /// allocation, keyed by their own wire handle. Empty in production; the
+    /// hardware identity gate registers a view here so a pass can sample a
+    /// second object that aliases its attachment.
+    texture_views: HashMap<u64, ObjcObject>,
     /// `MTLSamplerState`s named by converted sampler descriptor tables.
     samplers: HashMap<u64, ObjcObject>,
     /// Content-hashed pipelines keyed by the wire handle a `Set*Pipeline`
@@ -701,7 +706,10 @@ static COMPLETION_BLOCK_DESCRIPTOR: CompletionBlockDescriptor = CompletionBlockD
 /// `block` must be a live [`CompletionBlock`] copied by Metal whose `state`
 /// pointer still names the transport-owned [`AsyncSubmitState`]; `command_buffer`
 /// must be the committed `MTLCommandBuffer` the handler was attached to.
-unsafe extern "C" fn completion_block_invoke(block: *mut CompletionBlock, command_buffer: objc::Id) {
+unsafe extern "C" fn completion_block_invoke(
+    block: *mut CompletionBlock,
+    command_buffer: objc::Id,
+) {
     // SAFETY: the caller is libdispatch invoking a block literal built by
     // `DirectMetalTransport::commit_async`; `state` outlives every committed
     // buffer because `Drop` waits for the pipeline to drain.
@@ -951,12 +959,7 @@ impl AsyncSubmitState {
     }
 
     /// Tracks one freshly committed command buffer.
-    fn note_commit(
-        &mut self,
-        fence: u64,
-        command_buffer: ObjcObject,
-        site: (&'static str, usize),
-    ) {
+    fn note_commit(&mut self, fence: u64, command_buffer: ObjcObject, site: (&'static str, usize)) {
         self.watermark.push(fence);
         self.held.insert(fence, command_buffer);
         self.contexts.insert(fence, site);
@@ -1278,6 +1281,10 @@ pub struct DirectMetalTransport {
     /// Hazard aliases dropped because their shape cannot be snapshotted (a
     /// multisample or 3D target, or a pixel format the renderer does not model).
     pass_target_snapshot_skips: std::sync::atomic::AtomicU64,
+    /// Identity class that matched each self-sampled alias pair, indexed by
+    /// [`PASS_TARGET_SNAPSHOT_REASON_NAMES`]: `object`, `allocation`,
+    /// `descriptor+alloc`, `descriptor`.
+    pass_target_snapshot_reasons: [std::sync::atomic::AtomicU64; 4],
     /// Cached scratch textures newest-first; see
     /// [`MAX_PASS_TARGET_SNAPSHOT_SCRATCH`].
     pass_target_scratch: Mutex<PassTargetScratchCache>,
@@ -1335,6 +1342,7 @@ impl DirectMetalTransport {
                 textures: HashMap::new(),
                 surfaces: HashMap::new(),
                 registry_textures: HashMap::new(),
+                texture_views: HashMap::new(),
                 samplers: HashMap::new(),
                 content_pipelines: HashMap::new(),
                 abis: HashMap::new(),
@@ -1366,6 +1374,7 @@ impl DirectMetalTransport {
             pass_target_snapshots: std::sync::atomic::AtomicU64::new(0),
             pass_target_snapshot_bytes: std::sync::atomic::AtomicU64::new(0),
             pass_target_snapshot_skips: std::sync::atomic::AtomicU64::new(0),
+            pass_target_snapshot_reasons: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
             pass_target_scratch: Mutex::new(PassTargetScratchCache::new()),
             pass_target_scratch_allocations: std::sync::atomic::AtomicU64::new(0),
             pass_target_scratch_reuses: std::sync::atomic::AtomicU64::new(0),
@@ -1422,6 +1431,22 @@ impl DirectMetalTransport {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Identity class counts of the alias pairs that fired hazard detection.
+    ///
+    /// Indexed by [`Self::PASS_TARGET_SNAPSHOT_REASON_NAMES`]. A class is
+    /// counted once per (attachment, sampled) pair, so it can exceed
+    /// [`Self::pass_target_snapshot_count`] when several SRV objects alias one
+    /// attachment, and it still counts a pair whose snapshot was skipped.
+    pub fn pass_target_snapshot_reason_counters(&self) -> [u64; 4] {
+        self.pass_target_snapshot_reasons
+            .each_ref()
+            .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Fixed names of [`Self::pass_target_snapshot_reason_counters`] indices.
+    pub const PASS_TARGET_SNAPSHOT_REASON_NAMES: [&'static str; 4] =
+        ["object", "allocation", "descriptor+alloc", "descriptor"];
+
     /// `(new scratch textures, scratch reuses)` for the bounded cache.
     pub fn pass_target_scratch_counters(&self) -> (u64, u64) {
         (
@@ -1434,8 +1459,7 @@ impl DirectMetalTransport {
 
     /// Root-signature arguments refused by the ABI resolvers.
     pub fn abi_refusal_count(&self) -> u64 {
-        self.abi_refusals
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.abi_refusals.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn count_abi_refusal(&self) {
@@ -1818,14 +1842,14 @@ impl DirectMetalTransport {
                     Err(full) => full,
                 }
             };
-            let oldest = budget.next(full).map_err(|error| {
-                MetalError::Backpressure {
+            let oldest = budget
+                .next(full)
+                .map_err(|error| MetalError::Backpressure {
                     capacity: error.capacity,
                     oldest: error.oldest,
                     completed: error.completed,
                     waits: error.waits,
-                }
-            })?;
+                })?;
             // The next iteration retries the push with whatever the wait made
             // visible; if it made none, the budget is one step closer to the
             // typed error above.
@@ -1867,14 +1891,10 @@ impl DirectMetalTransport {
         let started = Instant::now();
         // SAFETY: `retained` is a live retained committed `MTLCommandBuffer`, so
         // `waitUntilCompleted` blocks until it is done.
-        unsafe {
-            objc::msg_send_void_0(retained.as_raw(), objc::sel(c"waitUntilCompleted"))
-        };
+        unsafe { objc::msg_send_void_0(retained.as_raw(), objc::sel(c"waitUntilCompleted")) };
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         // SAFETY: the buffer completed above, so `status` is final.
-        let status = unsafe {
-            objc::msg_send_usize_0(retained.as_raw(), objc::sel(c"status"))
-        };
+        let status = unsafe { objc::msg_send_usize_0(retained.as_raw(), objc::sel(c"status")) };
         let mut state = self.lock_async()?;
         state.counters.backpressure_waits += 1;
         state.counters.retire_wait_micros_max = state.counters.retire_wait_micros_max.max(micros);
@@ -1945,14 +1965,11 @@ impl DirectMetalTransport {
         let started = Instant::now();
         // SAFETY: `command_buffer` is a live retained committed
         // `MTLCommandBuffer`; `waitUntilCompleted` blocks until it is done.
-        unsafe {
-            objc::msg_send_void_0(command_buffer.as_raw(), objc::sel(c"waitUntilCompleted"))
-        };
+        unsafe { objc::msg_send_void_0(command_buffer.as_raw(), objc::sel(c"waitUntilCompleted")) };
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         // SAFETY: `command_buffer` completed above, so `status` is final.
-        let status = unsafe {
-            objc::msg_send_usize_0(command_buffer.as_raw(), objc::sel(c"status"))
-        };
+        let status =
+            unsafe { objc::msg_send_usize_0(command_buffer.as_raw(), objc::sel(c"status")) };
         if let Ok(mut state) = self.async_submit.lock() {
             state.counters.backpressure_waits += 1;
             state.counters.retire_wait_micros_max =
@@ -2008,8 +2025,7 @@ impl DirectMetalTransport {
             // state machine decides whether this slot is really free.
             let still_capped = {
                 let state = self.lock_async()?;
-                state.watermark.len() >= state.cap
-                    && state.watermark.front() == Some(fence)
+                state.watermark.len() >= state.cap && state.watermark.front() == Some(fence)
             };
             if !still_capped {
                 continue;
@@ -2116,8 +2132,7 @@ impl DirectMetalTransport {
         };
         match read_back_render_target(self, &render_target) {
             Ok(bytes) => {
-                let stats =
-                    crate::macos::trace::sample_grid(&bytes, target.width, target.height);
+                let stats = crate::macos::trace::sample_grid(&bytes, target.width, target.height);
                 eprintln!("{}", stats.line());
             }
             Err(error) => {
@@ -2155,8 +2170,8 @@ impl DirectMetalTransport {
                     objc::msg_send_usize_0(raw, objc::sel(c"storageMode")),
                 )
             };
-            let color = PixelFormat::from_mtl_pixel_format(pixel_format)
-                .is_some_and(PixelFormat::is_color);
+            let color =
+                PixelFormat::from_mtl_pixel_format(pixel_format).is_some_and(PixelFormat::is_color);
             if !color {
                 crate::macos::trace::note_texture_sample(
                     sample.ordinal,
@@ -2334,8 +2349,14 @@ impl DirectMetalTransport {
         fragment_entry: &str,
         spec: &MeshPipelineSpec,
     ) -> Result<VmPipelineId, MetalError> {
-        let pipeline =
-            MeshPipeline::compile_msl(self, source, mesh_entry, object_entry, fragment_entry, spec)?;
+        let pipeline = MeshPipeline::compile_msl(
+            self,
+            source,
+            mesh_entry,
+            object_entry,
+            fragment_entry,
+            spec,
+        )?;
         self.register_mesh_pipeline(pipeline)
     }
 
@@ -2501,7 +2522,12 @@ impl DirectMetalTransport {
                         ));
                     };
                     let slot = usize::from(constants.slot);
-                    open_graphics_segment(&mut segments, &mut segment_open, pipeline, command_index);
+                    open_graphics_segment(
+                        &mut segments,
+                        &mut segment_open,
+                        pipeline,
+                        command_index,
+                    );
                     segments
                         .last_mut()
                         .expect("segment was just opened")
@@ -2521,7 +2547,12 @@ impl DirectMetalTransport {
                     else {
                         return Ok(reply(ReplyStatus::UnknownHandle));
                     };
-                    open_graphics_segment(&mut segments, &mut segment_open, pipeline, command_index);
+                    open_graphics_segment(
+                        &mut segments,
+                        &mut segment_open,
+                        pipeline,
+                        command_index,
+                    );
                     let segment = segments.last_mut().expect("segment was just opened");
                     for (offset_index, (buffer, offset, _slot)) in resolved.iter().enumerate() {
                         let index = usize::from(table.base_register)
@@ -2587,7 +2618,12 @@ impl DirectMetalTransport {
                         .enumerate()
                         .map(|(index, (buffer, offset, _slot))| (*buffer, *offset, index))
                         .collect();
-                    open_graphics_segment(&mut segments, &mut segment_open, draw.pipeline_id, command_index);
+                    open_graphics_segment(
+                        &mut segments,
+                        &mut segment_open,
+                        draw.pipeline_id,
+                        command_index,
+                    );
                     segments
                         .last_mut()
                         .expect("segment was just opened")
@@ -2623,7 +2659,12 @@ impl DirectMetalTransport {
                         .enumerate()
                         .map(|(index, (buffer, offset, _slot))| (*buffer, *offset, index))
                         .collect();
-                    open_graphics_segment(&mut segments, &mut segment_open, draw.pipeline_id, command_index);
+                    open_graphics_segment(
+                        &mut segments,
+                        &mut segment_open,
+                        draw.pipeline_id,
+                        command_index,
+                    );
                     segments
                         .last_mut()
                         .expect("segment was just opened")
@@ -4006,9 +4047,8 @@ fn same_descriptor_table(left: &RootParameterSlot, right: &RootParameterSlot) ->
     let kind_matches = left_kind == right_kind
         || left_kind == DescriptorTableKind::Unspecified
         || right_kind == DescriptorTableKind::Unspecified;
-    let space_matches = left.space() == right.space()
-        || left.space() == u32::MAX
-        || right.space() == u32::MAX;
+    let space_matches =
+        left.space() == right.space() || left.space() == u32::MAX || right.space() == u32::MAX;
     let register_matches = left.register() == right.register()
         || left.register() == u32::MAX
         || right.register() == u32::MAX;
@@ -4120,7 +4160,10 @@ struct PreparedArgumentBuffer {
 /// One validated compute-segment command.
 enum PreparedComputeOp {
     Pipeline(objc::Id),
-    Bytes { slot: usize, bytes: Vec<u8> },
+    Bytes {
+        slot: usize,
+        bytes: Vec<u8>,
+    },
     Bind(Vec<BoundRange>),
     /// One converted top-level argument buffer at its reflected buffer index.
     ArgumentBuffer(PreparedArgumentBuffer),
@@ -4182,6 +4225,9 @@ enum PreparedRenderOp {
     Pipeline {
         state: objc::Id,
         depth_state: Option<DepthState>,
+        /// Wire pipeline handle selected by this op, for per-pipeline RT
+        /// attribution. `0` only on a path that does not know it.
+        pipeline_id: u64,
     },
     /// Binds a depth/stencil state built from a wire `SetDepthStencilState`.
     /// The id is owned by the device's [`DepthStencilCache`].
@@ -4340,6 +4386,8 @@ struct PreparedRenderPass {
     trace_target: Option<crate::macos::trace::TraceTarget>,
     /// ADR-068: clear state of that attachment in this sub-pass.
     trace_clear: Option<crate::macos::trace::TraceClear>,
+    /// `swapchain` or `offscreen`: the class of the attachment the pass writes.
+    attachment_class: &'static str,
     /// ADR-053: draw-family ops this sub-pass encodes.
     draws: u32,
 }
@@ -4589,9 +4637,8 @@ fn resolve_texture(
             Ok(info) => return Some((texture.as_raw(), info)),
             Err(error) => {
                 // SAFETY: a live `MTLTexture`; `pixelFormat` is immutable.
-                let mtl = unsafe {
-                    objc::msg_send_usize_0(texture.as_raw(), objc::sel(c"pixelFormat"))
-                };
+                let mtl =
+                    unsafe { objc::msg_send_usize_0(texture.as_raw(), objc::sel(c"pixelFormat")) };
                 note_attachment_miss(format_args!(
                     "registered texture has no readable geometry id={allocation_id:#x} mtl_format={mtl} error={error}"
                 ));
@@ -4689,6 +4736,12 @@ fn note_attachment_miss(message: std::fmt::Arguments<'_>) {
 
 /// Resolves a transport texture handle through the ADR-013 texture registry.
 fn resolve_registered_texture(state: &DeviceState, handle: u64) -> Option<objc::Id> {
+    // A handle registered as a view object resolves to that distinct
+    // `MTLTexture`; production never populates this map, so every existing
+    // handle keeps its registry-only resolution.
+    if let Some(view) = state.texture_views.get(&handle) {
+        return Some(view.as_raw());
+    }
     let registry_id = *state.registry_textures.get(&handle)?;
     let registry = state.texture_registry.as_ref()?;
     registry.raw(registry_id)
@@ -4733,9 +4786,9 @@ fn resolve_indirect_arguments(
     arguments: &crate::wire_v3::IndirectArguments,
     stride: u64,
 ) -> Result<indirect::IndirectArguments, PrepareAbort> {
-    let length = arguments
-        .byte_len(stride)
-        .ok_or(MetalError::InvalidArg("indirect argument range overflows u64"))?;
+    let length = arguments.byte_len(stride).ok_or(MetalError::InvalidArg(
+        "indirect argument range overflows u64",
+    ))?;
     let (argument_buffer, argument_offset, _) = resolve_buffer_range(
         state,
         allocations,
@@ -4776,10 +4829,10 @@ fn prepare_indirect_indexed_draw(
     index_binding: &Option<(objc::Id, usize, IndexType, u64)>,
 ) -> Result<(objc::Id, usize, IndexType), PrepareAbort> {
     let Some((buffer, base_offset, index_type, _length)) = *index_binding else {
-        return Err(
-            MetalError::InvalidArg("indirect indexed draw requires a preceding SetIndexBuffer")
-                .into(),
-        );
+        return Err(MetalError::InvalidArg(
+            "indirect indexed draw requires a preceding SetIndexBuffer",
+        )
+        .into());
     };
     Ok((buffer, base_offset, index_type))
 }
@@ -4917,7 +4970,8 @@ impl AbiPending {
             record.reason = reason;
             return;
         }
-        self.source_drops.push(SourceDropRecord { wire_set, reason });
+        self.source_drops
+            .push(SourceDropRecord { wire_set, reason });
     }
 
     /// Wire tables the current draw leaves unaddressed.
@@ -5274,8 +5328,7 @@ fn descriptor_table_shape(
             _ => entry_shape = Some(shape),
         }
     }
-    let entry_shape = entry_shape
-        .ok_or(MetalError::InvalidArg("descriptor table is empty"))?;
+    let entry_shape = entry_shape.ok_or(MetalError::InvalidArg("descriptor table is empty"))?;
     match kind {
         DescriptorTableKind::Unspecified => Ok(entry_shape),
         DescriptorTableKind::Texture if entry_shape == DescriptorTableKind::Texture => {
@@ -5334,10 +5387,9 @@ fn build_descriptor_table(
     pipeline_id: u64,
 ) -> Result<PendingAbiBinding, PrepareAbort> {
     let RootParameterKind::DescriptorTable(kind) = slot.kind() else {
-        return Err(MetalError::InvalidArg(
-            "descriptor table names a non-table root parameter",
-        )
-        .into());
+        return Err(
+            MetalError::InvalidArg("descriptor table names a non-table root parameter").into(),
+        );
     };
     // A mismatch here is not a root-argument resolution failure: the table
     // already resolved to a declared parameter. It is a named refusal,
@@ -5565,9 +5617,8 @@ fn build_merged_descriptor_table(
     if bytes.is_empty() {
         return Err(MetalError::InvalidArg("descriptor table is empty").into());
     }
-    let count = u32::try_from(table.bindings.len()).map_err(|_| {
-        MetalError::InvalidArg("descriptor table entry count is outside 1..=65536")
-    })?;
+    let count = u32::try_from(table.bindings.len())
+        .map_err(|_| MetalError::InvalidArg("descriptor table entry count is outside 1..=65536"))?;
     let buffer = new_argument_buffer(device, &bytes)?;
     let address = buffer_gpu_address(buffer.as_raw());
     let length = bytes.len() as u64;
@@ -6088,10 +6139,9 @@ fn prepare_descriptor_table_bindings(
     }
 
     let RootParameterKind::DescriptorTable(declared) = slot.kind() else {
-        return Err(MetalError::InvalidArg(
-            "descriptor table names a non-table root parameter",
-        )
-        .into());
+        return Err(
+            MetalError::InvalidArg("descriptor table names a non-table root parameter").into(),
+        );
     };
     let Some(partitions) = descriptor_table_partitions(table) else {
         // Illegal: sampler entries sharing a table with views. Keep the named
@@ -6374,10 +6424,7 @@ const MEMORY_SPACE_DEFAULT_BUDGET: usize = 1 << 20;
 /// reflection has no versioned signature map). When the triple is not declared
 /// — or a table's reflected triple is `u32::MAX` — the wire index is the
 /// deterministic identity, never a silent drop.
-fn abi_parameter_index(
-    layout: &RootSignatureLayout,
-    binding: &PendingAbiBinding,
-) -> Option<usize> {
+fn abi_parameter_index(layout: &RootSignatureLayout, binding: &PendingAbiBinding) -> Option<usize> {
     let slot = binding.slot();
     // A split mixed table names its flattened parameter index explicitly: the
     // partition sits at the declared table parameter consecutive to the
@@ -6580,10 +6627,8 @@ fn resolve_planned_argument(
     if let Some(slot) = declared_root_argument(abi, entry.space, entry.register, kind) {
         return PlannedArgument::Declared(slot);
     }
-    fallback_root_argument(abi, wire_slot, kind).map_or(
-        PlannedArgument::Unresolved,
-        PlannedArgument::Fallback,
-    )
+    fallback_root_argument(abi, wire_slot, kind)
+        .map_or(PlannedArgument::Unresolved, PlannedArgument::Fallback)
 }
 
 /// The deterministic ladder a plan entry falls back to when the bound signature
@@ -6850,10 +6895,7 @@ fn set_root_constants_block(
         slot: block_slot,
         bytes: block,
         ..
-    }) = pending
-        .bindings
-        .iter_mut()
-        .find(|known| known.key() == key)
+    }) = pending.bindings.iter_mut().find(|known| known.key() == key)
     {
         // The union size is the block's declared extent; a merged write also
         // widens the recorded declaration to the union it resolved to.
@@ -7181,10 +7223,7 @@ fn bindable_root_kind_count(abi: &PipelineAbi, kind: PlanArgumentKind) -> usize 
 /// could actually fill rather than a map-only identity no shader can read.
 fn declared_root_shape(abi: &PipelineAbi) -> [u16; 3] {
     let mut counts = [0u16; 3];
-    for parameter in abi
-        .layouts()
-        .flat_map(|layout| layout.parameters().iter())
-    {
+    for parameter in abi.layouts().flat_map(|layout| layout.parameters().iter()) {
         let index = match parameter.kind() {
             RootParameterKind::Constants => 0,
             RootParameterKind::ConstantBufferView
@@ -7365,7 +7404,13 @@ fn declared_slot_summary(abi: &PipelineAbi) -> String {
                 .take(ROOT_REFUSAL_DECLARED_SLOTS)
                 .enumerate()
                 .map(|(index, slot)| {
-                    format_slot(index, slot.space(), slot.register(), slot.kind(), slot.size())
+                    format_slot(
+                        index,
+                        slot.space(),
+                        slot.register(),
+                        slot.kind(),
+                        slot.size(),
+                    )
                 })
                 .collect::<Vec<String>>(),
         ),
@@ -7378,7 +7423,13 @@ fn declared_slot_summary(abi: &PipelineAbi) -> String {
             let slots = (0..widest.min(ROOT_REFUSAL_DECLARED_SLOTS))
                 .filter_map(|index| {
                     abi.root_parameter(index).map(|slot| {
-                        format_slot(index, slot.space(), slot.register(), slot.kind(), slot.size())
+                        format_slot(
+                            index,
+                            slot.space(),
+                            slot.register(),
+                            slot.kind(),
+                            slot.size(),
+                        )
                     })
                 })
                 .collect::<Vec<String>>();
@@ -7390,7 +7441,6 @@ fn declared_slot_summary(abi: &PipelineAbi) -> String {
     }
     slots.join(", ")
 }
-
 
 /// One declared table parameter a stage layout offers for a wire table.
 ///
@@ -7419,9 +7469,7 @@ fn unique_stage_table_candidate(
         let at_ordinal = layout
             .parameters()
             .iter()
-            .filter(|parameter| {
-                matches!(parameter.kind(), RootParameterKind::DescriptorTable(_))
-            })
+            .filter(|parameter| matches!(parameter.kind(), RootParameterKind::DescriptorTable(_)))
             .nth(set);
         for parameter in [at_index, at_ordinal].into_iter().flatten() {
             let RootParameterKind::DescriptorTable(kind) = parameter.kind() else {
@@ -7507,13 +7555,7 @@ fn resolve_descriptor_table_set(
             return match descriptor_table_ladder(abi, table) {
                 DescriptorTableLadder::Declared(slot) => {
                     transport.count_plan_fallback();
-                    note_descriptor_table_event(
-                        abi,
-                        plan,
-                        pipeline_id,
-                        set,
-                        OUTCOME_PLAN_FALLBACK,
-                    );
+                    note_descriptor_table_event(abi, plan, pipeline_id, set, OUTCOME_PLAN_FALLBACK);
                     note_plan_table_fallback(pipeline_id, set, entry, &slot);
                     Ok(Some(slot))
                 }
@@ -7608,7 +7650,8 @@ fn resolve_descriptor_table_set(
     }
 
     transport.count_legacy_root_binding();
-    match descriptor_table_ladder(abi, table) {        DescriptorTableLadder::Declared(slot) => Ok(Some(slot)),
+    match descriptor_table_ladder(abi, table) {
+        DescriptorTableLadder::Declared(slot) => Ok(Some(slot)),
         DescriptorTableLadder::Ambiguous => {
             note_descriptor_table_event(
                 abi,
@@ -7618,10 +7661,10 @@ fn resolve_descriptor_table_set(
                 crate::macos::trace::OUTCOME_REFUSED,
             );
             transport.count_abi_refusal();
-            Err(MetalError::InvalidArg(
-                "descriptor table set is ambiguous across shader stages",
+            Err(
+                MetalError::InvalidArg("descriptor table set is ambiguous across shader stages")
+                    .into(),
             )
-            .into())
         }
         DescriptorTableLadder::NoTable => {
             // A translated signature expresses no table at all: there is no
@@ -7792,8 +7835,7 @@ fn note_descriptor_table_event(
     set: u16,
     outcome: &'static str,
 ) {
-    let declared_tables =
-        u16::try_from(abi.declared_descriptor_table_count()).unwrap_or(u16::MAX);
+    let declared_tables = u16::try_from(abi.declared_descriptor_table_count()).unwrap_or(u16::MAX);
     let reflected_tables =
         u16::try_from(abi.reflected_descriptor_table_total()).unwrap_or(u16::MAX);
     let map_tables = u16::try_from(abi.map_descriptor_table_count()).unwrap_or(u16::MAX);
@@ -7931,7 +7973,11 @@ fn flush_abi(
     // active stage declares a root parameter. A stage that declares one must
     // still receive a zero-filled argument buffer at `buffer(2)`, otherwise a
     // shader reading its reflected parameters sees a stale (or no) binding.
-    if pending.is_empty() && !stages.iter().any(|(_, layout)| !layout.parameters().is_empty()) {
+    if pending.is_empty()
+        && !stages
+            .iter()
+            .any(|(_, layout)| !layout.parameters().is_empty())
+    {
         settle_fragment_source_drops(&mut summary, pending, 0);
         return Ok((buffers, bytes_ops, summary));
     }
@@ -7946,7 +7992,11 @@ fn flush_abi(
             .any(|parameter| parameter.space() == victory_shader::emit::MEMORY_SPACE)
     });
     let title = if needs_title {
-        let DeviceState { title, buffers: registered, .. } = state;
+        let DeviceState {
+            title,
+            buffers: registered,
+            ..
+        } = state;
         title.binding(device, registered)?
     } else {
         None
@@ -7991,7 +8041,11 @@ fn flush_abi(
         for (index, parameter) in layout.parameters().iter().enumerate() {
             if parameter.space() == victory_shader::emit::MEMORY_SPACE && !bound[index] {
                 default_bytes = default_bytes
-                    .checked_add(parameter.size().max(crate::macos::bindings::DEVICE_ADDRESS_BYTES))
+                    .checked_add(
+                        parameter
+                            .size()
+                            .max(crate::macos::bindings::DEVICE_ADDRESS_BYTES),
+                    )
                     .ok_or(MetalError::InvalidArg(
                         "memory-space default binding size overflows",
                     ))?;
@@ -8086,11 +8140,9 @@ fn flush_abi(
                     }
                     // Re-check the converted extent against the bound range
                     // before the argument buffer points at it.
-                    let extent = u64::from(*count)
-                        .checked_mul(*stride as u64)
-                        .ok_or(MetalError::InvalidArg(
-                            "descriptor table converted extent overflows",
-                        ))?;
+                    let extent = u64::from(*count).checked_mul(*stride as u64).ok_or(
+                        MetalError::InvalidArg("descriptor table converted extent overflows"),
+                    )?;
                     if extent > *length {
                         return Err(MetalError::InvalidArg(
                             "descriptor table converted extent exceeds the bound range",
@@ -8126,8 +8178,7 @@ fn flush_abi(
             if let Some(binding) = &title {
                 let view = matches!(
                     parameter.kind(),
-                    RootParameterKind::ShaderResourceView
-                        | RootParameterKind::UnorderedAccessView
+                    RootParameterKind::ShaderResourceView | RootParameterKind::UnorderedAccessView
                 );
                 if view && parameter.register() == 0 {
                     let (address, bytes) = match parameter.kind() {
@@ -8180,11 +8231,15 @@ fn flush_abi(
                     )
                     .into());
                 }
-                let address = base.checked_add(offset as u64).ok_or(
-                    MetalError::InvalidArg("memory-space default address overflows"),
-                )?;
+                let address = base
+                    .checked_add(offset as u64)
+                    .ok_or(MetalError::InvalidArg(
+                        "memory-space default address overflows",
+                    ))?;
                 builder.set_buffer_address(index, address)?;
-                offset += parameter.size().max(crate::macos::bindings::DEVICE_ADDRESS_BYTES);
+                offset += parameter
+                    .size()
+                    .max(crate::macos::bindings::DEVICE_ADDRESS_BYTES);
             }
             resources.push((buffer.as_raw(), MTL_RESOURCE_USAGE_READ));
             tables.push(buffer);
@@ -8236,9 +8291,9 @@ fn flush_abi(
                             }
                         }
                         PendingAbiBinding::RootView { .. } => {
-                            summary.bound_bytes = summary
-                                .bound_bytes
-                                .saturating_add(u32::try_from(parameter.size()).unwrap_or(u32::MAX));
+                            summary.bound_bytes = summary.bound_bytes.saturating_add(
+                                u32::try_from(parameter.size()).unwrap_or(u32::MAX),
+                            );
                             summary.view = true;
                             if is_fragment {
                                 summary.fragment_bound_views =
@@ -8256,9 +8311,9 @@ fn flush_abi(
                             textures,
                             ..
                         } => {
-                            summary.bound_bytes = summary
-                                .bound_bytes
-                                .saturating_add(u32::try_from(parameter.size()).unwrap_or(u32::MAX));
+                            summary.bound_bytes = summary.bound_bytes.saturating_add(
+                                u32::try_from(parameter.size()).unwrap_or(u32::MAX),
+                            );
                             summary.table = true;
                             // Pass-target hazard detection: a vertex- or
                             // fragment-stage read-only table's textures are
@@ -8286,9 +8341,8 @@ fn flush_abi(
                                         RootParameterKind::DescriptorTable(_)
                                     )
                                 {
-                                    summary.fragment_texture_sources_bound = summary
-                                        .fragment_texture_sources_bound
-                                        .saturating_add(1);
+                                    summary.fragment_texture_sources_bound =
+                                        summary.fragment_texture_sources_bound.saturating_add(1);
                                     // ADR-069: describe each bound texture (format
                                     // and geometry only; the handle stays
                                     // internal and is never serialized).
@@ -8351,7 +8405,10 @@ fn flush_abi(
             heap,
             tables,
             title: title_owned,
-            resources: resources.into_iter().map(|(resource, _)| resource).collect(),
+            resources: resources
+                .into_iter()
+                .map(|(resource, _)| resource)
+                .collect(),
             sampled_textures,
         });
     }
@@ -8376,15 +8433,14 @@ fn fragment_texture_info(texture: usize) -> crate::macos::trace::TextureBindingI
             objc::msg_send_usize_0(raw, objc::sel(c"pixelFormat")),
         )
     };
-    let format = PixelFormat::from_mtl_pixel_format(pixel_format).map_or("unknown", |format| {
-        match format {
+    let format =
+        PixelFormat::from_mtl_pixel_format(pixel_format).map_or("unknown", |format| match format {
             PixelFormat::Bgra8Unorm => "bgra8unorm",
             PixelFormat::Rgba8Unorm => "rgba8unorm",
             PixelFormat::Depth32Float => "depth32float",
             PixelFormat::Depth32FloatStencil8 => "depth32float-stencil8",
             PixelFormat::Depth16Unorm => "depth16unorm",
-        }
-    });
+        });
     crate::macos::trace::TextureBindingInfo {
         texture,
         format,
@@ -8895,15 +8951,17 @@ fn prepare_compute_segment(
             CommandV3::ExecuteIndirectDispatch(dispatch) => {
                 let pso = resolve_compute_pipeline(state, dispatch.pipeline_id)?;
                 if dispatch.threads_per_group.contains(&0) {
-                    return Err(
-                        MetalError::InvalidArg("indirect dispatch threadgroup must be nonzero")
-                            .into(),
-                    );
+                    return Err(MetalError::InvalidArg(
+                        "indirect dispatch threadgroup must be nonzero",
+                    )
+                    .into());
                 }
-                let local_threads = dispatch.threads_per_group.iter().try_fold(
-                    1u64,
-                    |product, dimension| product.checked_mul(u64::from(*dimension)),
-                );
+                let local_threads = dispatch
+                    .threads_per_group
+                    .iter()
+                    .try_fold(1u64, |product, dimension| {
+                        product.checked_mul(u64::from(*dimension))
+                    });
                 let Some(local_threads) = local_threads else {
                     return Err(MetalError::InvalidArg(
                         "indirect dispatch threadgroup product overflows u64",
@@ -9026,10 +9084,9 @@ fn prepare_compute_segment(
                 if table.bindings.is_empty()
                     || table.bindings.len() > crate::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3
                 {
-                    return Err(MetalError::InvalidArg(
-                        "descriptor table needs 1..=32 bindings",
-                    )
-                    .into());
+                    return Err(
+                        MetalError::InvalidArg("descriptor table needs 1..=32 bindings").into(),
+                    );
                 }
                 if let Some(active) = abi.as_ref() {
                     // The plan entry wins; without one the deterministic
@@ -9047,10 +9104,7 @@ fn prepare_compute_segment(
                         // Named, counted inert acceptance: the bound pipeline
                         // declares no table, so this set addresses no root
                         // parameter. The batch still encodes.
-                        pending.note_inert(
-                            table.set,
-                            crate::macos::trace::DROP_NO_DECLARED_TABLE,
-                        );
+                        pending.note_inert(table.set, crate::macos::trace::DROP_NO_DECLARED_TABLE);
                         continue;
                     };
                     pending.clear_inert(table.set);
@@ -9169,9 +9223,9 @@ fn prepare_compute_segment(
                 // Never opaque: the static reason names the exact `CommandV3`
                 // opcode that reached a compute encoder it cannot encode, with
                 // no allocation on this per-command path.
-                return Err(MetalError::InvalidArg(crate::macos::render::compute_segment_rejection(
-                    command,
-                ))
+                return Err(MetalError::InvalidArg(
+                    crate::macos::render::compute_segment_rejection(command),
+                )
                 .into());
             }
         }
@@ -9230,10 +9284,8 @@ fn prepare_render_segment(
         let (texture, info) =
             resolve_texture(state, allocations, color.allocation_id, color.generation).ok_or_else(
                 || {
-                    UNKNOWN_HANDLE_ID.store(
-                        color.allocation_id,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    UNKNOWN_HANDLE_ID
+                        .store(color.allocation_id, std::sync::atomic::Ordering::Relaxed);
                     PrepareAbort::UnknownHandle
                 },
             )?;
@@ -9270,7 +9322,10 @@ fn prepare_render_segment(
                     PixelFormat::Rgba8Unorm => "rgba8unorm",
                     _ => "non_colour",
                 },
-                swapchain: state.surfaces.values().any(|surface| surface.as_raw() == texture),
+                swapchain: state
+                    .surfaces
+                    .values()
+                    .any(|surface| surface.as_raw() == texture),
             });
         }
         colors.push(RawColorAttachment {
@@ -9292,17 +9347,14 @@ fn prepare_render_segment(
             let (texture, info) =
                 resolve_texture(state, allocations, depth.allocation_id, depth.generation)
                     .ok_or_else(|| {
-                        UNKNOWN_HANDLE_ID.store(
-                            depth.allocation_id,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
+                        UNKNOWN_HANDLE_ID
+                            .store(depth.allocation_id, std::sync::atomic::Ordering::Relaxed);
                         PrepareAbort::UnknownHandle
                     })?;
             if !info.format.is_depth() {
-                return Err(MetalError::InvalidArg(
-                    "depth attachment must be a depth format",
-                )
-                .into());
+                return Err(
+                    MetalError::InvalidArg("depth attachment must be a depth format").into(),
+                );
             }
             if (info.width, info.height) != (width, height) {
                 return Err(MetalError::InvalidArg(
@@ -9436,13 +9488,12 @@ fn prepare_render_segment(
                 continuation_depth(depth.as_ref(), previous_clears, false),
             )
         };
-        let descriptor = build_mrt_render_pass_descriptor(
-            &descriptor_colors,
-            descriptor_depth.as_ref(),
-        )?;
+        let descriptor =
+            build_mrt_render_pass_descriptor(&descriptor_colors, descriptor_depth.as_ref())?;
         passes.push(PreparedRenderPass {
             descriptor,
             draws: draw_op_count(&ops),
+            attachment_class: attachment_class(trace_target),
             ops,
             trace_target,
             trace_clear: trace_clear_for(&descriptor_colors),
@@ -9476,11 +9527,11 @@ fn prepare_render_segment(
             continuation_depth(depth.as_ref(), previous_clears, true),
         )
     };
-    let final_descriptor =
-        build_mrt_render_pass_descriptor(&final_colors, final_depth.as_ref())?;
+    let final_descriptor = build_mrt_render_pass_descriptor(&final_colors, final_depth.as_ref())?;
     passes.push(PreparedRenderPass {
         descriptor: final_descriptor,
         draws: draw_op_count(&final_ops),
+        attachment_class: attachment_class(trace_target),
         ops: final_ops,
         trace_target,
         trace_clear: trace_clear_for(&final_colors),
@@ -9490,13 +9541,23 @@ fn prepare_render_segment(
     }
     Ok((passes, width, height))
 }
+/// `swapchain` when the traced attachment is a registered surface, otherwise
+/// `offscreen`. The class is a name, never a handle.
+fn attachment_class(target: Option<crate::macos::trace::TraceTarget>) -> &'static str {
+    match target {
+        Some(target) if target.swapchain => "swapchain",
+        _ => "offscreen",
+    }
+}
 /// ADR-068: clear state of the attachment the tracer samples (first colour
 /// attachment), or `None` when the pass has no colour attachment.
 fn trace_clear_for(colors: &[RawColorAttachment]) -> Option<crate::macos::trace::TraceClear> {
-    colors.first().map(|attachment| crate::macos::trace::TraceClear {
-        is_clear: matches!(attachment.load, LoadAction::Clear),
-        color: attachment.clear_color,
-    })
+    colors
+        .first()
+        .map(|attachment| crate::macos::trace::TraceClear {
+            is_clear: matches!(attachment.load, LoadAction::Clear),
+            color: attachment.clear_color,
+        })
 }
 /// Records one clear at its command index, merging adjacent clears.
 fn push_clear_group(groups: &mut Vec<(usize, Vec<ClearSpec>)>, index: usize, spec: ClearSpec) {
@@ -9520,8 +9581,7 @@ fn merge_clear_groups(
                     || position >= range.end
                     || matches!(
                         commands[position],
-                        CommandV3::ClearRenderTargetView(_)
-                            | CommandV3::ClearDepthStencilView(_)
+                        CommandV3::ClearRenderTargetView(_) | CommandV3::ClearDepthStencilView(_)
                     )
             })
         });
@@ -9648,10 +9708,11 @@ fn wire_rasterizer_op(
     last: &mut StateDedup<RasterizerState>,
     raster: RasterizerState,
 ) -> Option<PreparedRenderOp> {
-    last.should_emit(raster).then_some(PreparedRenderOp::Rasterizer {
-        state: raster,
-        source: RasterizerSource::Wire,
-    })
+    last.should_emit(raster)
+        .then_some(PreparedRenderOp::Rasterizer {
+            state: raster,
+            source: RasterizerSource::Wire,
+        })
 }
 
 /// Builds the encoder op for a content-hashed pipeline's carried rasterizer.
@@ -9666,10 +9727,11 @@ fn pipeline_rasterizer_op(
     carried: Option<RasterizerState>,
 ) -> Option<PreparedRenderOp> {
     let state = carried?;
-    last.should_emit(state).then_some(PreparedRenderOp::Rasterizer {
-        state,
-        source: RasterizerSource::Pipeline,
-    })
+    last.should_emit(state)
+        .then_some(PreparedRenderOp::Rasterizer {
+            state,
+            source: RasterizerSource::Pipeline,
+        })
 }
 
 /// Builds the replayed ops of one render sub-pass.
@@ -9774,8 +9836,11 @@ fn build_render_ops(
                 } else {
                     // Content-hashed registry pipeline: the attachment state is
                     // part of the content key and must match this pass exactly.
-                    let entry =
-                        resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Graphics)?;
+                    let entry = resolve_content_pipeline(
+                        state,
+                        pipeline.pipeline_id,
+                        PipelineStage::Graphics,
+                    )?;
                     check_pipeline_attachments(entry, color_formats, depth_format)?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     // The content key's carried rasterizer is authoritative for
@@ -9788,9 +9853,9 @@ fn build_render_ops(
                         // key is authoritative. No carried state means no gate
                         // (never an invented Less default).
                         depth_state = match entry.state().depth_stencil.as_ref() {
-                            Some(wire) => Some(DepthState::Owned(
-                                content_hashed_depth_state(transport, wire)?,
-                            )),
+                            Some(wire) => Some(DepthState::Owned(content_hashed_depth_state(
+                                transport, wire,
+                            )?)),
                             None => None,
                         };
                     }
@@ -9800,6 +9865,7 @@ fn build_render_ops(
                 ops.push(PreparedRenderOp::Pipeline {
                     state: state_raw,
                     depth_state,
+                    pipeline_id: pipeline.pipeline_id,
                 });
                 // The carried rasterizer applies after the pipeline bind and
                 // before the draw. A pipeline without one emits no op: the
@@ -9840,8 +9906,11 @@ fn build_render_ops(
                 } else {
                     // Content-hashed registry pipeline: the attachment state is
                     // part of the content key and must match this pass exactly.
-                    let entry =
-                        resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Graphics)?;
+                    let entry = resolve_content_pipeline(
+                        state,
+                        pipeline.pipeline_id,
+                        PipelineStage::Graphics,
+                    )?;
                     check_pipeline_attachments(entry, color_formats, depth_format)?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     // The content key's carried rasterizer is authoritative for
@@ -9854,9 +9923,9 @@ fn build_render_ops(
                         // key is authoritative. No carried state means no gate
                         // (never an invented Less default).
                         depth_state = match entry.state().depth_stencil.as_ref() {
-                            Some(wire) => Some(DepthState::Owned(
-                                content_hashed_depth_state(transport, wire)?,
-                            )),
+                            Some(wire) => Some(DepthState::Owned(content_hashed_depth_state(
+                                transport, wire,
+                            )?)),
                             None => None,
                         };
                     }
@@ -9866,6 +9935,7 @@ fn build_render_ops(
                 ops.push(PreparedRenderOp::Pipeline {
                     state: state_raw,
                     depth_state,
+                    pipeline_id: pipeline.pipeline_id,
                 });
                 // The carried rasterizer applies after the pipeline bind and
                 // before the draw. A pipeline without one emits no op: the
@@ -9911,9 +9981,9 @@ fn build_render_ops(
                         // key is authoritative. No carried state means no gate
                         // (never an invented Less default).
                         depth_state = match entry.state().depth_stencil.as_ref() {
-                            Some(wire) => Some(DepthState::Owned(
-                                content_hashed_depth_state(transport, wire)?,
-                            )),
+                            Some(wire) => Some(DepthState::Owned(content_hashed_depth_state(
+                                transport, wire,
+                            )?)),
                             None => None,
                         };
                     }
@@ -9923,6 +9993,7 @@ fn build_render_ops(
                 ops.push(PreparedRenderOp::Pipeline {
                     state: state_raw,
                     depth_state,
+                    pipeline_id: pipeline.pipeline_id,
                 });
                 current_pipeline = true;
                 mesh_pipeline = Some(pipeline.pipeline_id);
@@ -9940,9 +10011,7 @@ fn build_render_ops(
                 }
             }
             CommandV3::SetDepthStencilState(depth) => {
-                let raw = state
-                    .depth_states
-                    .get_or_create(transport, depth)?;
+                let raw = state.depth_states.get_or_create(transport, depth)?;
                 depth_overridden = true;
                 if last_depth_state.should_emit(raw) {
                     ops.push(PreparedRenderOp::DepthStencil(raw));
@@ -10145,10 +10214,9 @@ fn build_render_ops(
                 if table.bindings.is_empty()
                     || table.bindings.len() > crate::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3
                 {
-                    return Err(MetalError::InvalidArg(
-                        "descriptor table needs 1..=32 bindings",
-                    )
-                    .into());
+                    return Err(
+                        MetalError::InvalidArg("descriptor table needs 1..=32 bindings").into(),
+                    );
                 }
                 if let Some(active) = abi.as_ref() {
                     // The plan entry wins; without one the deterministic
@@ -10166,10 +10234,7 @@ fn build_render_ops(
                         // Named, counted inert acceptance: the bound pipeline
                         // declares no table, so this set addresses no root
                         // parameter. The batch still encodes.
-                        pending.note_inert(
-                            table.set,
-                            crate::macos::trace::DROP_NO_DECLARED_TABLE,
-                        );
+                        pending.note_inert(table.set, crate::macos::trace::DROP_NO_DECLARED_TABLE);
                         // Gate G5/G11: if the fragment stage declares no table
                         // parameter at all, this wire table has no
                         // root-parameter path. Name the missing wire concept (a
@@ -10306,9 +10371,11 @@ fn build_render_ops(
                     )
                     .into());
                 }
-                let group_counts = dispatch.checked_group_count().ok_or(
-                    MetalError::InvalidArg("mesh dispatch group counts overflow u64"),
-                )?;
+                let group_counts = dispatch
+                    .checked_group_count()
+                    .ok_or(MetalError::InvalidArg(
+                        "mesh dispatch group counts overflow u64",
+                    ))?;
                 let limit = mesh.max_total_threadgroups_per_mesh_grid;
                 if limit != 0 && group_counts > limit as u64 {
                     return Err(MetalError::InvalidArg(
@@ -11134,9 +11201,7 @@ fn check_pipeline_attachments(
         )
         .into());
     }
-    let declared_depth = declared
-        .depth_format
-        .map(TextureFormat::mtl_pixel_format);
+    let declared_depth = declared.depth_format.map(TextureFormat::mtl_pixel_format);
     if declared_depth != depth_format.map(PixelFormat::mtl_pixel_format) {
         return Err(MetalError::InvalidArg(
             "content-hashed pipeline depth format does not match the render pass",
@@ -11167,10 +11232,9 @@ fn resolve_content_pipeline(
         .ok_or(PrepareAbort::UnknownHandle)?;
     let entry = registry.get(*pipeline).ok_or(PrepareAbort::UnknownHandle)?;
     if entry.stage() != expected {
-        return Err(MetalError::InvalidArg(
-            "pipeline handle names a different pipeline stage",
-        )
-        .into());
+        return Err(
+            MetalError::InvalidArg("pipeline handle names a different pipeline stage").into(),
+        );
     }
     Ok(entry)
 }
@@ -11239,16 +11303,16 @@ fn prepare_v3(
     let mut prepared = Vec::with_capacity(plan.len());
     for segment in plan {
         match &segment.kind {
-            SegmentKind::Compute(indexes) => prepared.push(PreparedSegment::Compute(
-                prepare_compute_segment(
+            SegmentKind::Compute(indexes) => {
+                prepared.push(PreparedSegment::Compute(prepare_compute_segment(
                     state,
                     transport,
                     allocations,
                     commands,
                     indexes,
                     root_plan,
-                )?,
-            )),
+                )?))
+            }
             SegmentKind::Render {
                 pass_index,
                 carried,
@@ -11324,11 +11388,7 @@ impl DirectMetalTransport {
     /// to the same object. The `registry_textures` alias lets
     /// [`resolve_registered_texture`] resolve SRV/UAV descriptor-table entries
     /// for the same handle.
-    pub fn register_registry_texture(
-        &self,
-        id: u64,
-        desc: TextureDesc,
-    ) -> Result<(), MetalError> {
+    pub fn register_registry_texture(&self, id: u64, desc: TextureDesc) -> Result<(), MetalError> {
         if id == 0 {
             return Err(MetalError::InvalidArg(
                 "registry texture handle must be nonzero",
@@ -11336,8 +11396,7 @@ impl DirectMetalTransport {
         }
         let mut state = self.lock_state()?;
         if state.texture_registry.is_none() {
-            state.texture_registry =
-                Some(TextureRegistry::new(self).map_err(registry_error)?);
+            state.texture_registry = Some(TextureRegistry::new(self).map_err(registry_error)?);
         }
         let raw = {
             let registry = state
@@ -11365,22 +11424,74 @@ impl DirectMetalTransport {
                 }
                 Err(error) => return Err(registry_error(error)),
             }
-            registry
-                .raw(id)
-                .ok_or(MetalError::InternalError(
-                    "registered texture is not resolvable".to_string(),
-                ))?
+            registry.raw(id).ok_or(MetalError::InternalError(
+                "registered texture is not resolvable".to_string(),
+            ))?
         };
         // SAFETY: `raw` is a live `MTLTexture` owned by the registry; `retain`
         // returns the same object with an additional +1 reference.
-        let retained = ObjcObject::from_retained(unsafe {
-            objc::msg_send_id_0(raw, objc::sel(c"retain"))
-        })
-        .ok_or(MetalError::InternalError(
-            "registered texture retain returned null".to_string(),
-        ))?;
+        let retained =
+            ObjcObject::from_retained(unsafe { objc::msg_send_id_0(raw, objc::sel(c"retain")) })
+                .ok_or(MetalError::InternalError(
+                    "registered texture retain returned null".to_string(),
+                ))?;
         state.textures.insert(id, retained);
         state.registry_textures.insert(id, id);
+        Ok(())
+    }
+
+    /// Registers a distinct `MTLTexture` view object over `source_id`'s
+    /// allocation under its own wire handle `id`.
+    ///
+    /// Test-only seam for the hardware identity gate: it creates a full-resource
+    /// SRV view, which is a second `MTLTexture` object over one allocation, and
+    /// makes it resolvable as a descriptor-table texture. Production never calls
+    /// this, so no existing handle changes resolution.
+    #[doc(hidden)]
+    pub fn register_registry_texture_view(
+        &self,
+        id: u64,
+        source_id: u64,
+    ) -> Result<(), MetalError> {
+        if id == 0 || source_id == 0 || id == source_id {
+            return Err(MetalError::InvalidArg(
+                "texture view handles must be distinct and nonzero",
+            ));
+        }
+        let mut state = self.lock_state()?;
+        let retained = {
+            let registry = state.texture_registry.as_ref().ok_or_else(|| {
+                MetalError::InternalError("texture registry was not created".to_string())
+            })?;
+            let entry = registry.get(source_id).ok_or_else(|| {
+                MetalError::InternalError(format!(
+                    "texture view source {source_id:#x} is not registered"
+                ))
+            })?;
+            let desc = entry.desc();
+            let view = registry
+                .create_view_as(
+                    source_id,
+                    TextureViewKind::Srv,
+                    TextureSubresource {
+                        base_mip_level: 0,
+                        mip_level_count: desc.mip_levels,
+                        base_array_layer: 0,
+                        array_layer_count: desc.array_layers,
+                    },
+                    desc.format,
+                )
+                .map_err(registry_error)?;
+            // SAFETY: the view owns a live `MTLTexture`; retain it before the
+            // temporary `TextureView` drops and releases the object.
+            ObjcObject::from_retained(unsafe {
+                objc::msg_send_id_0(view.raw(), objc::sel(c"retain"))
+            })
+            .ok_or(MetalError::InternalError(
+                "texture view retain returned null".to_string(),
+            ))?
+        };
+        state.texture_views.insert(id, retained);
         Ok(())
     }
 
@@ -11407,12 +11518,11 @@ impl DirectMetalTransport {
             ));
         }
         // SAFETY: `class` is `MTLSamplerDescriptor`; `new` returns +1.
-        let descriptor = ObjcObject::from_retained(unsafe {
-            objc::msg_send_id_0(class, objc::sel(c"new"))
-        })
-        .ok_or(MetalError::InternalError(
-            "MTLSamplerDescriptor creation returned null".to_string(),
-        ))?;
+        let descriptor =
+            ObjcObject::from_retained(unsafe { objc::msg_send_id_0(class, objc::sel(c"new")) })
+                .ok_or(MetalError::InternalError(
+                    "MTLSamplerDescriptor creation returned null".to_string(),
+                ))?;
         // SAFETY: `descriptor` is a live `MTLSamplerDescriptor` and every
         // property takes a documented `NSUInteger` filter/address mode.
         unsafe {
@@ -11610,9 +11720,7 @@ impl DirectMetalTransport {
                 registry.register_graphics(key, metallib, entry, state_bytes)
             }
             PipelineStage::Mesh => registry.register_mesh(key, metallib, entry, state_bytes),
-            PipelineStage::Compute => {
-                registry.register_compute(key, metallib, entry, state_bytes)
-            }
+            PipelineStage::Compute => registry.register_compute(key, metallib, entry, state_bytes),
         }
         .map_err(registry_error)?;
         state.content_pipelines.insert(handle, pipeline);
@@ -11656,19 +11764,16 @@ impl DirectMetalTransport {
     /// each allocation per encoder through [`ResidencySet::use_resources`].
     fn sync_residency(&self, state: &mut DeviceState) -> Result<(), MetalError> {
         if state.residency.is_none() {
-            let residency =
-                ResidencySet::new(self).map_err(|error| MetalError::InternalError(error.to_string()))?;
+            let residency = ResidencySet::new(self)
+                .map_err(|error| MetalError::InternalError(error.to_string()))?;
             residency
                 .attach_to_queue(self)
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
             state.residency = Some(residency);
         }
-        let residency = state
-            .residency
-            .as_mut()
-            .ok_or(MetalError::InternalError(
-                "residency set was not created".to_string(),
-            ))?;
+        let residency = state.residency.as_mut().ok_or(MetalError::InternalError(
+            "residency set was not created".to_string(),
+        ))?;
         for buffer in state.buffers.values() {
             residency
                 .add_buffer_raw(buffer.buffer.as_raw(), buffer.len)
@@ -11677,6 +11782,11 @@ impl DirectMetalTransport {
         for texture in state.textures.values() {
             residency
                 .add_texture_raw(texture.as_raw())
+                .map_err(|error| MetalError::InternalError(error.to_string()))?;
+        }
+        for view in state.texture_views.values() {
+            residency
+                .add_texture_raw(view.as_raw())
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
         }
         if let Some(registry) = state.texture_registry.as_ref() {
@@ -11725,14 +11835,13 @@ impl DirectMetalTransport {
     /// [`Self::register_registry_texture`]. The private texture is blitted into
     /// a shared `MTLBuffer` and mapped there; raw `getBytes:` is never issued on
     /// a private texture.
-    pub fn read_registered_texture_rgba8(
-        &self,
-        handle: u64,
-    ) -> Result<Vec<[u8; 4]>, MetalError> {
+    pub fn read_registered_texture_rgba8(&self, handle: u64) -> Result<Vec<[u8; 4]>, MetalError> {
         let _pool = AutoreleasePool::new();
         let state = self.lock_state()?;
         let raw = resolve_registered_texture(&state, handle).ok_or_else(|| {
-            MetalError::NotFound(format!("registry texture handle {handle} is not registered"))
+            MetalError::NotFound(format!(
+                "registry texture handle {handle} is not registered"
+            ))
         })?;
         let info = texture_info(raw)?;
         if !info.format.is_color() {
@@ -11742,12 +11851,14 @@ impl DirectMetalTransport {
         }
         let width = info.width as usize;
         let height = info.height as usize;
-        let bytes_per_row = width.checked_mul(4).ok_or(MetalError::InvalidArg(
-            "texture row length overflows usize",
-        ))?;
+        let bytes_per_row = width
+            .checked_mul(4)
+            .ok_or(MetalError::InvalidArg("texture row length overflows usize"))?;
         let len = bytes_per_row
             .checked_mul(height)
-            .ok_or(MetalError::InvalidArg("texture byte length overflows usize"))?;
+            .ok_or(MetalError::InvalidArg(
+                "texture byte length overflows usize",
+            ))?;
         // SAFETY: `device_raw()` is a valid `MTLDevice`; storage mode `0` is
         // shared, `len` is nonzero, and the result is retained (+1).
         let buffer = ObjcObject::from_retained(unsafe {
@@ -12036,11 +12147,8 @@ impl DirectMetalTransport {
         self.sync_residency(&mut state)?;
         // Encoding errors (including a null encoder) are reported before any
         // commit, so nothing is published for a rejected submission.
-        let encoded = match self.encode_v3_segments(
-            prepared,
-            &mut stats,
-            state.residency.as_ref(),
-        ) {
+        let encoded = match self.encode_v3_segments(prepared, &mut stats, state.residency.as_ref())
+        {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.note_refusal();
@@ -12273,6 +12381,7 @@ impl DirectMetalTransport {
                             descriptor,
                             mut ops,
                             draws,
+                            attachment_class,
                             ..
                         } = pass;
                         if draws > 0 {
@@ -12280,22 +12389,12 @@ impl DirectMetalTransport {
                             // undefined on Metal; snapshot it before the render
                             // encoder exists and bind the snapshot instead.
                             self.snapshot_sampled_pass_targets(
-                                cb,
-                                descriptor,
-                                &mut ops,
-                                stats,
-                                residency,
+                                cb, descriptor, &mut ops, stats, residency,
                             )?;
                         }
                         if ops.iter().any(PreparedRenderOp::is_indirect) {
                             encode_indirect_render_segment(
-                                cb,
-                                descriptor,
-                                width,
-                                height,
-                                &ops,
-                                stats,
-                                residency,
+                                cb, descriptor, width, height, &ops, stats, residency,
                             )?;
                             for op in ops {
                                 if let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op {
@@ -12313,6 +12412,7 @@ impl DirectMetalTransport {
                             descriptor,
                             width,
                             height,
+                            attachment_class,
                         );
                         encoder.ensure_started()?;
                         stats.render_encoders += 1;
@@ -12321,16 +12421,24 @@ impl DirectMetalTransport {
                         }
                         for op in &ops {
                             match op {
-                                PreparedRenderOp::Pipeline { state, depth_state } => {
-                                        encoder.set_pipeline_state(
+                                PreparedRenderOp::Pipeline {
+                                    state,
+                                    depth_state,
+                                    pipeline_id,
+                                } => {
+                                    encoder.set_pipeline_state(
                                         *state,
                                         depth_state.as_ref().map(DepthState::raw),
+                                        *pipeline_id,
                                     )?;
                                 }
                                 PreparedRenderOp::DepthStencil(raw) => {
                                     encoder.set_depth_stencil_state(*raw)?;
                                 }
-                                PreparedRenderOp::Rasterizer { state: raster, source } => {
+                                PreparedRenderOp::Rasterizer {
+                                    state: raster,
+                                    source,
+                                } => {
                                     match source {
                                         RasterizerSource::Wire => {
                                             encoder.apply_rasterizer_state(raster)?;
@@ -12352,163 +12460,163 @@ impl DirectMetalTransport {
                                 PreparedRenderOp::Viewport(viewport) => {
                                     encoder.set_viewport(*viewport)?;
                                 }
-                            PreparedRenderOp::Scissor(scissor) => {
-                                encoder.set_scissor_rect(*scissor)?;
-                            }
-                            PreparedRenderOp::VertexBuffers(bindings) => {
-                                for (buffer, offset, slot) in bindings {
-                                    // SAFETY: registry-held buffer, validated range.
-                                    unsafe {
-                                        encoder.set_vertex_buffer(*buffer, *offset, *slot)?;
+                                PreparedRenderOp::Scissor(scissor) => {
+                                    encoder.set_scissor_rect(*scissor)?;
+                                }
+                                PreparedRenderOp::VertexBuffers(bindings) => {
+                                    for (buffer, offset, slot) in bindings {
+                                        // SAFETY: registry-held buffer, validated range.
+                                        unsafe {
+                                            encoder.set_vertex_buffer(*buffer, *offset, *slot)?;
+                                        }
                                     }
                                 }
-                            }
-                            PreparedRenderOp::VertexBytes { slot, bytes } => {
-                                encoder.set_vertex_bytes(bytes, *slot)?;
-                            }
-                            PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
-                                encoder.bind_argument_buffer(
-                                    argument_buffer.stage,
-                                    argument_buffer.buffer.as_raw(),
-                                    argument_buffer.index,
-                                )?;
-                                if let Some(heap) = &argument_buffer.heap {
+                                PreparedRenderOp::VertexBytes { slot, bytes } => {
+                                    encoder.set_vertex_bytes(bytes, *slot)?;
+                                }
+                                PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
                                     encoder.bind_argument_buffer(
+                                        argument_buffer.stage,
+                                        argument_buffer.buffer.as_raw(),
+                                        argument_buffer.index,
+                                    )?;
+                                    if let Some(heap) = &argument_buffer.heap {
+                                        encoder.bind_argument_buffer(
                                         argument_buffer.stage,
                                         heap.as_raw(),
                                         crate::macos::bindings::RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
                                     )?;
-                                }
-                                for resource in &argument_buffer.resources {
-                                    // SAFETY: the resource is a live Metal object
-                                    // named by the argument buffer.
-                                    unsafe {
-                                        objc::msg_send_use_resource(
-                                            encoder.raw_encoder(),
-                                            *resource,
-                                            MTL_RESOURCE_USAGE_READ
-                                            | MTL_RESOURCE_USAGE_WRITE,
-                                        );
                                     }
+                                    for resource in &argument_buffer.resources {
+                                        // SAFETY: the resource is a live Metal object
+                                        // named by the argument buffer.
+                                        unsafe {
+                                            objc::msg_send_use_resource(
+                                                encoder.raw_encoder(),
+                                                *resource,
+                                                MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
+                                            );
+                                        }
+                                    }
+                                    // Staging: the GPU reads it after `commit`.
                                 }
-                                // Staging: the GPU reads it after `commit`.
-                            }
-                            PreparedRenderOp::StageBytes { stage, slot, bytes } => {
-                                encoder.set_stage_bytes(*stage, bytes, *slot)?;
-                            }
-                            PreparedRenderOp::Barrier => {
-                                encoder.memory_barrier(MTL_BARRIER_SCOPE_BUFFERS)?;
-                                stats.barriers += 1;
-                            }
-                            PreparedRenderOp::Draw {
-                                primitive,
-                                vertex_start,
-                                vertex_count,
-                                instance_count,
-                                base_instance,
-                            } => {
-                                encoder.draw_primitives_instanced(
-                                    *primitive,
-                                    *vertex_start,
-                                    *vertex_count,
-                                    *instance_count,
-                                    *base_instance,
-                                )?;
-                            }
-                            PreparedRenderOp::DrawRectList {
-                                vertex_buffer,
-                                offset,
-                                stride,
-                                slot,
-                                vertex_start,
-                                vertex_count,
-                            } => {
-                                // SAFETY: the buffer is registry-held for the
-                                // synchronous submit and its readable range was
-                                // validated when it was bound.
-                                let outcome = unsafe {
-                                    encoder.draw_rect_list_buffer(
-                                        *vertex_buffer,
-                                        *offset,
-                                        usize::try_from(*stride).unwrap_or(0),
-                                        *slot,
+                                PreparedRenderOp::StageBytes { stage, slot, bytes } => {
+                                    encoder.set_stage_bytes(*stage, bytes, *slot)?;
+                                }
+                                PreparedRenderOp::Barrier => {
+                                    encoder.memory_barrier(MTL_BARRIER_SCOPE_BUFFERS)?;
+                                    stats.barriers += 1;
+                                }
+                                PreparedRenderOp::Draw {
+                                    primitive,
+                                    vertex_start,
+                                    vertex_count,
+                                    instance_count,
+                                    base_instance,
+                                } => {
+                                    encoder.draw_primitives_instanced(
+                                        *primitive,
                                         *vertex_start,
                                         *vertex_count,
-                                    )?
-                                };
-                                // A refusal is counted under its own name inside
-                                // the encoder and encodes no GPU work.
-                                let _ = outcome;
-                            }
-                            PreparedRenderOp::DrawIndexed {
-                                primitive,
-                                index_count,
-                                index_type,
-                                index_buffer,
-                                index_offset,
-                                base_vertex,
-                                instance_count,
-                                base_instance,
-                            } => {
-                                // SAFETY: index buffer is registry-held for the
-                                // whole synchronous submission and the index
-                                // window was validated.
-                                unsafe {
-                                    encoder.draw_indexed_primitives_instanced(
-                                        *primitive,
-                                        *index_count,
-                                        *index_type,
-                                        *index_buffer,
-                                        *index_offset,
                                         *instance_count,
-                                        *base_vertex,
                                         *base_instance,
                                     )?;
                                 }
-                            }
-                            PreparedRenderOp::DispatchMesh {
-                                group_counts,
-                                threads_per_object_threadgroup,
-                                threads_per_mesh_threadgroup,
-                                bindings,
-                            } => {
-                                for (buffer, offset, slot) in bindings {
-                                    // SAFETY: registry-held buffer, validated range.
+                                PreparedRenderOp::DrawRectList {
+                                    vertex_buffer,
+                                    offset,
+                                    stride,
+                                    slot,
+                                    vertex_start,
+                                    vertex_count,
+                                } => {
+                                    // SAFETY: the buffer is registry-held for the
+                                    // synchronous submit and its readable range was
+                                    // validated when it was bound.
+                                    let outcome = unsafe {
+                                        encoder.draw_rect_list_buffer(
+                                            *vertex_buffer,
+                                            *offset,
+                                            usize::try_from(*stride).unwrap_or(0),
+                                            *slot,
+                                            *vertex_start,
+                                            *vertex_count,
+                                        )?
+                                    };
+                                    // A refusal is counted under its own name inside
+                                    // the encoder and encodes no GPU work.
+                                    let _ = outcome;
+                                }
+                                PreparedRenderOp::DrawIndexed {
+                                    primitive,
+                                    index_count,
+                                    index_type,
+                                    index_buffer,
+                                    index_offset,
+                                    base_vertex,
+                                    instance_count,
+                                    base_instance,
+                                } => {
+                                    // SAFETY: index buffer is registry-held for the
+                                    // whole synchronous submission and the index
+                                    // window was validated.
                                     unsafe {
-                                        encoder.set_mesh_buffer(*buffer, *offset, *slot)?;
+                                        encoder.draw_indexed_primitives_instanced(
+                                            *primitive,
+                                            *index_count,
+                                            *index_type,
+                                            *index_buffer,
+                                            *index_offset,
+                                            *instance_count,
+                                            *base_vertex,
+                                            *base_instance,
+                                        )?;
                                     }
                                 }
-                                encoder.draw_mesh_threadgroups(
-                                    *group_counts,
-                                    *threads_per_object_threadgroup,
-                                    *threads_per_mesh_threadgroup,
-                                )?;
-                            }
-                            PreparedRenderOp::DrawIndirect { .. }
-                            | PreparedRenderOp::DrawIndexedIndirect { .. }
-                            | PreparedRenderOp::DispatchMeshIndirect { .. } => {
-                                return Err(MetalError::InternalError(
-                                    "indirect render op reached the non-indirect executor"
-                                        .to_string(),
-                                ));
+                                PreparedRenderOp::DispatchMesh {
+                                    group_counts,
+                                    threads_per_object_threadgroup,
+                                    threads_per_mesh_threadgroup,
+                                    bindings,
+                                } => {
+                                    for (buffer, offset, slot) in bindings {
+                                        // SAFETY: registry-held buffer, validated range.
+                                        unsafe {
+                                            encoder.set_mesh_buffer(*buffer, *offset, *slot)?;
+                                        }
+                                    }
+                                    encoder.draw_mesh_threadgroups(
+                                        *group_counts,
+                                        *threads_per_object_threadgroup,
+                                        *threads_per_mesh_threadgroup,
+                                    )?;
+                                }
+                                PreparedRenderOp::DrawIndirect { .. }
+                                | PreparedRenderOp::DrawIndexedIndirect { .. }
+                                | PreparedRenderOp::DispatchMeshIndirect { .. } => {
+                                    return Err(MetalError::InternalError(
+                                        "indirect render op reached the non-indirect executor"
+                                            .to_string(),
+                                    ));
+                                }
                             }
                         }
-                    }
-                    encoder.end_encoding();
-                    // Staging: the GPU reads it after `commit` returns.
-                    for op in ops {
-                        if let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op {
-                            staged.extend(argument_buffer.title);
-                            staged.push(argument_buffer.buffer);
-                            staged.extend(argument_buffer.heap);
-                            staged.extend(argument_buffer.tables);
+                        encoder.end_encoding();
+                        // Staging: the GPU reads it after `commit` returns.
+                        for op in ops {
+                            if let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op {
+                                staged.extend(argument_buffer.title);
+                                staged.push(argument_buffer.buffer);
+                                staged.extend(argument_buffer.heap);
+                                staged.extend(argument_buffer.tables);
+                            }
                         }
-                    }
                     }
                 }
                 PreparedSegment::Blit(ops) => {
                     // SAFETY: `cb` is a live uncommitted command buffer.
-                    let mut enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+                    let mut enc =
+                        unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
                     if enc.is_null() {
                         return Err(MetalError::InternalError(
                             "MTLCommandBuffer.blitCommandEncoder returned null".to_string(),
@@ -12618,12 +12726,11 @@ impl DirectMetalTransport {
 
         // SAFETY: `cb` has every encoder closed and is still uncommitted; the
         // extra reference keeps it alive past this function's autorelease pool.
-        let command_buffer = ObjcObject::from_retained(unsafe {
-            objc::msg_send_id_0(cb, objc::sel(c"retain"))
-        })
-        .ok_or_else(|| {
-            MetalError::InternalError("command buffer retain returned null".to_string())
-        })?;
+        let command_buffer =
+            ObjcObject::from_retained(unsafe { objc::msg_send_id_0(cb, objc::sel(c"retain")) })
+                .ok_or_else(|| {
+                    MetalError::InternalError("command buffer retain returned null".to_string())
+                })?;
         Ok(EncodedSubmission {
             command_buffer,
             staged,
@@ -12879,13 +12986,8 @@ fn create_pass_target_scratch_texture(
     // SAFETY: `device` is a live `MTLDevice`, `descriptor` is a live descriptor
     // owned by this pool, and `newTextureWithDescriptor:` returns a retained
     // texture.
-    let raw = unsafe {
-        objc::msg_send_id_1(
-            device,
-            objc::sel(c"newTextureWithDescriptor:"),
-            descriptor,
-        )
-    };
+    let raw =
+        unsafe { objc::msg_send_id_1(device, objc::sel(c"newTextureWithDescriptor:"), descriptor) };
     ObjcObject::from_retained(raw).ok_or_else(|| {
         MetalError::InternalError(
             "MTLDevice.newTextureWithDescriptor returned null for pass-target scratch".to_string(),
@@ -12939,11 +13041,7 @@ fn pass_attachment_textures(descriptor: objc::Id) -> Vec<objc::Id> {
             // SAFETY: `attachments` is the colour attachment array and `index`
             // is below the declared limit.
             let attachment = unsafe {
-                objc::msg_send_id_usize(
-                    attachments,
-                    objc::sel(c"objectAtIndexedSubscript:"),
-                    index,
-                )
+                objc::msg_send_id_usize(attachments, objc::sel(c"objectAtIndexedSubscript:"), index)
             };
             if attachment.is_null() {
                 break;
@@ -12967,29 +13065,315 @@ fn pass_attachment_textures(descriptor: objc::Id) -> Vec<objc::Id> {
     textures
 }
 
+/// Identity of one `MTLTexture` **below** its object pointer.
+///
+/// The same guest allocation can be wrapped by more than one `MTLTexture`
+/// object (a view, or a re-created object for one handle). Comparing object
+/// pointers alone misses exactly that alias, so the hazard detector compares
+/// the registered identity, the backing allocation and the descriptor tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextureIdentity {
+    /// Raw `MTLTexture` pointer, the object identity.
+    raw: usize,
+    /// `gpuResourceID`, the registered per-resource identity Metal exposes.
+    gpu_resource_id: u64,
+    /// `IOSurface` backing pointer, `0` when the texture is not IOSurface-backed.
+    io_surface: usize,
+    /// `MTLBuffer` backing pointer, `0` when the texture is not buffer-backed.
+    backing_buffer: usize,
+    /// Byte offset into `backing_buffer`.
+    backing_offset: usize,
+    width: u32,
+    height: u32,
+    depth: u32,
+    pixel_format: usize,
+    texture_type: usize,
+    mip_levels: u32,
+    array_length: u32,
+    sample_count: u32,
+}
+
+impl TextureIdentity {
+    /// Reads the identity of a live `MTLTexture`.
+    fn read(texture: objc::Id) -> Self {
+        if texture.is_null() {
+            return Self {
+                raw: 0,
+                gpu_resource_id: 0,
+                io_surface: 0,
+                backing_buffer: 0,
+                backing_offset: 0,
+                width: 0,
+                height: 0,
+                depth: 0,
+                pixel_format: 0,
+                texture_type: 0,
+                mip_levels: 0,
+                array_length: 0,
+                sample_count: 0,
+            };
+        }
+        // SAFETY: `texture` is a live `MTLTexture`; every accessor below reads an
+        // immutable property. The backing selectors are probed first: not every
+        // concrete texture class implements every optional accessor, and an
+        // unimplemented selector raises rather than returning nil.
+        let (
+            gpu_resource_id,
+            width,
+            height,
+            depth,
+            pixel_format,
+            texture_type,
+            mip_levels,
+            array_length,
+            sample_count,
+        ) = unsafe {
+            (
+                resource_gpu_id(texture),
+                objc::msg_send_usize_0(texture, objc::sel(c"width")),
+                objc::msg_send_usize_0(texture, objc::sel(c"height")),
+                objc::msg_send_usize_0(texture, objc::sel(c"depth")),
+                objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat")),
+                objc::msg_send_usize_0(texture, objc::sel(c"textureType")),
+                objc::msg_send_usize_0(texture, objc::sel(c"mipmapLevelCount")),
+                objc::msg_send_usize_0(texture, objc::sel(c"arrayLength")),
+                objc::msg_send_usize_0(texture, objc::sel(c"sampleCount")),
+            )
+        };
+        // SAFETY: each selector is applied only after `respondsToSelector:`
+        // accepted it, so the receiver implements it.
+        let io_surface = unsafe {
+            if objc::msg_send_responds_to(texture, objc::sel(c"iosurface")) {
+                objc::msg_send_ptr_0(texture, objc::sel(c"iosurface")) as usize
+            } else if objc::msg_send_responds_to(texture, objc::sel(c"IOSurface")) {
+                objc::msg_send_ptr_0(texture, objc::sel(c"IOSurface")) as usize
+            } else {
+                0
+            }
+        };
+        let backing_buffer = unsafe {
+            if objc::msg_send_responds_to(texture, objc::sel(c"buffer")) {
+                objc::msg_send_id_0(texture, objc::sel(c"buffer")) as usize
+            } else {
+                0
+            }
+        };
+        let backing_offset = if backing_buffer == 0 {
+            0
+        } else {
+            // SAFETY: the texture reports a backing `MTLBuffer` and implements
+            // the documented `bufferOffset`.
+            unsafe { objc::msg_send_usize_0(texture, objc::sel(c"bufferOffset")) }
+        };
+        Self {
+            raw: texture as usize,
+            gpu_resource_id,
+            io_surface,
+            backing_buffer,
+            backing_offset,
+            width: u32::try_from(width).unwrap_or(u32::MAX),
+            height: u32::try_from(height).unwrap_or(u32::MAX),
+            depth: u32::try_from(depth).unwrap_or(u32::MAX),
+            pixel_format,
+            texture_type,
+            mip_levels: u32::try_from(mip_levels).unwrap_or(u32::MAX),
+            array_length: u32::try_from(array_length).unwrap_or(u32::MAX),
+            sample_count: u32::try_from(sample_count).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Whether two objects describe the same texture shape.
+    fn same_descriptor(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.depth == other.depth
+            && self.pixel_format == other.pixel_format
+            && self.texture_type == other.texture_type
+            && self.mip_levels == other.mip_levels
+            && self.array_length == other.array_length
+            && self.sample_count == other.sample_count
+    }
+
+    /// Whether two objects are backed by the same allocation.
+    ///
+    /// An `IOSurface` is the cross-process allocation, and a buffer-backed
+    /// texture names its `MTLBuffer` plus offset. Private textures expose
+    /// neither, so `false` means "this identity cannot be observed", never
+    /// "different".
+    fn same_backing(&self, other: &Self) -> bool {
+        (self.io_surface != 0 && self.io_surface == other.io_surface)
+            || (self.backing_buffer != 0
+                && self.backing_buffer == other.backing_buffer
+                && self.backing_offset == other.backing_offset)
+    }
+
+    /// Whether Metal reports one `gpuResourceID` for both objects.
+    fn same_gpu_resource(&self, other: &Self) -> bool {
+        self.gpu_resource_id != 0 && self.gpu_resource_id == other.gpu_resource_id
+    }
+}
+
+/// How much of a sampled texture's identity the registry can expose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistryRelation {
+    /// At least one object is not registry-created, so allocation identity may
+    /// be unobservable.
+    Unknown,
+    /// Both objects are registry-created for different allocations.
+    Distinct,
+    /// Both objects were observed for one registered handle (a view or a
+    /// re-created object over one allocation).
+    Shared,
+}
+
+/// Identity class that made a sampled texture an attachment alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassTargetAliasClass {
+    /// The same `MTLTexture` pointer.
+    Object = 0,
+    /// One registered allocation/`gpuResourceID` under two objects.
+    Allocation = 1,
+    /// Same descriptor tuple and same observable backing allocation.
+    DescriptorAlloc = 2,
+    /// Same descriptor tuple, with allocation identity unobservable.
+    Descriptor = 3,
+}
+
+impl PassTargetAliasClass {
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::Allocation => "allocation",
+            Self::DescriptorAlloc => "descriptor+alloc",
+            Self::Descriptor => "descriptor",
+        }
+    }
+}
+
+/// Pure alias classification: object, then allocation, then descriptor.
+///
+/// `registry` is the identity the texture registry can expose for the two
+/// objects. When both objects are registry-created for different allocations,
+/// a shared descriptor alone is **not** an alias: two genuinely unrelated
+/// textures of the same shape are exactly the control case that must stay
+/// unsnapshotted.
+fn classify_alias_with(
+    attachment: &TextureIdentity,
+    sampled: &TextureIdentity,
+    registry: RegistryRelation,
+) -> Option<PassTargetAliasClass> {
+    if attachment.raw != 0 && attachment.raw == sampled.raw {
+        return Some(PassTargetAliasClass::Object);
+    }
+    if attachment.same_gpu_resource(sampled) || registry == RegistryRelation::Shared {
+        return Some(PassTargetAliasClass::Allocation);
+    }
+    let same_descriptor = attachment.same_descriptor(sampled);
+    if same_descriptor && attachment.same_backing(sampled) {
+        return Some(PassTargetAliasClass::DescriptorAlloc);
+    }
+    match registry {
+        // Both allocations are known and differ: never an alias.
+        RegistryRelation::Distinct => None,
+        // Allocation identity is unobservable, so the descriptor tuple is the
+        // strongest identity the host has. It is named, never silent.
+        RegistryRelation::Unknown | RegistryRelation::Shared => {
+            same_descriptor.then_some(PassTargetAliasClass::Descriptor)
+        }
+    }
+}
+
+/// The registry relation between two `MTLTexture` objects.
+fn registry_relation(attachment: usize, sampled: usize) -> RegistryRelation {
+    use crate::macos::registry;
+    let attachment_known = registry::texture_object_registration_order(attachment).is_some();
+    let sampled_known = registry::texture_object_registration_order(sampled).is_some();
+    if !attachment_known || !sampled_known {
+        return RegistryRelation::Unknown;
+    }
+    if registry::texture_objects_share_handle(attachment, sampled) {
+        RegistryRelation::Shared
+    } else {
+        RegistryRelation::Distinct
+    }
+}
+
+/// One sampled texture and one attachment texture that alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SampledAttachmentAlias {
+    /// Raw attachment texture the pass actually writes: the snapshot source.
+    attachment: usize,
+    /// Raw sampled texture that aliases it: the descriptor to rewrite.
+    sampled: usize,
+    /// Identity class that matched the pair.
+    class: PassTargetAliasClass,
+}
+
 /// Sampled textures of `ops` that alias one of `descriptor`'s attachments.
 ///
-/// Identity is the `MTLTexture` pointer the host resolved for both bindings:
-/// the filter and the attachment come out of the same registry, so the same
-/// guest resource resolves to the same object. A UAV-only binding is absent
-/// from [`PreparedArgumentBuffer::sampled_textures`] and is never reported.
+/// Identity is compared below the object pointer: one registered allocation or
+/// `gpuResourceID` under two `MTLTexture` objects is the D3D12 attachment-vs-SRV
+/// case, and is reported with its own class. A UAV-only binding is absent from
+/// [`PreparedArgumentBuffer::sampled_textures`] and is never reported.
 fn sampled_attachment_aliases(
     descriptor: objc::Id,
     ops: &[PreparedRenderOp],
-) -> Vec<objc::Id> {
-    let attachments = pass_attachment_textures(descriptor);
+) -> Vec<SampledAttachmentAlias> {
+    // The hazard needs at least one sampled texture. Most passes (including
+    // the geometry pass that only writes) bind none, so leave before reading
+    // any attachment identity.
+    if !ops.iter().any(|op| match op {
+        PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
+            !argument_buffer.sampled_textures.is_empty()
+        }
+        _ => false,
+    }) {
+        return Vec::new();
+    }
+    let attachments: Vec<TextureIdentity> = pass_attachment_textures(descriptor)
+        .into_iter()
+        .map(TextureIdentity::read)
+        .collect();
     if attachments.is_empty() {
         return Vec::new();
     }
-    let mut aliases: Vec<objc::Id> = Vec::new();
+    let mut aliases: Vec<SampledAttachmentAlias> = Vec::new();
     for op in ops {
         let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op else {
             continue;
         };
         for texture in &argument_buffer.sampled_textures {
-            let raw = *texture as objc::Id;
-            if attachments.contains(&raw) && !aliases.contains(&raw) {
-                aliases.push(raw);
+            let sampled = TextureIdentity::read(*texture as objc::Id);
+            for attachment in &attachments {
+                // Skip the registry lock for a pair that cannot alias on any
+                // cheap signal. Equal descriptors (the measured case) still
+                // consult the registry.
+                let plausible = attachment.raw == sampled.raw
+                    || attachment.same_gpu_resource(&sampled)
+                    || attachment.same_backing(&sampled)
+                    || attachment.same_descriptor(&sampled);
+                if !plausible {
+                    continue;
+                }
+                let Some(class) = classify_alias_with(
+                    attachment,
+                    &sampled,
+                    registry_relation(attachment.raw, sampled.raw),
+                ) else {
+                    continue;
+                };
+                let alias = SampledAttachmentAlias {
+                    attachment: attachment.raw,
+                    sampled: sampled.raw,
+                    class,
+                };
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
             }
         }
     }
@@ -13079,9 +13463,7 @@ impl DirectMetalTransport {
             // `slot` reported the key appeared between the lookup and the call;
             // it can only be a concurrent allocation, so reuse it.
             let texture = cache.get(key).ok_or_else(|| {
-                MetalError::InternalError(
-                    "pass-target scratch cache lost its slot".to_string(),
-                )
+                MetalError::InternalError("pass-target scratch cache lost its slot".to_string())
             })?;
             return Ok((texture, false));
         }
@@ -13113,8 +13495,58 @@ impl DirectMetalTransport {
         if aliases.is_empty() {
             return Ok(());
         }
+        // Record the identity class that fired, once per alias pair. Counted
+        // even when the shape cannot be snapshotted: detection is never silent.
+        for alias in &aliases {
+            self.pass_target_snapshot_reasons[alias.class.index()]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if crate::macos::trace::enabled() {
+                eprintln!(
+                    "pass_target_alias attachment={:#x} sampled={:#x} class={}",
+                    alias.attachment,
+                    alias.sampled,
+                    alias.class.name()
+                );
+            }
+        }
+        // Group the sampled aliases by the attachment the pass actually writes,
+        // so one attachment is copied once even when several SRV objects alias
+        // it, and the snapshot source is always the live attachment.
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        for alias in &aliases {
+            match groups
+                .iter_mut()
+                .find(|(attachment, _)| *attachment == alias.attachment)
+            {
+                Some((_, sampled)) => {
+                    if !sampled.contains(&alias.sampled) {
+                        sampled.push(alias.sampled);
+                    }
+                }
+                None => groups.push((alias.attachment, vec![alias.sampled])),
+            }
+        }
         let mut blit: Option<objc::Id> = None;
-        for source in aliases {
+        for (attachment, sampled_textures) in groups {
+            // Only an alias some prepared table actually names can be replaced.
+            let referenced: Vec<usize> = sampled_textures
+                .iter()
+                .copied()
+                .filter(|sampled| {
+                    ops.iter().any(|op| match op {
+                        PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
+                            argument_buffer.sampled_textures.contains(sampled)
+                        }
+                        _ => false,
+                    })
+                })
+                .collect();
+            if referenced.is_empty() {
+                self.pass_target_snapshot_skips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            let source = attachment as objc::Id;
             let geometry = pass_target_snapshot_geometry(source)?;
             let Some((key, bytes)) = geometry else {
                 self.pass_target_snapshot_skips
@@ -13152,32 +13584,36 @@ impl DirectMetalTransport {
                 }
             };
             encode_pass_target_snapshot_copy(encoder, source, snapshot, key);
-            let from = resource_gpu_id(source);
             let to = resource_gpu_id(snapshot);
-            let sampled = source as usize;
-            let mut replaced = 0usize;
-            for op in ops.iter_mut() {
-                let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op else {
-                    continue;
-                };
-                if !argument_buffer.sampled_textures.contains(&sampled) {
-                    continue;
+            let mut rewritten_any = false;
+            for sampled in referenced {
+                let from = resource_gpu_id(sampled as objc::Id);
+                let mut replaced = 0usize;
+                for op in ops.iter_mut() {
+                    let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op else {
+                        continue;
+                    };
+                    if !argument_buffer.sampled_textures.contains(&sampled) {
+                        continue;
+                    }
+                    replaced += substitute_table_texture(argument_buffer, from, to);
+                    if !argument_buffer.resources.contains(&snapshot) {
+                        // The render encoder declares it through `useResource:`
+                        // exactly like every other resource the table names.
+                        argument_buffer.resources.push(snapshot);
+                    }
                 }
-                replaced += substitute_table_texture(argument_buffer, from, to);
-                if !argument_buffer.resources.contains(&snapshot) {
-                    // The render encoder declares it through `useResource:`
-                    // exactly like every other resource the table names. Every
-                    // argument buffer that names this source is declared, even
-                    // when an earlier flush already rewrote a shared table.
-                    argument_buffer.resources.push(snapshot);
+                if replaced == 0 {
+                    // The binding was described as a sample but no converted
+                    // descriptor carries it; the live attachment is still
+                    // sampled, so this is a skip, not a snapshot.
+                    self.pass_target_snapshot_skips
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    rewritten_any = true;
                 }
             }
-            if replaced == 0 {
-                // The binding was described as a sample but no converted
-                // descriptor carries it; the live attachment is still sampled,
-                // so this is a skip, not a snapshot.
-                self.pass_target_snapshot_skips
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !rewritten_any {
                 continue;
             }
             self.pass_target_snapshots
@@ -13280,7 +13716,11 @@ fn encode_indirect_render_segment(
 
     for op in ops {
         match op {
-            PreparedRenderOp::Pipeline { state, depth_state } => {
+            PreparedRenderOp::Pipeline {
+                state,
+                depth_state,
+                pipeline_id: _,
+            } => {
                 // The indirect path bypasses `RenderEncoder::set_pipeline_state`
                 // but consumes the same prepared op: `depth_state` is already
                 // the wire state built by `build_render_ops`, and `None` means
@@ -13303,7 +13743,10 @@ fn encode_indirect_render_segment(
                     objc::msg_send_void_1(enc, objc::sel(c"setDepthStencilState:"), *raw);
                 }
             }
-            PreparedRenderOp::Rasterizer { state: raster, source } => {
+            PreparedRenderOp::Rasterizer {
+                state: raster,
+                source,
+            } => {
                 // SAFETY: `enc` is a live render encoder.
                 unsafe {
                     match source {
@@ -13530,12 +13973,7 @@ unsafe fn msg_send_set_scissor(enc: objc::Id, s: objc::Sel, scissor: HostScissor
 }
 
 /// `-[MTLRenderCommandEncoder setVertexBuffer:offset:atIndex:]`.
-unsafe fn msg_send_set_vertex_buffer(
-    enc: objc::Id,
-    buffer: objc::Id,
-    offset: usize,
-    index: usize,
-) {
+unsafe fn msg_send_set_vertex_buffer(enc: objc::Id, buffer: objc::Id, offset: usize, index: usize) {
     type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize);
     // SAFETY: Caller supplies a live render encoder and a registry-held buffer.
     let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
@@ -13552,12 +13990,7 @@ unsafe fn msg_send_set_vertex_buffer(
 }
 
 /// `-[MTLRenderCommandEncoder setMeshBuffer:offset:atIndex:]`.
-unsafe fn msg_send_set_mesh_buffer(
-    enc: objc::Id,
-    buffer: objc::Id,
-    offset: usize,
-    index: usize,
-) {
+unsafe fn msg_send_set_mesh_buffer(enc: objc::Id, buffer: objc::Id, offset: usize, index: usize) {
     type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize);
     // SAFETY: Caller supplies a live render encoder and a registry-held buffer.
     let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
@@ -13620,12 +14053,7 @@ unsafe fn msg_send_set_stage_bytes(
 }
 
 /// `-[MTLRenderCommandEncoder setVertexBytes:length:atIndex:]`.
-unsafe fn msg_send_set_vertex_bytes(
-    enc: objc::Id,
-    bytes: *const u8,
-    len: usize,
-    index: usize,
-) {
+unsafe fn msg_send_set_vertex_bytes(enc: objc::Id, bytes: *const u8, len: usize, index: usize) {
     type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, *const c_void, usize, usize);
     // SAFETY: Caller supplies a live render encoder and `bytes` valid for `len`.
     let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
@@ -13650,8 +14078,7 @@ unsafe fn msg_send_draw_primitives_instanced(
     instance_count: usize,
     base_instance: usize,
 ) {
-    type Fn =
-        unsafe extern "C" fn(objc::Id, objc::Sel, usize, usize, usize, usize, usize);
+    type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, usize, usize, usize, usize, usize);
     // SAFETY: Caller supplies a live render encoder and validated counts.
     let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
     // SAFETY: `send` matches the selector's documented argument layout.
@@ -13747,7 +14174,6 @@ unsafe fn msg_send_memory_barrier(enc: objc::Id, scope: usize) {
     // SAFETY: `send` matches the selector's documented argument layout.
     unsafe { send(enc, objc::sel(c"memoryBarrierWithScope:"), scope) }
 }
-
 
 unsafe fn msg_send_set_bytes(enc: objc::Id, bytes: *const u8, len: usize, index: usize) {
     type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, *const c_void, usize, usize);
@@ -14123,7 +14549,10 @@ mod tests {
         let refusal = root_constants_overrun_refusal(RootDomain::Graphics);
         let slot = RootParameterSlot::new(0, 0, RootParameterKind::Constants, 16);
         let words = |values: &[u32]| -> Vec<u8> {
-            values.iter().flat_map(|value| value.to_le_bytes()).collect()
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
         };
         let blocks = |pending: &AbiPending| -> Vec<Vec<u8>> {
             pending
@@ -14174,9 +14603,8 @@ mod tests {
 
         // Overrun: 12 + 8 bytes would widen a 16-byte parameter to 20.
         let mut overrun = AbiPending::default();
-        let error =
-            set_root_constants_block(&mut overrun, slot, 1, &words(&[9, 9]), 3, refusal)
-                .expect_err("a write past the declared size is refused");
+        let error = set_root_constants_block(&mut overrun, slot, 1, &words(&[9, 9]), 3, refusal)
+            .expect_err("a write past the declared size is refused");
         let super::PrepareAbort::Error(error) = error else {
             panic!("an overrun is a named error");
         };
@@ -14184,7 +14612,10 @@ mod tests {
             crate::transport::MetalError::InvalidArg(reason) => assert_eq!(reason, refusal),
             other => panic!("an overrun is an invalid argument: {other:?}"),
         }
-        assert!(overrun.bindings.is_empty(), "a refused write records nothing");
+        assert!(
+            overrun.bindings.is_empty(),
+            "a refused write records nothing"
+        );
         // A whole block past the declared size is refused the same way.
         assert!(
             set_root_constants_block(&mut overrun, slot, 2, &vec![0u8; 20], 0, refusal).is_err(),
@@ -14240,19 +14671,26 @@ mod tests {
         ]);
         let mapped = PipelineAbi::default().with_root_parameters(map);
         assert_eq!(
-            declared_root_argument(&mapped, 0, 0, PlanArgumentKind::Constants).map(|slot| slot.size()),
+            declared_root_argument(&mapped, 0, 0, PlanArgumentKind::Constants)
+                .map(|slot| slot.size()),
             Some(12)
         );
         // A map that does not carry the identity falls back to the stages
         // instead of refusing an entry that names a declared parameter.
-        let elsewhere = RootParameterMap::from_slots(vec![RootParameterSlot::new(3, 7, RootParameterKind::Constants, 4)]);
+        let elsewhere = RootParameterMap::from_slots(vec![RootParameterSlot::new(
+            3,
+            7,
+            RootParameterKind::Constants,
+            4,
+        )]);
         let fallback = PipelineAbi::graphics(
             Some(layout(ReflectedStage::Vertex, 8)),
             Some(layout(ReflectedStage::Fragment, 16)),
         )
         .with_root_parameters(elsewhere);
         assert_eq!(
-            declared_root_argument(&fallback, 0, 0, PlanArgumentKind::Constants).map(|slot| slot.size()),
+            declared_root_argument(&fallback, 0, 0, PlanArgumentKind::Constants)
+                .map(|slot| slot.size()),
             Some(16),
             "the stage union answers when the map has no such slot"
         );
@@ -14292,8 +14730,8 @@ mod tests {
             RootParameterSlot::new(0, 0, RootParameterKind::Constants, 4),
             RootParameterSlot::new(1, 1, RootParameterKind::ConstantBufferView, 8),
         ]);
-        let map_only =
-            PipelineAbi::graphics(Some(view(ReflectedStage::Vertex)), None).with_root_parameters(map);
+        let map_only = PipelineAbi::graphics(Some(view(ReflectedStage::Vertex)), None)
+            .with_root_parameters(map);
 
         assert_eq!(
             bindable_root_kind_count(&map_only, PlanArgumentKind::Constants),
@@ -14346,7 +14784,7 @@ mod tests {
     /// how many it omitted; no signature bytes, no title text.
     #[test]
     fn the_declared_slot_summary_is_bounded() {
-        use super::{declared_slot_summary, PipelineAbi};
+        use super::{PipelineAbi, declared_slot_summary};
         use crate::macos::bindings::{
             ReflectedStage, RootParameterKind, RootParameterSpec, RootSignatureLayout,
         };
@@ -14389,13 +14827,17 @@ mod tests {
                     space: 0,
                 },
                 RootParameterSpec {
-                    kind: RootParameterKind::DescriptorTable(DescriptorTableKind::UnorderedAccessView),
+                    kind: RootParameterKind::DescriptorTable(
+                        DescriptorTableKind::UnorderedAccessView,
+                    ),
                     size: 8,
                     register: 0,
                     space: 1,
                 },
                 RootParameterSpec {
-                    kind: RootParameterKind::DescriptorTable(DescriptorTableKind::ShaderResourceView),
+                    kind: RootParameterKind::DescriptorTable(
+                        DescriptorTableKind::ShaderResourceView,
+                    ),
                     size: 8,
                     register: 0,
                     space: 1,
@@ -14506,10 +14948,7 @@ mod tests {
         )
         .expect("bare fragment layout");
         let mut bare_summary = crate::macos::trace::AbiBindingSummary::default();
-        super::fill_stage_declarations(
-            &mut bare_summary,
-            &[(super::ShaderStage::Fragment, bare)],
-        );
+        super::fill_stage_declarations(&mut bare_summary, &[(super::ShaderStage::Fragment, bare)]);
         assert_eq!(bare_summary.ps_abi_parameters, 1);
         assert_eq!(bare_summary.fragment_texture_sources_declared, 0);
     }
@@ -14636,9 +15075,7 @@ mod tests {
             ),
         ]);
         let abi = super::PipelineAbi::graphics(None, Some(layout)).with_root_parameters(map);
-        let first = abi
-            .root_parameter_for_table(0)
-            .expect("map ordinal 0");
+        let first = abi.root_parameter_for_table(0).expect("map ordinal 0");
         assert_eq!(first.register(), 0);
         let second = abi
             .root_parameter_for_table(1)
@@ -16592,7 +17029,10 @@ mod async_pipeline_tests {
         // An empty submission with nothing in flight publishes at once.
         state.note_empty_submission(3);
         assert_eq!(page.completed(), 3);
-        assert_eq!(state.counters.submitted, 0, "no command buffer was committed");
+        assert_eq!(
+            state.counters.submitted, 0,
+            "no command buffer was committed"
+        );
     }
 
     #[test]
@@ -16625,11 +17065,7 @@ mod async_pipeline_tests {
         assert_eq!(failure.sequence, 586);
         assert_eq!(failure.kind, "draw");
         assert_eq!(failure.index, 12);
-        assert!(
-            failure.reason.contains("draw #12"),
-            "{}",
-            failure.reason
-        );
+        assert!(failure.reason.contains("draw #12"), "{}", failure.reason);
         assert!(
             failure.reason.contains("Invalid resource"),
             "{}",
@@ -16680,18 +17116,15 @@ mod async_pipeline_tests {
 mod descriptor_table_kind_tests {
     use super::{
         DescriptorTableKind, DescriptorTableSet, MixedTablePlan, MixedTableSlotPlan, PipelineAbi,
-        WireEntryShape, check_table_kind, descriptor_table_entry_shape,
-        descriptor_table_mix_class, descriptor_table_partitions, descriptor_table_shape,
-        plan_mixed_table_partition_slots,
+        WireEntryShape, check_table_kind, descriptor_table_entry_shape, descriptor_table_mix_class,
+        descriptor_table_partitions, descriptor_table_shape, plan_mixed_table_partition_slots,
     };
     use crate::macos::bindings::{
         ReflectedStage, RootParameterKind, RootParameterSpec, RootSignatureLayout,
     };
     use crate::macos::root_arguments::wire_kind_fills_table;
     use crate::wire::BufferBinding;
-    use crate::wire_v3::{
-        DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3,
-    };
+    use crate::wire_v3::{DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3};
 
     const BUFFER_ENTRY: DescriptorTableEntryV3 = DescriptorTableEntryV3::Buffer(BufferBinding {
         allocation_id: 7,
@@ -16744,7 +17177,11 @@ mod descriptor_table_kind_tests {
             DescriptorTableKind::ShaderResourceView,
             DescriptorTableKind::UnorderedAccessView,
         ] {
-            for wire in [DescriptorKind::Cbv, DescriptorKind::Srv, DescriptorKind::Uav] {
+            for wire in [
+                DescriptorKind::Cbv,
+                DescriptorKind::Srv,
+                DescriptorKind::Uav,
+            ] {
                 assert!(
                     wire_kind_fills_table(reflected, wire),
                     "{reflected:?} must accept a {wire:?} buffer table"
@@ -16819,7 +17256,11 @@ mod descriptor_table_kind_tests {
             DescriptorKind::Sampler
         ));
         assert!(check_table_kind(2, &sampler_table(), DescriptorTableKind::Sampler).is_ok());
-        for wire in [DescriptorKind::Cbv, DescriptorKind::Srv, DescriptorKind::Uav] {
+        for wire in [
+            DescriptorKind::Cbv,
+            DescriptorKind::Srv,
+            DescriptorKind::Uav,
+        ] {
             assert!(!wire_kind_fills_table(DescriptorTableKind::Sampler, wire));
             let error = check_table_kind(2, &buffer_table(wire), DescriptorTableKind::Sampler)
                 .expect_err("an address table cannot fill a sampler range");
@@ -16831,8 +17272,15 @@ mod descriptor_table_kind_tests {
     /// expressible and the entry variants pick the descriptor shape.
     #[test]
     fn an_unspecified_range_accepts_every_wire_kind_and_uses_the_entry_shape() {
-        for wire in [DescriptorKind::Cbv, DescriptorKind::Srv, DescriptorKind::Uav] {
-            assert!(wire_kind_fills_table(DescriptorTableKind::Unspecified, wire));
+        for wire in [
+            DescriptorKind::Cbv,
+            DescriptorKind::Srv,
+            DescriptorKind::Uav,
+        ] {
+            assert!(wire_kind_fills_table(
+                DescriptorTableKind::Unspecified,
+                wire
+            ));
             assert_eq!(
                 descriptor_table_shape(&buffer_table(wire), DescriptorTableKind::Unspecified)
                     .expect("buffer entries resolve to the default address descriptor"),
@@ -16880,8 +17328,14 @@ mod descriptor_table_kind_tests {
     /// before any handle resolves.
     #[test]
     fn the_entry_shape_name_is_bounded_and_content_free() {
-        assert_eq!(descriptor_table_entry_shape(&buffer_table(DescriptorKind::Cbv)), "buffer");
-        assert_eq!(descriptor_table_entry_shape(&texture_table(DescriptorKind::Srv)), "texture");
+        assert_eq!(
+            descriptor_table_entry_shape(&buffer_table(DescriptorKind::Cbv)),
+            "buffer"
+        );
+        assert_eq!(
+            descriptor_table_entry_shape(&texture_table(DescriptorKind::Srv)),
+            "texture"
+        );
         assert_eq!(descriptor_table_entry_shape(&sampler_table()), "sampler");
         assert_eq!(
             descriptor_table_entry_shape(&table(
@@ -16948,9 +17402,18 @@ mod descriptor_table_kind_tests {
     /// handles or payloads.
     #[test]
     fn the_mix_class_names_the_exact_combination() {
-        assert_eq!(descriptor_table_mix_class(&table(DescriptorKind::Cbv, Vec::new())), "empty");
-        assert_eq!(descriptor_table_mix_class(&buffer_table(DescriptorKind::Cbv)), "single");
-        assert_eq!(descriptor_table_mix_class(&texture_table(DescriptorKind::Srv)), "single");
+        assert_eq!(
+            descriptor_table_mix_class(&table(DescriptorKind::Cbv, Vec::new())),
+            "empty"
+        );
+        assert_eq!(
+            descriptor_table_mix_class(&buffer_table(DescriptorKind::Cbv)),
+            "single"
+        );
+        assert_eq!(
+            descriptor_table_mix_class(&texture_table(DescriptorKind::Srv)),
+            "single"
+        );
         assert_eq!(descriptor_table_mix_class(&sampler_table()), "single");
         assert_eq!(
             descriptor_table_mix_class(&table(
@@ -16991,10 +17454,10 @@ mod descriptor_table_kind_tests {
             DescriptorTableKind::ShaderResourceView,
         ]);
         let wire = table(DescriptorKind::Srv, vec![TEXTURE_ENTRY, BUFFER_ENTRY]);
-        assert_eq!(partition_shapes(&wire), vec![
-            WireEntryShape::Texture,
-            WireEntryShape::Buffer,
-        ]);
+        assert_eq!(
+            partition_shapes(&wire),
+            vec![WireEntryShape::Texture, WireEntryShape::Buffer,]
+        );
         let plan = partitioned(plan_mixed_table_partition_slots(
             &abi,
             0,
@@ -17041,9 +17504,7 @@ mod descriptor_table_kind_tests {
                 ),
                 (
                     1,
-                    RootParameterKind::DescriptorTable(
-                        DescriptorTableKind::ShaderResourceView
-                    )
+                    RootParameterKind::DescriptorTable(DescriptorTableKind::ShaderResourceView)
                 ),
             ],
             "the texture partition never fills the SRV slot"
@@ -17073,12 +17534,12 @@ mod descriptor_table_kind_tests {
             RootParameterKind::DescriptorTable(DescriptorTableKind::Texture)
         );
         assert_eq!(plan.residue.len(), 1);
-        assert_eq!(plan.residue[0].partition, 0, "the buffer partition is residue");
-        assert_eq!(plan.residue[0].slot_index, 0);
         assert_eq!(
-            plan.residue[0].declared_kind,
-            DescriptorTableKind::Texture
+            plan.residue[0].partition, 0,
+            "the buffer partition is residue"
         );
+        assert_eq!(plan.residue[0].slot_index, 0);
+        assert_eq!(plan.residue[0].declared_kind, DescriptorTableKind::Texture);
     }
 
     /// A declared order that disagrees with the wire entry order binds by
@@ -17222,13 +17683,8 @@ mod descriptor_table_kind_tests {
     fn a_sampler_wire_kind_is_never_adopted() {
         let (abi, resolved) = table_layout_abi(&[DescriptorTableKind::Texture]);
         let wire = sampler_table();
-        let plan = plan_mixed_table_partition_slots(
-            &abi,
-            0,
-            resolved,
-            &partition_sizes(&wire),
-            wire.kind,
-        );
+        let plan =
+            plan_mixed_table_partition_slots(&abi, 0, resolved, &partition_sizes(&wire), wire.kind);
         // A sampler table is not a mix at all, so it takes the homogeneous
         // path; the planner must not invent an adoption for it.
         assert!(matches!(
@@ -17470,7 +17926,10 @@ mod plan_fallback_tests {
         let abi = PipelineAbi::graphics(
             Some(layout(
                 ReflectedStage::Vertex,
-                &[constants(16, 0, 0), table_spec(DescriptorTableKind::Texture, 0, 1)],
+                &[
+                    constants(16, 0, 0),
+                    table_spec(DescriptorTableKind::Texture, 0, 1),
+                ],
             )),
             None,
         );
@@ -17522,7 +17981,10 @@ mod plan_fallback_tests {
             None,
             Some(layout(
                 ReflectedStage::Fragment,
-                &[constants(16, 0, 0), table_spec(DescriptorTableKind::Sampler, 0, 0)],
+                &[
+                    constants(16, 0, 0),
+                    table_spec(DescriptorTableKind::Sampler, 0, 0),
+                ],
             )),
         );
         let plan = entry(0, 9, PlanArgumentKind::DescriptorTable, 3);
@@ -17659,6 +18121,110 @@ mod pass_target_snapshot_tests {
         assert_eq!(words[13], TO);
     }
 
+    /// Builds one synthetic identity; `raw` 0 is allowed for "no object".
+    fn identity(
+        raw: usize,
+        gpu: u64,
+        io_surface: usize,
+        buffer: usize,
+        offset: usize,
+        width: u32,
+        height: u32,
+        pixel_format: usize,
+    ) -> TextureIdentity {
+        TextureIdentity {
+            raw,
+            gpu_resource_id: gpu,
+            io_surface,
+            backing_buffer: buffer,
+            backing_offset: offset,
+            width,
+            height,
+            depth: 1,
+            pixel_format,
+            texture_type: 2,
+            mip_levels: 1,
+            array_length: 1,
+            sample_count: 1,
+        }
+    }
+
+    /// The four identity classes are ordered object, allocation,
+    /// descriptor+alloc, descriptor, and a known-different allocation is never
+    /// an alias.
+    #[test]
+    fn alias_classes_follow_the_object_allocation_descriptor_order() {
+        let attachment = identity(0x1000, 0xa, 0x55, 0, 0, 3840, 2160, 70);
+        // The same pointer is the object class regardless of registry state.
+        assert_eq!(
+            classify_alias_with(
+                &attachment,
+                &identity(0x1000, 0, 0, 0, 0, 3840, 2160, 70),
+                RegistryRelation::Unknown
+            ),
+            Some(PassTargetAliasClass::Object)
+        );
+        // One gpuResourceID under two pointers is the allocation class.
+        assert_eq!(
+            classify_alias_with(
+                &attachment,
+                &identity(0x2000, 0xa, 0, 0, 0, 3840, 2160, 70),
+                RegistryRelation::Unknown
+            ),
+            Some(PassTargetAliasClass::Allocation)
+        );
+        // A registry-observed view over one handle is the allocation class.
+        assert_eq!(
+            classify_alias_with(
+                &attachment,
+                &identity(0x3000, 0, 0, 0, 0, 3840, 2160, 70),
+                RegistryRelation::Shared
+            ),
+            Some(PassTargetAliasClass::Allocation)
+        );
+        // Same shape and one observable IOSurface backing.
+        assert_eq!(
+            classify_alias_with(
+                &attachment,
+                &identity(0x4000, 0, 0x55, 0, 0, 3840, 2160, 70),
+                RegistryRelation::Unknown
+            ),
+            Some(PassTargetAliasClass::DescriptorAlloc)
+        );
+        // Same shape, no observable allocation identity.
+        assert_eq!(
+            classify_alias_with(
+                &attachment,
+                &identity(0x5000, 0, 0, 0, 0, 3840, 2160, 70),
+                RegistryRelation::Unknown
+            ),
+            Some(PassTargetAliasClass::Descriptor)
+        );
+        // Two registry-known allocations of the same shape are unrelated.
+        assert_eq!(
+            classify_alias_with(
+                &attachment,
+                &identity(0x6000, 0, 0, 0, 0, 3840, 2160, 70),
+                RegistryRelation::Distinct
+            ),
+            None
+        );
+        // A different shape is never an alias.
+        assert_eq!(
+            classify_alias_with(
+                &attachment,
+                &identity(0x7000, 0, 0, 0, 0, 1920, 1080, 70),
+                RegistryRelation::Unknown
+            ),
+            None
+        );
+        assert_eq!(
+            PassTargetAliasClass::Allocation.name(),
+            DirectMetalTransport::PASS_TARGET_SNAPSHOT_REASON_NAMES
+                [PassTargetAliasClass::Allocation.index()]
+        );
+    }
+
     #[test]
     fn the_scratch_cache_stays_within_its_bounds_and_reuses_a_key() {
         // A dummy `NSObject` stands in for a scratch texture: the cache only
@@ -17704,11 +18270,17 @@ mod pass_target_snapshot_tests {
             assert!(cache.slot(key, half).expect("half the budget fits"));
             cache.insert(key, half, dummy());
         }
-        assert_eq!(cache.entries.len(), 1, "the byte budget evicts the old shape");
+        assert_eq!(
+            cache.entries.len(),
+            1,
+            "the byte budget evicts the old shape"
+        );
         assert_eq!(cache.bytes, half);
 
-        let oversized =
-            cache.slot(scratch_key(128, 128), MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES + 1);
+        let oversized = cache.slot(
+            scratch_key(128, 128),
+            MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES + 1,
+        );
         assert!(
             matches!(oversized, Err(MetalError::NotSupported(_))),
             "a request above the byte budget is refused: {oversized:?}"

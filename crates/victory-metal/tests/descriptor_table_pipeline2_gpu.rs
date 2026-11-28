@@ -375,7 +375,10 @@ fn a_plan_less_table_on_a_zero_table_signature_encodes_inert() {
 
     let counters = transport.encode_counters();
     assert_eq!(counters.draws, 1, "draws_encoded increments");
-    assert_eq!(counters.render_passes, 1, "render_passes_encoded increments");
+    assert_eq!(
+        counters.render_passes, 1,
+        "render_passes_encoded increments"
+    );
 
     let census = descriptor_table_refusal_census();
     assert_eq!(census.distinct_keys, 1, "one bounded key");
@@ -388,7 +391,10 @@ fn a_plan_less_table_on_a_zero_table_signature_encodes_inert() {
     assert_eq!(entry.key.reflected_tables, 0);
     assert_eq!(entry.key.map_tables, 0);
     assert_eq!(entry.key.stage_mask, 0b10, "fragment layout only");
-    assert!(!entry.key.had_plan, "the submission carried no plan section");
+    assert!(
+        !entry.key.had_plan,
+        "the submission carried no plan section"
+    );
     assert_eq!(entry.key.plan_kind, "none");
     assert_eq!(entry.key.outcome, OUTCOME_INERT);
 

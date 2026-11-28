@@ -896,12 +896,14 @@ fn pool_returns_reflection_and_a_warm_hit_repeats_it() {
         json.contains("\"ShaderType\":\"Compute\""),
         "reflection does not report the compute stage: {json}"
     );
-    let layout = victory_metal::macos::bindings::RootSignatureLayout::from_converter_reflection_json(
-        json,
-    )
-    .expect("the reflection parses into a root-signature layout");
+    let layout =
+        victory_metal::macos::bindings::RootSignatureLayout::from_converter_reflection_json(json)
+            .expect("the reflection parses into a root-signature layout");
     assert_eq!(layout.entry_point(), "main");
-    assert_eq!(layout.stage(), victory_metal::macos::bindings::ReflectedStage::Compute);
+    assert_eq!(
+        layout.stage(),
+        victory_metal::macos::bindings::ReflectedStage::Compute
+    );
     // The compute fixture's root UAV is the argument-buffer entry the host
     // binds: one UAV field at offset 0. This is the entry the guest sends in
     // `VAB1`, not a fabricated offset.
@@ -1022,7 +1024,8 @@ done
         dxil: b"dxil",
     };
     assert_eq!(
-        pool.compile(&job).expect("a v1 frame serves the metallib API"),
+        pool.compile(&job)
+            .expect("a v1 frame serves the metallib API"),
         b"MTLB old frame"
     );
     let error = pool
@@ -1374,7 +1377,9 @@ esac
 "#,
     )
     .expect("write stub job runner");
-    let mut permissions = std::fs::metadata(&path).expect("stat stub runner").permissions();
+    let mut permissions = std::fs::metadata(&path)
+        .expect("stat stub runner")
+        .permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&path, permissions).expect("chmod stub runner");
     path
@@ -1407,7 +1412,10 @@ fn supervisor_survives_a_signal_killed_conversion_child() {
     let failed = daemon.recv();
     assert_eq!((failed.seq, failed.id), (11, 22), "ids must be echoed");
     assert_ne!(failed.status, 0, "a dead child must not be a success");
-    assert!(failed.reflection.is_empty(), "a failure carries no reflection");
+    assert!(
+        failed.reflection.is_empty(),
+        "a failure carries no reflection"
+    );
     let reason = String::from_utf8(failed.payload).expect("failure reason is UTF-8");
     assert!(
         reason.contains("converter child died: signal 11"),
@@ -1499,10 +1507,7 @@ fn supervisor_re_execs_the_real_conversion_child_and_keeps_serving() {
     let converter = dir.path().join("converter-placeholder.dylib");
     std::fs::write(&converter, b"not a dylib").expect("write converter placeholder");
     let mut command = Command::new(env!("CARGO_BIN_EXE_victory-irconverter"));
-    command
-        .arg("--stdio")
-        .arg("--converter")
-        .arg(&converter);
+    command.arg("--stdio").arg("--converter").arg(&converter);
     let mut daemon = Daemon::from_command(command, true);
 
     daemon.send(1, 2, CS_STAGE, "main", b"dxil");
@@ -1558,7 +1563,9 @@ fn pool_keeps_one_supervisor_across_failed_conversions() {
             })
             .expect_err("a placeholder converter must fail the job");
         match err {
-            PoolError::WorkerFailed { job_id, message, .. } => {
+            PoolError::WorkerFailed {
+                job_id, message, ..
+            } => {
                 assert_eq!(job_id, id);
                 assert!(
                     message.contains("conversion failed"),
@@ -1571,7 +1578,10 @@ fn pool_keeps_one_supervisor_across_failed_conversions() {
     }
     let stats = pool.stats();
     assert_eq!(stats.worker_starts, 1, "one supervisor for both failures");
-    assert_eq!(stats.worker_restarts, 0, "a failed conversion is not a crash");
+    assert_eq!(
+        stats.worker_restarts, 0,
+        "a failed conversion is not a crash"
+    );
     assert_eq!(stats.worker_jobs, 2);
     assert_eq!(stats.errors, 2);
     assert!(

@@ -50,13 +50,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::ffi::c_void;
 
+    use crate::{MetalError, VmDeviceInfo, VmStatus};
     #[cfg(target_os = "macos")]
     use crate::{MetalTransport, VmBufferId};
-    use crate::{MetalError, VmDeviceInfo, VmStatus};
 
     #[test]
     fn error_maps_to_expected_abi_status() {
-        assert_eq!(MetalError::DeviceUnavailable.status(), VmStatus::DeviceUnavailable);
+        assert_eq!(
+            MetalError::DeviceUnavailable.status(),
+            VmStatus::DeviceUnavailable
+        );
         assert_eq!(
             MetalError::NotSupported("x").status(),
             VmStatus::NotSupported
@@ -86,13 +89,20 @@ mod tests {
         let transport = crate::DirectMetalTransport::new().expect("Metal device should open");
         let info = transport.device_info().expect("device_info should succeed");
         assert!(!info.name_str().is_empty(), "empty Metal device name");
-        assert_eq!(info.has_unified_memory, 1, "expected Apple Silicon unified memory");
+        assert_eq!(
+            info.has_unified_memory, 1,
+            "expected Apple Silicon unified memory"
+        );
         assert!(
             info.max_threads_per_threadgroup >= 256,
             "unexpected threadgroup size: {}",
             info.max_threads_per_threadgroup
         );
-        assert!(info.page_size >= 16384, "unexpected page_size: {}", info.page_size);
+        assert!(
+            info.page_size >= 16384,
+            "unexpected page_size: {}",
+            info.page_size
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -452,7 +462,10 @@ mod tests {
             .max_threads_per_threadgroup;
         let oversized = device_max.saturating_add(1);
         let err = transport
-            .submit_batch(&submission(ALLOCATION_ID, GENERATION, oversized), &allocations)
+            .submit_batch(
+                &submission(ALLOCATION_ID, GENERATION, oversized),
+                &allocations,
+            )
             .expect_err("oversized threadgroup width should be rejected");
         assert!(
             matches!(err, MetalError::InvalidArg(_)),

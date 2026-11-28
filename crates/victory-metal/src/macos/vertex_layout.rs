@@ -387,7 +387,9 @@ impl std::fmt::Display for VertexLayoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotDxbc => f.write_str("the vertex stage container is not DXBC"),
-            Self::Malformed(reason) => write!(f, "the vertex input signature is malformed: {reason}"),
+            Self::Malformed(reason) => {
+                write!(f, "the vertex input signature is malformed: {reason}")
+            }
             Self::SystemValue {
                 index,
                 system_value,
@@ -410,7 +412,9 @@ impl std::fmt::Display for VertexLayoutError {
                 f,
                 "input signature element {element} needs Metal attribute index {index}, above {MAX_ATTRIBUTE_INDEX}"
             ),
-            Self::UnknownFormat(code) => write!(f, "vertex attribute format code {code} is unsupported"),
+            Self::UnknownFormat(code) => {
+                write!(f, "vertex attribute format code {code} is unsupported")
+            }
             Self::BadMagic => f.write_str("the vertex layout chunk has no VMVD magic"),
             Self::UnsupportedVersion(version) => {
                 write!(f, "vertex layout chunk version {version} is unsupported")
@@ -587,11 +591,8 @@ impl VertexLayout {
             let index = bytes[at];
             let format = VertexFormat::from_code(bytes[at + 1])
                 .ok_or(VertexLayoutError::UnknownFormat(bytes[at + 1]))?;
-            let offset = u32::from_le_bytes(
-                bytes[at + 2..at + 6]
-                    .try_into()
-                    .expect("four offset bytes"),
-            );
+            let offset =
+                u32::from_le_bytes(bytes[at + 2..at + 6].try_into().expect("four offset bytes"));
             let buffer_index = bytes[at + 6];
             let stride = u32::from_le_bytes(
                 bytes[at + 7..at + 11]
@@ -738,11 +739,9 @@ impl VertexLayout {
         let mut attributes: Vec<VertexAttribute> = Vec::with_capacity(count);
         let mut next_offset = 0u32;
         for element in 0..count {
-            let at = base
-                .checked_add(SIGNATURE_ELEMENT_LEN * element)
-                .ok_or(VertexLayoutError::Malformed(
-                    "the input signature offset overflows",
-                ))?;
+            let at = base.checked_add(SIGNATURE_ELEMENT_LEN * element).ok_or(
+                VertexLayoutError::Malformed("the input signature offset overflows"),
+            )?;
             let system_value = read_u32(part.data, at + ELEMENT_SYSTEM_VALUE)?;
             if system_value != 0 {
                 // Metal synthesises these two from the draw, so they occupy no
@@ -756,9 +755,12 @@ impl VertexLayout {
                 });
             }
             let component_type = read_u32(part.data, at + ELEMENT_COMPONENT_TYPE)?;
-            let mask = *part.data.get(at + ELEMENT_MASK).ok_or(
-                VertexLayoutError::Malformed("the input signature mask is truncated"),
-            )?;
+            let mask = *part
+                .data
+                .get(at + ELEMENT_MASK)
+                .ok_or(VertexLayoutError::Malformed(
+                    "the input signature mask is truncated",
+                ))?;
             let components = mask.count_ones();
             if components == 0 || components > 4 || mask != (1u8 << components) - 1 {
                 return Err(VertexLayoutError::Malformed(
@@ -784,11 +786,12 @@ impl VertexLayout {
                 return Err(VertexLayoutError::AttributeIndexOutOfRange { element, index });
             }
             let offset = align_four(next_offset);
-            next_offset = offset
-                .checked_add(format.byte_size())
-                .ok_or(VertexLayoutError::Malformed(
-                    "the packed vertex stride overflows",
-                ))?;
+            next_offset =
+                offset
+                    .checked_add(format.byte_size())
+                    .ok_or(VertexLayoutError::Malformed(
+                        "the packed vertex stride overflows",
+                    ))?;
             attributes.push(VertexAttribute {
                 index,
                 format,
@@ -1109,12 +1112,18 @@ mod tests {
         let attributes = layout.attributes();
         assert_eq!(attributes.len(), 2);
         assert_eq!(attributes[0].index, 11);
-        assert_eq!(attributes[0].format, VertexFormat::with_components(VertexFormat::FLOAT, 3).unwrap());
+        assert_eq!(
+            attributes[0].format,
+            VertexFormat::with_components(VertexFormat::FLOAT, 3).unwrap()
+        );
         assert_eq!(attributes[0].offset, 0);
         assert_eq!(attributes[0].buffer_index, 0);
         assert_eq!(attributes[0].stride, 28);
         assert_eq!(attributes[1].index, 12);
-        assert_eq!(attributes[1].format, VertexFormat::with_components(VertexFormat::FLOAT, 4).unwrap());
+        assert_eq!(
+            attributes[1].format,
+            VertexFormat::with_components(VertexFormat::FLOAT, 4).unwrap()
+        );
         assert_eq!(attributes[1].offset, 12);
         assert_eq!(attributes[1].stride, 28);
     }
@@ -1301,7 +1310,11 @@ mod tests {
         encoded.push(VERTEX_LAYOUT_VERSION_1);
         encoded.push(1);
         encoded.push(7);
-        encoded.push(VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap().code());
+        encoded.push(
+            VertexFormat::with_components(VertexFormat::UNORM8, 4)
+                .unwrap()
+                .code(),
+        );
         encoded.extend_from_slice(&0x1234_5678u32.to_le_bytes());
         encoded.push(3);
         encoded.extend_from_slice(&0x0000_0100u32.to_le_bytes());
@@ -1358,7 +1371,11 @@ mod tests {
 
     #[test]
     fn non_dxbc_payloads_keep_the_legacy_descriptorless_path() {
-        assert!(VertexLayout::from_dxil_container(b"not a container").unwrap().is_empty());
+        assert!(
+            VertexLayout::from_dxil_container(b"not a container")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn float_format(components: u8) -> VertexFormat {

@@ -42,15 +42,15 @@ use victory_metal::macos::bindings::{
 };
 use victory_metal::macos::device::{DirectMetalTransport, EncoderStats, PipelineAbi, SamplerDesc};
 use victory_metal::macos::present::SurfaceImage;
-use victory_metal::macos::render::RenderTarget;
 use victory_metal::macos::registry::{
     PipelineStage, PipelineState, TextureDesc, TextureDimension, TextureFormat, TextureUsage,
 };
+use victory_metal::macos::render::RenderTarget;
 use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
     BeginRenderPass, ColorAttachment, CommandV3, CopyBufferToTexture, DescriptorHeapRefV3,
-    DescriptorHeapsV3, DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3, DrawState, LoadOp,
-    PipelineRef, Present, PrimitiveTopology, ScissorRect, StoreOp, SubmissionV3, Viewport,
+    DescriptorHeapsV3, DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3, DrawState,
+    LoadOp, PipelineRef, Present, PrimitiveTopology, ScissorRect, StoreOp, SubmissionV3, Viewport,
 };
 
 const EDGE: u32 = 16;
@@ -323,11 +323,7 @@ fn assert_uniform(pixels: &[[u8; 4]], expected: [u8; 4], label: &str) {
     }
 }
 
-fn copy_to_texture(
-    allocation_id: u64,
-    destination_allocation_id: u64,
-    offset: u64,
-) -> CommandV3 {
+fn copy_to_texture(allocation_id: u64, destination_allocation_id: u64, offset: u64) -> CommandV3 {
     CommandV3::CopyBufferToTexture(CopyBufferToTexture {
         allocation_id,
         generation: 1,
@@ -486,12 +482,7 @@ fn srv_texture_table_samples_both_entries_exactly() {
     // Exact texel values per entry, reported for the gate evidence.
     assert_eq!(
         pixels[0],
-        [
-            COLOR0[0],
-            COLOR1[1],
-            COLOR0[2] + COLOR1[0],
-            255
-        ],
+        [COLOR0[0], COLOR1[1], COLOR0[2] + COLOR1[0], 255],
         "entry 0 supplies R/B, entry 1 supplies G and the B addend"
     );
 
@@ -634,9 +625,7 @@ fn mixed_resource_abi() -> PipelineAbi {
                 space: 0,
             },
             RootParameterSpec {
-                kind: RootParameterKind::DescriptorTable(
-                    DescriptorTableKind::ShaderResourceView,
-                ),
+                kind: RootParameterKind::DescriptorTable(DescriptorTableKind::ShaderResourceView),
                 size: 8,
                 register: 1,
                 space: 0,
@@ -817,7 +806,11 @@ fn a_mixed_resource_table_binds_both_partitions_exactly() {
         .read_registered_texture_rgba8(TARGET)
         .expect("target readback");
     // tex.r = COLOR0.r, buf.g = 50, tex.b + buf.r = 30 + 40.
-    assert_uniform(&pixels, [COLOR0[0], 50, COLOR0[2] + 40, 255], "mixed table target");
+    assert_uniform(
+        &pixels,
+        [COLOR0[0], 50, COLOR0[2] + 40, 255],
+        "mixed table target",
+    );
     assert_eq!(
         pixels[0],
         [10, 50, 70, 255],
@@ -1026,7 +1019,10 @@ fn a_single_declared_fragment_texture_table_binds_the_wire_entry_exactly() {
     assert_uniform(&pixels, COLOR0, "single declared fragment source");
 
     let abi = stage_abi_telemetry();
-    assert_eq!(abi.stage_mask, 0b11, "vertex and fragment layouts are bound");
+    assert_eq!(
+        abi.stage_mask, 0b11,
+        "vertex and fragment layouts are bound"
+    );
     assert_eq!(abi.ps_abi_parameters, 1, "the fragment declares one table");
     assert_eq!(abi.ps_bound_parameters, 1, "the wire table binds it");
     assert_eq!(abi.ps_bound_tables, 1, "the bound parameter is a table");
@@ -1037,7 +1033,10 @@ fn a_single_declared_fragment_texture_table_binds_the_wire_entry_exactly() {
     );
     assert_eq!(abi.tables_dropped_inert, 0);
     assert_eq!(abi.fragment_source_unreachable, 0);
-    assert_ne!(abi.fragment_source_unreachable_reason, FRAGMENT_SOURCE_UNREACHABLE_REASON);
+    assert_ne!(
+        abi.fragment_source_unreachable_reason,
+        FRAGMENT_SOURCE_UNREACHABLE_REASON
+    );
 
     transport
         .unregister_buffer(upload_id)
@@ -1176,10 +1175,16 @@ fn a_wire_texture_source_with_no_declared_fragment_parameter_is_inert_and_named(
     let census = descriptor_table_refusal_census();
     assert_eq!(census.distinct_keys, 1);
     assert_eq!(census.entries[0].key.outcome, OUTCOME_INERT);
-    assert_eq!(census.entries[0].key.stage_mask, 0b10, "fragment layout only");
+    assert_eq!(
+        census.entries[0].key.stage_mask, 0b10,
+        "fragment layout only"
+    );
 
     let abi = stage_abi_telemetry();
-    assert_eq!(abi.ps_abi_parameters, 1, "the fragment declares one root SRV");
+    assert_eq!(
+        abi.ps_abi_parameters, 1,
+        "the fragment declares one root SRV"
+    );
     assert_eq!(
         abi.fragment_texture_sources_declared, 0,
         "a root SRV is not a table source"
@@ -1189,8 +1194,7 @@ fn a_wire_texture_source_with_no_declared_fragment_parameter_is_inert_and_named(
     assert_eq!(abi.ps_tables_dropped_inert, 1);
     assert_eq!(abi.fragment_source_unreachable, 1);
     assert_eq!(
-        abi.fragment_source_unreachable_reason,
-        FRAGMENT_SOURCE_UNREACHABLE_REASON,
+        abi.fragment_source_unreachable_reason, FRAGMENT_SOURCE_UNREACHABLE_REASON,
         "the missing wire concept is SetDescriptorHeaps"
     );
 
@@ -1306,7 +1310,12 @@ fn a_composition_mixed_table_binds_its_texture_into_the_present_surface_exactly(
     transport
         .register_registry_texture(
             TEXTURE0,
-            rgba8_desc(TEXTURE_EDGE, TEXTURE_EDGE, TextureUsage::color_attachment(), "texture0"),
+            rgba8_desc(
+                TEXTURE_EDGE,
+                TEXTURE_EDGE,
+                TextureUsage::color_attachment(),
+                "texture0",
+            ),
         )
         .expect("registry texture must create");
 
@@ -1506,8 +1515,15 @@ fn a_composition_mixed_table_binds_its_texture_into_the_present_surface_exactly(
         .read_render_target_rgba8(&surface_target)
         .expect("present surface readback");
     assert_uniform(&pixels, COLOR0, "composition present surface");
-    assert_ne!(pixels[0], [0, 0, 0, 255], "the composition target is non-black");
-    assert_eq!(pixels[0], COLOR0, "exact sampled bytes in the present target");
+    assert_ne!(
+        pixels[0],
+        [0, 0, 0, 255],
+        "the composition target is non-black"
+    );
+    assert_eq!(
+        pixels[0], COLOR0,
+        "exact sampled bytes in the present target"
+    );
 
     transport
         .unregister_buffer(upload_id)
@@ -1596,7 +1612,12 @@ fn a_kindless_declared_table_binds_a_mixed_wire_table_into_the_present_surface()
     transport
         .register_registry_texture(
             TEXTURE0,
-            rgba8_desc(TEXTURE_EDGE, TEXTURE_EDGE, TextureUsage::color_attachment(), "texture0"),
+            rgba8_desc(
+                TEXTURE_EDGE,
+                TEXTURE_EDGE,
+                TextureUsage::color_attachment(),
+                "texture0",
+            ),
         )
         .expect("registry texture must create");
 
@@ -1790,14 +1811,26 @@ fn a_kindless_declared_table_binds_a_mixed_wire_table_into_the_present_surface()
         .read_render_target_rgba8(&surface_target)
         .expect("present surface readback");
     // texel.r = COLOR0.r, tint.g = 50, texel.b = COLOR0.b.
-    assert_uniform(&pixels, [COLOR0[0], 50, COLOR0[2], 255], "kind-less table target");
+    assert_uniform(
+        &pixels,
+        [COLOR0[0], 50, COLOR0[2], 255],
+        "kind-less table target",
+    );
     assert_eq!(
         pixels[0],
         [10, 50, 30, 255],
         "entry 1 supplied the texture, entry 0 the buffer tint"
     );
-    assert_ne!(pixels[0], [0, 0, 0, 255], "the composition target is non-black");
-    assert_ne!(pixels[0], [0, 0, 0, 0], "the composition target is not transparent");
+    assert_ne!(
+        pixels[0],
+        [0, 0, 0, 255],
+        "the composition target is non-black"
+    );
+    assert_ne!(
+        pixels[0],
+        [0, 0, 0, 0],
+        "the composition target is not transparent"
+    );
 
     transport
         .unregister_buffer(upload_id)
@@ -1955,7 +1988,11 @@ fn an_adopted_declared_table_binds_a_buffer_texture_set() {
         .expect("an adopted table must not abort the batch");
     assert_eq!(reply.status, ReplyStatus::Ok, "adopted-table status");
     assert_eq!(stats.render_encoders, 1, "the draw encodes");
-    assert_eq!(transport.abi_refusal_count(), 0, "adoption is not a refusal");
+    assert_eq!(
+        transport.abi_refusal_count(),
+        0,
+        "adoption is not a refusal"
+    );
     assert_eq!(
         transport.descriptor_table_array_adoption_count(),
         1,

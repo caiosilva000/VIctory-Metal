@@ -78,9 +78,7 @@ pub(crate) struct IndirectCount {
 /// legacy indirect selector can consume it without a CPU readback.
 pub(crate) fn validate(arguments: &IndirectArguments) -> Result<(), MetalError> {
     if arguments.argument_buffer.is_null() {
-        return Err(MetalError::InvalidArg(
-            "indirect argument buffer is nil",
-        ));
+        return Err(MetalError::InvalidArg("indirect argument buffer is nil"));
     }
     if !arguments.argument_offset.is_multiple_of(4) {
         return Err(MetalError::InvalidArg(
@@ -225,8 +223,7 @@ pub(crate) fn encode_dispatch_threadgroups(
         // SAFETY: `enc` is a live compute encoder, the buffer is registry-held
         // and `offset` names a complete 12-byte threadgroup record.
         unsafe {
-            type Fn =
-                unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, MTLSize);
+            type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, MTLSize);
             let send: Fn = std::mem::transmute(objc::msg_send_entry());
             send(
                 enc,
@@ -259,14 +256,7 @@ pub(crate) fn encode_dispatch_mesh(
         // SAFETY: `enc` is a live render encoder with the mesh pipeline set;
         // the buffer is registry-held and every offset is a full record.
         unsafe {
-            type Fn = unsafe extern "C" fn(
-                objc::Id,
-                objc::Sel,
-                objc::Id,
-                usize,
-                MTLSize,
-                MTLSize,
-            );
+            type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, MTLSize, MTLSize);
             let send: Fn = std::mem::transmute(objc::msg_send_entry());
             send(
                 enc,
@@ -293,13 +283,9 @@ fn record_offsets(
     let max_count = arguments.max_count as usize;
     let base = arguments.argument_offset;
     let end = base
-        .checked_add(
-            max_count
-                .checked_mul(stride)
-                .ok_or(MetalError::InvalidArg(
-                    "indirect argument range overflows usize",
-                ))?,
-        )
+        .checked_add(max_count.checked_mul(stride).ok_or(MetalError::InvalidArg(
+            "indirect argument range overflows usize",
+        ))?)
         .ok_or(MetalError::InvalidArg(
             "indirect argument range overflows usize",
         ))?;
@@ -349,9 +335,7 @@ mod tests {
         null.argument_buffer = std::ptr::null_mut();
         assert!(matches!(
             validate(&null),
-            Err(MetalError::InvalidArg(
-                "indirect argument buffer is nil"
-            ))
+            Err(MetalError::InvalidArg("indirect argument buffer is nil"))
         ));
 
         assert!(matches!(
@@ -413,7 +397,10 @@ mod tests {
         // the structural half of the no-readback proof; the GPU test asserts
         // the pixel half.
         let source = include_str!("indirect.rs");
-        let code = source.split("#[cfg(test)]").next().expect("production half");
+        let code = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production half");
         assert!(!code.contains("getBytes"));
         assert!(!code.contains("didModifyRange"));
         assert!(!code.contains("contents"));

@@ -505,10 +505,7 @@ impl MscTool {
     /// directory and are deleted by [`MscScratch`] on every exit path.
     pub fn convert(&self, request: &MscRequest<'_>) -> Result<MscOutput, MscError> {
         if request.dxil.is_empty() {
-            return Err(MscError::new(
-                MscErrorKind::Rejected,
-                "msc input is empty",
-            ));
+            return Err(MscError::new(MscErrorKind::Rejected, "msc input is empty"));
         }
         if request.dxil.len() > MAX_DXIL_INPUT_BYTES {
             return Err(MscError::new(
@@ -794,10 +791,8 @@ struct MscScratch(PathBuf);
 impl MscScratch {
     fn new() -> Result<Self, MscError> {
         let sequence = MSC_SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "victory-msc-{}-{sequence}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("victory-msc-{}-{sequence}", std::process::id()));
         std::fs::create_dir_all(&path).map_err(|err| {
             MscError::new(
                 MscErrorKind::Io,

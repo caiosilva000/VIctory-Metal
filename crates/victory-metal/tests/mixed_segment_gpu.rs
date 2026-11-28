@@ -250,7 +250,8 @@ const TRIANGLE: [[f32; 4]; 3] = [
     [-1.0, -1.0, 0.0, 1.0],
     [3.0, -1.0, 0.0, 1.0],
     [-1.0, 3.0, 0.0, 1.0],
-];/// Uint32 indices of the triangle.
+];
+/// Uint32 indices of the triangle.
 const INDICES: [u32; 3] = [0, 1, 2];
 /// Byte offset of the index buffer inside the vertex page.
 const INDEX_OFFSET: u64 = 64;
@@ -791,11 +792,9 @@ fn root_arguments_are_applied_only_by_their_own_domain() {
     };
 
     // Compute signature: a texture table at slot 0, constants at slot 1.
-    let noop_layout = RootSignatureLayout::from_parameters(
-        ReflectedStage::Compute,
-        &[texture_table(0, 0)],
-    )
-    .expect("the noop root signature must build");
+    let noop_layout =
+        RootSignatureLayout::from_parameters(ReflectedStage::Compute, &[texture_table(0, 0)])
+            .expect("the noop root signature must build");
     transport
         .register_content_hashed_compute_pipeline_stages(
             COMPUTE_NOOP_PIPELINE,
@@ -1056,7 +1055,10 @@ fn root_arguments_are_applied_only_by_their_own_domain() {
         2,
         "one encoder per pass"
     );
-    assert_eq!(stats.compute_encoders, 2, "one compute encoder per dispatch");
+    assert_eq!(
+        stats.compute_encoders, 2,
+        "one compute encoder per dispatch"
+    );
     assert_eq!(stats.render_encoders, 2, "one render encoder per pass");
     assert_eq!(
         transport.abi_refusal_count() - refusals_before,

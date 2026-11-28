@@ -86,7 +86,10 @@ struct HostPage {
 
 impl HostPage {
     fn zeroed(len: usize) -> Self {
-        assert!(len.is_multiple_of(PAGE), "page length must be a multiple of {PAGE}");
+        assert!(
+            len.is_multiple_of(PAGE),
+            "page length must be a multiple of {PAGE}"
+        );
         let mut ptr: *mut c_void = null_mut();
         // SAFETY: `posix_memalign` writes one page-aligned allocation on success.
         let rc = unsafe { posix_memalign(&mut ptr, PAGE, len) };
@@ -98,7 +101,10 @@ impl HostPage {
     }
 
     fn write(&mut self, offset: usize, bytes: &[u8]) {
-        assert!(offset + bytes.len() <= self.len, "host page write out of range");
+        assert!(
+            offset + bytes.len() <= self.len,
+            "host page write out of range"
+        );
         // SAFETY: the range was checked against the live allocation.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -276,7 +282,8 @@ fn assert_exact_red(pixels: &[[u8; 4]], expected: &[(u32, u32)], label: &str) ->
         }
     }
     assert_eq!(
-        covered, expected,
+        covered,
+        expected,
         "{label}: covered pixels differ (covered={}, expected={})",
         covered.len(),
         expected.len()
@@ -528,17 +535,16 @@ fn rect_list_expands_to_two_triangles() {
 
     for case in cases() {
         let pixels = draw_direct(&case.vertices, Some(case.topology), false);
-        assert_exact_red(
-            &pixels,
-            &case.expected,
-            &format!("encoder {}", case.name),
-        );
+        assert_exact_red(&pixels, &case.expected, &format!("encoder {}", case.name));
     }
 
     reset_rect_list_stats();
     let pixels = draw_direct(&rect_list_vertices(), None, true);
     let covered = assert_exact_red(&pixels, &wire_rect_list_expected(), "encoder RectList");
-    assert_eq!(covered, 2048, "the rect list must paint the full 64x32 rectangle");
+    assert_eq!(
+        covered, 2048,
+        "the rect list must paint the full 64x32 rectangle"
+    );
 
     let stats = rect_list_stats();
     assert_eq!(stats.drawn_calls, 1, "one expanded rect-list call");

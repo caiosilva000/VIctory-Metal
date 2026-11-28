@@ -319,11 +319,7 @@ impl Drop for HostPage {
     }
 }
 
-fn copy_to_texture(
-    allocation_id: u64,
-    destination_allocation_id: u64,
-    offset: u64,
-) -> CommandV3 {
+fn copy_to_texture(allocation_id: u64, destination_allocation_id: u64, offset: u64) -> CommandV3 {
     CommandV3::CopyBufferToTexture(CopyBufferToTexture {
         allocation_id,
         generation: 1,
@@ -407,10 +403,7 @@ fn a_plan_less_descriptor_table_set_resolves_by_ordinal() {
         )
         .expect("content-hashed graphics pipeline must register");
 
-    let zero_tint: Vec<u8> = [0.0f32; 4]
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
+    let zero_tint: Vec<u8> = [0.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
     let submission = SubmissionV3 {
         sequence: 401,
         list: None,
@@ -552,7 +545,7 @@ fn depth32_desc(label: &str) -> TextureDesc {
 }
 
 fn stencil_keep() -> victory_metal::wire_v3::StencilFaceState {
-    use victory_metal::wire_v3::{CompareFunction, StencilOperation, StencilFaceState};
+    use victory_metal::wire_v3::{CompareFunction, StencilFaceState, StencilOperation};
     StencilFaceState {
         fail: StencilOperation::Keep,
         depth_fail: StencilOperation::Keep,
@@ -563,7 +556,9 @@ fn stencil_keep() -> victory_metal::wire_v3::StencilFaceState {
     }
 }
 
-fn wire_depth_state(compare: victory_metal::wire_v3::CompareFunction) -> victory_metal::wire_v3::DepthStencilState {
+fn wire_depth_state(
+    compare: victory_metal::wire_v3::CompareFunction,
+) -> victory_metal::wire_v3::DepthStencilState {
     victory_metal::wire_v3::DepthStencilState {
         depth_enable: true,
         depth_write: true,

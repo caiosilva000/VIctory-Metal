@@ -56,11 +56,10 @@ use victory_metal::wire::{ListIdentity, ReplyStatus};
 use victory_metal::wire_v3::{
     BeginRenderPass, BlendAttachment, BlendFactor, BlendOperation, BlendState,
     ClearDepthStencilView, ClearRenderTargetView, ColorAttachment, CommandV3, CompareFunction,
-    CullMode, DepthStencilAttachment, DepthStencilState, DescriptorKind,
-    DescriptorTableEntryV3, DescriptorTableV3,
-    DrawState, FillMode, FrontFaceWinding, LoadOp, PipelineRef, PrimitiveTopology, RasterizerState,
-    RootConstantsV3, ScissorRect, StencilFaceState, StencilOperation, StoreOp, SubmissionV3,
-    VertexBuffer, VertexBufferSet, Viewport,
+    CullMode, DepthStencilAttachment, DepthStencilState, DescriptorKind, DescriptorTableEntryV3,
+    DescriptorTableV3, DrawState, FillMode, FrontFaceWinding, LoadOp, PipelineRef,
+    PrimitiveTopology, RasterizerState, RootConstantsV3, ScissorRect, StencilFaceState,
+    StencilOperation, StoreOp, SubmissionV3, VertexBuffer, VertexBufferSet, Viewport,
 };
 
 const EDGE: u32 = 64;
@@ -286,7 +285,10 @@ impl HostPage {
     }
 
     fn write(&mut self, offset: usize, bytes: &[u8]) {
-        assert!(offset + bytes.len() <= self.len, "host page write out of bounds");
+        assert!(
+            offset + bytes.len() <= self.len,
+            "host page write out of bounds"
+        );
         // SAFETY: `offset + bytes.len() <= self.len` and `self.ptr` is live.
         unsafe {
             let destination = self.ptr.cast::<u8>().add(offset);
@@ -508,12 +510,7 @@ fn assert_pixel(pixels: &[[u8; 4]], x: u32, y: u32, expected: [u8; 4], label: &s
 }
 
 /// Pushes one axis-aligned NDC quad as two triangles.
-fn push_quad(
-    positions: &mut Vec<Position>,
-    [x0, y0, x1, y1]: [f32; 4],
-    z: f32,
-    ccw: bool,
-) {
+fn push_quad(positions: &mut Vec<Position>, [x0, y0, x1, y1]: [f32; 4], z: f32, ccw: bool) {
     let mut corners = vec![
         [x0, y0, z, 1.0],
         [x1, y0, z, 1.0],
@@ -772,12 +769,14 @@ fn render_states_pixels_are_exact() {
     let blue = [0.0f32, 0.0, 1.0, 1.0];
     let yellow = [1.0f32, 1.0, 0.0, 1.0];
     let cyan = [0.0f32, 1.0, 1.0, 1.0];
-    let draw = |_start: usize| CommandV3::Draw(DrawState {
-        vertex_count: 6,
-        instance_count: 1,
-        start_vertex: 0,
-        start_instance: 0,
-    });
+    let draw = |_start: usize| {
+        CommandV3::Draw(DrawState {
+            vertex_count: 6,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        })
+    };
     let half = EDGE / 2;
     let depth_commands = vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
@@ -987,8 +986,13 @@ fn render_states_pixels_are_exact() {
         "pitched-upload submission status"
     );
     assert_eq!(stats.blit_encoders, 1, "one blit segment copies the upload");
-    assert_eq!(stats.render_encoders, 1, "one render pass samples the texture");
-    transport.wait_for_gpu().expect("pitched-upload pass completes");
+    assert_eq!(
+        stats.render_encoders, 1,
+        "one render pass samples the texture"
+    );
+    transport
+        .wait_for_gpu()
+        .expect("pitched-upload pass completes");
 
     let target0 = transport
         .read_render_target_rgba8(&targets.colour0)
@@ -1143,9 +1147,20 @@ fn content_hashed_blend_pixels_are_exact() {
     let second = registry
         .register_graphics(key_b, &library, "chs_vertex", &blend_state_b)
         .expect("the blend-disabled PSO registers");
-    assert_ne!(first, second, "a different blend state is a different PSO id");
-    assert_eq!(registry.created_count(), 2, "two blend states create two PSOs");
-    assert_eq!(registry.reuse_count(), 1, "only the identical state is reused");
+    assert_ne!(
+        first, second,
+        "a different blend state is a different PSO id"
+    );
+    assert_eq!(
+        registry.created_count(),
+        2,
+        "two blend states create two PSOs"
+    );
+    assert_eq!(
+        registry.reuse_count(),
+        1,
+        "only the identical state is reused"
+    );
 
     const BLEND_HANDLE: u64 = 0x7100;
     transport
@@ -1237,12 +1252,14 @@ fn content_hashed_blend_pixels_are_exact() {
         )
         .expect("the content-hashed depth pipeline must register");
 
-    let draw = || CommandV3::Draw(DrawState {
-        vertex_count: 6,
-        instance_count: 1,
-        start_vertex: 0,
-        start_instance: 0,
-    });
+    let draw = || {
+        CommandV3::Draw(DrawState {
+            vertex_count: 6,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        })
+    };
     let half = EDGE / 2;
     let depth_commands = vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
@@ -1581,9 +1598,14 @@ fn content_hashed_carried_rasterizer_culls_back_and_draws_front() {
         report.rasterizer_applied, 2,
         "both encoders received the carried rasterizer: {report:?}"
     );
-    assert_eq!(report.cull, [0, 0, 2], "both draws ran cull back: {report:?}");
     assert_eq!(
-        report.winding, [2, 0],
+        report.cull,
+        [0, 0, 2],
+        "both draws ran cull back: {report:?}"
+    );
+    assert_eq!(
+        report.winding,
+        [2, 0],
         "both draws ran clockwise front faces: {report:?}"
     );
     let pass = report.last_pass.expect("the pass summary is published");
@@ -1751,9 +1773,7 @@ fn no_wire_state_4k_draw_writes_exact_pixels() {
         .read_render_target_rgba8(&scene.colour)
         .expect("4K readback");
     assert_eq!(pixels.len(), (FOUR_K_WIDTH * FOUR_K_HEIGHT) as usize);
-    let unexpected = pixels
-        .iter()
-        .position(|pixel| *pixel != [255, 0, 0, 255]);
+    let unexpected = pixels.iter().position(|pixel| *pixel != [255, 0, 0, 255]);
     assert_eq!(
         unexpected, None,
         "every 4K pixel must be the fragment's red with a missing blend/depth state"
@@ -1769,8 +1789,7 @@ fn no_wire_state_4k_draw_writes_exact_pixels() {
 #[test]
 fn invented_depth_default_never_gates_a_4k_draw() {
     let dir = TempDir::new("fullscreen-4k-depth");
-    let Some(library) =
-        compile_metallib(dir.path(), "fullscreen_4k_depth", FULLSCREEN_4K_MSL)
+    let Some(library) = compile_metallib(dir.path(), "fullscreen_4k_depth", FULLSCREEN_4K_MSL)
     else {
         eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
         return;
@@ -1804,14 +1823,14 @@ fn invented_depth_default_never_gates_a_4k_draw() {
         )
         .expect("the 4K depth submission must execute");
     assert_eq!(reply.status, ReplyStatus::Ok, "submission status");
-    transport.wait_for_gpu().expect("the 4K depth pass completes");
+    transport
+        .wait_for_gpu()
+        .expect("the 4K depth pass completes");
 
     let pixels = transport
         .read_render_target_rgba8(&scene.colour)
         .expect("4K depth readback");
-    let unexpected = pixels
-        .iter()
-        .position(|pixel| *pixel != [0, 255, 0, 255]);
+    let unexpected = pixels.iter().position(|pixel| *pixel != [0, 255, 0, 255]);
     assert_eq!(
         unexpected, None,
         "a missing wire depth state must not gate the draw (first mismatch at {unexpected:?})"
@@ -1971,11 +1990,7 @@ fn undefined_depth_load_is_promoted_and_a_defined_load_still_rejects_far() {
                 LoadOp::Clear,
                 [0.0, 0.0, 0.0, 0.0],
             )],
-            depth_stencil: Some(depth_attachment_for(
-                ALLOC_PROMOTE_DEPTH,
-                LoadOp::Load,
-                1.0,
-            )),
+            depth_stencil: Some(depth_attachment_for(ALLOC_PROMOTE_DEPTH, LoadOp::Load, 1.0)),
         }),
         CommandV3::SetGraphicsPipeline(PipelineRef {
             pipeline_id: handle,
@@ -2007,7 +2022,9 @@ fn undefined_depth_load_is_promoted_and_a_defined_load_still_rejects_far() {
         )
         .expect("the promotion submission must execute");
     assert_eq!(reply.status, ReplyStatus::Ok, "promotion status");
-    transport.wait_for_gpu().expect("the promotion pass completes");
+    transport
+        .wait_for_gpu()
+        .expect("the promotion pass completes");
 
     let promoted = transport
         .read_render_target_rgba8(&promote_colour)
@@ -2055,11 +2072,7 @@ fn undefined_depth_load_is_promoted_and_a_defined_load_still_rejects_far() {
                 LoadOp::Clear,
                 [0.0, 0.0, 0.0, 0.0],
             )],
-            depth_stencil: Some(depth_attachment_for(
-                ALLOC_CONTROL_DEPTH,
-                LoadOp::Load,
-                1.0,
-            )),
+            depth_stencil: Some(depth_attachment_for(ALLOC_CONTROL_DEPTH, LoadOp::Load, 1.0)),
         }),
         CommandV3::SetGraphicsPipeline(PipelineRef {
             pipeline_id: handle,
@@ -2087,7 +2100,9 @@ fn undefined_depth_load_is_promoted_and_a_defined_load_still_rejects_far() {
         )
         .expect("the control submission must execute");
     assert_eq!(reply.status, ReplyStatus::Ok, "control status");
-    transport.wait_for_gpu().expect("the control pass completes");
+    transport
+        .wait_for_gpu()
+        .expect("the control pass completes");
 
     let control = transport
         .read_render_target_rgba8(&control_colour)
@@ -2099,10 +2114,7 @@ fn undefined_depth_load_is_promoted_and_a_defined_load_still_rejects_far() {
         [0, 255, 0, 255],
         "a defined depth plane must reject the farther fragment",
     );
-    let far_survivors = control
-        .iter()
-        .filter(|p| **p == [0, 0, 255, 255])
-        .count();
+    let far_survivors = control.iter().filter(|p| **p == [0, 0, 255, 255]).count();
     assert_eq!(
         far_survivors, 0,
         "the farther fragment must be depth-rejected, not painted last"

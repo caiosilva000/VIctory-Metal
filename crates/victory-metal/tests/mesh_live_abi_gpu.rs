@@ -50,17 +50,14 @@ use victory_metal::macos::bindings::{
 use victory_metal::macos::cache::TranslationOptions;
 use victory_metal::macos::device::DirectMetalTransport;
 use victory_metal::macos::irconverter::{ProcessWorker, translate_dxil_with};
-use victory_metal::macos::mesh::{
-    MAX_MESH_ROOT_CONSTANT_DWORDS, MeshAbiPlan, MeshTableExtent,
-};
+use victory_metal::macos::mesh::{MAX_MESH_ROOT_CONSTANT_DWORDS, MeshAbiPlan, MeshTableExtent};
 use victory_metal::macos::registry::{
     PipelineStage, PipelineState, TextureDesc, TextureDimension, TextureFormat, TextureUsage,
 };
 use victory_metal::wire::{self, BufferBinding, ReplyStatus};
 use victory_metal::wire_v3::{
     BeginRenderPass, ColorAttachment, CommandV3, DescriptorKind, DescriptorTableEntryV3,
-    DescriptorTableV3, LoadOp,
-    PipelineRef, RootBufferView, RootConstantsV3, StoreOp, SubmissionV3,
+    DescriptorTableV3, LoadOp, PipelineRef, RootBufferView, RootConstantsV3, StoreOp, SubmissionV3,
 };
 use victory_shader::emit::{
     METAL_MESH_OUTPUT_BYTES, Options, mesh_output_layout, mesh_outputs, mesh_pack_proof, translate,

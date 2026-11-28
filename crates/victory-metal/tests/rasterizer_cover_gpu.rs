@@ -49,12 +49,12 @@ use victory_metal::MetalTransport;
 use victory_metal::VmBufferId;
 use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
 use victory_metal::macos::registry::{PipelineStage, PipelineState, TextureFormat};
-use victory_metal::macos::render::{state_trace, PixelFormat};
+use victory_metal::macos::render::{PixelFormat, state_trace};
 use victory_metal::wire::{ListIdentity, ReplyStatus};
 use victory_metal::wire_v3::{
-    BeginRenderPass, ColorAttachment, CommandV3, CullMode, DrawState, FillMode,
-    FrontFaceWinding, LoadOp, PipelineRef, PrimitiveTopology, RasterizerState, ScissorRect,
-    StoreOp, SubmissionV3, VertexBuffer, VertexBufferSet, Viewport,
+    BeginRenderPass, ColorAttachment, CommandV3, CullMode, DrawState, FillMode, FrontFaceWinding,
+    LoadOp, PipelineRef, PrimitiveTopology, RasterizerState, ScissorRect, StoreOp, SubmissionV3,
+    VertexBuffer, VertexBufferSet, Viewport,
 };
 
 /// Attachment edge in texels. Coverage is what matters, not the 4K extent.
@@ -364,7 +364,11 @@ fn draw_triangle(
 }
 
 fn assert_uniform(pixels: &[[u8; 4]], expected: [u8; 4], label: &str) {
-    assert_eq!(pixels.len(), (EDGE * EDGE) as usize, "{label}: readback size");
+    assert_eq!(
+        pixels.len(),
+        (EDGE * EDGE) as usize,
+        "{label}: readback size"
+    );
     for (index, pixel) in pixels.iter().enumerate() {
         assert_eq!(*pixel, expected, "{label}: pixel {index}");
     }
@@ -489,8 +493,14 @@ fn converted_pipeline_culls_the_back_facing_fullscreen_triangle() {
         Some(raster(CullMode::Back, FrontFaceWinding::CounterClockwise)),
         0,
     );
-    assert_eq!(status, ReplyStatus::Ok, "counter-clockwise winding submission");
-    transport.wait_for_gpu().expect("counter-clockwise completes");
+    assert_eq!(
+        status,
+        ReplyStatus::Ok,
+        "counter-clockwise winding submission"
+    );
+    transport
+        .wait_for_gpu()
+        .expect("counter-clockwise completes");
     let pixels = transport
         .read_render_target_rgba8(&target)
         .expect("counter-clockwise readback");
@@ -509,7 +519,9 @@ fn converted_pipeline_culls_the_back_facing_fullscreen_triangle() {
     // the pipeline path applies `PipelineState::rasterizer`.
     let status = draw_triangle(&transport, &allocations, 405, 75, BACK_CW_HANDLE, None, 0);
     assert_eq!(status, ReplyStatus::Ok, "no wire rasterizer submission");
-    transport.wait_for_gpu().expect("no wire rasterizer completes");
+    transport
+        .wait_for_gpu()
+        .expect("no wire rasterizer completes");
     let pixels = transport
         .read_render_target_rgba8(&target)
         .expect("no wire rasterizer readback");
@@ -585,13 +597,17 @@ fn state_trace_reports_the_applied_cull_and_winding_with_their_source() {
         0,
     );
     assert_eq!(status, ReplyStatus::Ok, "traced wire submission");
-    transport.wait_for_gpu().expect("traced wire pass completes");
+    transport
+        .wait_for_gpu()
+        .expect("traced wire pass completes");
 
     // Second pass: no wire state, so Metal's default (cull none, clockwise)
     // is in force. A drawn pass must name `default`, never `unset`.
     let status = draw_triangle(&transport, &allocations, 406, 76, HANDLE, None, 0);
     assert_eq!(status, ReplyStatus::Ok, "traced default submission");
-    transport.wait_for_gpu().expect("traced default pass completes");
+    transport
+        .wait_for_gpu()
+        .expect("traced default pass completes");
 
     let report = state_trace::report();
     assert!(report.enabled, "the trace is armed: {report:?}");
@@ -603,7 +619,8 @@ fn state_trace_reports_the_applied_cull_and_winding_with_their_source() {
         "only the wire pass applied a non-default state: {report:?}"
     );
     assert_eq!(
-        report.cull, [1, 0, 1],
+        report.cull,
+        [1, 0, 1],
         "one draw ran with cull none (default) and one with cull back: {report:?}"
     );
     assert_eq!(report.winding, [2, 0], "both draws ran clockwise");

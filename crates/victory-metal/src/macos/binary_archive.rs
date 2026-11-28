@@ -511,7 +511,9 @@ kernel void vm_archive_scale(device uint *data [[buffer(0)]],
                 return false;
             }
             let mut fields = line.splitn(2, char::is_whitespace);
-            let Some(ppid) = fields.next().and_then(|value| value.trim().parse::<u32>().ok())
+            let Some(ppid) = fields
+                .next()
+                .and_then(|value| value.trim().parse::<u32>().ok())
             else {
                 return false;
             };
