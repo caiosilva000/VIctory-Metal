@@ -533,6 +533,11 @@ struct Stats {
     /// ADR-067 diag: compute translation/registration/dispatch counters,
     /// accumulated across sessions (Boot #38).
     compute: victory_metal::ipc_host::ComputeTelemetry,
+    /// Cycle 22: every refused submission by fixed class and command family,
+    /// accumulated across sessions.
+    refusals: victory_metal::ipc_host::SubmissionRefusalTelemetry,
+    /// Cycle 22: named classes of host pipeline-step refusals.
+    pipeline_refusal_classes: BTreeMap<&'static str, u64>,
     /// Graphics pipelines whose descriptor came from the guest's `VMVD` v2
     /// layout (ADR-061).
     vertex_layout_guest: u64,
@@ -609,6 +614,8 @@ impl Default for Stats {
             host_pipeline_translations_refused: 0,
             host_pipeline_cache_hits: 0,
             compute: victory_metal::ipc_host::ComputeTelemetry::default(),
+            refusals: victory_metal::ipc_host::SubmissionRefusalTelemetry::default(),
+            pipeline_refusal_classes: BTreeMap::new(),
             vertex_layout_guest: 0,
             vertex_layout_signature: 0,
             vertex_layout_ia_stride_unknown: 0,
@@ -1140,6 +1147,11 @@ fn publish_session_stats(stats: &Arc<Mutex<Stats>>, session: &SessionStats) {
     }
     stats.pool_status = session.pool_status;
     stats.pool = session.pool;
+    stats.refusals.merge(&session.refusals);
+    for (class, count) in &session.pipeline_refusal_classes {
+        let slot = stats.pipeline_refusal_classes.entry(class).or_insert(0);
+        *slot = slot.saturating_add(*count);
+    }
 }
 
 /// Serves one accepted connection to completion on the calling thread.
@@ -1375,6 +1387,11 @@ fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> Str
         || "null".to_string(),
         |message| format!("\"{}\"", json_escape(message)),
     );
+    // Cycle 22: the same bounded report, plus the three words Boot #41 read
+    // out of separate objects, plus the indexed/dispatch/clear detail the
+    // tracer now retains. The pre-existing keys keep their names and order.
+    let work_details = victory_metal::macos::trace::work_trace_evidence();
+    let sampled_textures = report.sampled_textures();
     format!(
         concat!(
             "{{",
@@ -1383,7 +1400,12 @@ fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> Str
             "\"traced_passes\": {}, ",
             "\"last_offscreen_nonzero_bytes\": {}, ",
             "\"last_offscreen_distinct_values\": {}, ",
+            "\"last_offscreen_distinct_pixels\": {}, ",
+            "\"rt_nonzero_bytes\": {}, ",
+            "\"rt_distinct_pixels\": {}, ",
+            "\"sampled_textures_zero\": {}, ",
             "\"failure\": {}, ",
+            "\"work_details\": {}, ",
             "\"rt_evidence\": {}, ",
             "\"sampled_textures\": {}",
             "}}"
@@ -1393,9 +1415,14 @@ fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> Str
         report.traced_passes,
         report.last_offscreen_nonzero_bytes,
         report.last_offscreen_distinct_values,
+        report.last_offscreen_distinct_pixels,
+        report.last_offscreen_nonzero_bytes,
+        report.last_offscreen_distinct_pixels,
+        sampled_textures.class_zero,
         failure,
+        work_details.json_value(),
         report.rt_evidence().json_value(),
-        report.sampled_textures().json_value()
+        sampled_textures.json_value()
     )
 }
 
@@ -1453,6 +1480,19 @@ fn write_telemetry(
             |message| format!("\"{}\"", json_escape(message)),
         );
     let compute_fields = stats.compute.json_fields();
+    // Cycle 22: the refusal census. The invariant is asserted in a test build
+    // so a new unnamed refusal path fails the suite instead of reaching a boot.
+    debug_assert!(
+        stats.refusals.refusals_are_classified(),
+        "refused submissions were published without a named class"
+    );
+    let refusal_fields = stats.refusals.json_fields();
+    let pipeline_refusal_classes = stats
+        .pipeline_refusal_classes
+        .iter()
+        .map(|(class, count)| format!("\"{class}\": {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let host_translated_total: u64 = stats.host_translated_stages.iter().sum();
     let frame_probe = frame_probe_json();
     let draw_trace = draw_trace_json();
@@ -1472,6 +1512,7 @@ fn write_telemetry(
             "  \"submissions\": {submissions},\n",
             "  \"frames\": {frames},\n",
             "  \"refused_submissions\": {refused},\n",
+            "  {refusal_fields},\n",
             "  \"p50_ms\": {p50:.3},\n",
             "  \"p95_ms\": {p95:.3},\n",
             "  \"p99_ms\": {p99:.3},\n",
@@ -1502,6 +1543,7 @@ fn write_telemetry(
             "  \"host_translated_stage_compute\": {host_compute},\n",
             "  \"host_pipeline_translations_ok\": {host_ok},\n",
             "  \"host_pipeline_translations_refused\": {host_refused},\n",
+            "  \"pipeline_refusal_classes\": {{{pipeline_refusal_classes}}},\n",
             "  \"host_pipeline_cache_hits\": {host_cache_hits},\n",
             "  {compute_fields},\n",
             "  \"vertex_layout_guest\": {vertex_layout_guest},\n",
@@ -1587,8 +1629,10 @@ fn write_telemetry(
         host_compute = stats.host_translated_stages[4],
         host_ok = stats.host_pipeline_translations_ok,
         host_refused = stats.host_pipeline_translations_refused,
+        pipeline_refusal_classes = pipeline_refusal_classes,
         host_cache_hits = stats.host_pipeline_cache_hits,
         compute_fields = compute_fields,
+        refusal_fields = refusal_fields,
         vertex_layout_guest = stats.vertex_layout_guest,
         vertex_layout_signature = stats.vertex_layout_signature,
         vertex_layout_ia_stride_unknown = stats.vertex_layout_ia_stride_unknown,
@@ -1875,6 +1919,38 @@ fn run(args: Args) -> Result<(), String> {
         eprintln!("{}", report.log_line());
     }
 
+    // Cycle 22: one bounded refusal summary in host.log, so a boot digest can
+    // read the count, the per-class map, the command family and the last named
+    // reason without opening telemetry.json. The reason is already sanitized,
+    // bounded and single-line.
+    {
+        let stats = stats.lock().unwrap_or_else(|poison| poison.into_inner());
+        let refusals = &stats.refusals;
+        let classes = refusals
+            .classes
+            .iter()
+            .map(|(class, count)| format!("{class}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let families = refusals
+            .families
+            .iter()
+            .map(|(family, count)| format!("{family}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "victory-metal-host: refusals answered={} classified={} unnamed={} \
+             classes={{{classes}}} families={{{families}}} last_class={} \
+             last_family={} last_reason={}",
+            stats.refused,
+            refusals.refusals,
+            refusals.unnamed,
+            refusals.last_class.unwrap_or("none"),
+            refusals.last_family.unwrap_or("none"),
+            refusals.last_reason.as_deref().unwrap_or("none"),
+        );
+    }
+
     if let Some(path) = args.telemetry_json.as_deref() {
         let snapshot = stats
             .lock()
@@ -1908,6 +1984,8 @@ impl Clone for Stats {
             present_texture_id: self.present_texture_id,
             present_checksum: self.present_checksum,
             compute: self.compute.clone(),
+            refusals: self.refusals.clone(),
+            pipeline_refusal_classes: self.pipeline_refusal_classes.clone(),
             window_presented: self.window_presented,
             window_drawables: self.window_drawables,
             window_error: self.window_error.clone(),
@@ -2116,13 +2194,18 @@ mod draw_trace_json_tests {
     use victory_metal::macos::trace::TraceReport;
 
     /// Every key `draw_trace` must carry, in the emitted order.
-    const DRAW_TRACE_KEYS: [&str; 8] = [
+    const DRAW_TRACE_KEYS: [&str; 13] = [
         "enabled",
         "traced_work",
         "traced_passes",
         "last_offscreen_nonzero_bytes",
         "last_offscreen_distinct_values",
+        "last_offscreen_distinct_pixels",
+        "rt_nonzero_bytes",
+        "rt_distinct_pixels",
+        "sampled_textures_zero",
         "failure",
+        "work_details",
         "rt_evidence",
         "sampled_textures",
     ];
@@ -2182,6 +2265,10 @@ mod draw_trace_json_tests {
             "\"traced_passes\": 0",
             "\"last_offscreen_nonzero_bytes\": 0",
             "\"last_offscreen_distinct_values\": 0",
+            "\"last_offscreen_distinct_pixels\": 0",
+            "\"rt_nonzero_bytes\": 0",
+            "\"rt_distinct_pixels\": 0",
+            "\"sampled_textures_zero\": 0",
             "\"failure\": null",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
@@ -2197,6 +2284,7 @@ mod draw_trace_json_tests {
             traced_passes: 4,
             last_offscreen_nonzero_bytes: 28_671,
             last_offscreen_distinct_values: 7,
+            last_offscreen_distinct_pixels: 3,
             failure: Some("short-readback".to_string()),
         };
         let json = draw_trace_json_for(&report);
@@ -2207,7 +2295,11 @@ mod draw_trace_json_tests {
             "\"traced_passes\": 4",
             "\"last_offscreen_nonzero_bytes\": 28671",
             "\"last_offscreen_distinct_values\": 7",
+            "\"last_offscreen_distinct_pixels\": 3",
+            "\"rt_nonzero_bytes\": 28671",
+            "\"rt_distinct_pixels\": 3",
             "\"failure\": \"short-readback\"",
+            "\"work_details\": {",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
@@ -2234,6 +2326,13 @@ mod draw_trace_json_tests {
             "submissions",
             "frames",
             "refused_submissions",
+            "refusals_classified",
+            "unnamed_refusals",
+            "refusal_classes",
+            "refusal_families",
+            "last_refusal_class",
+            "last_refusal_family",
+            "last_refusal_reason",
             "p50_ms",
             "p95_ms",
             "p99_ms",
@@ -2264,6 +2363,7 @@ mod draw_trace_json_tests {
             "host_translated_stage_compute",
             "host_pipeline_translations_ok",
             "host_pipeline_translations_refused",
+            "pipeline_refusal_classes",
             "host_pipeline_cache_hits",
             "compute_stages_translated",
             "compute_pipelines_registered",
@@ -2406,7 +2506,7 @@ mod state_trace_json_tests {
     };
 
     /// Every key `state_trace` carries, in the emitted order.
-    const STATE_TRACE_KEYS: [&str; 44] = [
+    const STATE_TRACE_KEYS: [&str; 45] = [
         "enabled",
         "passes",
         "draws",
@@ -2425,6 +2525,7 @@ mod state_trace_json_tests {
         "depth_load_dont_care",
         "depth_load_load",
         "depth_load_clear",
+        "depth_load_promoted_to_clear",
         "depth_state_none",
         "depth_state_wire",
         "depth_state_explicit",
@@ -2525,6 +2626,7 @@ mod state_trace_json_tests {
             color_store: [0, 87],
             depth_attachment_passes: 85,
             depth_load: [5, 80, 0],
+            depth_load_promoted_to_clear: 0,
             depth_bind: [0, 0, 0, 85],
             blend_baked_attachments: 2,
             blend_enabled: 0,

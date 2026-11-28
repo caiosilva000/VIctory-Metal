@@ -29,6 +29,8 @@
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use crate::wire_v3::{CommandV3, IndexFormat, LoadOp};
+
 /// Environment flag that arms the tracer. Off when unset.
 pub const DRAW_TRACE_ENV: &str = "VICTORY_METAL_DRAW_TRACE";
 
@@ -939,6 +941,12 @@ pub struct TraceReport {
     pub last_offscreen_nonzero_bytes: u64,
     /// `distinct_values` of the last sampled offscreen attachment.
     pub last_offscreen_distinct_values: u32,
+    /// `distinct_pixels` of the last sampled offscreen attachment.
+    ///
+    /// `distinct_values` counts distinct RGBA byte values; this counts the
+    /// distinct texels the bounded grid actually saw, which is what separates
+    /// "one uniform colour" from "two colours".
+    pub last_offscreen_distinct_pixels: u32,
     /// First named tracer failure, truncated to [`MAX_FAILURE_BYTES`].
     pub failure: Option<String>,
 }
@@ -1317,6 +1325,9 @@ pub fn report() -> TraceReport {
         traced_passes: log.passes_sampled,
         last_offscreen_nonzero_bytes: log.last_offscreen_nonzero_bytes,
         last_offscreen_distinct_values: log.last_offscreen_distinct_values,
+        last_offscreen_distinct_pixels: log
+            .last_sample
+            .map_or(0, |sample| sample.distinct_pixels_after_draws),
         failure,
     }
 }
@@ -1366,6 +1377,7 @@ pub fn note_failure(message: &str) {
 pub fn reset() {
     ENABLED.store(0, Ordering::Relaxed);
     with_log(|log| *log = TraceLog::default());
+    reset_work_trace();
 }
 
 /// One attachment the tracer may sample.
@@ -2374,6 +2386,657 @@ fn target_name(target: &TraceTarget) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Cycle 22: indexed-draw, dispatch and clear detail.
+//
+// `DrawRecord` (device.rs) already names *that* an indexed draw or a dispatch
+// was encoded and how many instances it carried. Boot #41 could not tell which
+// index range or threadgroup a call used, and it never saw a clear at all, so a
+// black attachment stayed unattributable. This bounded detail is published from
+// the guest-authoritative wire commands the host prepares: exact index count,
+// first index, base vertex, first instance and element width for indexed draws;
+// exact group counts and threadgroup size for dispatches; plane, full/rect and
+// whether the clear is the pass-load action or an explicit continuation clear.
+//
+// The detail lines use their own `draw_trace_indexed`, `draw_trace_dispatch`
+// and `draw_trace_clear` prefixes. `draw_trace` and `draw_trace_rt` stay
+// reserved for the encoder trace and the bounded RT sample, so the boot digest
+// keeps classifying them exactly as before. Nothing here is unbounded: each
+// family retains at most [`MAX_TRACED_DETAILS`] rows per process and counts the
+// rest as dropped, and every line carries counts, fixed words and clear values
+// only - no handles, shader bytes, resource contents or title identifiers.
+// ---------------------------------------------------------------------------
+
+/// Detail rows retained per work family (indexed draw, dispatch, clear).
+pub const MAX_TRACED_DETAILS: usize = MAX_TRACED_WORK;
+
+/// Fixed index-element-width word when no `SetIndexBuffer` preceded the draw.
+pub const INDEX_FORMAT_NONE: &str = "none";
+
+/// Fixed index-element-width word: 16-bit indices.
+pub const INDEX_FORMAT_UINT16: &str = "u16";
+
+/// Fixed index-element-width word: 32-bit indices.
+pub const INDEX_FORMAT_UINT32: &str = "u32";
+
+/// Fixed dispatch word: the call names a total thread count (`Dispatch1d`).
+pub const DISPATCH_MODE_THREADS: &str = "threads";
+
+/// Fixed dispatch word: the call names exact threadgroup counts (`Dispatch3d`).
+pub const DISPATCH_MODE_GROUPS: &str = "groups";
+
+/// Fixed clear kind: a colour attachment.
+pub const CLEAR_KIND_COLOR: &str = "color";
+
+/// Fixed clear kind: a depth/stencil attachment.
+pub const CLEAR_KIND_DEPTH_STENCIL: &str = "depth-stencil";
+
+/// Fixed clear plane: colour.
+pub const CLEAR_PLANE_COLOR: &str = "color";
+
+/// Fixed clear plane: depth.
+pub const CLEAR_PLANE_DEPTH: &str = "depth";
+
+/// Fixed clear plane: stencil.
+pub const CLEAR_PLANE_STENCIL: &str = "stencil";
+
+/// Fixed clear fold word: the clear is the pass's own load action.
+pub const CLEAR_FOLD_PASS_LOAD: &str = "pass-load";
+
+/// Fixed clear fold word: the clear is an explicit command folded into a
+/// continuation render pass.
+pub const CLEAR_FOLD_CONTINUATION: &str = "continuation";
+
+/// One traced indexed draw's exact wire parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedDrawDetail {
+    /// One-based ordinal among traced indexed draws.
+    pub ordinal: u32,
+    /// Indices the call names.
+    pub index_count: u32,
+    /// Instances the call names.
+    pub instance_count: u32,
+    /// First index element the call reads (the wire `start_index`).
+    pub first_index: u32,
+    /// Signed value added to every fetched index.
+    pub base_vertex: i32,
+    /// First instance the call names.
+    pub first_instance: u32,
+    /// Fixed element-width word (one of the `INDEX_FORMAT_*` constants).
+    pub index_format: &'static str,
+    /// Element width in bytes (`2`, `4`, or `0` when no buffer was bound).
+    pub index_element_bytes: u32,
+}
+
+impl IndexedDrawDetail {
+    /// One bounded log line: counts and fixed words only.
+    pub fn line(&self) -> String {
+        format!(
+            "draw_trace_indexed ordinal={} index_count={} instance_count={} \
+             first_index={} base_vertex={} first_instance={} index_format={} \
+             index_bytes={}",
+            self.ordinal,
+            self.index_count,
+            self.instance_count,
+            self.first_index,
+            self.base_vertex,
+            self.first_instance,
+            self.index_format,
+            self.index_element_bytes
+        )
+    }
+
+    /// The detail as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        format!(
+            "\"ordinal\": {}, \"index_count\": {}, \"instance_count\": {}, \
+             \"first_index\": {}, \"base_vertex\": {}, \"first_instance\": {}, \
+             \"index_format\": \"{}\", \"index_bytes\": {}",
+            self.ordinal,
+            self.index_count,
+            self.instance_count,
+            self.first_index,
+            self.base_vertex,
+            self.first_instance,
+            self.index_format,
+            self.index_element_bytes
+        )
+    }
+}
+
+/// One traced dispatch's exact wire grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchDetail {
+    /// One-based ordinal among traced dispatches.
+    pub ordinal: u32,
+    /// [`DISPATCH_MODE_THREADS`] or [`DISPATCH_MODE_GROUPS`].
+    pub mode: &'static str,
+    /// Threadgroups per axis (all zero for `mode = threads`).
+    pub group_counts: [u32; 3],
+    /// Threads per threadgroup, per axis.
+    pub threads_per_group: [u32; 3],
+    /// Total threads the call covers (`0` when the product overflows).
+    pub total_threads: u64,
+}
+
+impl DispatchDetail {
+    /// One bounded log line: counts and fixed words only.
+    pub fn line(&self) -> String {
+        format!(
+            "draw_trace_dispatch ordinal={} mode={} groups={},{},{} \
+             threadgroup={},{},{} threads={}",
+            self.ordinal,
+            self.mode,
+            self.group_counts[0],
+            self.group_counts[1],
+            self.group_counts[2],
+            self.threads_per_group[0],
+            self.threads_per_group[1],
+            self.threads_per_group[2],
+            self.total_threads
+        )
+    }
+
+    /// The detail as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        format!(
+            "\"ordinal\": {}, \"mode\": \"{}\", \"groups\": [{}, {}, {}], \
+             \"threadgroup\": [{}, {}, {}], \"threads\": {}",
+            self.ordinal,
+            self.mode,
+            self.group_counts[0],
+            self.group_counts[1],
+            self.group_counts[2],
+            self.threads_per_group[0],
+            self.threads_per_group[1],
+            self.threads_per_group[2],
+            self.total_threads
+        )
+    }
+}
+
+/// One traced clear, whether it is a pass-load action or a folded command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClearDetail {
+    /// One-based ordinal among traced clears.
+    pub ordinal: u32,
+    /// [`CLEAR_KIND_COLOR`] or [`CLEAR_KIND_DEPTH_STENCIL`].
+    pub kind: &'static str,
+    /// Colour attachment slot; `u16::MAX` for a depth/stencil clear.
+    pub slot: u16,
+    /// [`CLEAR_PLANE_COLOR`], [`CLEAR_PLANE_DEPTH`] or
+    /// [`CLEAR_PLANE_STENCIL`].
+    pub plane: &'static str,
+    /// Whether the clear covers the whole attachment.
+    pub full: bool,
+    /// The wire rectangle when the clear was partial.
+    pub rect: Option<[u32; 4]>,
+    /// [`CLEAR_FOLD_PASS_LOAD`] or [`CLEAR_FOLD_CONTINUATION`].
+    pub folded: &'static str,
+    /// Whether this clear is adjacent to the previous clear group and therefore
+    /// merges into the same continuation sub-pass.
+    pub merged_with_previous: bool,
+    /// Depth value when the depth plane is cleared.
+    pub depth: Option<f32>,
+    /// Stencil value when the stencil plane is cleared.
+    pub stencil: Option<u32>,
+    /// Colour value for a colour clear, zero otherwise.
+    pub color: [f32; 4],
+}
+
+impl ClearDetail {
+    /// One bounded log line: counts, fixed words and the clear value only.
+    pub fn line(&self) -> String {
+        let slot = if self.slot == u16::MAX {
+            "none".to_string()
+        } else {
+            self.slot.to_string()
+        };
+        let rect = self.rect.map_or_else(
+            || "none".to_string(),
+            |[x, y, width, height]| format!("{x},{y},{width},{height}"),
+        );
+        let depth = self
+            .depth
+            .map_or_else(|| "none".to_string(), |value| value.to_string());
+        let stencil = self
+            .stencil
+            .map_or_else(|| "none".to_string(), |value| value.to_string());
+        format!(
+            "draw_trace_clear ordinal={} kind={} slot={} plane={} full={} \
+             rect={} folded={} merged={} color={},{},{},{} depth={} stencil={}",
+            self.ordinal,
+            self.kind,
+            slot,
+            self.plane,
+            u8::from(self.full),
+            rect,
+            self.folded,
+            u8::from(self.merged_with_previous),
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.color[3],
+            depth,
+            stencil
+        )
+    }
+
+    /// The detail as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        let rect = self.rect.map_or_else(
+            || "null".to_string(),
+            |[x, y, width, height]| format!("[{x}, {y}, {width}, {height}]"),
+        );
+        let depth = self
+            .depth
+            .map_or_else(|| "null".to_string(), |value| value.to_string());
+        let stencil = self
+            .stencil
+            .map_or_else(|| "null".to_string(), |value| value.to_string());
+        format!(
+            "\"ordinal\": {}, \"kind\": \"{}\", \"slot\": {}, \"plane\": \"{}\", \
+             \"full\": {}, \"rect\": {}, \"folded\": \"{}\", \
+             \"merged_with_previous\": {}, \"color\": [{}, {}, {}, {}], \
+             \"depth\": {}, \"stencil\": {}",
+            self.ordinal,
+            self.kind,
+            if self.slot == u16::MAX {
+                "null".to_string()
+            } else {
+                self.slot.to_string()
+            },
+            self.plane,
+            self.full,
+            rect,
+            self.folded,
+            self.merged_with_previous,
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.color[3],
+            depth,
+            stencil
+        )
+    }
+}
+
+/// One draft detail produced while scanning a submission, before an ordinal is
+/// assigned under the log lock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WorkDraft {
+    Indexed(IndexedDrawDetail),
+    Dispatch(DispatchDetail),
+    Clear(ClearDetail),
+}
+
+/// The bounded indexed/dispatch/clear detail as one telemetry value.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorkTraceEvidence {
+    /// Indexed-draw rows described (`<= MAX_TRACED_DETAILS`).
+    pub indexed_traced: u64,
+    /// Indexed draws past the cap, counted but not retained.
+    pub indexed_dropped: u64,
+    /// Dispatch rows described (`<= MAX_TRACED_DETAILS`).
+    pub dispatches_traced: u64,
+    /// Dispatches past the cap, counted but not retained.
+    pub dispatches_dropped: u64,
+    /// Clear rows described (`<= MAX_TRACED_DETAILS`).
+    pub clears_traced: u64,
+    /// Clears past the cap, counted but not retained.
+    pub clears_dropped: u64,
+    /// Retained indexed draws in wire order.
+    pub indexed_draws: Vec<IndexedDrawDetail>,
+    /// Retained dispatches in wire order.
+    pub dispatches: Vec<DispatchDetail>,
+    /// Retained clears in wire order.
+    pub clears: Vec<ClearDetail>,
+}
+
+impl WorkTraceEvidence {
+    /// Whether the tracer described no indexed draw, dispatch or clear.
+    pub fn is_empty(&self) -> bool {
+        self.indexed_draws.is_empty() && self.dispatches.is_empty() && self.clears.is_empty()
+    }
+
+    /// The evidence as JSON members (no surrounding braces).
+    ///
+    /// Counts come first so a reader that truncates the arrays still sees how
+    /// much was described and how much was dropped.
+    pub fn json_members(&self) -> String {
+        let indexed = self
+            .indexed_draws
+            .iter()
+            .map(|detail| format!("{{{}}}", detail.json_members()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dispatches = self
+            .dispatches
+            .iter()
+            .map(|detail| format!("{{{}}}", detail.json_members()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let clears = self
+            .clears
+            .iter()
+            .map(|detail| format!("{{{}}}", detail.json_members()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "\"indexed_traced\": {}, \"indexed_dropped\": {}, \
+             \"dispatches_traced\": {}, \"dispatches_dropped\": {}, \
+             \"clears_traced\": {}, \"clears_dropped\": {}, \
+             \"indexed_draws\": [{}], \"dispatches\": [{}], \"clears\": [{}]",
+            self.indexed_traced,
+            self.indexed_dropped,
+            self.dispatches_traced,
+            self.dispatches_dropped,
+            self.clears_traced,
+            self.clears_dropped,
+            indexed,
+            dispatches,
+            clears
+        )
+    }
+
+    /// The evidence as one JSON object.
+    pub fn json_value(&self) -> String {
+        format!("{{{}}}", self.json_members())
+    }
+}
+
+/// Process-wide bounded detail log. Only written while [`enabled`] is true.
+#[derive(Default)]
+struct WorkTraceLog {
+    indexed: Vec<IndexedDrawDetail>,
+    dispatches: Vec<DispatchDetail>,
+    clears: Vec<ClearDetail>,
+    indexed_dropped: u64,
+    dispatches_dropped: u64,
+    clears_dropped: u64,
+}
+
+impl WorkTraceLog {
+    /// Retains one draft under its family cap and returns its log line.
+    fn push(&mut self, draft: WorkDraft) -> Option<String> {
+        match draft {
+            WorkDraft::Indexed(mut detail) => {
+                if self.indexed.len() >= MAX_TRACED_DETAILS {
+                    self.indexed_dropped = self.indexed_dropped.saturating_add(1);
+                    return None;
+                }
+                detail.ordinal = self.indexed.len() as u32 + 1;
+                let line = detail.line();
+                self.indexed.push(detail);
+                Some(line)
+            }
+            WorkDraft::Dispatch(mut detail) => {
+                if self.dispatches.len() >= MAX_TRACED_DETAILS {
+                    self.dispatches_dropped = self.dispatches_dropped.saturating_add(1);
+                    return None;
+                }
+                detail.ordinal = self.dispatches.len() as u32 + 1;
+                let line = detail.line();
+                self.dispatches.push(detail);
+                Some(line)
+            }
+            WorkDraft::Clear(mut detail) => {
+                if self.clears.len() >= MAX_TRACED_DETAILS {
+                    self.clears_dropped = self.clears_dropped.saturating_add(1);
+                    return None;
+                }
+                detail.ordinal = self.clears.len() as u32 + 1;
+                let line = detail.line();
+                self.clears.push(detail);
+                Some(line)
+            }
+        }
+    }
+
+    fn evidence(&self) -> WorkTraceEvidence {
+        WorkTraceEvidence {
+            indexed_traced: self.indexed.len() as u64,
+            indexed_dropped: self.indexed_dropped,
+            dispatches_traced: self.dispatches.len() as u64,
+            dispatches_dropped: self.dispatches_dropped,
+            clears_traced: self.clears.len() as u64,
+            clears_dropped: self.clears_dropped,
+            indexed_draws: self.indexed.clone(),
+            dispatches: self.dispatches.clone(),
+            clears: self.clears.clone(),
+        }
+    }
+}
+
+static WORK_TRACE: OnceLock<Mutex<WorkTraceLog>> = OnceLock::new();
+
+fn work_trace() -> &'static Mutex<WorkTraceLog> {
+    WORK_TRACE.get_or_init(|| Mutex::new(WorkTraceLog::default()))
+}
+
+/// The pure scan of one submission's wire commands into detail drafts.
+///
+/// It mirrors the planner's documented clear contract: a `BeginRenderPass`
+/// load action of `Clear` is the pass-load clear, while an explicit
+/// `ClearRenderTargetView`/`ClearDepthStencilView` inside the pass is folded
+/// into a continuation sub-pass. Adjacent clears merge into one continuation,
+/// so only the first one of a group starts it. The scan allocates one draft per
+/// recognised work command; the published log is what is bounded.
+fn submission_work_drafts(commands: &[CommandV3]) -> Vec<WorkDraft> {
+    let mut drafts = Vec::new();
+    let mut index_format: Option<(&'static str, u32)> = None;
+    let mut clear_group_open = false;
+    for command in commands {
+        match command {
+            CommandV3::SetIndexBuffer(binding) => {
+                index_format = Some(match binding.format {
+                    IndexFormat::Uint16 => (INDEX_FORMAT_UINT16, 2),
+                    IndexFormat::Uint32 => (INDEX_FORMAT_UINT32, 4),
+                });
+                clear_group_open = false;
+            }
+            CommandV3::DrawIndexed(draw) => drafts.push(WorkDraft::Indexed(IndexedDrawDetail {
+                ordinal: 0,
+                index_count: draw.index_count,
+                instance_count: draw.instance_count,
+                first_index: draw.start_index,
+                base_vertex: draw.base_vertex,
+                first_instance: draw.start_instance,
+                index_format: index_format.map_or(INDEX_FORMAT_NONE, |format| format.0),
+                index_element_bytes: index_format.map_or(0, |format| format.1),
+            })),
+            CommandV3::DrawIndexedInstanced(draw) => {
+                drafts.push(WorkDraft::Indexed(IndexedDrawDetail {
+                    ordinal: 0,
+                    index_count: draw.index_count_per_instance,
+                    instance_count: draw.instance_count,
+                    first_index: draw.start_index,
+                    base_vertex: draw.base_vertex,
+                    first_instance: draw.start_instance,
+                    index_format: index_format.map_or(INDEX_FORMAT_NONE, |format| format.0),
+                    index_element_bytes: index_format.map_or(0, |format| format.1),
+                }))
+            }
+            CommandV3::Dispatch1d(dispatch) => drafts.push(WorkDraft::Dispatch(DispatchDetail {
+                ordinal: 0,
+                mode: DISPATCH_MODE_THREADS,
+                group_counts: [0, 0, 0],
+                threads_per_group: [dispatch.threads_per_group, 1, 1],
+                total_threads: u64::from(dispatch.threads),
+            })),
+            CommandV3::Dispatch3d(dispatch) => drafts.push(WorkDraft::Dispatch(DispatchDetail {
+                ordinal: 0,
+                mode: DISPATCH_MODE_GROUPS,
+                group_counts: dispatch.group_counts,
+                threads_per_group: dispatch.threads_per_group,
+                total_threads: dispatch.checked_total_threads().unwrap_or(0),
+            })),
+            CommandV3::BeginRenderPass(pass) => {
+                for (slot, color) in pass.colors.iter().enumerate() {
+                    if color.load == LoadOp::Clear {
+                        drafts.push(WorkDraft::Clear(ClearDetail {
+                            ordinal: 0,
+                            kind: CLEAR_KIND_COLOR,
+                            slot: u16::try_from(slot).unwrap_or(u16::MAX),
+                            plane: CLEAR_PLANE_COLOR,
+                            full: true,
+                            rect: None,
+                            folded: CLEAR_FOLD_PASS_LOAD,
+                            merged_with_previous: false,
+                            depth: None,
+                            stencil: None,
+                            color: [
+                                color.clear_color[0] as f32,
+                                color.clear_color[1] as f32,
+                                color.clear_color[2] as f32,
+                                color.clear_color[3] as f32,
+                            ],
+                        }));
+                    }
+                }
+                if let Some(depth) = &pass.depth_stencil {
+                    if depth.depth_load == LoadOp::Clear {
+                        drafts.push(WorkDraft::Clear(ClearDetail {
+                            ordinal: 0,
+                            kind: CLEAR_KIND_DEPTH_STENCIL,
+                            slot: u16::MAX,
+                            plane: CLEAR_PLANE_DEPTH,
+                            full: true,
+                            rect: None,
+                            folded: CLEAR_FOLD_PASS_LOAD,
+                            merged_with_previous: false,
+                            depth: Some(depth.clear_depth),
+                            stencil: None,
+                            color: [0.0; 4],
+                        }));
+                    }
+                    if depth.stencil_load == LoadOp::Clear {
+                        drafts.push(WorkDraft::Clear(ClearDetail {
+                            ordinal: 0,
+                            kind: CLEAR_KIND_DEPTH_STENCIL,
+                            slot: u16::MAX,
+                            plane: CLEAR_PLANE_STENCIL,
+                            full: true,
+                            rect: None,
+                            folded: CLEAR_FOLD_PASS_LOAD,
+                            merged_with_previous: false,
+                            depth: None,
+                            stencil: Some(depth.clear_stencil),
+                            color: [0.0; 4],
+                        }));
+                    }
+                }
+                clear_group_open = false;
+            }
+            CommandV3::ClearRenderTargetView(clear) => {
+                drafts.push(WorkDraft::Clear(ClearDetail {
+                    ordinal: 0,
+                    kind: CLEAR_KIND_COLOR,
+                    slot: clear.slot,
+                    plane: CLEAR_PLANE_COLOR,
+                    full: clear.rect.is_none(),
+                    rect: clear.rect.map(|rect| [rect.x, rect.y, rect.width, rect.height]),
+                    folded: CLEAR_FOLD_CONTINUATION,
+                    merged_with_previous: clear_group_open,
+                    depth: None,
+                    stencil: None,
+                    color: clear.color,
+                }));
+                clear_group_open = true;
+            }
+            CommandV3::ClearDepthStencilView(clear) => {
+                let merged = clear_group_open;
+                if let Some(depth) = clear.depth {
+                    drafts.push(WorkDraft::Clear(ClearDetail {
+                        ordinal: 0,
+                        kind: CLEAR_KIND_DEPTH_STENCIL,
+                        slot: u16::MAX,
+                        plane: CLEAR_PLANE_DEPTH,
+                        full: clear.rect.is_none(),
+                        rect: clear
+                            .rect
+                            .map(|rect| [rect.x, rect.y, rect.width, rect.height]),
+                        folded: CLEAR_FOLD_CONTINUATION,
+                        merged_with_previous: merged,
+                        depth: Some(depth),
+                        stencil: None,
+                        color: [0.0; 4],
+                    }));
+                }
+                if let Some(stencil) = clear.stencil {
+                    drafts.push(WorkDraft::Clear(ClearDetail {
+                        ordinal: 0,
+                        kind: CLEAR_KIND_DEPTH_STENCIL,
+                        slot: u16::MAX,
+                        plane: CLEAR_PLANE_STENCIL,
+                        full: clear.rect.is_none(),
+                        rect: clear
+                            .rect
+                            .map(|rect| [rect.x, rect.y, rect.width, rect.height]),
+                        folded: CLEAR_FOLD_CONTINUATION,
+                        merged_with_previous: merged,
+                        depth: None,
+                        stencil: Some(stencil),
+                        color: [0.0; 4],
+                    }));
+                }
+                clear_group_open = true;
+            }
+            _ => clear_group_open = false,
+        }
+    }
+    drafts
+}
+
+/// Records the indexed draws, dispatches and clears of one prepared submission.
+///
+/// A no-op unless `VICTORY_METAL_DRAW_TRACE` armed the tracer. Every line is
+/// written to stderr the host log already carries; the retained detail is
+/// bounded per family by [`MAX_TRACED_DETAILS`]. The parameters are the wire
+/// values the executor is about to receive, so a boot can name the exact index
+/// range, threadgroup or clear value that a refusal or a black frame involved.
+pub fn note_submission_work(commands: &[CommandV3]) {
+    if commands.is_empty() || !enabled() {
+        return;
+    }
+    let drafts = submission_work_drafts(commands);
+    if drafts.is_empty() {
+        return;
+    }
+    let lines = {
+        let mut log = work_trace()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        drafts
+            .into_iter()
+            .filter_map(|draft| log.push(draft))
+            .collect::<Vec<_>>()
+    };
+    for line in lines {
+        eprintln!("{line}");
+    }
+}
+
+/// The bounded indexed/dispatch/clear detail; empty while the tracer is off.
+pub fn work_trace_evidence() -> WorkTraceEvidence {
+    if !enabled() {
+        return WorkTraceEvidence::default();
+    }
+    work_trace()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .evidence()
+}
+
+/// Clears the bounded work-detail log. Test-only seam, also used by [`reset`].
+#[doc(hidden)]
+pub fn reset_work_trace() {
+    let mut log = work_trace()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = WorkTraceLog::default();
+}
+
 /// Bounded per-process tracer state.
 #[derive(Default)]
 pub struct TraceState {
@@ -3342,6 +4005,264 @@ mod tests {
         assert!(!enabled_from(Some("false")));
         for value in ["1", "true", " on ", "yes", "ON"] {
             assert!(enabled_from(Some(value)), "{value:?} arms the tracer");
+        }
+    }
+
+    /// Cycle 22: the pure scan names the exact parameters of an indexed draw,
+    /// a 3D dispatch and both clear kinds; the published lines keep their own
+    /// prefixes so the boot digest's `draw_trace` vocabulary is unchanged.
+    #[test]
+    fn submission_work_drafts_name_indexed_dispatch_and_clear() {
+        use crate::wire::Dispatch3d;
+        use crate::wire_v3::{
+            BeginRenderPass, ClearDepthStencilView, ClearRenderTargetView, ColorAttachment,
+            DepthStencilAttachment, DrawIndexedState, IndexBufferBinding, IndexFormat,
+            LoadOp, StoreOp,
+        };
+        let commands = vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    allocation_id: 1,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear_color: [0.25, 0.5, 0.75, 1.0],
+                }],
+                depth_stencil: Some(DepthStencilAttachment {
+                    allocation_id: 2,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    depth_load: LoadOp::Clear,
+                    depth_store: StoreOp::Store,
+                    clear_depth: 0.25,
+                    stencil_load: LoadOp::DontCare,
+                    stencil_store: StoreOp::DontCare,
+                    clear_stencil: 0,
+                }),
+            }),
+            CommandV3::SetIndexBuffer(IndexBufferBinding {
+                allocation_id: 3,
+                generation: 1,
+                offset: 0,
+                length: 64,
+                format: IndexFormat::Uint16,
+            }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 6,
+                instance_count: 1,
+                start_index: 2,
+                base_vertex: 4,
+                start_instance: 3,
+            }),
+            CommandV3::Dispatch3d(Dispatch3d {
+                pipeline_id: 9,
+                group_counts: [2, 3, 4],
+                threads_per_group: [8, 8, 1],
+                bindings: Vec::new(),
+            }),
+            CommandV3::ClearRenderTargetView(ClearRenderTargetView {
+                slot: 1,
+                rect: None,
+                color: [0.0, 1.0, 0.0, 1.0],
+            }),
+            CommandV3::ClearDepthStencilView(ClearDepthStencilView {
+                depth: Some(0.75),
+                stencil: None,
+                rect: None,
+            }),
+            CommandV3::EndRenderPass,
+        ];
+        let drafts = submission_work_drafts(&commands);
+        assert_eq!(drafts.len(), 6, "{drafts:?}");
+
+        let WorkDraft::Clear(pass_color) = drafts[0] else {
+            panic!("the pass-load colour clear is first: {drafts:?}");
+        };
+        assert_eq!(pass_color.kind, CLEAR_KIND_COLOR);
+        assert_eq!(pass_color.plane, CLEAR_PLANE_COLOR);
+        assert_eq!(pass_color.slot, 0);
+        assert_eq!(pass_color.folded, CLEAR_FOLD_PASS_LOAD);
+        assert!(pass_color.full);
+        assert_eq!(pass_color.color, [0.25, 0.5, 0.75, 1.0]);
+
+        let WorkDraft::Clear(pass_depth) = drafts[1] else {
+            panic!("the pass-load depth clear is second: {drafts:?}");
+        };
+        assert_eq!(pass_depth.kind, CLEAR_KIND_DEPTH_STENCIL);
+        assert_eq!(pass_depth.plane, CLEAR_PLANE_DEPTH);
+        assert_eq!(pass_depth.slot, u16::MAX);
+        assert_eq!(pass_depth.depth, Some(0.25));
+
+        let WorkDraft::Indexed(indexed) = drafts[2] else {
+            panic!("the indexed draw is third: {drafts:?}");
+        };
+        assert_eq!(indexed.index_count, 6);
+        assert_eq!(indexed.instance_count, 1);
+        assert_eq!(indexed.first_index, 2);
+        assert_eq!(indexed.base_vertex, 4);
+        assert_eq!(indexed.first_instance, 3);
+        assert_eq!(indexed.index_format, INDEX_FORMAT_UINT16);
+        assert_eq!(indexed.index_element_bytes, 2);
+        for expected in [
+            "draw_trace_indexed ordinal=",
+            "index_count=6",
+            "instance_count=1",
+            "first_index=2",
+            "base_vertex=4",
+            "first_instance=3",
+            "index_format=u16",
+            "index_bytes=2",
+        ] {
+            assert!(
+                indexed.line().contains(expected),
+                "{expected} missing from {}",
+                indexed.line()
+            );
+        }
+
+        let WorkDraft::Dispatch(dispatch) = drafts[3] else {
+            panic!("the dispatch is fourth: {drafts:?}");
+        };
+        assert_eq!(dispatch.mode, DISPATCH_MODE_GROUPS);
+        assert_eq!(dispatch.group_counts, [2, 3, 4]);
+        assert_eq!(dispatch.threads_per_group, [8, 8, 1]);
+        assert_eq!(dispatch.total_threads, 2 * 3 * 4 * 8 * 8);
+        for expected in [
+            "draw_trace_dispatch ordinal=",
+            "mode=groups",
+            "groups=2,3,4",
+            "threadgroup=8,8,1",
+            "threads=1536",
+        ] {
+            assert!(
+                dispatch.line().contains(expected),
+                "{expected} missing from {}",
+                dispatch.line()
+            );
+        }
+
+        let WorkDraft::Clear(continuation) = drafts[4] else {
+            panic!("the explicit colour clear is fifth: {drafts:?}");
+        };
+        assert_eq!(continuation.kind, CLEAR_KIND_COLOR);
+        assert_eq!(continuation.slot, 1);
+        assert_eq!(continuation.folded, CLEAR_FOLD_CONTINUATION);
+        assert!(!continuation.merged_with_previous);
+
+        let WorkDraft::Clear(depth_continuation) = drafts[5] else {
+            panic!("the explicit depth clear is sixth: {drafts:?}");
+        };
+        assert_eq!(depth_continuation.plane, CLEAR_PLANE_DEPTH);
+        assert_eq!(depth_continuation.folded, CLEAR_FOLD_CONTINUATION);
+        assert!(
+            depth_continuation.merged_with_previous,
+            "adjacent clears merge into one continuation: {depth_continuation:?}"
+        );
+        for expected in [
+            "draw_trace_clear ordinal=",
+            "kind=color",
+            "slot=1",
+            "plane=color",
+            "full=1",
+            "rect=none",
+            "folded=continuation",
+            "color=0,1,0,1",
+        ] {
+            assert!(
+                continuation.line().contains(expected),
+                "{expected} missing from {}",
+                continuation.line()
+            );
+        }
+    }
+
+    /// Detail retention is bounded per family and counts what it drops.
+    #[test]
+    fn a_work_trace_log_is_bounded_per_family() {
+        let mut log = WorkTraceLog::default();
+        for index in 0..MAX_TRACED_DETAILS + 2 {
+            let line = log.push(WorkDraft::Clear(ClearDetail {
+                ordinal: 0,
+                kind: CLEAR_KIND_COLOR,
+                slot: 0,
+                plane: CLEAR_PLANE_COLOR,
+                full: true,
+                rect: None,
+                folded: CLEAR_FOLD_PASS_LOAD,
+                merged_with_previous: false,
+                depth: None,
+                stencil: None,
+                color: [index as f32, 0.0, 0.0, 1.0],
+            }));
+            assert_eq!(line.is_some(), index < MAX_TRACED_DETAILS);
+        }
+        let evidence = log.evidence();
+        assert_eq!(evidence.clears_traced, MAX_TRACED_DETAILS as u64);
+        assert_eq!(evidence.clears_dropped, 2);
+        assert_eq!(evidence.clears.len(), MAX_TRACED_DETAILS);
+        assert_eq!(evidence.clears[0].ordinal, 1);
+        assert_eq!(
+            evidence.clears[MAX_TRACED_DETAILS - 1].ordinal,
+            MAX_TRACED_DETAILS as u32
+        );
+        assert_eq!(evidence.indexed_traced, 0);
+        assert_eq!(evidence.dispatches_traced, 0);
+        // The JSON is one bounded object with its counts first.
+        let json = evidence.json_value();
+        assert!(json.starts_with("{\"indexed_traced\": 0"), "{json}");
+        assert!(json.contains("\"clears_dropped\": 2"), "{json}");
+        assert!(json.contains("\"folded\": \"pass-load\""), "{json}");
+    }
+
+    /// The detail lines never impersonate the encoder `draw_trace` line, so the
+    /// boot digest's by-kind vocabulary and malformed-line count keep their
+    /// meaning.
+    #[test]
+    fn work_detail_lines_use_their_own_prefixes() {
+        let indexed = IndexedDrawDetail {
+            ordinal: 1,
+            index_count: 2,
+            instance_count: 1,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+            index_format: INDEX_FORMAT_UINT32,
+            index_element_bytes: 4,
+        };
+        let dispatch = DispatchDetail {
+            ordinal: 1,
+            mode: DISPATCH_MODE_THREADS,
+            group_counts: [0, 0, 0],
+            threads_per_group: [64, 1, 1],
+            total_threads: 1024,
+        };
+        let clear = ClearDetail {
+            ordinal: 1,
+            kind: CLEAR_KIND_COLOR,
+            slot: 0,
+            plane: CLEAR_PLANE_COLOR,
+            full: true,
+            rect: None,
+            folded: CLEAR_FOLD_PASS_LOAD,
+            merged_with_previous: false,
+            depth: None,
+            stencil: None,
+            color: [0.0; 4],
+        };
+        assert!(indexed.line().starts_with("draw_trace_indexed "));
+        assert!(dispatch.line().starts_with("draw_trace_dispatch "));
+        assert!(clear.line().starts_with("draw_trace_clear "));
+        // A whitespace-delimited `draw_trace` token would be counted by the
+        // digest as a draw record and inflate `malformed_lines`.
+        for line in [indexed.line(), dispatch.line(), clear.line()] {
+            assert!(
+                !line.split_whitespace().any(|token| token == "draw_trace"),
+                "{line}"
+            );
+            assert!(!line.contains('\n'), "{line}");
         }
     }
 
