@@ -2434,6 +2434,14 @@ fn target_name(target: &TraceTarget) -> String {
 /// Detail rows retained per work family (indexed draw, dispatch, clear).
 pub const MAX_TRACED_DETAILS: usize = MAX_TRACED_WORK;
 
+/// Distinct pipeline ids the draw-encoding evidence retains.
+///
+/// The title draws through a handful of pipelines; 64 covers the observed
+/// classes with room to spare. Ids past the cap are counted in
+/// [`WorkTraceEvidence::draws_pipeline_not_retained`] instead of growing the
+/// log, so the JSON stays bounded on a pathological submission.
+pub const MAX_EVIDENCE_PIPELINES: usize = 64;
+
 /// Fixed index-element-width word when no `SetIndexBuffer` preceded the draw.
 pub const INDEX_FORMAT_NONE: &str = "none";
 
@@ -2716,6 +2724,33 @@ pub struct WorkTraceEvidence {
     pub clears_pass_load: u64,
     /// Traced clears whose fold word is [`CLEAR_FOLD_CONTINUATION`].
     pub clears_folded: u64,
+    /// Non-indexed draw commands the guest prepared (`Draw`/`DrawInstanced`).
+    pub draws_prepared: u64,
+    /// Indexed draw commands the guest prepared (`DrawIndexed*`).
+    pub draw_indexed_prepared: u64,
+    /// Non-indexed draws that reached the executor: prepared minus refused.
+    pub draws_encoded: u64,
+    /// Indexed draws that reached the executor: prepared minus refused, so a
+    /// refused submission is never folded into `draw_indexed_encoded`.
+    pub draw_indexed_encoded: u64,
+    /// Every draw command a refused submission carried.
+    pub refused_draws: u64,
+    /// Draw commands that named no selected pipeline in their submission.
+    pub draws_without_pipeline: u64,
+    /// Distinct pipeline ids with at least one prepared, not-refused draw.
+    ///
+    /// Bounded by [`MAX_EVIDENCE_PIPELINES`]; see
+    /// [`Self::draws_pipeline_not_retained`] for the overflow count.
+    pub unique_pipelines_drawn: u64,
+    /// Draws whose pipeline id did not fit [`MAX_EVIDENCE_PIPELINES`].
+    pub draws_pipeline_not_retained: u64,
+    /// `rt_nonzero_bytes`: non-zero bytes of the last sampled offscreen
+    /// attachment (zero while the device tracer is off).
+    pub rt_nonzero_bytes: u64,
+    /// `distinct_pixels_after_draws`: distinct RGBA texels of that sample.
+    pub distinct_pixels_after_draws: u32,
+    /// `sampled_textures_zero`: sampled fragment textures classified all-zero.
+    pub sampled_textures_zero: u64,
     /// Retained indexed draws in wire order.
     pub indexed_draws: Vec<IndexedDrawDetail>,
     /// Retained dispatches in wire order.
@@ -2733,7 +2768,11 @@ impl WorkTraceEvidence {
     /// The evidence as JSON members (no surrounding braces).
     ///
     /// Counts come first so a reader that truncates the arrays still sees how
-    /// much was described and how much was dropped.
+    /// much was described and how much was dropped. The six indexed-draw
+    /// readiness counters (`draws_encoded`, `draw_indexed_encoded`,
+    /// `unique_pipelines_drawn`, `rt_nonzero_bytes`,
+    /// `distinct_pixels_after_draws`, `sampled_textures_zero`) are always
+    /// present, including on a pass with zero draws.
     pub fn json_members(&self) -> String {
         let indexed = self
             .indexed_draws
@@ -2760,6 +2799,13 @@ impl WorkTraceEvidence {
              \"refused_indexed\": {}, \"clears_pass_load\": {}, \
              \"clears_folded\": {}, \"clear_ops_encoded\": {}, \
              \"clear_ops_folded\": {}, \
+             \"draws_prepared\": {}, \"draw_indexed_prepared\": {}, \
+             \"draws_encoded\": {}, \"draw_indexed_encoded\": {}, \
+             \"refused_draws\": {}, \"draws_without_pipeline\": {}, \
+             \"unique_pipelines_drawn\": {}, \
+             \"draws_pipeline_not_retained\": {}, \
+             \"rt_nonzero_bytes\": {}, \"distinct_pixels_after_draws\": {}, \
+             \"sampled_textures_zero\": {}, \
              \"indexed_draws\": [{}], \"dispatches\": [{}], \"clears\": [{}]",
             self.indexed_traced,
             self.indexed_dropped,
@@ -2772,6 +2818,17 @@ impl WorkTraceEvidence {
             self.clears_folded,
             self.clears_traced,
             self.clears_folded,
+            self.draws_prepared,
+            self.draw_indexed_prepared,
+            self.draws_encoded,
+            self.draw_indexed_encoded,
+            self.refused_draws,
+            self.draws_without_pipeline,
+            self.unique_pipelines_drawn,
+            self.draws_pipeline_not_retained,
+            self.rt_nonzero_bytes,
+            self.distinct_pixels_after_draws,
+            self.sampled_textures_zero,
             indexed,
             dispatches,
             clears
@@ -2796,9 +2853,79 @@ struct WorkTraceLog {
     /// Indexed draws a refused submission carried. This is a single counter,
     /// not another bounded row list: the boot only needs the count.
     refused_indexed: u64,
+    /// Non-indexed draw commands prepared (`Draw`/`DrawInstanced`).
+    draws_prepared: u64,
+    /// Indexed draw commands prepared (`DrawIndexed*`).
+    draws_indexed_prepared: u64,
+    /// Every draw command a refused submission carried.
+    refused_draws: u64,
+    /// Draw commands that named no pipeline selection in their submission.
+    draws_without_pipeline: u64,
+    /// Live prepared-draw count per pipeline id, first-seen order, bounded by
+    /// [`MAX_EVIDENCE_PIPELINES`]. A refused submission decrements the ids it
+    /// prepared, so `unique_pipelines_drawn` counts draws that survived.
+    pipelines: Vec<(u64, u64)>,
+    /// Draws whose pipeline id did not fit [`MAX_EVIDENCE_PIPELINES`].
+    draws_pipeline_not_retained: u64,
 }
 
 impl WorkTraceLog {
+    /// Records the draw commands of one prepared submission and the pipeline
+    /// each one names.
+    fn note_prepared_draws(&mut self, commands: &[CommandV3]) {
+        visit_draws(commands, |pipeline, indexed| {
+            if indexed {
+                self.draws_indexed_prepared = self.draws_indexed_prepared.saturating_add(1);
+            } else {
+                self.draws_prepared = self.draws_prepared.saturating_add(1);
+            }
+            match pipeline {
+                Some(pipeline_id) => self.add_pipeline(pipeline_id),
+                None => {
+                    self.draws_without_pipeline = self.draws_without_pipeline.saturating_add(1);
+                }
+            }
+        });
+    }
+
+    /// Drops the draw commands of a refused submission back out of the
+    /// prepared counts, so they never read as encoded.
+    fn note_refused_draws(&mut self, commands: &[CommandV3]) {
+        visit_draws(commands, |pipeline, indexed| {
+            self.refused_draws = self.refused_draws.saturating_add(1);
+            if indexed {
+                self.refused_indexed = self.refused_indexed.saturating_add(1);
+            }
+            if let Some(pipeline_id) = pipeline {
+                self.remove_pipeline(pipeline_id);
+            }
+        });
+    }
+
+    fn add_pipeline(&mut self, pipeline_id: u64) {
+        if let Some(entry) = self
+            .pipelines
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == pipeline_id)
+        {
+            entry.1 = entry.1.saturating_add(1);
+        } else if self.pipelines.len() < MAX_EVIDENCE_PIPELINES {
+            self.pipelines.push((pipeline_id, 1));
+        } else {
+            self.draws_pipeline_not_retained = self.draws_pipeline_not_retained.saturating_add(1);
+        }
+    }
+
+    fn remove_pipeline(&mut self, pipeline_id: u64) {
+        if let Some(entry) = self
+            .pipelines
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == pipeline_id)
+        {
+            entry.1 = entry.1.saturating_sub(1);
+        }
+    }
+
     /// Retains one draft under its family cap and returns its log line.
     fn push(&mut self, draft: WorkDraft) -> Option<String> {
         match draft {
@@ -2851,6 +2978,20 @@ impl WorkTraceLog {
             refused_indexed: self.refused_indexed,
             clears_pass_load,
             clears_folded: self.clears.len() as u64 - clears_pass_load,
+            draws_prepared: self.draws_prepared,
+            draw_indexed_prepared: self.draws_indexed_prepared,
+            draws_encoded: self.draws_prepared.saturating_sub(self.refused_draws),
+            draw_indexed_encoded: self
+                .draws_indexed_prepared
+                .saturating_sub(self.refused_indexed),
+            refused_draws: self.refused_draws,
+            draws_without_pipeline: self.draws_without_pipeline,
+            unique_pipelines_drawn: self.pipelines.iter().filter(|(_, live)| *live > 0).count()
+                as u64,
+            draws_pipeline_not_retained: self.draws_pipeline_not_retained,
+            rt_nonzero_bytes: 0,
+            distinct_pixels_after_draws: 0,
+            sampled_textures_zero: 0,
             indexed_draws: self.indexed.clone(),
             dispatches: self.dispatches.clone(),
             clears: self.clears.clone(),
@@ -2862,6 +3003,32 @@ static WORK_TRACE: OnceLock<Mutex<WorkTraceLog>> = OnceLock::new();
 
 fn work_trace() -> &'static Mutex<WorkTraceLog> {
     WORK_TRACE.get_or_init(|| Mutex::new(WorkTraceLog::default()))
+}
+
+/// Visits every draw command of one submission with the pipeline it names.
+///
+/// The selected pipeline is whatever `SetGraphicsPipeline`/`SetPipeline` most
+/// recently named; `SetMeshPipeline` clears it because a mesh dispatch is not a
+/// draw. `None` means the submission carried no selection before the draw (the
+/// planner requires one, so this names a malformed list rather than guessing).
+fn visit_draws(commands: &[CommandV3], mut visit: impl FnMut(Option<u64>, bool)) {
+    let mut pipeline: Option<u64> = None;
+    for command in commands {
+        match command {
+            CommandV3::SetGraphicsPipeline(selected) => {
+                pipeline = Some(selected.pipeline_id);
+            }
+            CommandV3::SetPipeline(selected) => {
+                pipeline = Some(selected.pipeline_id);
+            }
+            CommandV3::SetMeshPipeline(_) => pipeline = None,
+            CommandV3::Draw(_) | CommandV3::DrawInstanced(_) => visit(pipeline, false),
+            CommandV3::DrawIndexed(_) | CommandV3::DrawIndexedInstanced(_) => {
+                visit(pipeline, true);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The pure scan of one submission's wire commands into detail drafts.
@@ -3045,18 +3212,24 @@ fn submission_work_drafts(commands: &[CommandV3]) -> Vec<WorkDraft> {
 /// bounded per family by [`MAX_TRACED_DETAILS`]. The parameters are the wire
 /// values the executor is about to receive, so a boot can name the exact index
 /// range, threadgroup or clear value that a refusal or a black frame involved.
+///
+/// The same scan also counts every draw and the pipeline it names, which is
+/// what publishes `draws_encoded`, `draw_indexed_encoded` and
+/// `unique_pipelines_drawn`; [`note_refused_work`] moves a refused
+/// submission's draws back out of the encoded counts.
 pub fn note_submission_work(commands: &[CommandV3]) {
     if commands.is_empty() || !work_details_enabled() {
         return;
     }
     let drafts = submission_work_drafts(commands);
-    if drafts.is_empty() {
-        return;
-    }
     let lines = {
         let mut log = work_trace()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        // Count the draws and their pipelines even when no detail row was
+        // retained, so `draws_encoded`/`draw_indexed_encoded` stay exact past
+        // the row cap.
+        log.note_prepared_draws(commands);
         drafts
             .into_iter()
             .filter_map(|draft| log.push(draft))
@@ -3067,43 +3240,42 @@ pub fn note_submission_work(commands: &[CommandV3]) {
     }
 }
 
-/// Records the indexed draws a *refused* submission carried.
+/// Records the draws a *refused* submission carried.
 ///
 /// The bounded detail log keeps rows in the order work was prepared; this adds
-/// only a count so the boot can say whether a refused frame contained indexed
-/// geometry even after the [`MAX_TRACED_DETAILS`] row cap. A no-op while the
-/// tracer is off and not part of the row budget, so it cannot grow memory.
+/// only counts so the boot can say whether a refused frame contained draw or
+/// indexed geometry even after the [`MAX_TRACED_DETAILS`] row cap, and so a
+/// refused draw is never folded into `draws_encoded`/`draw_indexed_encoded`. A
+/// no-op while the tracer is off and not part of the row budget, so it cannot
+/// grow memory.
 pub fn note_refused_work(commands: &[CommandV3]) {
     if commands.is_empty() || !work_details_enabled() {
-        return;
-    }
-    let indexed = commands
-        .iter()
-        .filter(|command| {
-            matches!(
-                command,
-                CommandV3::DrawIndexed(_) | CommandV3::DrawIndexedInstanced(_)
-            )
-        })
-        .count() as u64;
-    if indexed == 0 {
         return;
     }
     let mut log = work_trace()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    log.refused_indexed = log.refused_indexed.saturating_add(indexed);
+    log.note_refused_draws(commands);
 }
 
 /// The bounded indexed/dispatch/clear detail; empty while the tracer is off.
+///
+/// The RT/texture members are read from the device tracer's own log, so the
+/// six indexed-draw readiness counters are all published from one value even
+/// on a submission with zero draws (all zero, still parseable).
 pub fn work_trace_evidence() -> WorkTraceEvidence {
     if !work_details_enabled() {
         return WorkTraceEvidence::default();
     }
-    work_trace()
+    let mut evidence = work_trace()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .evidence()
+        .evidence();
+    let report = report();
+    evidence.rt_nonzero_bytes = report.last_offscreen_nonzero_bytes;
+    evidence.distinct_pixels_after_draws = report.last_offscreen_distinct_pixels;
+    evidence.sampled_textures_zero = sampled_texture_evidence().class_zero;
+    evidence
 }
 
 /// Clears the bounded work-detail log. Test-only seam, also used by [`reset`].
@@ -4129,6 +4301,178 @@ mod tests {
         reset();
         assert!(!work_details_enabled());
         assert!(work_trace_evidence().is_empty());
+    }
+
+    /// One prepared submission: select `pipeline_id`, bind a 16-bit index
+    /// buffer, then encode `draws` indexed draws.
+    fn prepared_indexed_submission(pipeline_id: u64, draws: u32) -> Vec<CommandV3> {
+        use crate::wire_v3::{
+            BeginRenderPass, ColorAttachment, DrawIndexedState, IndexBufferBinding, IndexFormat,
+            LoadOp, PipelineRef, StoreOp,
+        };
+        let mut commands = vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    allocation_id: 1,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                }],
+                depth_stencil: None,
+            }),
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id }),
+            CommandV3::SetIndexBuffer(IndexBufferBinding {
+                allocation_id: 3,
+                generation: 1,
+                offset: 0,
+                length: 64,
+                format: IndexFormat::Uint16,
+            }),
+        ];
+        for start_index in 0..draws {
+            commands.push(CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 6,
+                instance_count: 1,
+                start_index,
+                base_vertex: 0,
+                start_instance: 0,
+            }));
+        }
+        commands
+    }
+
+    /// A pass whose only draws are indexed increments `draw_indexed_encoded`,
+    /// leaves `draws_encoded` at zero and counts one distinct pipeline.
+    #[test]
+    fn indexed_only_pass_counts_draw_indexed_and_not_draws() {
+        reset();
+        set_work_details_only(true);
+        note_submission_work(&prepared_indexed_submission(7, 3));
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.draws_prepared, 0, "{evidence:?}");
+        assert_eq!(evidence.draw_indexed_prepared, 3, "{evidence:?}");
+        assert_eq!(evidence.draws_encoded, 0, "{evidence:?}");
+        assert_eq!(evidence.draw_indexed_encoded, 3, "{evidence:?}");
+        assert_eq!(evidence.refused_draws, 0, "{evidence:?}");
+        assert_eq!(evidence.refused_indexed, 0, "{evidence:?}");
+        assert_eq!(evidence.unique_pipelines_drawn, 1, "{evidence:?}");
+        assert_eq!(evidence.draws_without_pipeline, 0, "{evidence:?}");
+        assert_eq!(evidence.indexed_traced, 3, "all three rows fit the cap");
+        assert_eq!(evidence.indexed_dropped, 0, "nothing was dropped");
+        reset();
+    }
+
+    /// A refused submission's indexed draws are counted as refused and never
+    /// folded into `draw_indexed_encoded`; its pipeline no longer counts as
+    /// drawn.
+    #[test]
+    fn refused_submission_moves_its_draws_out_of_the_encoded_counts() {
+        reset();
+        set_work_details_only(true);
+        let commands = prepared_indexed_submission(11, 4);
+        note_submission_work(&commands);
+        assert_eq!(work_trace_evidence().draw_indexed_encoded, 4);
+        assert_eq!(work_trace_evidence().unique_pipelines_drawn, 1);
+        note_refused_work(&commands);
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.draw_indexed_encoded, 0, "{evidence:?}");
+        assert_eq!(evidence.draws_encoded, 0, "{evidence:?}");
+        assert_eq!(evidence.refused_indexed, 4, "{evidence:?}");
+        assert_eq!(evidence.refused_draws, 4, "{evidence:?}");
+        assert_eq!(evidence.draw_indexed_prepared, 4, "{evidence:?}");
+        assert_eq!(evidence.unique_pipelines_drawn, 0, "{evidence:?}");
+
+        // The retry is a second prepared submission and encodes again.
+        note_submission_work(&commands);
+        let retried = work_trace_evidence();
+        assert_eq!(retried.draw_indexed_encoded, 4, "{retried:?}");
+        assert_eq!(retried.unique_pipelines_drawn, 1, "{retried:?}");
+        reset();
+    }
+
+    /// Distinct pipeline selections are counted once each, in first-seen
+    /// order, and stay bounded.
+    #[test]
+    fn unique_pipelines_drawn_counts_distinct_selections() {
+        reset();
+        set_work_details_only(true);
+        note_submission_work(&prepared_indexed_submission(21, 1));
+        note_submission_work(&prepared_indexed_submission(21, 2));
+        note_submission_work(&prepared_indexed_submission(22, 1));
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.unique_pipelines_drawn, 2, "{evidence:?}");
+        assert_eq!(evidence.draw_indexed_encoded, 4, "{evidence:?}");
+        assert_eq!(evidence.draws_pipeline_not_retained, 0, "{evidence:?}");
+        reset();
+    }
+
+    /// The six indexed-draw readiness members are present with zero values on
+    /// a process that saw no draw, and the object is balanced.
+    #[test]
+    fn zero_draw_encoding_json_is_parseable_and_bounded() {
+        reset();
+        set_work_details_only(true);
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.draws_encoded, 0);
+        assert_eq!(evidence.draw_indexed_encoded, 0);
+        assert_eq!(evidence.unique_pipelines_drawn, 0);
+        assert_eq!(evidence.rt_nonzero_bytes, 0);
+        assert_eq!(evidence.distinct_pixels_after_draws, 0);
+        assert_eq!(evidence.sampled_textures_zero, 0);
+
+        let json = evidence.json_value();
+        assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
+        for member in [
+            "\"draws_encoded\": 0",
+            "\"draw_indexed_encoded\": 0",
+            "\"unique_pipelines_drawn\": 0",
+            "\"rt_nonzero_bytes\": 0",
+            "\"distinct_pixels_after_draws\": 0",
+            "\"sampled_textures_zero\": 0",
+            "\"refused_indexed\": 0",
+        ] {
+            assert!(json.contains(member), "{member} missing from {json}");
+        }
+        let mut depth = 0i32;
+        for character in json.chars() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    assert!(depth >= 0, "unbalanced object: {json}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0, "balanced object: {json}");
+        // Reading the evidence twice never grows it.
+        assert_eq!(evidence.json_value(), work_trace_evidence().json_value());
+        reset();
+    }
+
+    /// Many indexed draws keep the retained rows and the pipeline list at
+    /// their caps while every counter stays exact.
+    #[test]
+    fn many_indexed_draws_keep_the_evidence_bounded() {
+        reset();
+        set_work_details_only(true);
+        let draws = (MAX_TRACED_DETAILS as u32) + 15;
+        note_submission_work(&prepared_indexed_submission(31, draws));
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.indexed_traced, MAX_TRACED_DETAILS as u64);
+        assert_eq!(
+            evidence.indexed_dropped,
+            u64::from(draws) - MAX_TRACED_DETAILS as u64
+        );
+        assert_eq!(evidence.draw_indexed_prepared, u64::from(draws));
+        assert_eq!(evidence.draw_indexed_encoded, u64::from(draws));
+        assert_eq!(evidence.indexed_draws.len(), MAX_TRACED_DETAILS);
+        assert_eq!(evidence.unique_pipelines_drawn, 1);
+        assert!(evidence.json_value().len() < 64 * 1024, "bounded JSON");
+        reset();
     }
 
     /// Cycle 22: the pure scan names the exact parameters of an indexed draw,
