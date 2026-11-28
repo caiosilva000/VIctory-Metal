@@ -2543,3 +2543,134 @@ to encode it because a command that only a render encoder can issue is executed
 inside a compute segment. The screen remains black and `rt_nonzero_bytes`
 remains 0 because the passes that would write the offscreen scene RT live in
 the submissions that still fail to execute.
+
+## 22. Cycle 22 — the frame executes: 8,395 draws and 4,109 dispatches encoded, one root-constant slot left
+
+### 22.1 Decisions
+
+- **ADR-072** — Carry D3D12's two state machines independently through the host
+  encoder plan: a compute segment is planned from only compute-domain and
+  neutral commands, graphics state is replayed by the next render encoder and
+  compute state by the next compute encoder, and an enhanced `BarrierGroup` is
+  a named, counted no-op instead of a dropped call.
+- **ADR-073** — Attribute every untagged v3 root argument to the state machine
+  named by the most recent pipeline selection, apply a graphics root argument
+  only in a render encoder and a compute root argument only in a compute
+  encoder, publish the refused domain/slot/space/register in a bounded
+  `root_refusal_census`, and replay a continuation sub-pass's body prefix while
+  counting its load clears as pass-load clear ops.
+- **ADR-074** — Replace the coarse compute refusal labels with one fixed
+  seven-word vocabulary (`compute-root-signature`, `compute-root-argument`,
+  `compute-binding`, `compute-pipeline`, `compute-shader`, `segment-domain`,
+  `unknown`), publish `clear_ops_encoded`/`clear_ops_folded`/`clear_ops_pass_load`
+  and `refused_indexed_draws`, and make the GPU proofs deterministic: per-case
+  watchdog, host pages declared before the transport, explicit drain before
+  unregistration, per-case trace reset and a work-detail-only trace mode that
+  never arms the device tracer.
+- **ADR-075** — The remaining refusal population is one exact render-root-signature
+  defect, not a compute-segment or pipeline-class defect. It must be fixed in
+  the translated render root signature; the write must not be suppressed.
+
+### 22.2 What the census proved
+
+The guest producer census at frame 4096, cumulative:
+
+| guest command | #41 | #42 (22A) | #43 (22B) |
+|---|---:|---:|---:|
+| `DrawInstanced` | 12,286 | 12,286 | 12,286 |
+| `DrawIndexedInstanced` | 72,054 | 72,002 | 72,100 |
+| `Dispatch` | 4,048 | 4,043 | 4,049 |
+| `ClearRenderTargetView` | 4,097 | 4,097 | 4,097 |
+| `BarrierGroups` classified no-op | — (not classified) | 24,525 | 24,531 |
+| calls dropped | 24,530 | **0** | **0** |
+| calls refused | 0 | 0 | 0 |
+
+The title records the same frame every cycle; what changed is that no call is
+discarded on the guest side any more. The whole frame now reaches the host, and
+the host encodes it until the render root signature refuses a root constant.
+
+### 22.3 Waves 22A–22B
+
+| task | status | commit | evidence |
+|---|---|---|---|
+| C22-GUEST-STREAM-HYGIENE | integrated | ea296367 | graphics and compute state no longer overwrite each other on the producer |
+| C22-BARRIER-GROUPS-CENSUS | integrated | 4838eb64, 18a70fd0 | `barriers_noop_by_reason`; an unknown group kind stays a drop |
+| C22-HOST-MIXED-SEGMENT-EXEC | integrated | da49f5a7 | one list: 2 dispatches, 1 indexed draw, 1 clear, 0 refusals, exact pixels `[196,0,128,255]` |
+| C22-INDEXED-CLEAR-DISPATCH-TELEMETRY | integrated | b65dd95f, 30614bfb | refusal classes, `refused_indexed_draws`, indexed/dispatch/clear work rows |
+| C22B-ROOT-DOMAIN | integrated | b3884865 | `root_arguments_are_applied_only_by_their_own_domain`: 0 refusals, 4096 exact pixels, 64 exact words; `indexed_clear_gpu` continuation case 5/5 |
+| C22B-TRACE-ISOLATION | integrated | 56900862 | refusal vocabulary, clear accounting; `indexed_clear_gpu` deterministic (6 consecutive runs) |
+
+### 22.4 Boot table (#41 → #42 → #43)
+
+| metric | #41 | #42 (22A) | **#43 (22B)** |
+|---|---:|---:|---:|
+| host frames | 16,779 | 16,575 | 16,583 |
+| submissions ok / refused | 16,779 / 4,166 | 16,575 / 4,065 | 16,583 / **4,071** |
+| `draws_encoded` | 142 | 8,401 | **8,395** |
+| `draw_indexed_encoded` | 0 | 0 | 0 |
+| `dispatches_encoded` | 0 | 4,103 | **4,109** |
+| `render_passes_encoded` | 144 | 4,338 | **4,326** |
+| `clear_ops_encoded` | 0 | 0 | **86** (86 pass-load, 0 folded) |
+| `refused_indexed_draws` | — | — | 73,180 |
+| guest dropped | 24,530 | 0 | **0** |
+| `frame_probe.non_black_pixels` | 0 | 0 | 0 |
+| uniform colour | black | black | black |
+| D3DMetal fallback / host D3D12 | 0 / 0 | 0 / 0 | 0 / 0 |
+| host p50 / p95 ms | 0.004 / 0.012 | 0.004 / 0.011 | 0.004 / 0.012 |
+| host FPS | 104,595 | 26,817 | 27,936 |
+
+The host now encodes 8,395 draws, 4,109 dispatches and 4,326 render passes per
+boot where Cycle 21 encoded 142, 0 and 144. The host-FPS fall from 104,595 to
+27,936 is the cost of encoding the frame instead of discarding it — the host
+loop re-encodes every received submission, so more work per submission is
+strictly more host time; it is not a measured title frame-time regression.
+Boot #43 still ends `status=FAIL` (`guest exit 143`, `guest exceeded the
+launcher timeout`) because no composed frame reaches the swapchain: the pass
+that would write the offscreen scene RT is in the refused submissions.
+
+### 22.5 The one exact remaining refusal
+
+All 4,071 remaining refusals — the ones that hold the 73,180 recorded indexed
+draws — fail on one identical line, and only that line:
+
+```
+victory-metal-host: root argument refused domain=graphics slot=1 space=unknown
+register=unknown reason=graphics root constants name no declared parameter in
+the render root signature
+```
+
+The evidence is exhaustive rather than sampled: 4,071 of 4,071 `METAL_HOST_ERROR`
+lines in the Boot #43 guest log carry that single reason; telemetry reports
+`refused_submissions=4071`, `refusals_classified=4071`, `unnamed_refusals=0`, one
+class key `{"compute-root-signature": 4071}` and `refused_indexed_draws=73,180`
+against `draw_indexed_encoded=0`.
+
+That class word is a mislabel worth naming: the diagnostic contains the words
+"root signature", so `classify_compute_refusal` claims a *graphics* root-constant
+refusal as `compute-root-signature`. The domain, slot and register are correct;
+only the class word is wrong. It is recorded rather than papered over, because
+the next cycle must read the domain from the diagnostic instead of the words in
+it.
+
+What the census rules out: this is no longer a segment-domain error (every
+refusal names `domain=graphics`), no longer a dropped or abandoned list (guest drops 0,
+`descriptor_table_stale_refusals=0`, `texture_registration_refusals=0`), no
+longer an unclassified refusal (`unnamed_refusals=0`), and no longer a missing
+pipeline (`host_pipeline_translations_ok=6`,
+`refused=0`; 11 translated stages, 5 vertex / 5 pixel / 1 compute). Clears now
+execute (`clear_ops_encoded=86`) and the trace shows them as pass-load actions,
+so the black frame is not a missing clear either. The single cause left is that
+the translated render root signature declares no parameter at graphics root
+slot 1 while the title writes graphics root constants there.
+
+### 22.6 Regression at `3b914409`
+
+All 18 steps exit 0: Win64 `diag`; Win64 all-targets checks for `victory-metal`,
+`victory-gpu`, `victory-hle`; `victory-metal --lib` 557/0/10; `mixed_segment_gpu`
+2/0, `indexed_clear_gpu` 5/0, `fragment_table_binding_gpu` 2/0,
+`compute_threadgroup_prod_gpu` 2/0, `draw_trace_gpu` 1/0/5,
+`descriptor_table_plan_gpu` 2/0, `srv_texture_table_gpu` 7/0; `victory-shader`
+263/0/3; `victory-gpu --lib` 498/0/1; `victory` bin 18/0/0; Wine `victory-hle`
+199/0/1; `git diff --check` clean; `aaa-preboot-gate.sh --runs 2` PASS both runs
+with checksum `11527919792119713699`, p50/p95/p99 0.768/0.957/1.039 and
+0.705/0.776/0.838 ms, 1265.16 and 1397.37 FPS, fallback 0.
