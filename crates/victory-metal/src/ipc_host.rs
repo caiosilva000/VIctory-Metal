@@ -532,6 +532,22 @@ pub trait BatchExecutor {
     fn plan_fallback_count(&self) -> u64 {
         0
     }
+    /// ADR-084: root-constants writes accepted inertly because the bound
+    /// pipeline declares no constants parameter at all.
+    ///
+    /// Published as `inert_undeclared_constants` beside `plan_fallbacks`; a
+    /// named acceptance, never an `abi_refusal`. The default is zero for an
+    /// executor that never classifies a write.
+    fn inert_undeclared_constants_count(&self) -> u64 {
+        0
+    }
+    /// ADR-085: descriptor-table sets accepted inertly because the bound
+    /// pipeline declares no table parameter of the wire kind at all.
+    ///
+    /// Published as `inert_undeclared_table_kind`; the default is zero.
+    fn inert_undeclared_table_kind_count(&self) -> u64 {
+        0
+    }
     /// Registers a live mapping as a zero-copy Metal buffer.
     fn register_window(&self, ptr: *mut u8, len: usize) -> Result<VmBufferId, MetalError>;
     /// Releases the Metal wrapper, not the backing mapping.
@@ -753,6 +769,14 @@ impl BatchExecutor for DirectMetalTransport {
 
     fn plan_fallback_count(&self) -> u64 {
         DirectMetalTransport::plan_fallback_count(self)
+    }
+
+    fn inert_undeclared_constants_count(&self) -> u64 {
+        DirectMetalTransport::inert_undeclared_constants_count(self)
+    }
+
+    fn inert_undeclared_table_kind_count(&self) -> u64 {
+        DirectMetalTransport::inert_undeclared_table_kind_count(self)
     }
 
     // The pointer is produced only from `FileMapping`, which owns the mapping
@@ -1009,6 +1033,41 @@ impl FileMapping {
     fn map_len(&self) -> usize {
         self.map_len
     }
+
+    /// Counts nonzero bytes in a bounded window of the mapped allocation.
+    ///
+    /// The window starts at `offset` and is at most
+    /// [`crate::macos::trace::MAX_BUFFER_PROBE_BYTES`] long, clamped to the
+    /// mapping. Only the count is returned: no byte, pointer or content reaches
+    /// the caller or telemetry. `None` means the range was not readable
+    /// (out of bounds, empty or zero length), never a zero count.
+    fn probe_nonzero_bytes(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> Option<crate::macos::trace::BufferByteProbe> {
+        let cap = crate::macos::trace::MAX_BUFFER_PROBE_BYTES;
+        let map_len = self.map_len as u64;
+        if length == 0 || offset >= map_len {
+            return None;
+        }
+        let window = length.min(cap).min(map_len - offset);
+        let window = u32::try_from(window).ok().filter(|window| *window > 0)?;
+        // SAFETY: `self.ptr` maps `self.map_len` bytes for the lifetime of
+        // `self`, and `offset + window <= map_len` by the clamp above. The slice
+        // is read exactly once and only a nonzero count is derived from it.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (self.ptr as *const u8).add(offset as usize),
+                window as usize,
+            )
+        };
+        let nonzero_bytes = bytes.iter().filter(|byte| **byte != 0).count() as u32;
+        Some(crate::macos::trace::BufferByteProbe {
+            probed_bytes: window,
+            nonzero_bytes,
+        })
+    }
 }
 
 impl Drop for FileMapping {
@@ -1162,7 +1221,7 @@ struct RegisteredAllocation {
     byte_len: u64,
     buffer_id: VmBufferId,
     /// Kept alive until the Metal wrapper has been unregistered.
-    _mapping: FileMapping,
+    mapping: FileMapping,
 }
 
 /// Metadata of a texture registered through kind 8.
@@ -1222,6 +1281,15 @@ pub struct SessionStats {
     /// The transport publishes the same number as `plan_fallbacks`; it is
     /// neither a refusal nor a plan-less binding.
     pub plan_fallbacks: u64,
+    /// ADR-084: root-constants writes accepted inertly because the bound
+    /// signature declares no constants parameter at all.
+    ///
+    /// The transport publishes the same number as
+    /// `inert_undeclared_constants`; it is a named acceptance, never a refusal.
+    pub inert_undeclared_constants: u64,
+    /// ADR-085: descriptor-table sets accepted inertly because the bound
+    /// signature declares no table parameter of the wire kind at all.
+    pub inert_undeclared_table_kind: u64,
     /// Clear ops the host encoded into accepted v3 submissions (folded
     /// explicit clears plus pass-load clears).
     pub clear_ops_encoded: u64,
@@ -2391,6 +2459,8 @@ impl<E: BatchExecutor> IpcHost<E> {
             compute: self.compute_telemetry(),
             refusals: self.refusal_telemetry(),
             plan_fallbacks: self.executor.plan_fallback_count(),
+            inert_undeclared_constants: self.executor.inert_undeclared_constants_count(),
+            inert_undeclared_table_kind: self.executor.inert_undeclared_table_kind_count(),
             clear_ops_encoded: self.host_clear_ops_encoded,
             clear_ops_folded: self.host_clear_ops_folded,
             clear_ops_pass_load: self.host_clear_ops_pass_load,
@@ -2964,7 +3034,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             RegisteredAllocation {
                 byte_len,
                 buffer_id,
-                _mapping: mapping,
+                mapping,
             },
         );
         self.last_allocation_id = id;
@@ -3398,8 +3468,15 @@ impl<E: BatchExecutor> IpcHost<E> {
         // Cycle 22: record the exact indexed-draw/dispatch/clear parameters of
         // this frame before the executor sees it. The trace is off unless armed
         // and bounded per family, so a refused frame still names the work it
-        // carried without any unbounded cost.
-        crate::macos::trace::note_submission_work(&submission.commands);
+        // carried without any unbounded cost. Cycle 24 adds the bounded
+        // nonzero-byte probe over the session mappings, so a uniform frame can
+        // name `zero_vertices`/`zero_indices` without a device readback.
+        crate::macos::trace::note_submission_work_with_probe(
+            &submission.commands,
+            &mut |allocation_id, generation, offset, length| {
+                self.probe_bound_buffer(allocation_id, generation, offset, length)
+            },
+        );
 
         if !self.v3_references_valid(submission) {
             if let Some((class, allocation_id, generation)) = submission
@@ -3811,6 +3888,25 @@ impl<E: BatchExecutor> IpcHost<E> {
         offset
             .checked_add(length)
             .is_some_and(|end| end <= allocation.byte_len)
+    }
+
+    /// Bounded nonzero-byte probe of one bound buffer range for the draw trace.
+    ///
+    /// `None` when the allocation is not in this session's map, the generation
+    /// is stale, or the range is not readable. Only a count is returned; the
+    /// caller never sees resource bytes, so the trace stays asset-free.
+    fn probe_bound_buffer(
+        &self,
+        allocation_id: u64,
+        generation: u32,
+        offset: u64,
+        length: u64,
+    ) -> Option<crate::macos::trace::BufferByteProbe> {
+        if generation != BASE_GENERATION {
+            return None;
+        }
+        let allocation = self.allocations.get(&allocation_id)?;
+        allocation.mapping.probe_nonzero_bytes(offset, length)
     }
 
     /// Executes one submission, enforcing exactly-once for list-bound batches.
