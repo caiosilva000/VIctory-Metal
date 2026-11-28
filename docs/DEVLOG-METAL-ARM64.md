@@ -2416,3 +2416,130 @@ annotated tag `cycle-20` marks this head.
   `87d1c7cd` and the seam commit: `descriptor_table_kind_gpu::
   an_unrepresentable_mixed_table_is_inert_and_encodes` returns `UnknownHandle`
   instead of accepting the table inertly.
+
+## 21. Cycle 21 — the upstream producer: the whole frame was being recorded and thrown away
+
+### 21.1 Decisions
+
+- **ADR-069** — Audit every guest path that can write pixels or issue GPU work
+  under `VICTORY_BACKEND=metal`; turn every silent early return into a wired
+  command or a named, counted refusal; and add the guest-RAM (`xmem`) →
+  `MTLTexture` upload seam for textures written by the CPU or DStorage.
+- **ADR-070** — Apply a converted pipeline's carried rasterizer state (cull,
+  winding, fill, depth bias) on the live encoder with a recorded source, present
+  the object the final pass wrote, and fix the long-standing
+  `descriptor_table_kind_gpu::an_unrepresentable_mixed_table_is_inert_and_encodes`
+  failure.
+- **ADR-071** — Publish an exact producer census: guest commands per entry
+  point, drops per entry point, the depth decision per draw, and the host's
+  encoded counts, so a boot compares guest and host one to one.
+
+### 21.2 What the census proved
+
+The new guest line, cumulative at frame 4096:
+
+| guest command | forwarded | host encoded |
+|---|---:|---:|
+| `DrawInstanced` | 12,286 | 142 |
+| `DrawIndexedInstanced` | 72,054 | 0 |
+| `Dispatch` | 4,048 | 0 |
+| `ClearRenderTargetView` | 4,097 | 0 |
+| copies / resolves / indirect / mesh | 0 | 0 |
+| calls that produced no command | 24,530 (all `BarrierGroups`) | — |
+
+The title records the whole frame — about 17.6 indexed draws, one compute
+dispatch and one colour clear per frame — and the host received almost none of
+it. The cause was a single refused bind:
+`SetComputeRootDescriptorTable: the table could not be enumerated` (8,427
+times), produced when a compute descriptor table's *first* slot is a legal null
+descriptor. `MetalList::close` then abandoned the entire list, so every recorded
+draw, pass and dispatch in it was discarded. `refused_submissions` stayed 0
+because those lists were never sent at all.
+
+The three sampled fragment textures are the offscreen scene render target plus
+the two 4K swapchain surfaces; each is a host-side private `MTLTexture` with no
+content transfer at registration, and object identity is healthy (one object per
+handle, plus a distinct SRV view sharing the RTV's storage).
+
+### 21.3 Waves 21A–21C
+
+| task | status | commit | evidence |
+|---|---|---|---|
+| C21-HOST-GUARD-AUDIT | integrated | 49932320 | per-entry calls/forwarded/refused/dropped; `WriteToSubresource` wired to the resource table; 469 lib tests |
+| C21-UPSTREAM-TEXTURE-PRODUCER-AUDIT | read-only | — | ranked file:line causes; identified the whole-list abandonment |
+| C21-RASTERIZER-AND-SURFACE-FIX | integrated | abe4edf4 | GPU proof: back-facing 0 pixels, front-facing 4096/4096 exact; `cull=back/pipeline`; mixed-table test PASS |
+| C21-XMEM-TEXTURE-UPLOAD-SEAM | integrated | a8768544 | exact-texel proof RGBA8/RGBA16F/BC1/BC3/3D/sub-origin; guest upload seam |
+| orchestrator folds | integrated | e124f901, e5011ebd | census on the native present path; drops named by method |
+| C21B-COMPUTE-TABLE-NULL-FIRST | integrated | ed512705 | leading-null table binds the live suffix; all-null binds null; no refusal |
+| C21B-LIST-ABANDON-SCOPE | integrated | f6305d58 | a refused command drops itself, the list still submits; `commands_dropped` histogram |
+| C21B-XMEM-CPU-TEXTURE | integrated | 9ce3e272 | `WriteToSubresource` writes the guest range and uploads once on first bind; 64/submission cap |
+| C21B-DEPTH-DEFINEDNESS | integrated | 1d6ab8c6 | depth enable/write/func published; undefined depth `Load` → `Clear(1.0)`; GPU proof both directions |
+| C21C-LIST-LEDGER-CAPACITY | integrated | 0b2d81fc | refused claims released, completed claims reclaimed at a bound, compute refusals classified |
+
+### 21.4 Boot table (#38 → #39b → #40 → #41)
+
+| metric | #38 | #39b (21A) | #40 (21B) | **#41 (21C)** |
+|---|---:|---:|---:|---:|
+| host frames | 16,747 | 16,696 | 4,219 | 16,779 |
+| submissions ok / refused | 16,747 / 0 | 16,696 / 0 | 21,041 / 16,822 | 20,945 / 4,166 |
+| `draws_encoded` | 142 | 139 | 151 | 142 |
+| `draw_indexed_encoded` | 0 | 0 | 0 | 0 |
+| `dispatches_encoded` | 0 | 0 | 0 | 0 |
+| `compute_dispatches_attempted` | 0 | 0 | 1,024 | 4,166 |
+| `compute_dispatches_refused` | 0 | 0 | 1,024 (unclassified) | 4,166 (`pipeline`) |
+| `render_passes_encoded` | 144 | 141 | 153 | 144 |
+| `clear_ops_encoded` | 0 | 0 | 0 | 0 |
+| `rasterizer_applied` | 0 | 139 | 151 | **142** |
+| `cull_none` / `cull_back` | 142 / 0 | 93 / 46 | 101 / 50 | 95 / 47 |
+| winding cw / ccw | 142 / 0 | 0 / 139 | 0 / 151 | 0 / 142 |
+| `depth_load_load` / `clear` | 48 / 0 | 47 / 0 | 50 / 1 | 47 / 1 |
+| `depth_load_promoted_to_clear` | — | — | 1 | 1 |
+| `pass_nonzero_after_draw` | 0 | 0 | 0 | 0 |
+| sampled textures / zero | 3 / 3 | 3 / 3 | 3 / 3 | 3 / 3 |
+| swapchain non-black / luma | 0 / 1 | 0 / 1 | 0 / 1 | 0 / 1 |
+| uniform colour | black | black | black | black |
+| host p50 / p95 ms | 0.004 / 0.013 | 0.004 / 0.013 | 0.004 / 0.013 | 0.004 / 0.012 |
+| D3DMetal fallback / host D3D12 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+### 21.5 What changed in the renderer
+
+- The rasterizer decision is live and sourced: `cull=back/pipeline`,
+  `winding=counter_clockwise/pipeline`, 142 of 142 draws applied. The previous
+  `cull=none/142` was Metal's default, not the title's state.
+- The depth decision is published and defined: `depth_enable`, `depth_write`,
+  `depth_func` and `depth_attachment` per traced draw, and a `Load` of a
+  never-written depth attachment becomes `Clear(1.0)`, counted. The traced
+  composition RT reports `depth_enable=false`, `depth_write=false`,
+  `depth_func=always`, so z-fail is **excluded** as the cause of its zero bytes.
+- CPU-written textures reach the host: `WriteToSubresource` writes the guest
+  range at the console texel layout, and the first sampling bind uploads it once
+  (64 uploads per submission, counted).
+- A refused command no longer discards a frame: surviving commands are
+  submitted, and drops are counted and named per entry point.
+- `descriptor_table_kind_gpu::an_unrepresentable_mixed_table_is_inert_and_encodes`
+  passes: the assertion was stale since 84446d93 (a texture-declared slot now
+  carries the texture partition and names the buffer as residue, `partial`), and
+  the test now registers the texture it samples.
+
+### 21.6 Boot #40 → #41 and the next ceiling
+
+Removing the whole-list abandonment exposed a second, pre-existing bound: the
+host list ledger only released a claim on an `Ok` reply, so 1,024 refusals
+exhausted its live window and every later frame was refused for capacity
+(`refused_submissions=16,822`, `last_error="the list ledger refused a claim
+(capacity)"`). C21C fixed the release condition, bounded retained identities and
+evicts only completed ones. Boot #41 shows the intended result:
+`refused_submissions 16,822 → 4,166`, exactly one per frame, and every one is
+now classified:
+
+```
+compute_refusal_classes = {"pipeline": 4166}
+compute_last_refusal_reason = "Metal execution failed: invalid argument:
+                               command is not valid in a compute segment"
+```
+
+That is the Cycle 22 entry point: the host is now handed the frame and refuses
+to encode it because a command that only a render encoder can issue is executed
+inside a compute segment. The screen remains black and `rt_nonzero_bytes`
+remains 0 because the passes that would write the offscreen scene RT live in
+the submissions that still fail to execute.
