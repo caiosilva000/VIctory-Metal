@@ -1753,6 +1753,16 @@ pub fn constants_layout_conflicts(programs: &[NativeProgram]) -> Vec<u16> {
 // so an encoded plan that names `(root_parameter, space, kind, register/offset,
 // size)` gives the host everything it needs to find the translated parameter.
 //
+// A record names the *declaration* the translated signature makes, not the
+// title's descriptor placement. A root CBV/SRV/UAV view and a descriptor table
+// are declared at `register = <title root-parameter index>` in the space
+// [`victory_shader::emit`] binds their kind in, and the stage's single
+// constants block is declared at `(USER_DATA_SPACE, 0)` with each title slot's
+// words at the dword `offset` the packing writes them to. The host resolves a
+// plan entry by exactly that `(space, register, kind)` identity
+// (`RootParameterMap` / `root_parameter_for_argument`), so recording a
+// descriptor's base register instead would name no declared parameter.
+//
 // The plan is versioned so a reader that predates the `space` field keeps
 // decoding the old shape: version 1 records carry no space and decode with the
 // kind's default space, version 2 records carry it explicitly. An older reader
@@ -1862,7 +1872,9 @@ pub struct RootArgument {
     pub space: u16,
     /// What the argument is.
     pub kind: RootArgumentKind,
-    /// Register (views/tables) or the constant block's base register.
+    /// The declaration's register: the title root-parameter index for a view
+    /// or table (the register the translated signature declares it at), or the
+    /// constants block's base register (`0`).
     pub register: u16,
     /// Constants block's starting dword; `0` for a view or table.
     pub offset: u32,
@@ -1896,6 +1908,10 @@ impl RootArgument {
     }
 
     /// A root CBV/SRV/UAV view.
+    ///
+    /// The translated signature declares a root view at register
+    /// `root_parameter` (the title's index) in `space`, so that is the
+    /// declaration's register, not the title's descriptor register.
     pub const fn root_view(root_parameter: u16, space: u16, length: u32) -> Self {
         Self {
             root_parameter,
@@ -1907,11 +1923,17 @@ impl RootArgument {
         }
     }
 
-    /// A descriptor table at `base_register`.
+    /// A descriptor table of `entries` at the declaration `root_parameter`
+    /// names.
+    ///
+    /// A translated descriptor-table parameter's register is the title's
+    /// root-parameter index. `_base_register` is the title's descriptor base
+    /// register: it is not part of the declaration identity and is kept only
+    /// so a caller that already carries the wire table keeps its call shape.
     pub const fn descriptor_table(
         root_parameter: u16,
         space: u16,
-        base_register: u16,
+        _base_register: u16,
         kind: RootArgumentKind,
         entries: u32,
     ) -> Self {
@@ -1919,7 +1941,7 @@ impl RootArgument {
             root_parameter,
             space,
             kind,
-            register: base_register,
+            register: root_parameter,
             offset: 0,
             size: entries,
         }
@@ -3254,21 +3276,27 @@ mod tests {
         let arguments = [
             RootArgument::constants(3, USER_DATA_SPACE as u16, 4, 2).expect("constants"),
             RootArgument::root_view(5, ROOT_CBV_SPACE as u16, 0x80),
+            // The table's wire base register (0 and 1) is not its declaration
+            // identity: every kind is declared at the title root-parameter
+            // index.
             RootArgument::descriptor_table(
                 7,
                 ROOT_CBV_SPACE as u16,
-                7,
+                0,
                 RootArgumentKind::DescriptorTable,
                 3,
             ),
             RootArgument::descriptor_table(
                 9,
                 SAMPLER_SPACE as u16,
-                9,
+                1,
                 RootArgumentKind::SamplerTable,
                 2,
             ),
         ];
+        assert_eq!(arguments[1].register, 5, "a view is declared at its title index");
+        assert_eq!(arguments[2].register, 7, "a table is declared at its title index");
+        assert_eq!(arguments[3].register, 9, "a sampler table is declared at its title index");
         let encoded = encode_root_arguments(&arguments).expect("the plan encodes");
         assert_eq!(&encoded[..4], b"VRAB");
         assert_eq!(encoded[4], ROOT_ARGUMENT_VERSION);
