@@ -1474,6 +1474,11 @@ static PASS_TARGET_SCRATCH_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static PASS_TARGET_SCRATCH_REUSES: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static PASS_TARGET_TOTALS_PUBLISHED: AtomicBool = AtomicBool::new(false);
+/// Cycle 26 wave 26B: the alias identity class that made a snapshot fire, in
+/// `PASS_TARGET_SNAPSHOT_REASON_NAMES` order.
+#[cfg(target_os = "macos")]
+static PASS_TARGET_SNAPSHOT_REASONS: [AtomicU64; 4] =
+    [const { AtomicU64::new(0) }; 4];
 
 /// Publishes the device's cumulative snapshot counters for the serialiser.
 #[cfg(target_os = "macos")]
@@ -1488,6 +1493,10 @@ fn publish_pass_target_totals(transport: &DirectMetalTransport) {
     );
     PASS_TARGET_SCRATCH_ALLOCATIONS.store(allocations, Ordering::Relaxed);
     PASS_TARGET_SCRATCH_REUSES.store(reuses, Ordering::Relaxed);
+    let reasons = transport.pass_target_snapshot_reason_counters();
+    for (slot, count) in PASS_TARGET_SNAPSHOT_REASONS.iter().zip(reasons) {
+        slot.store(count, Ordering::Relaxed);
+    }
     PASS_TARGET_TOTALS_PUBLISHED.store(true, Ordering::Relaxed);
 }
 
@@ -1737,6 +1746,18 @@ fn write_telemetry(
         victory_metal::macos::trace::descriptor_table_refusal_census().json_value();
     let root_argument_census = stats.root_argument_census.json_value();
     let pipeline_census = victory_metal::macos::trace::pipeline_census().json_value();
+    // Cycle 26 wave 26B: which pipeline rendered into which attachment class.
+    let pass_classes = victory_metal::macos::render::state_trace::pass_classes_json();
+    let snapshot_reasons = {
+        const NAMES: [&str; 4] = ["object", "allocation", "descriptor+alloc", "descriptor"];
+        let body = NAMES
+            .iter()
+            .zip(PASS_TARGET_SNAPSHOT_REASONS.iter())
+            .map(|(name, count)| format!("\"{name}\": {}", count.load(Ordering::Relaxed)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{{{body}}}")
+    };
     let present_trace = victory_metal::macos::present::present_trace_report().json_value();
     let memory_space = victory_metal::macos::memory_space_bind::telemetry();
     let render_output = render_output_json(stats);
@@ -1822,6 +1843,8 @@ fn write_telemetry(
             "  \"pass_target_snapshot_skips\": {pass_target_snapshot_skips},\n",
             "  \"pass_target_snapshot_scratch\": [{scratch_allocations}, {scratch_reuses}],\n",
             "  \"pass_target_snapshots_present\": {snapshots_present},\n",
+            "  \"pass_target_snapshot_reasons\": {snapshot_reasons},\n",
+            "  \"pass_classes\": {pass_classes},\n",
             "  \"abi_bound_parameters\": {abi_bound_parameters},\n",
             "  \"abi_unbound_parameters\": {abi_unbound_parameters},\n",
             "  \"abi_bound_bytes\": {abi_bound_bytes},\n",
@@ -1934,6 +1957,8 @@ fn write_telemetry(
         scratch_allocations = PASS_TARGET_SCRATCH_ALLOCATIONS.load(Ordering::Relaxed),
         scratch_reuses = PASS_TARGET_SCRATCH_REUSES.load(Ordering::Relaxed),
         snapshots_present = PASS_TARGET_TOTALS_PUBLISHED.load(Ordering::Relaxed),
+        snapshot_reasons = snapshot_reasons,
+        pass_classes = pass_classes,
         render_output = render_output,
         descriptor_table_census = descriptor_table_census,
         root_argument_census = root_argument_census,
@@ -2723,6 +2748,8 @@ mod draw_trace_json_tests {
             "pass_target_snapshot_skips",
             "pass_target_snapshot_scratch",
             "pass_target_snapshots_present",
+            "pass_target_snapshot_reasons",
+            "pass_classes",
             "abi_bound_parameters",
             "abi_unbound_parameters",
             "abi_bound_bytes",

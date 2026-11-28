@@ -573,6 +573,16 @@ pub trait BatchExecutor {
     fn pass_target_scratch_counters(&self) -> (u64, u64) {
         (0, 0)
     }
+    /// Cycle 26 wave 26B: which identity class proved a sampled attachment
+    /// aliased the pass's own target, in the fixed order of
+    /// [`crate::macos::device::DirectMetalTransport::PASS_TARGET_SNAPSHOT_REASON_NAMES`]
+    /// (`object`, `allocation`, `descriptor+alloc`, `descriptor`).
+    ///
+    /// Boot #48 measured two texture objects for one descriptor, so a boot must
+    /// be able to name which class fired. The default reports no producer.
+    fn pass_target_snapshot_reason_counters(&self) -> [u64; 4] {
+        [0; 4]
+    }
     /// Cycle 26: descriptor tables adopted into a reflected descriptor-array
     /// field (ADR-066), which `device.rs` counts but Boot #47 did not publish.
     fn descriptor_table_array_adoption_count(&self) -> u64 {
@@ -823,6 +833,10 @@ impl BatchExecutor for DirectMetalTransport {
 
     fn pass_target_scratch_counters(&self) -> (u64, u64) {
         DirectMetalTransport::pass_target_scratch_counters(self)
+    }
+
+    fn pass_target_snapshot_reason_counters(&self) -> [u64; 4] {
+        DirectMetalTransport::pass_target_snapshot_reason_counters(self)
     }
 
     fn descriptor_table_array_adoption_count(&self) -> u64 {
