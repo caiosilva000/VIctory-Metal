@@ -1803,6 +1803,150 @@ pub(crate) fn note_refused_guest_range(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .note(address, len, branch, &reason);
+    note_refused_range_for_overlap(address, len);
+}
+
+// ------------------------------------------------- live bindings over refusals
+
+/// The most distinct ranges each side of the overlap census keeps. The same cap
+/// as the named refusals: a boot's refused set fits, and beyond it the counters
+/// simply stop growing instead of the table growing with the title.
+pub(crate) const MAX_OVERLAP_RANGES: usize = MAX_NAMED_RANGE_REFUSALS;
+
+/// One refused guest range, as the overlap census keeps it.
+struct OverlapRange {
+    address: u64,
+    len: u64,
+    /// Whether a live binding has been seen over this range (counted once).
+    referenced: bool,
+}
+
+/// The bounded VA ranges on both sides of one refused range.
+#[derive(Default)]
+struct RefusalOverlapCensus {
+    refused: Vec<OverlapRange>,
+    /// Ranges a binding resolved to successfully. A refused range is only a
+    /// problem for the draws when a *different*, live binding covers bytes in
+    /// it: the range that was itself refused never counts.
+    live: Vec<(u64, u64)>,
+    /// Distinct refused ranges a live binding covers, and their total bytes.
+    referenced: u64,
+    referenced_bytes: u64,
+}
+
+impl RefusalOverlapCensus {
+    fn holds(&self, address: u64, len: u64) -> bool {
+        self.refused
+            .iter()
+            .any(|held| held.address == address && held.len == len)
+    }
+
+    fn live_holds(&self, address: u64, len: u64) -> bool {
+        self.live.iter().any(|held| *held == (address, len))
+    }
+
+    /// Marks every unreferenced refused range a live range overlaps.
+    fn reference_live(&mut self, address: u64, len: u64) {
+        let mut referenced = 0u64;
+        let mut bytes = 0u64;
+        for held in &mut self.refused {
+            if held.referenced || !overlaps(address, len, held.address, held.len) {
+                continue;
+            }
+            held.referenced = true;
+            referenced = referenced.saturating_add(1);
+            bytes = bytes.saturating_add(held.len);
+        }
+        self.referenced = self.referenced.saturating_add(referenced);
+        self.referenced_bytes = self.referenced_bytes.saturating_add(bytes);
+    }
+
+    /// Marks the refused range when any live range already overlaps it.
+    fn reference_refusal(&mut self, address: u64, len: u64) {
+        if self
+            .live
+            .iter()
+            .any(|&(live_address, live_len)| overlaps(live_address, live_len, address, len))
+            && let Some(held) = self
+                .refused
+                .iter_mut()
+                .find(|held| held.address == address && held.len == len)
+            && !held.referenced
+        {
+            held.referenced = true;
+            self.referenced = self.referenced.saturating_add(1);
+            self.referenced_bytes = self.referenced_bytes.saturating_add(held.len);
+        }
+    }
+}
+
+/// Whether two VA ranges share a byte; a zero length covers nothing.
+fn overlaps(address: u64, len: u64, other: u64, other_len: u64) -> bool {
+    if len == 0 || other_len == 0 {
+        return false;
+    }
+    address < other.saturating_add(other_len) && other < address.saturating_add(len)
+}
+
+static REFUSAL_OVERLAP: std::sync::LazyLock<std::sync::Mutex<RefusalOverlapCensus>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(RefusalOverlapCensus::default()));
+
+/// Records a refused range on the overlap census's side.
+fn note_refused_range_for_overlap(address: u64, len: u64) {
+    let mut census = REFUSAL_OVERLAP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if len == 0 || census.holds(address, len) || census.refused.len() >= MAX_OVERLAP_RANGES {
+        return;
+    }
+    census.refused.push(OverlapRange {
+        address,
+        len,
+        referenced: false,
+    });
+    census.reference_refusal(address, len);
+}
+
+/// Records a guest range a live binding resolved to.
+///
+/// Called for every successful resolution through the installed resolver, which
+/// is the one path every vertex, index, root CBV/root-view, descriptor-range and
+/// upload binding goes through. When it covers bytes of a range the share table
+/// refused, that refused range is referenced: the host has been told to draw
+/// from a block it could not map as a whole, and Boot #50 can say so without a
+/// rerun of the audit. Bounded on both sides, so this cannot grow with the
+/// frame count.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn note_live_binding_range(address: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let mut census = REFUSAL_OVERLAP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !census.live_holds(address, len) && census.live.len() < MAX_OVERLAP_RANGES {
+        census.live.push((address, len));
+    }
+    census.reference_live(address, len);
+}
+
+/// `(refused ranges referenced by a live binding, their total bytes)`.
+///
+/// Both are bounded by [`MAX_OVERLAP_RANGES`]; the bytes are the refused
+/// ranges' own lengths, so the number is comparable with the refused total.
+pub(crate) fn live_binding_refusal_counts() -> (u64, u64) {
+    let census = REFUSAL_OVERLAP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    (census.referenced, census.referenced_bytes)
+}
+
+/// Empties the overlap census: tests start each case from a known state.
+#[cfg(test)]
+pub(crate) fn reset_live_binding_refusals() {
+    *REFUSAL_OVERLAP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = RefusalOverlapCensus::default();
 }
 
 /// The census numbers, for the tests: `(named, refusals they count, overflow,
@@ -1851,9 +1995,14 @@ pub(crate) mod created_range_refusals {
     pub(crate) const PIN_FAILED: usize = 6;
     /// The guest address or descriptor handle was malformed.
     pub(crate) const MALFORMED: usize = 7;
+    /// The share table knows the range, but a page of it belongs to a section
+    /// with no share file (the pagefile fallback): no share id may name it.
+    /// Split from [`FRAGMENTED_XMEM`] because the fix differs: this one needs a
+    /// share record for that memory, not a multi-slice window.
+    pub(crate) const FRAGMENTED_FOREIGN_PAGE: usize = 8;
 
     /// The static counter names, in the order of the constants above.
-    pub(crate) const NAMES: [&str; 8] = [
+    pub(crate) const NAMES: [&str; 9] = [
         "fragmented-xmem",
         "backend-committed",
         "heap-table",
@@ -1862,6 +2011,7 @@ pub(crate) mod created_range_refusals {
         "share-table-miss",
         "pin-failed",
         "malformed",
+        "fragmented-foreign-page",
     ];
 
     static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
@@ -1889,13 +2039,25 @@ pub(crate) mod created_range_refusals {
 
 /// The created-range refusals by class, with zeroes omitted, for the
 /// cumulative command census line.
+///
+/// The overlap census rides along under its own names, so the one published
+/// line answers "does a draw bind bytes in a refused range?" without a second
+/// log field: `refused_ranges_referenced_by_live_binding` is the count of
+/// distinct refused ranges a live binding covers and the `_bytes` entry their
+/// total length (zero omitted).
 pub(crate) fn created_range_refusal_pairs() -> Vec<(&'static str, u64)> {
-    created_range_refusals::NAMES
+    let mut pairs: Vec<(&'static str, u64)> = created_range_refusals::NAMES
         .iter()
         .copied()
         .zip(created_range_refusals::counts())
         .filter(|(_, count)| *count != 0)
-        .collect()
+        .collect();
+    let (count, bytes) = live_binding_refusal_counts();
+    if count != 0 {
+        pairs.push(("refused_ranges_referenced_by_live_binding", count));
+        pairs.push(("refused_ranges_referenced_by_live_binding_bytes", bytes));
+    }
+    pairs
 }
 
 /// The installed resolver, wrapped so a range inside memory this backend
@@ -1916,7 +2078,13 @@ struct CreatedRangeResolver {
 impl GuestRangeResolver for CreatedRangeResolver {
     fn resolve(&self, guest_address: u64, len: u64) -> Result<GuestRange, ResolveError> {
         match self.inner.resolve(guest_address, len) {
-            Ok(range) => Ok(range),
+            Ok(range) => {
+                // Every binding the draws can use resolves through here
+                // (vertex, index, root view, descriptor range, upload), so the
+                // overlap census sees the live side without a second hook.
+                note_live_binding_range(guest_address, len);
+                Ok(range)
+            }
             Err(error) => {
                 let branch = crate::resource::guest_range_branch(guest_address, len);
                 let reason = created_range_refusal_reason(branch, &error);
@@ -1962,7 +2130,14 @@ fn created_range_refusal_reason(
             // `Invalid("... not one contiguous shared allocation")` and
             // committed title memory as `Unsupported("... host-visible ...")`;
             // match the name, not only the variant, so both spellings land in
-            // their own class.
+            // their own class. The shorter word comes second: the
+            // unshared-section spelling also contains "contiguous", and it is a
+            // different fix.
+            ResolveError::Unsupported(why) | ResolveError::Invalid(why)
+                if why.contains("no share file") =>
+            {
+                created_range_refusals::FRAGMENTED_FOREIGN_PAGE
+            }
             ResolveError::Unsupported(why) | ResolveError::Invalid(why)
                 if why.contains("contiguous") =>
             {
@@ -1990,17 +2165,32 @@ fn created_range_refusal_reason(
 /// this is a no-op and a later call can still wrap the resolver that appears.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub(crate) fn install_created_range_resolver() {
-    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if INSTALLED.swap(true, Ordering::AcqRel) {
+    if CREATED_RANGE_RESOLVER_INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
     match bindings::resolver() {
         Some(inner) => {
             bindings::set_resolver_arc(std::sync::Arc::new(CreatedRangeResolver { inner }));
         }
-        None => INSTALLED.store(false, Ordering::Release),
+        None => CREATED_RANGE_RESOLVER_INSTALLED.store(false, Ordering::Release),
     }
 }
+
+/// Whether [`CreatedRangeResolver`] is the installed resolver.
+///
+/// The wrapper is the one place a resolve failure is counted. A caller that
+/// also reports the failure it saw (the buffer registration path does, because
+/// it must work when no heap was created and the plain share resolver is
+/// installed) asks this first, so one failed resolve is counted once rather
+/// than twice.
+#[cfg(windows)]
+pub(crate) fn created_range_resolver_installed() -> bool {
+    CREATED_RANGE_RESOLVER_INSTALLED.load(Ordering::Acquire)
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+static CREATED_RANGE_RESOLVER_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Registers a translated metallib as a native pipeline (kind 4/129).
 ///
@@ -5188,6 +5378,122 @@ mod tests {
         assert_eq!(overflow, 36, "the rest are counted, not named");
         assert_eq!(counted, 64 + 50, "repeats only move the count");
         assert_eq!(total, 150);
+        reset_guest_range_refusals();
+    }
+
+    /// The overlap census counts a refused range a live binding covers, once,
+    /// and stays zero for a live binding outside every refused range. Boot #50
+    /// reads `refused_ranges_referenced_by_live_binding` from the same line as
+    /// the refusal classes.
+    #[test]
+    fn a_live_binding_over_a_refused_range_is_counted_once_and_only_then() {
+        let _serial = serialized();
+        reset_guest_range_refusals();
+        reset_live_binding_refusals();
+        let branch = crate::resource::RangeRefusalBranch::ShareTable;
+
+        note_refused_guest_range(
+            0x5000_0000,
+            0x20_0000,
+            branch,
+            "the range is not one contiguous shared allocation",
+        );
+        assert_eq!(
+            live_binding_refusal_counts(),
+            (0, 0),
+            "a refused range alone is not referenced by a binding"
+        );
+
+        // A live binding inside the refused range counts it, once.
+        note_live_binding_range(0x5000_0100, 0x100);
+        assert_eq!(live_binding_refusal_counts(), (1, 0x20_0000));
+        note_live_binding_range(0x5000_0100, 0x100);
+        assert_eq!(
+            live_binding_refusal_counts(),
+            (1, 0x20_0000),
+            "the same live binding must not count a second time"
+        );
+
+        // A live binding outside every refused range moves nothing.
+        note_live_binding_range(0x6000_0000, 0x100);
+        assert_eq!(live_binding_refusal_counts(), (1, 0x20_0000));
+
+        // The other order: a live binding first, then a refused range it
+        // covers, also counts once.
+        note_live_binding_range(0x7000_0000, 0x1000);
+        note_refused_guest_range(0x7000_0100, 0x400, branch, "no shared xmem range");
+        assert_eq!(
+            live_binding_refusal_counts(),
+            (2, 0x20_0000 + 0x400),
+            "the refused bytes are the refused range's own length"
+        );
+
+        // A second refused range no live binding covers is not counted.
+        note_refused_guest_range(0x8000_0000, 0x800, branch, "no shared xmem range");
+        assert_eq!(live_binding_refusal_counts(), (2, 0x20_0000 + 0x400));
+
+        // The published census line carries the counter under its fixed name.
+        let pairs = created_range_refusal_pairs();
+        assert!(
+            pairs.contains(&("refused_ranges_referenced_by_live_binding", 2)),
+            "published: {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&(
+                "refused_ranges_referenced_by_live_binding_bytes",
+                0x20_0000 + 0x400
+            )),
+            "published bytes: {pairs:?}"
+        );
+
+        reset_live_binding_refusals();
+        reset_guest_range_refusals();
+    }
+
+    /// The unshared-section spelling of the share resolver's refusal is its own
+    /// class, not the multi-slice one: the two need different fixes.
+    #[test]
+    fn an_unshared_page_refusal_is_its_own_class() {
+        struct Refusing(ResolveError);
+        impl GuestRangeResolver for Refusing {
+            fn resolve(&self, _: u64, _: u64) -> Result<GuestRange, ResolveError> {
+                Err(self.0.clone())
+            }
+            fn retain(&self, _: &GuestRange) -> Result<u64, ResolveError> {
+                Ok(1)
+            }
+            fn retire(&self, _: u64) -> Result<(), ResolveError> {
+                Ok(())
+            }
+        }
+        let _serial = serialized();
+        reset_guest_range_refusals();
+        reset_live_binding_refusals();
+        created_range_refusals::reset();
+        crate::resource::clear_created_ranges_for_test();
+
+        let foreign = CreatedRangeResolver {
+            inner: Arc::new(Refusing(ResolveError::Unsupported(
+                "the range is not one contiguous shared allocation: a page belongs to a \
+                 section with no share file",
+            ))),
+        };
+        foreign
+            .resolve(0x10_0000, 4096)
+            .expect_err("the foreign page is refused");
+        let pairs = created_range_refusal_pairs();
+        assert!(
+            pairs.contains(&("fragmented-foreign-page", 1)),
+            "the foreign page has its own class: {pairs:?}"
+        );
+        assert!(
+            !pairs.iter().any(|(name, _)| *name == "fragmented-xmem"),
+            "it must not be counted as the multi-slice class: {pairs:?}"
+        );
+
+        crate::resource::clear_created_ranges_for_test();
+        created_range_refusals::reset();
+        reset_live_binding_refusals();
         reset_guest_range_refusals();
     }
 

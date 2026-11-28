@@ -45,11 +45,23 @@
 //! range is an explicit error, never an empty or zero-filled range.
 //!
 //! A guest range may be shown by several adjacent views of one section: the
-//! views are walked page by page and produce one covering window. A range
-//! whose pages come from two share files is refused by name
-//! ([`ResolveError::CrossBacking`]) and counted once per request in the
-//! bounded [`cross_backing_refusals`] census: one wire allocation id names
-//! exactly one file, so no partial or invented binding is ever produced.
+//! views are walked page by page and produce one covering window. Two views of
+//! the same share file (same id and generation) merge into that window even
+//! when each was created over its own section object, because one id names
+//! exactly one file for the life of the process: the range's bytes are
+//! contiguous in that file. A range whose pages come from two share files is
+//! refused by name ([`ResolveError::CrossBacking`]) and counted once per
+//! request in the bounded [`cross_backing_refusals`] census: one wire
+//! allocation id names exactly one file, so no partial or invented binding is
+//! ever produced.
+//!
+//! A range that cannot be one window is refused as
+//! [`ResolveError::NotContiguous`], whose [`NotContiguous`] cause is counted
+//! ([`not_contiguous_refusals`]): a page whose share-file index does not
+//! follow the previous page (the guest mapped one allocation's pages out of
+//! order, or reused a freed page), or a page of a section with no share file
+//! next to a shared page. The counter is bounded (two atomics), so a title that
+//! asks for the same fragmented range every draw cannot grow the resolver.
 //!
 //! Retirement is deliberately not idempotent: a duplicate fence callback or
 //! a second release is reported ([`RegistryError::Retired`] or
@@ -714,6 +726,33 @@ fn drop_one(registry: &mut Registry, key: &RangeKey, submission: u64) {
     }
 }
 
+/// Why a range is [`ResolveError::NotContiguous`].
+///
+/// The two shapes need different fixes, so the refusal names which one it is
+/// and each moves its own bounded counter ([`not_contiguous_refusals`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotContiguous {
+    /// A page's share-file index is not the one after the previous page: the
+    /// guest's own page mapping is not monotonic inside one allocation (a free
+    /// list, a mirrored ring, or pages reused out of order). The range's bytes
+    /// are not contiguous in the file, so no single window names them.
+    PageGap,
+    /// A page belongs to a section with no share file (the pagefile fallback,
+    /// or a file this provider did not create), next to a shared page. There is
+    /// no share id for it, so no one prefix can cover the range.
+    UnsharedSection,
+}
+
+impl NotContiguous {
+    /// The fixed census word for this cause.
+    fn name(self) -> &'static str {
+        match self {
+            Self::PageGap => "page-index-gap",
+            Self::UnsharedSection => "unshared-section",
+        }
+    }
+}
+
 /// Why an existing guest range could not be resolved to a share file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolveError {
@@ -726,8 +765,9 @@ pub(crate) enum ResolveError {
     /// Every page of the range is committed readable guest memory, but no
     /// share backing covers it: it lives in the title's own allocation.
     TitleCommitted,
-    /// The views do not show one contiguous run of one section.
-    NotContiguous,
+    /// The views do not show one contiguous run of one section. The cause says
+    /// which of the two shapes it is, so a boot's census can separate them.
+    NotContiguous(NotContiguous),
     /// The range spans two share files. One wire allocation id names exactly
     /// one file, so the range cannot be expressed as one binding. The two
     /// ids and lengths are named; a path and the bytes themselves never are.
@@ -752,9 +792,14 @@ impl std::fmt::Display for ResolveError {
             ResolveError::TitleCommitted => f.write_str(
                 "the range is committed title memory with no host-visible share backing",
             ),
-            ResolveError::NotContiguous => {
-                f.write_str("the range is not one contiguous section run")
-            }
+            ResolveError::NotContiguous(NotContiguous::PageGap) => f.write_str(
+                "the range is not one contiguous shared allocation: its pages are not \
+                 consecutive in the section",
+            ),
+            ResolveError::NotContiguous(NotContiguous::UnsharedSection) => f.write_str(
+                "the range is not one contiguous shared allocation: a page belongs to a \
+                 section with no share file",
+            ),
             ResolveError::CrossBacking {
                 first_id,
                 first_length,
@@ -917,6 +962,87 @@ pub(crate) enum CommittedBacking {
     Lost,
 }
 
+/// Why [`back_committed_region`] left a committed region `Unchanged` (or, for
+/// [`CommittedBacking::Shared`], that it was backed).
+///
+/// A refused "committed title memory with no host-visible share backing" is
+/// decided here, at commit time, so the boot has to be able to say whether the
+/// region was never ours to back or whether this path declined it. The counts
+/// are five bounded atomics, never a per-region list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitOutcome {
+    /// The region is now a view of a share file.
+    Shared,
+    /// The commit is not a whole readable allocation at its own base (for
+    /// instance a commit inside a larger reservation): releasing it would
+    /// release memory the title still owns, so it is left alone.
+    NotOwnCommit,
+    /// A tracked view already covers the address: the title reused it.
+    Overlap,
+    /// The provider is off or could not create/map the file.
+    Provider,
+    /// The region was released and could not be restored. Not a silent state:
+    /// the caller must not return the address.
+    Lost,
+}
+
+impl CommitOutcome {
+    /// The fixed census name, in [`commit_outcome_counts`] order.
+    const NAMES: [&'static str; 5] = [
+        "shared",
+        "not-own-commit",
+        "overlap",
+        "provider",
+        "lost",
+    ];
+}
+
+static COMMIT_OUTCOMES: [AtomicU64; CommitOutcome::NAMES.len()] =
+    [const { AtomicU64::new(0) }; CommitOutcome::NAMES.len()];
+
+/// Counts one [`CommitOutcome`], logging the first commit of each
+/// power-of-two count.
+///
+/// The log is what names Boot #49's 13-event class: a refusal logged later as
+/// committed title memory says here whether the commit was never ours to back,
+/// was already tracked, or found no provider. Bounded by the counters' bit
+/// width, never one line per allocation.
+fn note_commit_outcome(outcome: CommitOutcome) {
+    let index = match outcome {
+        CommitOutcome::Shared => 0,
+        CommitOutcome::NotOwnCommit => 1,
+        CommitOutcome::Overlap => 2,
+        CommitOutcome::Provider => 3,
+        CommitOutcome::Lost => 4,
+    };
+    let Some(count) = COMMIT_OUTCOMES.get(index) else {
+        return;
+    };
+    let count = count
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            count.checked_add(1)
+        })
+        .map(|previous| previous + 1)
+        .unwrap_or(u64::MAX);
+    if count.is_power_of_two() {
+        tracing::warn!(
+            counter = "xmem_commit_backing",
+            count,
+            outcome = CommitOutcome::NAMES[index],
+            "xmem share resolver: a committed region's backing"
+        );
+    }
+}
+
+/// The committed-region outcomes in [`CommitOutcome::NAMES`] order.
+pub(crate) fn commit_outcome_counts() -> [u64; CommitOutcome::NAMES.len()] {
+    std::array::from_fn(|index| {
+        COMMIT_OUTCOMES
+            .get(index)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    })
+}
+
 /// Backs a freshly committed host region with a share file, in place, without
 /// changing its address, size, state or protection.
 ///
@@ -945,36 +1071,43 @@ pub(crate) enum CommittedBacking {
 pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking {
     install_if_metal();
     if at == 0 || size == 0 || !at.is_multiple_of(PAGE) || directory().is_none() {
+        note_commit_outcome(CommitOutcome::Provider);
         return CommittedBacking::Unchanged;
     }
     // The file and the placeholder are whole pages: a title allocation whose
     // size is not a page multiple is rounded up for the backing only, exactly
     // as `share::section` rounds a section. The guest keeps its real size.
     let Some(map_size) = size.checked_next_multiple_of(PAGE) else {
+        note_commit_outcome(CommitOutcome::Provider);
         return CommittedBacking::Unchanged;
     };
     let Some(end) = at.checked_add(map_size) else {
+        note_commit_outcome(CommitOutcome::Provider);
         return CommittedBacking::Unchanged;
     };
     // Releasing a sub-range of a larger reservation would destroy the rest of
     // it; only a whole host allocation is safe to swap for a share view.
     if !own_commit(at, size, map_size) {
+        note_commit_outcome(CommitOutcome::NotOwnCommit);
         return CommittedBacking::Unchanged;
     }
     // A title may reuse an address it already maps: never disturb a tracked
     // view there.
     if overlaps(&super::physical(), at, end) {
+        note_commit_outcome(CommitOutcome::Overlap);
         return CommittedBacking::Unchanged;
     }
     let Ok(section) = section(size) else {
         // The provider could not create the file or mapping: the host
         // allocation stands exactly as it was.
+        note_commit_outcome(CommitOutcome::Provider);
         return CommittedBacking::Unchanged;
     };
     // SAFETY: `at` is the base of the fresh host allocation this call made and
     // has not returned to the guest; nothing else references it.
     if unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } == 0 {
         discard(section);
+        note_commit_outcome(CommitOutcome::Provider);
         return CommittedBacking::Unchanged;
     }
     // SAFETY: `[at, at + map_size)` is free address space just released: the
@@ -1020,6 +1153,7 @@ pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking 
     super::physical()
         .views
         .insert(at, (map_size, super::Slice { section, index: 0 }));
+    note_commit_outcome(CommitOutcome::Shared);
     CommittedBacking::Shared
 }
 
@@ -1111,8 +1245,10 @@ fn restore_or_lost(at: usize, size: usize) -> CommittedBacking {
         )
     };
     if restored as usize == at {
+        note_commit_outcome(CommitOutcome::Provider);
         CommittedBacking::Unchanged
     } else {
+        note_commit_outcome(CommitOutcome::Lost);
         CommittedBacking::Lost
     }
 }
@@ -1142,6 +1278,18 @@ const CROSS_BACKING_COUNTER: &str = "xmem_cross_backing_refusals";
 /// resolver's memory.
 pub(crate) fn cross_backing_refusals() -> u64 {
     CROSS_BACKING_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Whether two backings name one share file.
+///
+/// Ids are monotonic and never reused and the file is never truncated or
+/// unlinked by this process, so one nonzero id plus one generation is one file
+/// for the life of the session. The comparison is on the *file identity*, not
+/// the section object: a range may be shown by two sections over that file (the
+/// page table clones one section per view, but nothing forbids a second section
+/// for a sub-range), and the wire still names it with one allocation id.
+fn same_share_file(first: &Backing, second: &Backing) -> bool {
+    first.id != 0 && first.id == second.id && first.generation == second.generation
 }
 
 /// Counts one cross-backing refusal and returns the exact error for it.
@@ -1180,6 +1328,57 @@ fn cross_backing(
     }
 }
 
+/// Page-index gaps refused in this process: one bounded atomic, no per-range
+/// state.
+static PAGE_GAP_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Ranges refused because a shared page sat next to a section with no share
+/// file: one bounded atomic, no per-range state.
+static UNSHARED_SECTION_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// The two not-contiguous refusal counts, `(page-index gaps, unshared
+/// sections)`.
+///
+/// Bounded and monotonic for the process, so a title that asks for the same
+/// fragmented range every draw costs two counters, never a map. Boot #49
+/// carried 17 such refusals with one shared reason; this splits them, and the
+/// test asserts a multi-slice range moves neither.
+pub(crate) fn not_contiguous_refusals() -> (u64, u64) {
+    (
+        PAGE_GAP_REFUSALS.load(Ordering::Relaxed),
+        UNSHARED_SECTION_REFUSALS.load(Ordering::Relaxed),
+    )
+}
+
+/// Counts one not-contiguous refusal and returns the exact error for it.
+///
+/// The page-gap spelling keeps the fixed reason word Boot #49 measured; the
+/// unshared-section spelling extends it with the page that has no share file,
+/// and both still contain "contiguous", so the created-range census keeps
+/// counting them as the fragmented class unless it matches the longer word
+/// first.
+fn not_contiguous(cause: NotContiguous) -> ResolveError {
+    let counter = match cause {
+        NotContiguous::PageGap => &PAGE_GAP_REFUSALS,
+        NotContiguous::UnsharedSection => &UNSHARED_SECTION_REFUSALS,
+    };
+    let count = counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            count.checked_add(1)
+        })
+        .map(|previous| previous + 1)
+        .unwrap_or(u64::MAX);
+    if count.is_power_of_two() {
+        tracing::warn!(
+            counter = "xmem_not_contiguous_refusals",
+            count,
+            cause = cause.name(),
+            "xmem share resolver: a guest range is not one contiguous share window"
+        );
+    }
+    ResolveError::NotContiguous(cause)
+}
+
 /// Resolves the guest byte range `[at, at + len)` to a share file, offset and
 /// length.
 ///
@@ -1187,17 +1386,21 @@ fn cross_backing(
 /// containing `at` and covers every page the range touches, so the host can
 /// map it. The whole rounded span must be shown by the existing tracked
 /// views and be one contiguous run of pages of one section, all within the
-/// section. The views may be split at any page boundary, and the same
-/// section may be shown by several adjacent views: they still produce one
-/// window. In particular, a range whose last byte is mapped is still
-/// refused if rounding it would reach an unmapped or foreign page: never
-/// grant a page the guest did not map.
+/// section. The views may be split at any page boundary, several sections may
+/// show one share file (same id and generation), and the same section may be
+/// shown by several adjacent views: they all still produce one window. In
+/// particular, a range whose last byte is mapped is still refused if rounding
+/// it would reach an unmapped or foreign page: never grant a page the guest did
+/// not map.
 ///
 /// A range whose pages come from two different share files is
 /// [`ResolveError::CrossBacking`]: one wire allocation id names one file, so
 /// there is no honest single window for it. That refusal is counted in the
 /// bounded [`cross_backing_refusals`] census and logs the two allocation ids
-/// and lengths on the first bind of each power-of-two count.
+/// and lengths on the first bind of each power-of-two count. A range that leaves
+/// one file's consecutive pages for any other reason is
+/// [`ResolveError::NotContiguous`], counted by cause in
+/// [`not_contiguous_refusals`]; no window is invented and no page is trimmed.
 ///
 /// This takes the physical-page lock only to inspect and clone what the
 /// views already hold; the returned lease keeps the section (and its file)
@@ -1242,18 +1445,17 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
                 first_index = Some(index);
             }
             Some(first) if !Arc::ptr_eq(first, &slice.section) => {
-                // A second section is either memory the wire cannot name as
-                // one allocation, or a genuine gap whose views disagree. Two
-                // distinct valid share ids are exactly the former: one wire
-                // allocation id is one file, so the span is refused by name
-                // and counted. A pagefile/mixed page keeps the old refusal.
-                //
-                // Views of one file always clone the allocation's single
-                // `Arc<Section>` (`XMemMapPhysicalPages`, `unmap` and
-                // `map_alias` all keep it), so two Section objects with the
-                // same id cannot be adjacent in this page table. Merging on
-                // the id alone would be unproven, so it stays NotContiguous.
-                let mixed = match (first.share.as_ref(), slice.section.share.as_ref()) {
+                // A second section is one of three things. Two valid share ids
+                // name two files: one wire allocation id names one file, so the
+                // span is refused by name and counted. One id and generation
+                // name one file, whatever section object maps it, so the bytes
+                // are contiguous in that file and the walk continues: this is
+                // the multi-slice case, and it costs one identity comparison
+                // rather than a second resolution mechanism. Anything else is a
+                // page with no share id, which no window can name.
+                match (first.share.as_ref(), slice.section.share.as_ref()) {
+                    (Some(first_backing), Some(second_backing))
+                        if same_share_file(first_backing, second_backing) => {}
                     (Some(first_backing), Some(second_backing))
                         if first_backing.generation == GENERATION
                             && second_backing.generation == GENERATION
@@ -1261,26 +1463,22 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
                             && second_backing.id != 0
                             && first_backing.id != second_backing.id =>
                     {
-                        Some((first_backing, second_backing))
+                        return Err(cross_backing(
+                            first_backing,
+                            first.map_size as u64,
+                            second_backing,
+                            slice.section.map_size as u64,
+                        ));
                     }
-                    _ => None,
-                };
-                return Err(match mixed {
-                    Some((first_backing, second_backing)) => cross_backing(
-                        first_backing,
-                        first.map_size as u64,
-                        second_backing,
-                        slice.section.map_size as u64,
-                    ),
-                    None => ResolveError::NotContiguous,
-                });
+                    _ => return Err(not_contiguous(NotContiguous::UnsharedSection)),
+                }
             }
             Some(_) => {}
         }
         // Pages must be one strictly increasing run of the section's page
         // indices: a jump would name bytes the guest did not map contiguously.
         if next_index.is_some_and(|next| next != index) {
-            return Err(ResolveError::NotContiguous);
+            return Err(not_contiguous(NotContiguous::PageGap));
         }
         next_index = index.checked_add(1);
         // Advance exactly one page: the walk is page-granular by definition.
@@ -1499,9 +1697,16 @@ fn seam_resolve_error(error: ResolveError, address: u64, len: u64) -> SeamError 
         ResolveError::TitleCommitted => SeamError::Unsupported(
             "the range is committed title memory with no host-visible share backing",
         ),
-        ResolveError::NotContiguous => {
+        // The fixed reason word Boot #49 measured stays for the page-index
+        // gap; the unshared-section cause adds which page has no share file,
+        // and both keep "contiguous" so the census still sees the same class.
+        ResolveError::NotContiguous(NotContiguous::PageGap) => {
             SeamError::Invalid("the range is not one contiguous shared allocation")
         }
+        ResolveError::NotContiguous(NotContiguous::UnsharedSection) => SeamError::Unsupported(
+            "the range is not one contiguous shared allocation: a page belongs to a section \
+             with no share file",
+        ),
         // One wire allocation id names one file; a span of two files cannot be
         // expressed, so it is refused as unsupported rather than malformed.
         // The detailed ids and lengths stay in the resolver's bounded log.
@@ -2193,7 +2398,7 @@ mod tests {
         );
         assert_eq!(
             resolve_guest_range(gap as usize, 2 * PAGE).unwrap_err(),
-            ResolveError::NotContiguous,
+            ResolveError::NotContiguous(NotContiguous::PageGap),
             "a page gap must not resolve"
         );
 
@@ -2444,7 +2649,7 @@ mod tests {
         );
         assert_eq!(
             resolve_guest_range(FAKE, 2 * PAGE).unwrap_err(),
-            ResolveError::NotContiguous,
+            ResolveError::NotContiguous(NotContiguous::PageGap),
             "a page-index jump must not resolve"
         );
 
@@ -2490,7 +2695,7 @@ mod tests {
         );
         assert_eq!(
             resolve_guest_range(mixed, 2 * PAGE).unwrap_err(),
-            ResolveError::NotContiguous,
+            ResolveError::NotContiguous(NotContiguous::UnsharedSection),
             "a pagefile page has no share id to merge"
         );
     }
@@ -3239,6 +3444,250 @@ mod tests {
         eprintln!(
             "bounded share registry: cycles={CYCLES} peak={peak} capacity={} watermark={watermark}",
             registry.capacity
+        );
+    }
+
+    /// The 17-event shape: a multi-hundred-MB range shown by one 64 KiB slice
+    /// at a time, with the view boundaries falling at every page and inside a
+    /// run. Every slice is contiguous in one share file, so the range must be
+    /// one window and neither not-contiguous cause may move.
+    ///
+    /// This is the direct regression for the class Boot #49 reported as "not one
+    /// contiguous shared allocation": if the cause were only that the range
+    /// spans several slices, this range would be refused, and it is not.
+    #[test]
+    fn a_multi_hundred_megabyte_range_across_many_slices_resolves_with_no_refusals() {
+        let pages = 3000; // 187.5 MiB
+        let share = SyntheticShare::new(pages);
+        let before = not_contiguous_refusals();
+        let mut views = Vec::with_capacity(pages / 3 + 1);
+        let mut page = 0;
+        // One view per 1, 2 or 3 slices, so the walk crosses a view boundary
+        // at a page that is not a multiple of any fixed run length.
+        let mut run = 1;
+        while page < pages {
+            let n = run.min(pages - page);
+            views.push(FakeView::install(
+                FAKE + page * PAGE,
+                n * PAGE,
+                super::super::Slice {
+                    section: share.section.clone(),
+                    index: page,
+                },
+            ));
+            page += n;
+            run = match run {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            };
+        }
+
+        let lease = resolve_guest_range(FAKE, pages * PAGE)
+            .expect("several hundred MiB of contiguous slices must be one window");
+        assert_eq!(lease.range.offset, 0);
+        assert_eq!(lease.range.length, (pages * PAGE) as u64);
+        assert_eq!(lease.file_size(), (pages * PAGE) as u64);
+        assert_eq!(
+            not_contiguous_refusals(),
+            before,
+            "a multi-slice range must not be counted as a refusal"
+        );
+        drop((lease, views));
+    }
+
+    /// Two sections over one share file (same id, same generation) are one
+    /// file: the range's bytes are contiguous in it, so the walk merges them
+    /// into one window instead of refusing the first section change. Boot #49's
+    /// 17 refusals were one file's pages, not two files' (`cross_backing`
+    /// stayed at zero).
+    #[test]
+    fn two_sections_over_one_share_file_resolve_as_one_window() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let id = next_id().expect("a share id");
+        let (first, path) =
+            share_section(&directory, "share.bin", 8, id, GENERATION);
+        // A second section over the same file, with its own `Backing`, as a
+        // second mapper of one allocation would create.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the same share file");
+        let backing = Backing::new(id, GENERATION, path.clone(), file);
+        let second = super::super::file_section_sized(
+            &backing._file,
+            8 * PAGE,
+            8 * PAGE,
+            Some(backing.clone()),
+        )
+        .expect("a second section over the same file");
+
+        let before = not_contiguous_refusals();
+        let cross = cross_backing_refusals();
+        let _first_view = FakeView::install(
+            FAKE,
+            2 * PAGE,
+            super::super::Slice {
+                section: first.clone(),
+                index: 4,
+            },
+        );
+        let _second_view = FakeView::install(
+            FAKE + 2 * PAGE,
+            2 * PAGE,
+            super::super::Slice {
+                section: second,
+                index: 6,
+            },
+        );
+        let lease = resolve_guest_range(FAKE, 4 * PAGE)
+            .expect("one file shown by two sections is still one window");
+        assert_eq!(
+            (lease.range.offset, lease.range.length),
+            ((4 * PAGE) as u64, (4 * PAGE) as u64)
+        );
+        assert_eq!(
+            (not_contiguous_refusals(), cross_backing_refusals()),
+            (before, cross),
+            "merging one file must not be counted as a refusal"
+        );
+        drop(lease);
+    }
+
+    /// A commit inside a larger reservation is not ours to release, so it keeps
+    /// no share record and still refuses as committed title memory. The outcome
+    /// counter now names *why* the commit-time backing declined it (Boot #49's
+    /// 13-event class), and the fixed reason word is unchanged.
+    #[test]
+    fn a_commit_inside_a_larger_reservation_keeps_the_fixed_reason_and_is_named() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let size = 19_680usize;
+        let before = commit_outcome_counts();
+        // A plain reservation (not an XMem 64 KiB placeholder): committing
+        // inside it must keep the title's own allocation, never be released
+        // for a share view.
+        let reservation = unsafe {
+            super::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!reservation.is_null(), "the reservation failed");
+        let inside = reservation
+            .cast::<u8>()
+            .wrapping_add(PAGE)
+            .cast::<std::ffi::c_void>();
+        let commit = crate::modules::xmem::XMemVirtualAlloc(
+            inside,
+            size,
+            MEM_COMMIT,
+            0,
+            PAGE_READWRITE,
+        );
+        assert_eq!(commit, inside, "the commit inside the reservation failed");
+        let after = commit_outcome_counts();
+        assert_eq!(
+            after[1],
+            before[1] + 1,
+            "the outcome is named not-own-commit: {after:?}"
+        );
+        assert_eq!(after[0], before[0], "nothing was shared");
+
+        let at = inside as usize;
+        let error = resolve_guest_range(at, size).unwrap_err();
+        assert_eq!(error, ResolveError::TitleCommitted);
+        assert_eq!(
+            ShareResolver.resolve(at as u64, size as u64).unwrap_err().to_string(),
+            "unsupported guest binding: the range is committed title memory with no host-visible share backing",
+            "the fixed reason word is unchanged"
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (0, 0),
+            "this class is not a not-contiguous refusal"
+        );
+        // SAFETY: the reservation this test made, and the commit inside it.
+        unsafe { super::VirtualFree(reservation, 0, MEM_RELEASE) };
+    }
+
+    /// A whole commit the provider can serve records the `shared` outcome and
+    /// resolves: the shareable half of the 13-event shape, at commit time.
+    #[test]
+    fn a_whole_shareable_commit_records_a_share_and_resolves() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let before = commit_outcome_counts();
+        let size = 19_680usize;
+        let at = crate::modules::xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_RESERVE | MEM_COMMIT,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null(), "the commit failed");
+        let after = commit_outcome_counts();
+        assert_eq!(
+            after[0],
+            before[0] + 1,
+            "the commit is shared at commit time: {after:?}"
+        );
+        let lease = resolve_guest_range(at as usize, size).expect("the shareable commit resolves");
+        assert_eq!((lease.range.offset, lease.range.length), (0, PAGE as u64));
+        drop(lease);
+        // SAFETY: the commit this test made.
+        unsafe { super::VirtualFree(at, 0, MEM_RELEASE) };
+    }
+
+    /// The unshared-section cause is counted on its own and keeps its own
+    /// spelling: a page with no share file is a different fix from a page gap.
+    #[test]
+    fn an_unshared_section_beside_a_shared_one_is_counted_apart() {
+        let file = tempfile::tempfile().expect("a temporary file");
+        file.set_len(PAGE as u64).expect("one page");
+        let pagefile = super::super::file_section(&file, PAGE, None).expect("a pagefile section");
+        let share = SyntheticShare::new(2);
+        let before = not_contiguous_refusals();
+        let _shared = FakeView::install(
+            FAKE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        );
+        let _foreign = FakeView::install(
+            FAKE + PAGE,
+            PAGE,
+            super::super::Slice {
+                section: pagefile,
+                index: 0,
+            },
+        );
+        let error = resolve_guest_range(FAKE, 2 * PAGE).unwrap_err();
+        assert_eq!(
+            error,
+            ResolveError::NotContiguous(NotContiguous::UnsharedSection)
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0, before.1 + 1),
+            "the unshared-section counter moves, not the page-gap one"
+        );
+        let seam = ShareResolver
+            .resolve(FAKE as u64, (2 * PAGE) as u64)
+            .unwrap_err();
+        assert!(
+            matches!(&seam, SeamError::Unsupported(why)
+                if why.contains("contiguous") && why.contains("no share file")),
+            "the seam names the page with no share file: {seam}"
         );
     }
 }
