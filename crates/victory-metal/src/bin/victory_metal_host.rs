@@ -588,6 +588,9 @@ struct Stats {
     descriptor_table_inert: u64,
     /// ADR-057: descriptor-table sets naming a table the bound pipeline lacks.
     descriptor_table_stale: u64,
+    /// Cycle 25: the bounded root-argument refusal/acceptance census (the peer
+    /// of `descriptor_table_refusal_census`).
+    root_argument_census: victory_metal::macos::trace::RootArgumentCensus,
     /// ADR-060: parameters title root writes bound (vs. zero defaults).
     abi_bound_parameters: u64,
     /// ADR-060: declared parameters filled with the zero default.
@@ -652,6 +655,7 @@ impl Default for Stats {
             inert_undeclared_table_kind: 0,
             descriptor_table_inert: 0,
             descriptor_table_stale: 0,
+            root_argument_census: victory_metal::macos::trace::RootArgumentCensus::default(),
             abi_bound_parameters: 0,
             abi_unbound_parameters: 0,
             abi_bound_bytes: 0,
@@ -796,6 +800,9 @@ impl DaemonExecutor {
                 self.transport.descriptor_table_inert_acceptance_count();
             stats.descriptor_table_stale =
                 self.transport.descriptor_table_stale_refusal_count();
+            // Cycle 25: the bounded root-argument census, read through the
+            // transport accessor the device resolver writes.
+            stats.root_argument_census = self.transport.root_argument_census();
             // ADR-060: title-written vs zero-default root-argument accounting.
             let abi_bindings = victory_metal::macos::trace::abi_binding_telemetry();
             stats.abi_bound_parameters = abi_bindings.bound_parameters;
@@ -1618,6 +1625,7 @@ fn write_telemetry(
     let state_trace = victory_metal::macos::render::state_trace::report().json_value();
     let descriptor_table_census =
         victory_metal::macos::trace::descriptor_table_refusal_census().json_value();
+    let root_argument_census = stats.root_argument_census.json_value();
     let present_trace = victory_metal::macos::present::present_trace_report().json_value();
     let memory_space = victory_metal::macos::memory_space_bind::telemetry();
     let render_output = render_output_json(stats);
@@ -1708,6 +1716,7 @@ fn write_telemetry(
             "  \"inert_undeclared_table_kind\": {inert_undeclared_table_kind},\n",
             "  \"render_output\": {render_output},\n",
             "  \"descriptor_table_refusal_census\": {descriptor_table_census},\n",
+            "  \"root_argument_census\": {root_argument_census},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
             "  \"state_trace\": {state_trace},\n",
@@ -1804,6 +1813,7 @@ fn write_telemetry(
         inert_undeclared_table_kind = stats.inert_undeclared_table_kind,
         render_output = render_output,
         descriptor_table_census = descriptor_table_census,
+        root_argument_census = root_argument_census,
         present_trace = present_trace,
         images = images,
         loaded = !d3dmetal.is_empty(),
@@ -2148,6 +2158,7 @@ impl Clone for Stats {
             memory_space_bytes: self.memory_space_bytes,
             descriptor_table_inert: self.descriptor_table_inert,
             descriptor_table_stale: self.descriptor_table_stale,
+            root_argument_census: self.root_argument_census.clone(),
             abi_bound_parameters: self.abi_bound_parameters,
             abi_unbound_parameters: self.abi_unbound_parameters,
             abi_bound_bytes: self.abi_bound_bytes,
@@ -2555,6 +2566,7 @@ mod draw_trace_json_tests {
             "inert_undeclared_table_kind",
             "render_output",
             "descriptor_table_refusal_census",
+            "root_argument_census",
             "present_trace",
             "draw_trace",
             "state_trace",
@@ -2759,6 +2771,71 @@ mod cycle_24_telemetry_tests {
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
+    }
+
+    /// Cycle 25: the root-argument census is published as a bounded object
+    /// beside `descriptor_table_refusal_census`, with every keyed field, and it
+    /// is present even when nothing was recorded.
+    #[test]
+    fn telemetry_publishes_the_root_argument_census_object() {
+        use victory_metal::macos::trace::{
+            RootArgumentCensus, RootArgumentCount, RootArgumentKey, OUTCOME_REFUSED,
+            PLAN_KIND_ROOT_VIEW, ROOT_DOMAIN_GRAPHICS, ROOT_REASON_NO_DECLARED_PARAMETER,
+        };
+
+        let empty = read_telemetry("root-census-empty", &Stats::default());
+        assert!(
+            empty.contains("  \"root_argument_census\": {"),
+            "root_argument_census is a nested object: {empty}"
+        );
+        assert!(
+            empty.contains("\"root_argument_census\": {\"distinct_keys\": 0, \"omitted\": 0, \"keys\": []}"),
+            "{empty}"
+        );
+
+        let stats = Stats {
+            root_argument_census: RootArgumentCensus {
+                distinct_keys: 1,
+                omitted: 0,
+                entries: vec![RootArgumentCount {
+                    key: RootArgumentKey {
+                        pipeline_id: 5,
+                        domain: ROOT_DOMAIN_GRAPHICS,
+                        wire_slot: 1,
+                        plan_kind: PLAN_KIND_ROOT_VIEW,
+                        outcome: OUTCOME_REFUSED,
+                        reason: ROOT_REASON_NO_DECLARED_PARAMETER,
+                        declared_constants: 1,
+                        declared_views: 0,
+                        declared_tables: 2,
+                    },
+                    count: 532,
+                }],
+            },
+            ..Stats::default()
+        };
+        let json = read_telemetry("root-census", &stats);
+        for expected in [
+            "\"root_argument_census\": {",
+            "\"distinct_keys\": 1",
+            "\"omitted\": 0",
+            "\"pipeline_id\": 5",
+            "\"domain\": \"graphics\"",
+            "\"wire_slot\": 1",
+            "\"plan_kind\": \"root-view\"",
+            "\"outcome\": \"refused\"",
+            "\"reason\": \"no-declared-parameter\"",
+            "\"declared_constants\": 1",
+            "\"declared_views\": 0",
+            "\"declared_tables\": 2",
+            "\"count\": 532",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        assert!(
+            json.contains("\"root_argument_census\": {"),
+            "the census sits beside the descriptor-table census: {json}"
+        );
     }
 }
 
