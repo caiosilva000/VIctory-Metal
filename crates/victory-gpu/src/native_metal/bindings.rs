@@ -26,6 +26,7 @@
 //! unsupported descriptor kind are explicit [`ResolveError`]s, never a
 //! zero-filled binding.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use victory_metal::wire::BufferBinding;
@@ -345,7 +346,11 @@ where
 pub enum TableRunError {
     /// The table handle is zero (`Set*RootDescriptorTable(null)`).
     HandleZero,
-    /// The table's first slot holds no live descriptor.
+    /// The buffer-only [`enumerate_descriptor_table`] met a first slot that
+    /// holds no live descriptor. The typed enumerators never return this: a
+    /// leading null descriptor is a legal live suffix
+    /// ([`TableRunOutcome::NullLeading`]) and an all-null table is a null
+    /// binding ([`TableRunOutcome::AllNull`]).
     Empty,
     /// The first slot names a descriptor this backend cannot express.
     Unsupported(&'static str),
@@ -428,6 +433,81 @@ impl std::fmt::Display for TableRunError {
 }
 
 impl std::error::Error for TableRunError {}
+
+/// How a typed table run anchored (ADR-008: no outcome is silent).
+///
+/// A guest descriptor table is a run of slots, and D3D12 (and the console)
+/// allow a *leading* null descriptor: the title writes none at all for an
+/// absent binding and still binds the table. Such a table is a live suffix,
+/// never "the table is empty", so the runner names the anchor it chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableRunOutcome {
+    /// The requested base slot held a live descriptor: nothing was skipped.
+    #[default]
+    Anchored,
+    /// `nulls` leading slots held no live descriptor. The run starts `nulls`
+    /// entries after the requested base, so a caller that positions entries by
+    /// descriptor slot binds them starting at `base + nulls`.
+    NullLeading {
+        /// Leading slots that held no live descriptor.
+        nulls: usize,
+    },
+    /// Every slot of the table held no live descriptor: a legal null table
+    /// (each register binds a null descriptor), counted and named, never a
+    /// refusal.
+    AllNull,
+}
+
+impl TableRunOutcome {
+    /// Leading slots the run skipped before its first live descriptor.
+    pub fn null_leading(&self) -> usize {
+        match self {
+            Self::NullLeading { nulls } => *nulls,
+            Self::Anchored | Self::AllNull => 0,
+        }
+    }
+
+    /// Whether the table bound nothing because every slot was null.
+    pub fn is_all_null(&self) -> bool {
+        matches!(self, Self::AllNull)
+    }
+}
+
+/// Tables bound as their live suffix because a leading run of slots held no
+/// live descriptor (a legal leading null descriptor).
+static NULL_LEADING_TABLE: AtomicU64 = AtomicU64::new(0);
+/// Tables whose every slot held no live descriptor and were bound as null.
+static ALL_NULL_TABLE: AtomicU64 = AtomicU64::new(0);
+
+/// Count of tables bound as their live suffix after leading null descriptors.
+pub fn null_leading_table_count() -> u64 {
+    NULL_LEADING_TABLE.load(Ordering::Relaxed)
+}
+
+/// Count of tables bound as null because every slot held no live descriptor.
+pub fn all_null_table_count() -> u64 {
+    ALL_NULL_TABLE.load(Ordering::Relaxed)
+}
+
+/// Counts and names one table outcome.
+fn note_table_outcome(outcome: TableRunOutcome) {
+    match outcome {
+        TableRunOutcome::Anchored => {}
+        TableRunOutcome::NullLeading { nulls } => {
+            NULL_LEADING_TABLE.fetch_add(1, Ordering::Relaxed);
+            // A leading null descriptor is legal; the live suffix keeps its
+            // entries. Name the shift so a boot log can attribute it.
+            tracing::debug!(
+                nulls,
+                "a descriptor table's leading null descriptors are skipped; binding the live suffix"
+            );
+        }
+        TableRunOutcome::AllNull => {
+            ALL_NULL_TABLE.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!("every descriptor table slot is null; binding the table as null");
+        }
+    }
+}
 
 /// Where a homogeneous descriptor-table run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,6 +664,9 @@ pub struct TypedDescriptorTableRun {
     pub entries: Vec<DescriptorEntry>,
     /// Why the run stopped.
     pub boundary: TableRunBoundary,
+    /// How the run anchored: a leading null run is skipped and named, and an
+    /// all-null table is a null binding (never a refusal).
+    pub outcome: TableRunOutcome,
 }
 
 impl TypedDescriptorTableRun {
@@ -592,7 +675,8 @@ impl TypedDescriptorTableRun {
         self.entries.len()
     }
 
-    /// Whether the run has no entries (never: a run always has at least one).
+    /// Whether the run bound no entry. Only an [`TableRunOutcome::AllNull`]
+    /// table (every slot null) is empty; every other run has at least one.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -603,17 +687,36 @@ impl TypedDescriptorTableRun {
     }
 }
 
+/// The widest leading index a [`enumerate_descriptor_table_typed`] scan walks
+/// before it names the table as unrepresentable.
+///
+/// The scan does not know the table's kind (and so its descriptor increment)
+/// until a live slot names it, so it steps on the 16-byte lattice both
+/// increments share. A leading null run wider than the wire cap times the
+/// larger increment cannot be carried at its slots anyway.
+const MAX_LEADING_NULL_BYTES: u64 =
+    MAX_DESCRIPTOR_BINDINGS_V3 as u64 * VIEW_DESCRIPTOR_INCREMENT;
+
 /// Enumerates the consecutive same-kind descriptors of one table, keeping each
 /// entry's shape (buffer range, registered texture handle or sampler handle).
 ///
 /// Sampler tables advance at the 16-byte sampler increment and view tables at
-/// the 32-byte view increment. A slot that is empty ends the run: a null
-/// descriptor names no resource, so it reads as empty exactly like an unwritten
-/// slot (`crate::descriptor::view`). A slot the backend cannot express refuses
-/// the whole table as [`TableRunError::UnsupportedAt`] with its index, never a
-/// silent prefix. A later slot of the same kind is included even when its entry
-/// shape differs, so [`descriptor_table_typed`] can carry a mixed
-/// buffer/texture table (the wire tags every entry).
+/// the 32-byte view increment. A *leading* run of empty slots is a legal run of
+/// null descriptors: the run anchors at the first live slot, names the skipped
+/// count in [`TypedDescriptorTableRun::outcome`], and keeps every live entry
+/// that follows it. A slot that is empty *after* the anchor ends the run: a
+/// null descriptor names no resource, so it reads as empty exactly like an
+/// unwritten slot (`crate::descriptor::view`), and later entries are never slid
+/// into its slot. A slot the backend cannot express refuses the whole table as
+/// [`TableRunError::UnsupportedAt`] with its index, never a silent prefix. A
+/// later slot of the same kind is included even when its entry shape differs,
+/// so [`descriptor_table_typed`] can carry a mixed buffer/texture table (the
+/// wire tags every entry).
+///
+/// The kind — and so the increment — is only known once a live slot names it,
+/// so the leading scan steps on the 16-byte lattice both increments share. A
+/// handle that is not a descriptor start reads as empty in every resolver
+/// (`crate::descriptor::tracked_descriptor` rejects a misaligned handle).
 pub fn enumerate_descriptor_table_typed<F>(
     base_handle: u64,
     mut read: F,
@@ -624,28 +727,56 @@ where
     if base_handle == 0 {
         return Err(TableRunError::HandleZero);
     }
-    let (kind, first) = match read(base_handle) {
-        DescriptorSlot::Live(kind, binding) => (kind, DescriptorEntry::Buffer(binding)),
-        DescriptorSlot::Texture(kind, handle) => (kind, DescriptorEntry::Texture(handle)),
-        DescriptorSlot::Sampler(handle) => {
-            (DescriptorKind::Sampler, DescriptorEntry::Sampler(handle))
-        }
-        DescriptorSlot::Empty => return Err(TableRunError::Empty),
-        DescriptorSlot::Unresolvable(why) => {
-            return Err(TableRunError::UnsupportedAt { index: 0, why });
+    let mut offset = 0u64;
+    let (kind, first) = loop {
+        let handle =
+            base_handle
+                .checked_add(offset)
+                .ok_or(TableRunError::UnsupportedAt {
+                    index: 0,
+                    why: "the descriptor table base overflows the guest address space",
+                })?;
+        match read(handle) {
+            DescriptorSlot::Live(kind, binding) => break (kind, DescriptorEntry::Buffer(binding)),
+            DescriptorSlot::Texture(kind, handle) => break (kind, DescriptorEntry::Texture(handle)),
+            DescriptorSlot::Sampler(handle) => {
+                break (DescriptorKind::Sampler, DescriptorEntry::Sampler(handle));
+            }
+            DescriptorSlot::Unresolvable(why) => {
+                return Err(TableRunError::UnsupportedAt { index: 0, why });
+            }
+            DescriptorSlot::Empty => {
+                // A leading null descriptor: legal, so keep looking for the
+                // table's first live slot instead of calling the table empty.
+                if offset >= MAX_LEADING_NULL_BYTES {
+                    return Err(TableRunError::UnsupportedAt {
+                        index: 0,
+                        why: "the table's leading null descriptors are wider than a v3 table carries",
+                    });
+                }
+                offset = offset.saturating_add(SAMPLER_DESCRIPTOR_INCREMENT);
+            }
         }
     };
+    let increment = descriptor_increment(kind);
+    if !offset.is_multiple_of(increment) {
+        return Err(TableRunError::UnsupportedAt {
+            index: 0,
+            why: "the table's first live descriptor is not on its kind's descriptor boundary",
+        });
+    }
+    let nulls = (offset / increment) as usize;
     if !first.is_compatible_with(kind) {
         return Err(TableRunError::Unsupported(
             "the descriptor table's first entry shape does not match its kind",
         ));
     }
-    let increment = descriptor_increment(kind);
+    let anchor = base_handle + offset;
     let mut entries = Vec::with_capacity(4);
     entries.push(first);
     let mut distance = increment;
     let boundary = loop {
-        let Some(next_handle) = base_handle.checked_add(distance) else {
+        let Some(next_handle) = anchor.checked_add(distance) else {
             break TableRunBoundary::Empty;
         };
         match read(next_handle) {
@@ -698,10 +829,17 @@ where
             }
         }
     };
+    let outcome = if nulls > 0 {
+        TableRunOutcome::NullLeading { nulls }
+    } else {
+        TableRunOutcome::Anchored
+    };
+    note_table_outcome(outcome);
     Ok(TypedDescriptorTableRun {
         kind,
         entries,
         boundary,
+        outcome,
     })
 }
 
@@ -856,9 +994,12 @@ pub fn heap_for_handle(
 ///
 /// `base_handle` is indexed by `(handle - heap.gpu_base) / heap.stride`; the
 /// run covers `table_size` descriptors, or the rest of the heap when the
-/// root signature's table size is unknown. It never stops at the first empty
-/// slot: an empty or unresolvable slot inside the requested range refuses the
-/// whole table with its index, so no table is silently inert. `read` maps a
+/// root signature's table size is unknown. A leading run of null descriptors is
+/// legal: the run anchors at the first live slot, names the skipped count in
+/// [`TypedDescriptorTableRun::outcome`], and keeps the live entries that follow.
+/// An empty or unresolvable slot *after* the anchor keeps its slot (an
+/// unknown-size run ends there, a known-size table refuses with its index), so
+/// no table is silently inert and no later entry is slid down. `read` maps a
 /// guest handle to the slot the descriptor names (the registry record for
 /// views this backend wrote, or [`rdna2_view_descriptor_slot`]/
 /// [`rdna2_sampler_descriptor_slot`] for raw console bytes).
@@ -926,9 +1067,21 @@ where
     let mut boundary = TableRunBoundary::HeapEnd;
     let mut entries = Vec::with_capacity(count);
     let mut run_kind: Option<DescriptorKind> = None;
+    let mut leading_nulls = 0usize;
     for index in 0..count {
         let handle = heap.gpu_base + (first + index as u64) * stride;
-        let (kind, entry) = match read(handle) {
+        let slot = read(handle);
+        // A leading null descriptor is legal: D3D12 and the console let the
+        // title write none at all for an absent binding and still bind the
+        // table. It is skipped, counted and named ([`TableRunOutcome`]), never
+        // a refusal, and the live slots after it are kept. An interior null
+        // keeps its slot: it ends the run (or refuses a known-size table)
+        // instead of sliding later entries down into it.
+        if run_kind.is_none() && slot == DescriptorSlot::Empty {
+            leading_nulls += 1;
+            continue;
+        }
+        let (kind, entry) = match slot {
             DescriptorSlot::Live(kind, binding) => (kind, DescriptorEntry::Buffer(binding)),
             DescriptorSlot::Texture(kind, handle) => (kind, DescriptorEntry::Texture(handle)),
             DescriptorSlot::Sampler(handle) => {
@@ -942,13 +1095,13 @@ where
                 break;
             }
             DescriptorSlot::Unresolvable(why) => {
-                // The first slot is the entry a table must carry: a slot this
-                // backend cannot name there is a named refusal, never the
+                // The first *live* slot is the entry a table must carry: a slot
+                // this backend cannot name there is a named refusal, never the
                 // `Empty` a boot would read as "the table is genuinely empty"
-                // (the ADR-064 follow-up). Past the first slot an unknown-size
-                // run ends at the slot, because the table's real size is not
-                // known and a slot beyond it may be leftover heap.
-                if index == 0 {
+                // (the ADR-064 follow-up). Past the anchor an unknown-size run
+                // ends at the slot, because the table's real size is not known
+                // and a slot beyond it may be leftover heap.
+                if run_kind.is_none() {
                     return Err(TableRunError::UnsupportedAt { index, why });
                 }
                 boundary = TableRunBoundary::Empty;
@@ -956,7 +1109,7 @@ where
             }
         };
         if samplers != (kind == DescriptorKind::Sampler) {
-            if index == 0 {
+            if run_kind.is_none() {
                 return Err(TableRunError::UnsupportedAt {
                     index,
                     why: if samplers {
@@ -995,13 +1148,28 @@ where
         }
         entries.push(entry);
     }
-    let Some(kind) = run_kind else {
-        return Err(TableRunError::Empty);
+    let outcome = match run_kind {
+        Some(_) if leading_nulls > 0 => TableRunOutcome::NullLeading {
+            nulls: leading_nulls,
+        },
+        Some(_) => TableRunOutcome::Anchored,
+        // Every slot in the requested range held no live descriptor: a null
+        // table, which the title bound as a null descriptor per register.
+        None => TableRunOutcome::AllNull,
     };
+    note_table_outcome(outcome);
+    // An all-null table carries no kind of its own; the heap's declared kind is
+    // the one its registers would have bound.
+    let kind = run_kind.unwrap_or(if samplers {
+        DescriptorKind::Sampler
+    } else {
+        DescriptorKind::Srv
+    });
     Ok(TypedDescriptorTableRun {
         kind,
         entries,
         boundary,
+        outcome,
     })
 }
 
@@ -1204,7 +1372,13 @@ pub fn descriptor_table_typed(
         return Err(ResolveError::Invalid("the descriptor-table handle is zero"));
     }
     if entries.is_empty() {
-        return Err(ResolveError::Invalid("the descriptor table is empty"));
+        // The runners only produce an empty run for an all-null table
+        // ([`TableRunOutcome::AllNull`]): every register binds a null
+        // descriptor, and Wire v3 carries no null table entry, so the table
+        // cannot be recorded. Named here instead of a bare "empty table".
+        return Err(ResolveError::Invalid(
+            "a descriptor table whose every slot is null has no Wire v3 entry",
+        ));
     }
     if entries.len() > MAX_DESCRIPTOR_BINDINGS_V3 {
         return Err(ResolveError::Unsupported(
@@ -3402,11 +3576,12 @@ mod tests {
         }
     }
 
-    /// ADR-064 follow-up: a genuinely empty first slot stays `Empty`, while a
-    /// slot that carries bits this backend cannot name is a named refusal at
-    /// index 0 even when the table size is unknown. Neither is a silent empty.
+    /// ADR-064 follow-up: an all-null first slot is a legal null table (bound,
+    /// counted, never a refusal), while a slot that carries bits this backend
+    /// cannot name is a named refusal at its index even when the table size is
+    /// unknown. Neither is a silent empty.
     #[test]
-    fn an_empty_first_slot_stays_empty_and_an_unresolvable_one_is_named() {
+    fn an_all_null_table_stays_null_and_an_unresolvable_one_is_named() {
         let heap = DescriptorHeapRefV3 {
             allocation_id: 13,
             generation: 1,
@@ -3416,13 +3591,16 @@ mod tests {
             count: 8,
             active: true,
         };
-        // Genuinely empty: no registry record, all-zero bytes.
-        assert_eq!(
-            enumerate_descriptor_table_in_heap(0x8000, &heap, false, None, |_| {
-                DescriptorSlot::Empty
-            }),
-            Err(TableRunError::Empty)
-        );
+        // Genuinely empty: no registry record, all-zero bytes. Every register
+        // binds a null descriptor, so the table binds as null.
+        let run = enumerate_descriptor_table_in_heap(0x8000, &heap, false, None, |_| {
+            DescriptorSlot::Empty
+        })
+        .expect("an all-null table is a null binding, not a refusal");
+        assert_eq!(run.kind, DescriptorKind::Srv);
+        assert!(run.entries.is_empty(), "a null table binds no descriptor");
+        assert_eq!(run.boundary, TableRunBoundary::HeapEnd);
+        assert_eq!(run.outcome, TableRunOutcome::AllNull);
         // Unresolvable at the base: refused by name, with its reason, not
         // reported as an empty table.
         assert_eq!(
@@ -3445,6 +3623,186 @@ mod tests {
                 why: "a sampler heap holds a view descriptor"
             })
         );
+    }
+
+    /// The guest's `SetComputeRootDescriptorTable` names a table whose leading
+    /// slot is a null descriptor (the title writes none for an absent
+    /// binding). Boot #39 refused every such table (`refusals=[9:1]`), which
+    /// discarded the frame list. The runner now binds the live suffix at the
+    /// shifted slot and counts the outcome.
+    #[test]
+    fn a_leading_null_descriptor_binds_the_live_suffix_and_is_counted() {
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 21,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x9000,
+            stride: 32,
+            count: 8,
+            active: true,
+        };
+        let read = |handle: u64| match ((handle - heap.gpu_base) / 32) as usize {
+            1 => DescriptorSlot::Live(DescriptorKind::Uav, binding_for(1)),
+            2 => DescriptorSlot::Live(DescriptorKind::Uav, binding_for(2)),
+            _ => DescriptorSlot::Empty,
+        };
+        let before = null_leading_table_count();
+        let run = enumerate_descriptor_table_in_heap(0x9000, &heap, false, None, read)
+            .expect("a leading null descriptor is not an empty table");
+        assert_eq!(run.kind, DescriptorKind::Uav);
+        assert_eq!(
+            run.entries,
+            vec![entry_for(1), entry_for(2)],
+            "the live suffix is bound in register order; no live slot is dropped"
+        );
+        assert_eq!(run.boundary, TableRunBoundary::Empty);
+        assert_eq!(run.outcome, TableRunOutcome::NullLeading { nulls: 1 });
+        assert_eq!(run.outcome.null_leading(), 1, "the base moves by one slot");
+        assert!(!run.outcome.is_all_null());
+        assert_eq!(
+            null_leading_table_count(),
+            before + 1,
+            "null_leading_table is counted"
+        );
+    }
+
+    /// A null *interior* descriptor keeps its slot: the live entries before it
+    /// stay where they were, the later live entry is never slid into the null
+    /// slot, and a known-size table keeps its named refusal.
+    #[test]
+    fn an_interior_null_descriptor_keeps_its_slot() {
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 22,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0xA000,
+            stride: 32,
+            count: 4,
+            active: true,
+        };
+        let read = |handle: u64| match ((handle - heap.gpu_base) / 32) as usize {
+            0 => DescriptorSlot::Live(DescriptorKind::Cbv, binding_for(0)),
+            2 => DescriptorSlot::Live(DescriptorKind::Cbv, binding_for(2)),
+            _ => DescriptorSlot::Empty,
+        };
+        let run = enumerate_descriptor_table_in_heap(0xA000, &heap, false, None, read)
+            .expect("the prefix before the interior null enumerates");
+        assert_eq!(run.entries, vec![entry_for(0)], "slot 1 stays null");
+        assert_eq!(run.boundary, TableRunBoundary::Empty);
+        assert_eq!(
+            run.outcome,
+            TableRunOutcome::Anchored,
+            "an interior null is not a leading null"
+        );
+        // A known-size table refuses by name instead of shifting entry 2 down
+        // into slot 1.
+        assert_eq!(
+            enumerate_descriptor_table_in_heap(0xA000, &heap, false, Some(3), read),
+            Err(TableRunError::EmptyInHeap { index: 1, count: 3 })
+        );
+    }
+
+    /// An all-null table (every slot null) binds null and is counted; it is a
+    /// named outcome, never a refusal.
+    #[test]
+    fn an_all_null_table_binds_null_and_does_not_refuse() {
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 23,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0xB000,
+            stride: 32,
+            count: 4,
+            active: true,
+        };
+        let before = all_null_table_count();
+        let run = enumerate_descriptor_table_in_heap(0xB000, &heap, false, None, |_| {
+            DescriptorSlot::Empty
+        })
+        .expect("an all-null table binds null");
+        assert!(run.entries.is_empty());
+        assert_eq!(run.outcome, TableRunOutcome::AllNull);
+        assert!(run.outcome.is_all_null());
+        assert_eq!(run.outcome.null_leading(), 0);
+        assert_eq!(run.len(), 0);
+        assert_eq!(
+            all_null_table_count(),
+            before + 1,
+            "all_null_table is counted"
+        );
+        // A known-size all-null table is the same outcome, not a refusal.
+        let run = enumerate_descriptor_table_in_heap(0xB000, &heap, true, Some(4), |_| {
+            DescriptorSlot::Empty
+        })
+        .expect("a known-size all-null sampler table binds null");
+        assert_eq!(run.kind, DescriptorKind::Sampler, "the heap declares the kind");
+        assert_eq!(run.outcome, TableRunOutcome::AllNull);
+        // Wire v3 carries no null table entry, so the encoder cannot record an
+        // all-null table; the residual refusal names that instead of claiming
+        // the table was empty for no reason.
+        let resolver = FakeResolver::new();
+        let error = descriptor_table_typed(&resolver, 0x100, 1, 0, run.kind, &run.entries)
+            .expect_err("an all-null table has no wire entry");
+        assert!(error.to_string().contains("every slot is null"), "{error}");
+    }
+
+    /// A table whose entries are all unrepresentable still refuses by name,
+    /// with or without leading nulls: a live suffix is only bound when a live
+    /// slot exists.
+    #[test]
+    fn a_table_of_unrepresentable_slots_still_refuses_by_name() {
+        const WHY: &str = "a raw RDNA 2 comparison sampler has no host shape";
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 24,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0xC000,
+            stride: 16,
+            count: 4,
+            active: true,
+        };
+        assert_eq!(
+            enumerate_descriptor_table_in_heap(0xC000, &heap, true, None, |_| {
+                DescriptorSlot::Unresolvable(WHY)
+            }),
+            Err(TableRunError::UnsupportedAt { index: 0, why: WHY })
+        );
+        // Leading nulls do not excuse an unrepresentable first live slot: the
+        // refusal names the slot it actually met.
+        let error = enumerate_descriptor_table_in_heap(0xC000, &heap, true, None, |handle| {
+            if handle == 0xC000 {
+                DescriptorSlot::Empty
+            } else {
+                DescriptorSlot::Unresolvable(WHY)
+            }
+        })
+        .expect_err("the first live slot is unrepresentable");
+        assert_eq!(error, TableRunError::UnsupportedAt { index: 1, why: WHY });
+        assert!(error.to_string().contains("slot 1"), "{error}");
+    }
+
+    /// The registry-path runner (no heap geometry) also anchors past a leading
+    /// null descriptor instead of calling the table empty.
+    #[test]
+    fn the_registry_runner_skips_a_leading_null_at_the_kind_increment() {
+        let run = enumerate_descriptor_table_typed(TABLE_BASE, |handle| {
+            match ((handle - TABLE_BASE) / VIEW_DESCRIPTOR_INCREMENT) as usize {
+                1 => DescriptorSlot::Live(DescriptorKind::Srv, binding_for(1)),
+                2 => DescriptorSlot::Live(DescriptorKind::Srv, binding_for(2)),
+                _ => DescriptorSlot::Empty,
+            }
+        })
+        .expect("a leading null descriptor in the registry path");
+        assert_eq!(run.kind, DescriptorKind::Srv);
+        assert_eq!(run.entries, vec![entry_for(1), entry_for(2)]);
+        assert_eq!(run.outcome, TableRunOutcome::NullLeading { nulls: 1 });
+        // The registry runner still names an unrepresentable slot.
+        assert!(matches!(
+            enumerate_descriptor_table_typed(TABLE_BASE, |_| {
+                DescriptorSlot::Unresolvable("a placed descriptor names no device memory")
+            }),
+            Err(TableRunError::UnsupportedAt { index: 0, .. })
+        ));
     }
 
     fn rdna2_image_words(
