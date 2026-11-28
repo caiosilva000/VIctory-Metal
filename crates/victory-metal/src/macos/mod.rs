@@ -6,6 +6,7 @@ pub mod blit;
 pub mod c_api;
 pub mod cache;
 pub mod device;
+pub mod draw_probe;
 pub mod indirect;
 pub mod irconverter;
 pub mod memory_space_bind;

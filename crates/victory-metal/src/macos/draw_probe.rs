@@ -1,0 +1,590 @@
+//! Numeric draw-probe contract shared by the producer (`macos/render.rs`,
+//! `macos/device.rs`) and the publisher (`macos/trace.rs`, `ipc_host.rs`, the
+//! host binary).
+//!
+//! Cycle 27 needs one hardware number to separate "no fragment was rasterized"
+//! from "fragments were rasterized and wrote zero". Wave 27A edits the producer
+//! and the publisher in different worktrees, so the meeting point lives here:
+//! small, numeric-only, asset-free, and deliberately boring. Nothing in this
+//! module may carry a guest name, path, byte sample or binary identifier.
+//!
+//! The producer calls the `note_*` functions once per traced draw. The
+//! publisher embeds [`json_fields`] into the telemetry object. Every collection
+//! is hard-capped so a long frame cannot grow the object without a bound.
+
+#![allow(dead_code)]
+
+use std::sync::Mutex;
+
+/// Hard cap on distinct pipelines published.
+pub const MAX_PIPELINES: usize = 8;
+/// Hard cap on vertex-buffer slots summarised per pipeline.
+pub const MAX_VMVD_SLOTS: usize = 8;
+/// Hard cap on attribute formats summarised per pipeline.
+pub const MAX_VMVD_FORMATS: usize = 16;
+
+/// How a vertex-buffer slot advances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepFunction {
+    /// One element per vertex.
+    #[default]
+    PerVertex,
+    /// One element per instance.
+    PerInstance,
+}
+
+impl StepFunction {
+    /// The fixed telemetry word.
+    pub fn word(self) -> &'static str {
+        match self {
+            StepFunction::PerVertex => "per_vertex",
+            StepFunction::PerInstance => "per_instance",
+        }
+    }
+}
+
+/// One `MTLVertexDescriptor` layout entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmvdSlot {
+    /// `MTLVertexBufferLayoutDescriptor` index, i.e. the
+    /// `setVertexBuffer:offset:atIndex:` slot.
+    pub buffer_index: u32,
+    /// `stride` in bytes.
+    pub stride: u32,
+    /// Step function.
+    pub step: StepFunction,
+    /// Number of attributes routed through this slot.
+    pub attributes: u32,
+}
+
+/// `MTLVertexDescriptor` summary as published.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VmvdSummary {
+    /// Total attribute count.
+    pub attributes: u32,
+    /// Bounded layout rows.
+    pub slots: Vec<VmvdSlot>,
+    /// Bounded `MTLVertexFormat` words, in attribute order.
+    pub formats: Vec<&'static str>,
+}
+
+impl VmvdSummary {
+    /// Keep every collection inside its published bound.
+    pub fn bounded(mut self) -> Self {
+        self.slots.truncate(MAX_VMVD_SLOTS);
+        self.formats.truncate(MAX_VMVD_FORMATS);
+        self
+    }
+}
+
+/// Decoded numeric extent of the vertices a traced indexed draw reaches.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VertexBounds {
+    /// Minimum x/y/z across the decoded vertices.
+    pub min: [f32; 3],
+    /// Maximum x/y/z across the decoded vertices.
+    pub max: [f32; 3],
+    /// How many vertices were decoded for the extent.
+    pub vertices: u32,
+}
+
+/// Which triangle faces are discarded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CullMode {
+    /// No culling.
+    #[default]
+    None,
+    /// Discard front faces.
+    Front,
+    /// Discard back faces.
+    Back,
+}
+
+impl CullMode {
+    /// The fixed telemetry word.
+    pub fn word(self) -> &'static str {
+        match self {
+            CullMode::None => "none",
+            CullMode::Front => "front",
+            CullMode::Back => "back",
+        }
+    }
+}
+
+/// Triangle front-face orientation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Winding {
+    /// Clockwise is front-facing.
+    #[default]
+    Clockwise,
+    /// Counter-clockwise is front-facing.
+    CounterClockwise,
+}
+
+impl Winding {
+    /// The fixed telemetry word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Winding::Clockwise => "clockwise",
+            Winding::CounterClockwise => "counter_clockwise",
+        }
+    }
+}
+
+/// The blend/write/cull/viewport state a traced draw was encoded with.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DrawState {
+    /// Blending enabled on the first colour attachment.
+    pub blend_enabled: bool,
+    /// `MTLColorWriteMask` bits of the first colour attachment.
+    pub color_write_mask: u32,
+    /// Face culling.
+    pub cull_mode: CullMode,
+    /// Front-face winding.
+    pub winding: Winding,
+    /// `MTLViewport.znear`.
+    pub viewport_depth_min: f32,
+    /// `MTLViewport.zfar`.
+    pub viewport_depth_max: f32,
+}
+
+/// Everything published for one pipeline id.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PipelineProbe {
+    /// Total hardware visibility samples that passed depth/stencil/cull/clip.
+    pub visibility_samples_passed: u64,
+    /// How many draw attempts contributed a visibility count.
+    pub visibility_draws: u64,
+    /// Largest single-draw visibility count observed.
+    pub visibility_samples_max: u64,
+    /// Vertex descriptor summary, when a pipeline was seen.
+    pub vmvd: Option<VmvdSummary>,
+    /// Decoded vertex extent, when one was decoded.
+    pub vertex_bounds: Option<VertexBounds>,
+    /// Lowest index value read through the index buffer.
+    pub index_min: Option<u32>,
+    /// Highest index value read through the index buffer.
+    pub index_max: Option<u32>,
+    /// How many root buffer views the draw bound.
+    pub bound_roots: Option<u32>,
+    /// How many of those bound root views held a non-zero byte.
+    pub nonzero_roots: Option<u32>,
+    /// Blend/write/cull/viewport state.
+    pub state: Option<DrawState>,
+}
+
+impl PipelineProbe {
+    fn merge(&mut self, other: &PipelineProbe) {
+        self.visibility_samples_passed = self
+            .visibility_samples_passed
+            .saturating_add(other.visibility_samples_passed);
+        self.visibility_draws = self.visibility_draws.saturating_add(other.visibility_draws);
+        self.visibility_samples_max = self.visibility_samples_max.max(other.visibility_samples_max);
+        if other.vmvd.is_some() {
+            self.vmvd = other.vmvd.clone();
+        }
+        if let Some(bounds) = other.vertex_bounds {
+            self.vertex_bounds = Some(match self.vertex_bounds {
+                None => bounds,
+                Some(seen) => VertexBounds {
+                    min: [
+                        seen.min[0].min(bounds.min[0]),
+                        seen.min[1].min(bounds.min[1]),
+                        seen.min[2].min(bounds.min[2]),
+                    ],
+                    max: [
+                        seen.max[0].max(bounds.max[0]),
+                        seen.max[1].max(bounds.max[1]),
+                        seen.max[2].max(bounds.max[2]),
+                    ],
+                    vertices: seen.vertices.saturating_add(bounds.vertices),
+                },
+            });
+        }
+        if let (Some(min), Some(max)) = (other.index_min, other.index_max) {
+            self.index_min = Some(self.index_min.map_or(min, |seen| seen.min(min)));
+            self.index_max = Some(self.index_max.map_or(max, |seen| seen.max(max)));
+        }
+        if other.bound_roots.is_some() {
+            self.bound_roots = other.bound_roots;
+        }
+        if other.nonzero_roots.is_some() {
+            self.nonzero_roots = other.nonzero_roots;
+        }
+        if other.state.is_some() {
+            self.state = other.state;
+        }
+    }
+
+    fn json_members(&self) -> String {
+        let mut out = format!(
+            "\"visibility_samples_passed\":{},\"visibility_draws\":{},\"visibility_samples_max\":{}",
+            self.visibility_samples_passed, self.visibility_draws, self.visibility_samples_max
+        );
+        if let Some(vmvd) = &self.vmvd {
+            out.push_str(",\"vmvd\":");
+            out.push_str(&vmvd_json(vmvd));
+        }
+        if let Some(bounds) = self.vertex_bounds {
+            out.push_str(&format!(
+                ",\"vertex_bounds\":{{\"min\":[{},{},{}],\"max\":[{},{},{}],\"vertices\":{}}}",
+                num(bounds.min[0]),
+                num(bounds.min[1]),
+                num(bounds.min[2]),
+                num(bounds.max[0]),
+                num(bounds.max[1]),
+                num(bounds.max[2]),
+                bounds.vertices
+            ));
+        }
+        if let (Some(min), Some(max)) = (self.index_min, self.index_max) {
+            out.push_str(&format!(",\"index_range\":[{min},{max}]"));
+        }
+        if let (Some(bound), Some(nonzero)) = (self.bound_roots, self.nonzero_roots) {
+            out.push_str(&format!(
+                ",\"root_views\":{{\"bound\":{bound},\"nonzero\":{nonzero}}}"
+            ));
+        }
+        if let Some(state) = self.state {
+            out.push_str(&format!(
+                ",\"state\":{{\"blend_enabled\":{},\"color_write_mask\":{},\
+                 \"cull_mode\":\"{}\",\"winding\":\"{}\",\
+                 \"viewport_depth\":[{},{}]}}",
+                state.blend_enabled,
+                state.color_write_mask,
+                state.cull_mode.word(),
+                state.winding.word(),
+                num(state.viewport_depth_min),
+                num(state.viewport_depth_max)
+            ));
+        }
+        out
+    }
+}
+
+fn vmvd_json(vmvd: &VmvdSummary) -> String {
+    let slots: Vec<String> = vmvd
+        .slots
+        .iter()
+        .take(MAX_VMVD_SLOTS)
+        .map(|slot| {
+            format!(
+                "{{\"buffer\":{},\"stride\":{},\"step\":\"{}\",\"attributes\":{}}}",
+                slot.buffer_index,
+                slot.stride,
+                slot.step.word(),
+                slot.attributes
+            )
+        })
+        .collect();
+    let formats: Vec<String> = vmvd
+        .formats
+        .iter()
+        .take(MAX_VMVD_FORMATS)
+        .map(|format| format!("\"{format}\""))
+        .collect();
+    format!(
+        "{{\"attributes\":{},\"slots\":[{}],\"formats\":[{}]}}",
+        vmvd.attributes,
+        slots.join(","),
+        formats.join(",")
+    )
+}
+
+/// JSON has no NaN or infinity; publish an absent value instead of breaking the
+/// object.
+fn num(value: f32) -> String {
+    if value.is_finite() {
+        format!("{value:.6}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn log() -> &'static Mutex<Vec<(u64, PipelineProbe)>> {
+    static LOG: Mutex<Vec<(u64, PipelineProbe)>> = Mutex::new(Vec::new());
+    &LOG
+}
+
+fn with_row(pipeline_id: u64, apply: impl FnOnce(&mut PipelineProbe)) {
+    let mut rows = log().lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = rows.iter().position(|(id, _)| *id == pipeline_id) {
+        apply(&mut rows[index].1);
+        return;
+    }
+    // A new pipeline id is dropped once the published list is full, so a frame
+    // that invents ids cannot grow the object.
+    if rows.len() >= MAX_PIPELINES {
+        return;
+    }
+    let mut row = PipelineProbe::default();
+    apply(&mut row);
+    rows.push((pipeline_id, row));
+    rows.sort_by_key(|(id, _)| *id);
+}
+
+/// Records one visibility-count observation for a pipeline.
+pub fn note_visibility(pipeline_id: u64, samples_passed: u64) {
+    with_row(pipeline_id, |row| {
+        row.visibility_samples_passed = row.visibility_samples_passed.saturating_add(samples_passed);
+        row.visibility_draws = row.visibility_draws.saturating_add(1);
+        row.visibility_samples_max = row.visibility_samples_max.max(samples_passed);
+    });
+}
+
+/// Records the pipeline's vertex-descriptor summary.
+pub fn note_vmvd(pipeline_id: u64, summary: VmvdSummary) {
+    let summary = summary.bounded();
+    with_row(pipeline_id, |row| row.vmvd = Some(summary));
+}
+
+/// Records the decoded numeric vertex extent of one traced draw.
+pub fn note_vertex_bounds(pipeline_id: u64, bounds: VertexBounds) {
+    with_row(pipeline_id, |row| {
+        let mut scratch = PipelineProbe {
+            vertex_bounds: Some(bounds),
+            ..PipelineProbe::default()
+        };
+        // Reuse the merge rules so repeated draws widen the extent.
+        row.merge(&scratch);
+        scratch.vertex_bounds = None;
+    });
+}
+
+/// Records the index range one traced draw reached.
+pub fn note_index_range(pipeline_id: u64, min: u32, max: u32) {
+    with_row(pipeline_id, |row| {
+        row.index_min = Some(row.index_min.map_or(min, |seen| seen.min(min)));
+        row.index_max = Some(row.index_max.map_or(max, |seen| seen.max(max)));
+    });
+}
+
+/// Records how many root buffer views a traced draw bound and how many of them
+/// held a non-zero byte.
+pub fn note_root_views(pipeline_id: u64, bound: u32, nonzero: u32) {
+    with_row(pipeline_id, |row| {
+        row.bound_roots = Some(bound);
+        row.nonzero_roots = Some(nonzero);
+    });
+}
+
+/// Records the blend/write/cull/viewport state of one traced draw.
+pub fn note_draw_state(pipeline_id: u64, state: DrawState) {
+    with_row(pipeline_id, |row| row.state = Some(state));
+}
+
+/// The published row for one pipeline, if it was seen.
+pub fn pipeline(pipeline_id: u64) -> Option<PipelineProbe> {
+    let rows = log().lock().unwrap_or_else(|error| error.into_inner());
+    rows.iter()
+        .find(|(id, _)| *id == pipeline_id)
+        .map(|(_, row)| row.clone())
+}
+
+/// Every published row, ordered by pipeline id.
+pub fn snapshot() -> Vec<(u64, PipelineProbe)> {
+    log().lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// The whole probe as a telemetry member: `"draw_probe": { ... }`.
+pub fn json_fields() -> String {
+    let rows = log().lock().unwrap_or_else(|error| error.into_inner());
+    let pipelines: Vec<String> = rows
+        .iter()
+        .take(MAX_PIPELINES)
+        .map(|(id, row)| format!("{{\"pipeline\":{id},{}}}", row.json_members()))
+        .collect();
+    format!("\"draw_probe\":{{\"pipelines\":[{}]}}", pipelines.join(","))
+}
+
+/// The probe as a standalone JSON object, for tests and the host binary.
+pub fn json_value() -> String {
+    json_fields()
+        .replacen("\"draw_probe\":", "", 1)
+}
+
+/// Clears every published row.
+pub fn reset() {
+    log().lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serialised() -> String {
+        reset();
+        json_fields()
+    }
+
+    #[test]
+    fn an_empty_probe_is_one_empty_member() {
+        assert_eq!(serialised(), "\"draw_probe\":{\"pipelines\":[]}");
+    }
+
+    #[test]
+    fn visibility_counts_sum_and_keep_their_maximum() {
+        reset();
+        note_visibility(6, 0);
+        note_visibility(6, 12);
+        note_visibility(6, 3);
+        let row = pipeline(6).expect("row");
+        assert_eq!(row.visibility_samples_passed, 15);
+        assert_eq!(row.visibility_draws, 3);
+        assert_eq!(row.visibility_samples_max, 12);
+        let json = json_fields();
+        assert!(
+            json.contains(
+                "\"visibility_samples_passed\":15,\"visibility_draws\":3,\"visibility_samples_max\":12"
+            ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_zero_sample_pipeline_is_still_published() {
+        reset();
+        note_visibility(6, 0);
+        let json = json_fields();
+        assert!(
+            json.contains("{\"pipeline\":6,\"visibility_samples_passed\":0"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn vertex_bounds_widen_across_draws() {
+        reset();
+        note_vertex_bounds(
+            6,
+            VertexBounds {
+                min: [0.0, -1.5, 0.25],
+                max: [2.0, 1.0, 0.75],
+                vertices: 3,
+            },
+        );
+        note_vertex_bounds(
+            6,
+            VertexBounds {
+                min: [-4.0, 0.0, 0.5],
+                max: [1.0, 9.0, 0.5],
+                vertices: 3,
+            },
+        );
+        let row = pipeline(6).expect("row");
+        let bounds = row.vertex_bounds.expect("bounds");
+        assert_eq!(bounds.min, [-4.0, -1.5, 0.25]);
+        assert_eq!(bounds.max, [2.0, 9.0, 0.75]);
+        assert_eq!(bounds.vertices, 6);
+        assert!(json_fields().contains("\"vertices\":6"));
+    }
+
+    #[test]
+    fn the_vertex_descriptor_summary_is_published_and_bounded() {
+        reset();
+        let slots: Vec<VmvdSlot> = (0..(MAX_VMVD_SLOTS as u32 + 4))
+            .map(|buffer_index| VmvdSlot {
+                buffer_index,
+                stride: 32,
+                step: if buffer_index == 3 {
+                    StepFunction::PerInstance
+                } else {
+                    StepFunction::PerVertex
+                },
+                attributes: 2,
+            })
+            .collect();
+        note_vmvd(
+            6,
+            VmvdSummary {
+                attributes: 6,
+                slots,
+                formats: vec!["float3"; MAX_VMVD_FORMATS + 4],
+            },
+        );
+        let row = pipeline(6).expect("row");
+        let vmvd = row.vmvd.expect("vmvd");
+        assert_eq!(vmvd.slots.len(), MAX_VMVD_SLOTS);
+        assert_eq!(vmvd.formats.len(), MAX_VMVD_FORMATS);
+        let json = json_fields();
+        assert!(json.contains("\"vmvd\":{\"attributes\":6,\"slots\":["), "{json}");
+        assert!(json.contains("\"step\":\"per_instance\""), "{json}");
+        assert!(json.contains("\"formats\":[\"float3\""), "{json}");
+    }
+
+    #[test]
+    fn index_range_and_root_views_are_published_as_numbers() {
+        reset();
+        note_index_range(6, 11, 40);
+        note_index_range(6, 3, 900);
+        note_root_views(6, 4, 0);
+        let row = pipeline(6).expect("row");
+        assert_eq!(row.index_min, Some(3));
+        assert_eq!(row.index_max, Some(900));
+        let json = json_fields();
+        assert!(json.contains("\"index_range\":[3,900]"), "{json}");
+        assert!(
+            json.contains("\"root_views\":{\"bound\":4,\"nonzero\":0}"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn draw_state_is_published_with_fixed_words() {
+        reset();
+        note_draw_state(
+            3,
+            DrawState {
+                blend_enabled: true,
+                color_write_mask: 15,
+                cull_mode: CullMode::Back,
+                winding: Winding::CounterClockwise,
+                viewport_depth_min: 0.0,
+                viewport_depth_max: 1.0,
+            },
+        );
+        let json = json_fields();
+        assert!(
+            json.contains("\"state\":{\"blend_enabled\":true,\"color_write_mask\":15,\
+                           \"cull_mode\":\"back\",\"winding\":\"counter_clockwise\",\
+                           \"viewport_depth\":[0.000000,1.000000]}"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_non_finite_extent_does_not_break_the_object() {
+        reset();
+        note_vertex_bounds(
+            1,
+            VertexBounds {
+                min: [f32::NAN, f32::NEG_INFINITY, 0.0],
+                max: [1.0, f32::INFINITY, 0.0],
+                vertices: 3,
+            },
+        );
+        let json = json_fields();
+        assert!(json.contains("\"min\":[null,null,0.000000]"), "{json}");
+        assert!(json.contains("\"max\":[1.000000,null,0.000000]"), "{json}");
+        assert!(!json.contains("NaN") && !json.contains("inf"), "{json}");
+    }
+
+    #[test]
+    fn pipeline_rows_stay_bounded_and_ordered() {
+        reset();
+        for id in 0..(MAX_PIPELINES as u64 + 6) {
+            note_visibility(id + 1, 1);
+        }
+        let rows = snapshot();
+        assert_eq!(rows.len(), MAX_PIPELINES);
+        let ids: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+        assert_eq!(json_value().matches("\"pipeline\":").count(), MAX_PIPELINES);
+    }
+}
