@@ -6594,11 +6594,11 @@ struct RootArgumentSite {
 impl RootArgumentSite {
     /// The root-constants site of `domain`.
     ///
-    /// A signature that declares **zero** constants parameters is intercepted
-    /// before resolution by [`accept_inert_undeclared_constants`] (ADR-084), so
-    /// these names describe only the fail-closed case: the signature declares a
-    /// constants parameter a shader could read and the write still does not
-    /// resolve.
+    /// A signature whose stage layouts declare **zero** constants parameters is
+    /// intercepted before resolution by [`accept_inert_undeclared_constants`]
+    /// (ADR-084), so these names describe only the fail-closed case: a stage
+    /// layout declares a constants parameter a shader could read and the write
+    /// still does not resolve.
     fn constants(domain: RootDomain) -> Self {
         let (undeclared, mismatched) = match domain {
             RootDomain::Graphics => (
@@ -7013,33 +7013,39 @@ fn unique_declared_root_kind(
     if several { None } else { only }
 }
 
-/// How many distinct translated root parameters of `kind` the bound signature
-/// declares, counted across the authoritative root-parameter map **and** every
-/// stage layout.
+/// How many distinct translated root parameters of `kind` a stage **layout**
+/// declares — the declarations a `PendingAbiBinding` can actually fill.
 ///
 /// Distinct `(space, register, kind)` identities are one declaration, the same
 /// rule [`declared_root_argument`] and [`unique_declared_root_kind`] apply to an
-/// identity several stages share, so a map entry repeated in a stage layout is
-/// not two declarations.
+/// identity several stages share.
+///
+/// The authoritative root-parameter map is deliberately **not** counted here.
+/// The translator emits one `Constants` parameter per stage whenever the stage
+/// uses *any* user-data dword (`victory_shader::emit::root_signature::push_stage`),
+/// and user data also carries root-descriptor metadata dwords, so a pipeline
+/// whose shaders use a root descriptor but no title constants block still has a
+/// map `Constants` entry. Converter reflection — the stage layouts — declares
+/// the arguments the shader actually binds, and [`abi_parameter_index`] places
+/// a constants write against those layouts, so a map-only `Constants` identity
+/// receives no bytes and no shader can read it through the root-constants path.
+/// Cycle 25 measured exactly that false positive: the map declares `(0,0)`
+/// constants, every stage layout declares none, the plan entry replayed at the
+/// written slot is a root view at `(1,1)`, and the refusal aborted every draw
+/// behind an unreadable write.
 ///
 /// This is the **safety gate of inert acceptance** (ADR-084/ADR-085): a root
 /// argument may be accepted inertly *only* when this count is zero, because then
-/// no shader of the bound pipeline declares — and therefore none can read — a
-/// parameter of that kind. A nonzero count keeps every refusal fail-closed: a
-/// shader that declares the block could read it, so an unresolved, ambiguous or
-/// overrunning write must never be swallowed.
-fn declared_root_kind_count(abi: &PipelineAbi, kind: PlanArgumentKind) -> usize {
+/// no stage layout of the bound pipeline declares a constants parameter the host
+/// can fill, and therefore none can read the write. A nonzero count keeps every
+/// refusal fail-closed: a shader that declares the block could read it, so an
+/// unresolved, ambiguous or overrunning write must never be swallowed.
+fn bindable_root_kind_count(abi: &PipelineAbi, kind: PlanArgumentKind) -> usize {
     let mut identities: Vec<(u32, u32, RootParameterKind)> = Vec::new();
-    let declared = abi
-        .root_parameters
-        .as_ref()
-        .into_iter()
-        .flat_map(|map| map.slots().iter().copied())
-        .chain(
-            abi.layouts()
-                .flat_map(|layout| layout.parameters().iter().map(parameter_slot)),
-        );
-    for slot in declared {
+    for slot in abi
+        .layouts()
+        .flat_map(|layout| layout.parameters().iter().map(parameter_slot))
+    {
         if !root_kind_matches(slot.kind(), kind) {
             continue;
         }
@@ -7051,8 +7057,8 @@ fn declared_root_kind_count(abi: &PipelineAbi, kind: PlanArgumentKind) -> usize 
     identities.len()
 }
 
-/// Accepts one wire root-constants write inertly when, and only when, the bound
-/// pipeline's translated signature declares **no** constants parameter at all.
+/// Accepts one wire root-constants write inertly when, and only when, no stage
+/// layout of the bound pipeline declares a constants parameter the host can fill.
 ///
 /// Returns `true` when the write was accepted inertly, `false` when the caller
 /// must keep its existing resolution and fail-closed refusal.
@@ -7065,10 +7071,12 @@ fn declared_root_kind_count(abi: &PipelineAbi, kind: PlanArgumentKind) -> usize 
 /// ([`DirectMetalTransport::count_inert_undeclared_constants`]); it is never an
 /// `abi_refusal`, and the following `Draw`/`DrawIndexed`/`Dispatch` encodes.
 ///
-/// The invariant is [`declared_root_kind_count`] `== 0`. A signature that
-/// declares one or more constants parameters returns `false` here, so the
-/// existing named refusal (and the overrun refusal on a declared block) still
-/// applies: a write a shader can actually read is never accepted inertly.
+/// The invariant is [`bindable_root_kind_count`] `== 0`; see that function for
+/// why the authoritative map alone cannot make a constants parameter readable.
+/// A stage layout that declares one or more constants parameters returns
+/// `false` here, so the existing named refusal (and the overrun refusal on a
+/// declared block) still applies: a write a shader can actually read is never
+/// accepted inertly.
 fn accept_inert_undeclared_constants(
     transport: &DirectMetalTransport,
     abi: &PipelineAbi,
@@ -7076,7 +7084,7 @@ fn accept_inert_undeclared_constants(
     wire_slot: u16,
     domain: RootDomain,
 ) -> bool {
-    if declared_root_kind_count(abi, PlanArgumentKind::Constants) != 0 {
+    if bindable_root_kind_count(abi, PlanArgumentKind::Constants) != 0 {
         return false;
     }
     transport.count_inert_undeclared_constants();
@@ -13479,6 +13487,90 @@ mod tests {
             declared_root_argument(&fallback, 0, 0, PlanArgumentKind::Constants).map(|slot| slot.size()),
             Some(16),
             "the stage union answers when the map has no such slot"
+        );
+    }
+
+    /// Cycle 25's measured predicate: the translator's root-parameter map can
+    /// declare a `(0,0)` constants block for user data that converter reflection
+    /// does not declare, so only the stage layouts are a bindable declaration.
+    ///
+    /// The boot shape: the map declares constants at `(0,0)` and a root view at
+    /// `(1,1)`; the only stage layout declares the root view at `(1,1)` and no
+    /// constants parameter; the plan entry replayed at the written slot is the
+    /// root view. The map-only constants identity must not gate the inert
+    /// acceptance, while a layout-declared constants identity must.
+    #[test]
+    fn a_map_only_constants_identity_is_not_a_bindable_declaration() {
+        use super::{PipelineAbi, bindable_root_kind_count, declared_root_argument};
+        use crate::macos::bindings::{
+            ReflectedStage, RootParameterKind, RootParameterMap, RootParameterSlot,
+            RootParameterSpec, RootSignatureLayout,
+        };
+        use crate::root_arguments::PlanArgumentKind;
+
+        let view = |stage| {
+            RootSignatureLayout::from_parameters(
+                stage,
+                &[RootParameterSpec {
+                    kind: RootParameterKind::ConstantBufferView,
+                    size: 8,
+                    register: 1,
+                    space: 1,
+                }],
+            )
+            .expect("one root view")
+        };
+        let map = RootParameterMap::from_slots(vec![
+            RootParameterSlot::new(0, 0, RootParameterKind::Constants, 4),
+            RootParameterSlot::new(1, 1, RootParameterKind::ConstantBufferView, 8),
+        ]);
+        let map_only =
+            PipelineAbi::graphics(Some(view(ReflectedStage::Vertex)), None).with_root_parameters(map);
+
+        assert_eq!(
+            bindable_root_kind_count(&map_only, PlanArgumentKind::Constants),
+            0,
+            "no stage layout declares a constants parameter the host can fill"
+        );
+        assert!(
+            declared_root_argument(&map_only, 0, 0, PlanArgumentKind::Constants).is_some(),
+            "the map alone still declares the identity that produced the false positive"
+        );
+        assert_eq!(
+            map_only.root_parameter(1).map(|slot| slot.kind()),
+            Some(RootParameterKind::ConstantBufferView),
+            "the written slot's flattened map entry is the root view, not constants"
+        );
+
+        // The paired declaration: a stage layout that actually declares the
+        // constants block keeps the gate fail-closed.
+        let declaring = PipelineAbi::graphics(
+            Some(
+                RootSignatureLayout::from_parameters(
+                    ReflectedStage::Vertex,
+                    &[
+                        RootParameterSpec {
+                            kind: RootParameterKind::Constants,
+                            size: 8,
+                            register: 0,
+                            space: 0,
+                        },
+                        RootParameterSpec {
+                            kind: RootParameterKind::ConstantBufferView,
+                            size: 8,
+                            register: 1,
+                            space: 1,
+                        },
+                    ],
+                )
+                .expect("constants plus root view"),
+            ),
+            None,
+        );
+        assert_eq!(
+            bindable_root_kind_count(&declaring, PlanArgumentKind::Constants),
+            1,
+            "a layout-declared constants parameter is bindable and never inert"
         );
     }
 
