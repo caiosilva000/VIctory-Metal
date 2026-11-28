@@ -399,6 +399,26 @@ pub(crate) mod census {
     pub(crate) const SIG_MISS_MULTI_ARGUMENT: u32 = u32::MAX - 1;
 
     impl Method {
+        /// Every method, in counter order.
+        pub(crate) const ALL: [Method; METHODS] = [
+            Method::DrawInstanced,
+            Method::DrawIndexed,
+            Method::Dispatch,
+            Method::DispatchMesh,
+            Method::ExecuteIndirect,
+            Method::CopyTexture,
+            Method::CopyResource,
+            Method::CopyBuffer,
+            Method::Resolve,
+            Method::ClearRtv,
+            Method::ClearDsv,
+            Method::Discard,
+            Method::ClearUnordered,
+            Method::WriteSubresource,
+            Method::CopyMemory,
+            Method::BarrierGroups,
+        ];
+
         pub(crate) const fn index(self) -> usize {
             self as usize
         }
@@ -734,6 +754,26 @@ pub(crate) mod census {
                 frame,
                 signature_misses = ?census.signature_misses,
                 "guest command census: ExecuteIndirect signature layouts no command can express, by kind"
+            );
+        }
+        // A call that reached an entry point and produced no command is a
+        // silent drop unless it is named. List it by method so Cycle 22 can
+        // close each one instead of chasing a total.
+        let dropped_by_method: Vec<(&'static str, u64)> = census
+            .methods
+            .iter()
+            .enumerate()
+            .filter(|(_, counts)| counts.dropped > 0)
+            .map(|(index, counts)| {
+                let method = Method::ALL[index];
+                (method.name(), counts.dropped)
+            })
+            .collect();
+        if !dropped_by_method.is_empty() {
+            tracing::info!(
+                frame,
+                dropped_by_method = ?dropped_by_method,
+                "guest command census: calls that produced no command, by entry point"
             );
         }
     }
