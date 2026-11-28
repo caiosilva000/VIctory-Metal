@@ -575,6 +575,9 @@ struct Stats {
     memory_space_bytes: u64,
     /// ADR-051: root arguments refused by the (space, register, kind) resolver.
     abi_refusals: u64,
+    /// Cycle 23B: plan entries whose declared identity the bound signature did
+    /// not declare, rerouted through the deterministic root ladder.
+    plan_fallbacks: u64,
     /// ADR-057: plan-less descriptor-table sets accepted inertly (heap-lowered).
     descriptor_table_inert: u64,
     /// ADR-057: descriptor-table sets naming a table the bound pipeline lacks.
@@ -638,6 +641,7 @@ impl Default for Stats {
             memory_space_bound: 0,
             memory_space_bytes: 0,
             abi_refusals: 0,
+            plan_fallbacks: 0,
             descriptor_table_inert: 0,
             descriptor_table_stale: 0,
             abi_bound_parameters: 0,
@@ -776,6 +780,7 @@ impl DaemonExecutor {
             stats.memory_space_bound = memory_bound;
             stats.memory_space_bytes = memory_bytes;
             stats.abi_refusals = self.transport.abi_refusal_count();
+            stats.plan_fallbacks = self.transport.plan_fallback_count();
             stats.descriptor_table_inert =
                 self.transport.descriptor_table_inert_acceptance_count();
             stats.descriptor_table_stale =
@@ -1627,6 +1632,7 @@ fn write_telemetry(
             "  \"abi_bound_bytes\": {abi_bound_bytes},\n",
             "  \"abi_stale_parameters_dropped\": {abi_stale_parameters_dropped},\n",
             "  \"abi_refusals\": {abi_refusals},\n",
+            "  \"plan_fallbacks\": {plan_fallbacks},\n",
             "  \"descriptor_table_refusal_census\": {descriptor_table_census},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
@@ -1719,6 +1725,7 @@ fn write_telemetry(
         abi_bound_bytes = stats.abi_bound_bytes,
         abi_stale_parameters_dropped = stats.abi_stale_parameters_dropped,
         abi_refusals = stats.abi_refusals,
+        plan_fallbacks = stats.plan_fallbacks,
         descriptor_table_census = descriptor_table_census,
         present_trace = present_trace,
         images = images,
@@ -2069,6 +2076,7 @@ impl Clone for Stats {
             abi_bound_bytes: self.abi_bound_bytes,
             abi_stale_parameters_dropped: self.abi_stale_parameters_dropped,
             abi_refusals: self.abi_refusals,
+            plan_fallbacks: self.plan_fallbacks,
         }
     }
 }
