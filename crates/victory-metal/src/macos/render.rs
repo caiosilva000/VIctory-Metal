@@ -678,6 +678,9 @@ impl DirectMetalTransport {
                 "MTLDevice.newTextureWithDescriptor returned null".to_string(),
             )
         })?;
+        // A fresh allocation starts undefined; a reused address must not inherit
+        // a previous texture's written state.
+        state_trace::forget_attachment(texture.as_raw());
         RenderTarget::from_objc(texture)
     }
 }
@@ -1161,6 +1164,14 @@ pub(crate) fn new_less_depth_state(
     // state: `Less` against a depth plane that was never cleared rejects every
     // fragment and zeroes the draw. Recorded even when the trace is off.
     state_trace::note_depth_class(state.as_raw(), state_trace::DepthClass::Invented);
+    crate::macos::state::note_depth_test_state(
+        state.as_raw(),
+        crate::macos::state::DepthTestParams {
+            enabled: true,
+            write: true,
+            func: "less",
+        },
+    );
     Ok(state)
 }
 
@@ -1201,6 +1212,15 @@ pub struct RenderEncoder<'a> {
     ended: bool,
     /// Encoder-state trace of this pass, when `VICTORY_METAL_STATE_TRACE` is on.
     state_trace: Option<state_trace::PassState>,
+    /// Depth decision of the depth-stencil state currently bound, when one is.
+    ///
+    /// Copied from the state the host built; `None` means Metal's own default
+    /// (compare `Always`, no depth writes) is in force.
+    depth_test: Option<crate::macos::state::DepthTestParams>,
+    /// Whether the pass carries a depth attachment.
+    depth_attachment: bool,
+    /// Colour attachment 0 of this pass, for per-RT depth evidence.
+    trace_target: Option<usize>,
     /// Synthesized rect-list vertex/index buffers kept alive until the render
     /// encoder ends. Metal's command buffer retains resources named by encoded
     /// draws, so they can be released after `endEncoding`.
@@ -1240,6 +1260,9 @@ impl<'a> RenderEncoder<'a> {
             enc: objc::empty_id(),
             ended: false,
             state_trace: None,
+            depth_test: None,
+            depth_attachment: pass.depth.is_some(),
+            trace_target: Some(pass.color.target.as_raw() as usize),
             rect_list_scratch: Vec::new(),
         })
     }
@@ -1271,6 +1294,11 @@ impl<'a> RenderEncoder<'a> {
             enc: objc::empty_id(),
             ended: false,
             state_trace: None,
+            depth_test: None,
+            // Read from the descriptor once the encoder starts; the caller's
+            // shape is not otherwise carried on this path.
+            depth_attachment: false,
+            trace_target: None,
             rect_list_scratch: Vec::new(),
         }
     }
@@ -1421,6 +1449,25 @@ impl<'a> RenderEncoder<'a> {
                 pass.note_depth(state_trace::DepthBind::InventedSuppressed);
             }
         }
+        // A suppressed invented default is not bound, so Metal's encoder
+        // default (compare `Always`, no writes) is the decision in force.
+        self.depth_test = if suppressed {
+            Some(crate::macos::state::DepthTestParams {
+                enabled: false,
+                write: false,
+                func: "invented_suppressed",
+            })
+        } else {
+            depth_state.map(|raw| {
+                crate::macos::state::depth_test_state(raw).unwrap_or(
+                    crate::macos::state::DepthTestParams {
+                        enabled: true,
+                        write: false,
+                        func: "unknown",
+                    },
+                )
+            })
+        };
         Ok(())
     }
 
@@ -1433,7 +1480,62 @@ impl<'a> RenderEncoder<'a> {
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_depth(state_trace::DepthBind::Wire);
         }
+        self.depth_test = Some(
+            crate::macos::state::depth_test_state(state).unwrap_or(
+                crate::macos::state::DepthTestParams {
+                    enabled: true,
+                    write: false,
+                    func: "unknown",
+                },
+            ),
+        );
         Ok(())
+    }
+
+    /// Records the depth state a bound raw handle was built from.
+    fn note_depth_test(&mut self, raw: objc::Id, suppressed: bool) {
+        self.depth_test = if suppressed {
+            Some(crate::macos::state::DepthTestParams {
+                enabled: false,
+                write: false,
+                func: "invented_suppressed",
+            })
+        } else if raw.is_null() {
+            None
+        } else {
+            crate::macos::state::depth_test_state(raw).or(Some(
+                crate::macos::state::DepthTestParams {
+                    enabled: true,
+                    write: false,
+                    func: "unknown",
+                },
+            ))
+        };
+    }
+
+    /// Publishes the depth decision of the draw about to be encoded.
+    fn note_draw_depth(&self) {
+        if !crate::macos::trace::enabled() {
+            return;
+        }
+        let decision = match self.depth_test {
+            Some(params) => crate::macos::trace::DrawDepth {
+                enabled: params.enabled,
+                write: params.write,
+                func: params.func,
+                attachment_bound: self.depth_attachment,
+            },
+            None => crate::macos::trace::DrawDepth {
+                enabled: false,
+                write: false,
+                func: "always",
+                attachment_bound: self.depth_attachment,
+            },
+        };
+        crate::macos::trace::note_draw_depth(decision);
+        if let Some(target) = self.trace_target {
+            crate::macos::trace::note_draw_target_depth(target, decision);
+        }
     }
 
     /// Emits an explicit `memoryBarrierWithScope:` on the active encoder.
@@ -1750,6 +1852,7 @@ impl<'a> RenderEncoder<'a> {
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_draw(primitive);
         }
+        self.note_draw_depth();
         Ok(())
     }
 
@@ -1790,6 +1893,7 @@ impl<'a> RenderEncoder<'a> {
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_draw(primitive);
         }
+        self.note_draw_depth();
         Ok(())
     }
 
@@ -1834,6 +1938,7 @@ impl<'a> RenderEncoder<'a> {
                 threads_per_mesh_threadgroup,
             );
         }
+        self.note_draw_depth();
         Ok(())
     }
 
@@ -1927,6 +2032,7 @@ impl<'a> RenderEncoder<'a> {
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_draw(primitive);
         }
+        self.note_draw_depth();
         Ok(())
     }
 
@@ -2287,6 +2393,20 @@ impl<'a> RenderEncoder<'a> {
         self.pool = Some(pool);
         self.cb = cb;
         self.enc = enc;
+        if crate::macos::trace::enabled() {
+            // The descriptor is the only place a v3 pass's attachment shape is
+            // visible to the encoder; a legacy pass already knows it.
+            if let Some(info) = read_pass_info(descriptor) {
+                self.depth_attachment = info.depth_attachment;
+                self.trace_target = info.sample.map(|sample| sample.texture as usize);
+            }
+            // A legacy encoder binds its pipeline's depth state right above.
+            if let Some(pipeline) = self.pipeline
+                && let Some(depth_state) = pipeline.depth_state_raw()
+            {
+                self.note_depth_test(depth_state, false);
+            }
+        }
         if state_trace::enabled() {
             // The descriptor is the only place a v3 pass's load/store and
             // attachment formats are visible to the encoder.
@@ -2481,6 +2601,8 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
 
 /// Applies texture/load/store/clear state to an `MTLRenderPassDepthAttachmentDescriptor`.
 fn configure_depth_attachment(raw: objc::Id, attachment: &RenderAttachment) {
+    let (effective_load, promoted) =
+        state_trace::resolve_depth_load(attachment.target.as_raw(), attachment.load_action);
     // SAFETY: `raw` is a live depth attachment descriptor, the texture is a
     // retained depth render target, and the selectors take documented values.
     unsafe {
@@ -2488,14 +2610,25 @@ fn configure_depth_attachment(raw: objc::Id, attachment: &RenderAttachment) {
         msg_send_void_usize(
             raw,
             objc::sel(c"setLoadAction:"),
-            attachment.load_action.mtl_value(),
+            effective_load.mtl_value(),
         );
         msg_send_void_usize(
             raw,
             objc::sel(c"setStoreAction:"),
             attachment.store_action.mtl_value(),
         );
-        msg_send_void_f64(raw, objc::sel(c"setClearDepth:"), attachment.clear_depth);
+        msg_send_void_f64(
+            raw,
+            objc::sel(c"setClearDepth:"),
+            if promoted {
+                1.0
+            } else {
+                attachment.clear_depth
+            },
+        );
+    }
+    if attachment.store_action == StoreAction::Store {
+        state_trace::note_attachment_defined(attachment.target.as_raw());
     }
 }
 
@@ -2623,6 +2756,8 @@ pub(crate) fn build_mrt_render_pass_descriptor(
             ));
         }
         // SAFETY: `depth_attachment` is a live depth attachment descriptor.
+        let (effective_load, promoted) =
+            state_trace::resolve_depth_load(depth.texture, depth.depth_load);
         unsafe {
             objc::msg_send_void_1(depth_attachment, objc::sel(c"setTexture:"), depth.texture);
             msg_send_void_usize(depth_attachment, objc::sel(c"setLevel:"), depth.level);
@@ -2630,18 +2765,23 @@ pub(crate) fn build_mrt_render_pass_descriptor(
             msg_send_void_usize(
                 depth_attachment,
                 objc::sel(c"setLoadAction:"),
-                depth.depth_load.mtl_value(),
+                effective_load.mtl_value(),
             );
             msg_send_void_usize(
                 depth_attachment,
                 objc::sel(c"setStoreAction:"),
                 depth.depth_store.mtl_value(),
             );
+            // A promoted load starts a defined far plane: 1.0 is the only
+            // clear that cannot reject a fragment with z in [0, 1].
             msg_send_void_f64(
                 depth_attachment,
                 objc::sel(c"setClearDepth:"),
-                depth.clear_depth,
+                if promoted { 1.0 } else { depth.clear_depth },
             );
+        }
+        if depth.depth_store == StoreAction::Store {
+            state_trace::note_attachment_defined(depth.texture);
         }
         if depth.has_stencil {
             // SAFETY: `descriptor` is a live render pass descriptor.
@@ -3742,7 +3882,7 @@ pub mod state_trace {
     use std::sync::{Mutex, OnceLock};
 
     use crate::macos::objc;
-    use crate::macos::render::{PixelFormat, PrimitiveType};
+    use crate::macos::render::{LoadAction, PixelFormat, PrimitiveType};
     use crate::macos::state::{RasterizerSource, METAL_DEFAULT_RASTERIZER};
     use crate::wire_v3::{BlendAttachment, CullMode, FrontFaceWinding, RasterizerState};
 
@@ -3770,6 +3910,13 @@ pub mod state_trace {
     /// this size always covers a whole submission; the oldest entry is dropped
     /// beyond it, which can only downgrade a classification to "unclassified".
     const MAX_DEPTH_CLASSES: usize = 1024;
+
+    /// Attachment handles whose contents a command in this process has written.
+    ///
+    /// Bounded so a long boot cannot grow it without limit. An evicted handle
+    /// is treated as unknown, never as defined, so a later `Load` on it is
+    /// promoted to `Clear` rather than reading undefined memory.
+    const MAX_DEFINED_ATTACHMENTS: usize = 4096;
 
     static ENABLED: AtomicU8 = AtomicU8::new(0);
 
@@ -3979,6 +4126,9 @@ pub mod state_trace {
         pub depth_attachment_passes: u64,
         /// Depth load actions (don't care, load, clear).
         pub depth_load: [u64; 3],
+        /// Depth `Load`s promoted to `Clear` because the attachment was never
+        /// written in this process.
+        pub depth_load_promoted_to_clear: u64,
         /// Depth state per pass (none, wire, explicit, invented suppressed).
         pub depth_bind: [u64; 4],
         /// Colour attachments a wire blend state was baked into.
@@ -4058,6 +4208,7 @@ pub mod state_trace {
                     "\"depth_load_dont_care\": {}, ",
                     "\"depth_load_load\": {}, ",
                     "\"depth_load_clear\": {}, ",
+                    "\"depth_load_promoted_to_clear\": {}, ",
                     "\"depth_state_none\": {}, ",
                     "\"depth_state_wire\": {}, ",
                     "\"depth_state_explicit\": {}, ",
@@ -4104,6 +4255,7 @@ pub mod state_trace {
                 self.depth_load[0],
                 self.depth_load[1],
                 self.depth_load[2],
+                self.depth_load_promoted_to_clear,
                 self.depth_bind[0],
                 self.depth_bind[1],
                 self.depth_bind[2],
@@ -4145,6 +4297,7 @@ pub mod state_trace {
         color_store: [u64; 2],
         depth_attachment_passes: u64,
         depth_load: [u64; 3],
+        depth_load_promoted: u64,
         depth_bind: [u64; 4],
         blend_baked_attachments: u64,
         blend_enabled: u64,
@@ -4167,6 +4320,8 @@ pub mod state_trace {
         failure: Option<String>,
         last_pass: Option<PassLine>,
         depth_classes: Vec<(usize, DepthClass)>,
+        /// Attachment handles a command has written, oldest first.
+        defined_attachments: Vec<usize>,
         pending: Vec<PendingSample>,
     }
 
@@ -4217,6 +4372,84 @@ pub mod state_trace {
                 .find(|(id, _)| *id == raw as usize)
                 .map(|(_, class)| *class)
         })
+    }
+
+    /// Whether `texture` has been written by a command since registration.
+    ///
+    /// An evicted or never-seen handle is `false` (unknown), never `true`.
+    pub(crate) fn attachment_is_defined(texture: objc::Id) -> bool {
+        if texture.is_null() {
+            return false;
+        }
+        with_global(|global| {
+            global
+                .defined_attachments
+                .iter()
+                .any(|handle| *handle == texture as usize)
+        })
+    }
+
+    /// Records that `texture`'s contents were written (a clear, a copy
+    /// destination or a pass that stores to it).
+    pub(crate) fn note_attachment_defined(texture: objc::Id) {
+        if texture.is_null() {
+            return;
+        }
+        with_global(|global| {
+            if global
+                .defined_attachments
+                .iter()
+                .any(|handle| *handle == texture as usize)
+            {
+                return;
+            }
+            if global.defined_attachments.len() >= MAX_DEFINED_ATTACHMENTS {
+                global.defined_attachments.remove(0);
+            }
+            global.defined_attachments.push(texture as usize);
+        });
+    }
+
+    /// Forgets `texture`, e.g. when a new allocation reuses its address.
+    pub(crate) fn forget_attachment(texture: objc::Id) {
+        if texture.is_null() {
+            return;
+        }
+        with_global(|global| {
+            global
+                .defined_attachments
+                .retain(|handle| *handle != texture as usize);
+        });
+    }
+
+    /// Pure promotion rule: `Load` on an undefined attachment becomes `Clear`.
+    const fn resolve_depth_load_for(defined: bool, load: LoadAction) -> (LoadAction, bool) {
+        match (defined, load) {
+            (false, LoadAction::Load) => (LoadAction::Clear, true),
+            _ => (load, false),
+        }
+    }
+
+    /// Effective depth load for one attachment, promoting undefined `Load`s.
+    ///
+    /// Metal leaves `Load` on a texture no command ever wrote undefined; in
+    /// practice it reads zeros, and a `Less`/`LessEqual` compare against an
+    /// all-zero plane rejects every fragment. Promoting the first load to
+    /// `Clear(1.0)` gives the pass a defined far plane. A later pass whose
+    /// depth was stored by an earlier one keeps `Load`.
+    pub(crate) fn resolve_depth_load(texture: objc::Id, load: LoadAction) -> (LoadAction, bool) {
+        if load != LoadAction::Load {
+            return (load, false);
+        }
+        let defined = attachment_is_defined(texture);
+        let (effective, promoted) = resolve_depth_load_for(defined, load);
+        if promoted {
+            with_global(|global| global.depth_load_promoted += 1);
+            if enabled() {
+                eprintln!("state_trace_depth_promoted depth_load=clear reason=undefined");
+            }
+        }
+        (effective, promoted)
     }
 
     /// Records one wire blend attachment baked into a pipeline state.
@@ -4647,6 +4880,7 @@ pub mod state_trace {
                 color_store: global.color_store,
                 depth_attachment_passes: global.depth_attachment_passes,
                 depth_load: global.depth_load,
+                depth_load_promoted_to_clear: global.depth_load_promoted,
                 depth_bind: global.depth_bind,
                 blend_baked_attachments: global.blend_baked_attachments,
                 blend_enabled: global.blend_enabled,
@@ -4831,6 +5065,57 @@ pub mod state_trace {
             assert_eq!(report.cull[2], 1, "one draw, not two applications");
             assert_eq!(report.winding[0], 1);
             assert_eq!(report.rasterizer_applied, 2);
+            reset();
+        }
+
+        /// An undefined `Load` is promoted to `Clear`; a defined `Load` is
+        /// kept. The counter rises by exactly the promotions.
+        #[test]
+        fn undefined_depth_load_is_promoted_and_a_defined_load_is_kept() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            reset();
+            assert_eq!(
+                resolve_depth_load_for(false, LoadAction::Load),
+                (LoadAction::Clear, true),
+                "an undefined Load must become Clear"
+            );
+            assert_eq!(
+                resolve_depth_load_for(true, LoadAction::Load),
+                (LoadAction::Load, false),
+                "a defined Load must be kept"
+            );
+            assert_eq!(
+                resolve_depth_load_for(false, LoadAction::Clear),
+                (LoadAction::Clear, false)
+            );
+            assert_eq!(
+                resolve_depth_load_for(false, LoadAction::DontCare),
+                (LoadAction::DontCare, false)
+            );
+
+            let raw = 0x1234usize as objc::Id;
+            forget_attachment(raw);
+            assert_eq!(resolve_depth_load(raw, LoadAction::Load), (LoadAction::Clear, true));
+            assert_eq!(
+                report().depth_load_promoted_to_clear,
+                1,
+                "one promotion is published"
+            );
+            // Still undefined until a command stores to it, so a second Load is
+            // promoted again.
+            assert_eq!(resolve_depth_load(raw, LoadAction::Load), (LoadAction::Clear, true));
+            note_attachment_defined(raw);
+            assert_eq!(
+                resolve_depth_load(raw, LoadAction::Load),
+                (LoadAction::Load, false),
+                "a stored attachment keeps Load"
+            );
+            assert_eq!(
+                report().depth_load_promoted_to_clear,
+                2,
+                "only the two promoted loads are counted"
+            );
+            forget_attachment(raw);
             reset();
         }
     }
