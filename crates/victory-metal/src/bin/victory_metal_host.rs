@@ -745,6 +745,59 @@ impl DaemonExecutor {
         }
     }
 
+    /// One version 3 execution, with the guest's root-argument plan when the
+    /// submission carried one.
+    fn run_v3(
+        &self,
+        submission: &SubmissionV3,
+        allocations: &HashMap<(u64, u32), VmBufferId>,
+        plan: Option<&victory_metal::root_arguments::RootParameterPlan>,
+    ) -> Result<Reply, MetalError> {
+        let started = Instant::now();
+        let result = DirectMetalTransport::submit_v3_with_root_plan(
+            self.transport.as_ref(),
+            submission,
+            allocations,
+            plan,
+        );
+        self.record_v3(started, submission, &result);
+        self.present_window_frame(submission, &result);
+        // ADR-053: publish the process-wide exact encode counters.
+        let counters = self.transport.encode_counters();
+        if let Ok(mut stats) = self.stats.lock() {
+            stats.draws_encoded = counters.draws;
+            stats.draws_indexed_encoded = counters.draws_indexed;
+            stats.dispatches_encoded = counters.dispatches;
+            stats.mesh_dispatches_encoded = counters.mesh_dispatches;
+            stats.indirect_encoded = counters.indirect;
+            stats.render_passes_encoded = counters.render_passes;
+            stats.clear_ops_folded = counters.clear_ops;
+            let (memory_bound, memory_bytes) = self.transport.memory_space_counters();
+            stats.memory_space_bound = memory_bound;
+            stats.memory_space_bytes = memory_bytes;
+            stats.abi_refusals = self.transport.abi_refusal_count();
+            stats.descriptor_table_inert =
+                self.transport.descriptor_table_inert_acceptance_count();
+            stats.descriptor_table_stale =
+                self.transport.descriptor_table_stale_refusal_count();
+            // ADR-060: title-written vs zero-default root-argument accounting.
+            let abi_bindings = victory_metal::macos::trace::abi_binding_telemetry();
+            stats.abi_bound_parameters = abi_bindings.bound_parameters;
+            stats.abi_unbound_parameters = abi_bindings.unbound_parameters;
+            stats.abi_bound_bytes = abi_bindings.bound_bytes;
+            stats.abi_stale_parameters_dropped = self.transport.abi_stale_parameter_count();
+            if matches!(&result, Ok(reply) if reply.status == ReplyStatus::UnknownHandle) {
+                let site = victory_metal::macos::device::last_unknown_site().to_string();
+                stats.unknown_handle_id = victory_metal::macos::device::last_unknown_id();
+                stats.last_error = Some(format!(
+                    "the executor answered UnknownHandle at {site}"
+                ));
+                stats.unknown_handle_site = Some(site);
+            }
+        }
+        result
+    }
+
     /// Records the AAA stage outcome of one v3 submission.
     ///
     /// `graphics_status` follows the reply of a submission containing a render
@@ -902,46 +955,26 @@ impl BatchExecutor for DaemonExecutor {
         submission: &SubmissionV3,
         allocations: &HashMap<(u64, u32), VmBufferId>,
     ) -> Result<Reply, MetalError> {
-        let started = Instant::now();
-        let result =
-            DirectMetalTransport::submit_v3(self.transport.as_ref(), submission, allocations);
-        self.record_v3(started, submission, &result);
-        self.present_window_frame(submission, &result);
-        // ADR-053: publish the process-wide exact encode counters.
-        let counters = self.transport.encode_counters();
-        if let Ok(mut stats) = self.stats.lock() {
-            stats.draws_encoded = counters.draws;
-            stats.draws_indexed_encoded = counters.draws_indexed;
-            stats.dispatches_encoded = counters.dispatches;
-            stats.mesh_dispatches_encoded = counters.mesh_dispatches;
-            stats.indirect_encoded = counters.indirect;
-            stats.render_passes_encoded = counters.render_passes;
-            stats.clear_ops_folded = counters.clear_ops;
-            let (memory_bound, memory_bytes) = self.transport.memory_space_counters();
-            stats.memory_space_bound = memory_bound;
-            stats.memory_space_bytes = memory_bytes;
-            stats.abi_refusals = self.transport.abi_refusal_count();
-            stats.descriptor_table_inert =
-                self.transport.descriptor_table_inert_acceptance_count();
-            stats.descriptor_table_stale =
-                self.transport.descriptor_table_stale_refusal_count();
-            // ADR-060: title-written vs zero-default root-argument accounting.
-            let abi_bindings = victory_metal::macos::trace::abi_binding_telemetry();
-            stats.abi_bound_parameters = abi_bindings.bound_parameters;
-            stats.abi_unbound_parameters = abi_bindings.unbound_parameters;
-            stats.abi_bound_bytes = abi_bindings.bound_bytes;
-            stats.abi_stale_parameters_dropped = self.transport.abi_stale_parameter_count();
-            if matches!(&result, Ok(reply) if reply.status == ReplyStatus::UnknownHandle) {
-                let site = victory_metal::macos::device::last_unknown_site().to_string();
-                stats.unknown_handle_id = victory_metal::macos::device::last_unknown_id();
-                stats.last_error = Some(format!(
-                    "the executor answered UnknownHandle at {site}"
-                ));
-                stats.unknown_handle_site = Some(site);
-            }
-        }
-        result
+        self.run_v3(submission, allocations, None)
     }
+
+    /// Executes one submission with the guest's root-argument plan.
+    ///
+    /// The trait's default forwards to [`Self::submit_v3`] and therefore drops
+    /// the plan, which is how Cycle 22/23 boots executed every submission with
+    /// `plan_present=false` even though the guest sent one. The daemon is the
+    /// live host, so it must carry the plan to the transport exactly like the
+    /// plan-less `submit_v3` does: same accounting, same window present, same
+    /// counters.
+    fn submit_v3_with_root_plan(
+        &self,
+        submission: &SubmissionV3,
+        allocations: &HashMap<(u64, u32), VmBufferId>,
+        plan: Option<&victory_metal::root_arguments::RootParameterPlan>,
+    ) -> Result<Reply, MetalError> {
+        self.run_v3(submission, allocations, plan)
+    }
+
 
     fn load_pipeline(&self, metallib: &[u8], entry: &str) -> Result<VmPipelineId, MetalError> {
         BatchExecutor::load_pipeline(self.transport.as_ref(), metallib, entry)
