@@ -1300,20 +1300,32 @@ pub struct ComputeTelemetry {
     /// Compute registrations refused because the state carried a malformed
     /// `VCTG` record (truncated, wrong version or a zero dimension).
     pub threadgroup_invalid: u64,
-    /// `Dispatch1d`/`Dispatch3d` commands seen in an accepted submission.
+    /// `Dispatch1d`/`Dispatch3d` commands the host considered; every one is
+    /// either encoded or refused.
     pub dispatch_attempted: u64,
     /// Compute dispatch commands the executor encoded successfully.
     pub dispatch_encoded: u64,
-    /// Compute dispatch commands in a submission the executor refused.
+    /// Compute dispatch commands the host refused (ledger, validation or
+    /// executor). A nonzero value always has at least one named class.
     pub dispatch_refused: u64,
-    /// Refusals by named class (`state`, `stage-set`, `translation`,
-    /// `registration`, `root-signature`).
+    /// Refusals by named class (`ledger`, `pipeline`, `state`, `stage-set`,
+    /// `translation`, `registration`, `root-signature`, `stage-file`,
+    /// `reflection`).
     pub refusal_classes: BTreeMap<&'static str, u64>,
     /// The bounded text of the last compute refusal, when there was one.
     pub last_refusal_reason: Option<String>,
 }
 
 impl ComputeTelemetry {
+    /// True when every counted dispatch refusal also has a named class.
+    ///
+    /// ADR-008 requires a refusal to be named, never silent. A boot must not
+    /// report `compute_dispatches_refused > 0` with an empty
+    /// `compute_refusal_classes` map.
+    pub fn refusals_are_classified(&self) -> bool {
+        self.dispatch_refused == 0 || !self.refusal_classes.is_empty()
+    }
+
     /// The counters as `telemetry.json` members (no trailing comma).
     ///
     /// A telemetry writer interpolates this verbatim, so the additive keys
@@ -1702,7 +1714,7 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// an error, so Boot #38 can separate translated stages, registered PSOs,
     /// threadgroup parsed/missing and dispatch attempted/encoded/refused.
     pub fn compute_telemetry(&self) -> ComputeTelemetry {
-        ComputeTelemetry {
+        let telemetry = ComputeTelemetry {
             stages_translated: self.host_compute_stages_translated,
             pipelines_registered: self.host_compute_pipelines_registered,
             threadgroup_parsed: self.host_compute_threadgroup_parsed,
@@ -1713,7 +1725,12 @@ impl<E: BatchExecutor> IpcHost<E> {
             dispatch_refused: self.host_compute_dispatch_refused,
             refusal_classes: self.host_compute_refusal_classes.clone(),
             last_refusal_reason: self.host_compute_refusal_reason.clone(),
-        }
+        };
+        debug_assert!(
+            telemetry.refusals_are_classified(),
+            "compute dispatches were refused without a named refusal class"
+        );
+        telemetry
     }
 
     /// Counts one named compute refusal class (a static word, never title text).
@@ -1723,6 +1740,40 @@ impl<E: BatchExecutor> IpcHost<E> {
             .and_modify(|count| *count = count.saturating_add(1))
             .or_insert(1);
         self.host_compute_refusal_reason = Some(bounded_gpu_reason(reason));
+    }
+
+    /// Counts a compute dispatch the host examined but did not encode.
+    ///
+    /// `attempted` and `refused` advance together, and the refusal is named in
+    /// [`Self::note_compute_refusal`], so a nonzero `dispatch_refused` can
+    /// never be published with an empty class map (ADR-008).
+    fn note_compute_dispatch_refusal(
+        &mut self,
+        class: &'static str,
+        dispatches: u64,
+        reason: &str,
+    ) {
+        if dispatches == 0 {
+            return;
+        }
+        self.host_compute_dispatch_attempted = self
+            .host_compute_dispatch_attempted
+            .saturating_add(dispatches);
+        self.host_compute_dispatch_refused = self
+            .host_compute_dispatch_refused
+            .saturating_add(dispatches);
+        self.note_compute_refusal(class, reason);
+    }
+
+    /// Number of `Dispatch1d`/`Dispatch3d` commands in a version 3 submission.
+    fn v3_dispatch_count(submission: &SubmissionV3) -> u64 {
+        submission
+            .commands
+            .iter()
+            .filter(|command| {
+                matches!(command, CommandV3::Dispatch1d(_) | CommandV3::Dispatch3d(_))
+            })
+            .count() as u64
     }
 
     /// Title-map delivery counters as one snapshot (ADR-058).
@@ -2441,9 +2492,9 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// and performs no GPU work. A replay of an executed list returns
     /// [`ReplyStatus::AlreadyExecuted`] with zero executions. An executor
     /// failure (including [`MetalError::NotSupported`]) is reported as
-    /// [`ReplyStatus::ExecutionFailed`]; an identity whose execution outcome is
-    /// uncertain stays in flight, mirroring version 2, so it is never executed
-    /// twice.
+    /// [`ReplyStatus::ExecutionFailed`]; a refused claim is released with
+    /// [`ListLedger::release`] so a run of refusals cannot exhaust the live
+    /// bound, while a completed claim is retired with [`ListLedger::complete`].
     ///
     /// When a fence page is registered, a submission that actually reaches the
     /// executor publishes its sequence as `submitted_fence`; only work that is
@@ -2459,6 +2510,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             sequence: submission.sequence,
             status,
         };
+        let dispatches = Self::v3_dispatch_count(submission);
 
         if !self.v3_references_valid(submission) {
             if let Some((class, allocation_id, generation)) = submission
@@ -2479,10 +2531,10 @@ impl<E: BatchExecutor> IpcHost<E> {
                     );
                 }
             }
-            self.note_refusal(
-                ReplyStatus::UnknownHandle,
-                "version 3 submission references an unregistered allocation, texture or sampler",
-            );
+            let reason =
+                "version 3 submission references an unregistered allocation, texture or sampler";
+            self.note_compute_dispatch_refusal("registration", dispatches, reason);
+            self.note_refusal(ReplyStatus::UnknownHandle, reason);
             return response(ReplyStatus::UnknownHandle);
         }
 
@@ -2497,24 +2549,29 @@ impl<E: BatchExecutor> IpcHost<E> {
                 let reply = self.execute_v3_with_fence(submission, &allocations, plan);
                 if reply.status == ReplyStatus::Ok {
                     self.ledger.complete(identity, submission.sequence);
+                } else {
+                    // A named refusal is a resolved outcome: no accepted list
+                    // executed, so the claim must not stay live until the
+                    // ledger refuses every later frame. `release` forgets the
+                    // claim without recording an execution, keeping the list
+                    // retryable.
+                    self.ledger.release(identity, submission.sequence);
                 }
                 reply
             }
             Err(RingError::AlreadyExecuted) => {
-                self.note_refusal(
-                    ReplyStatus::AlreadyExecuted,
-                    format!(
-                        "list {} generation {} was already executed",
-                        identity.list_id, identity.list_generation
-                    ),
+                let reason = format!(
+                    "list {} generation {} was already executed",
+                    identity.list_id, identity.list_generation
                 );
+                self.note_compute_dispatch_refusal("ledger", dispatches, &reason);
+                self.note_refusal(ReplyStatus::AlreadyExecuted, reason);
                 response(ReplyStatus::AlreadyExecuted)
             }
             Err(_) => {
-                self.note_refusal(
-                    ReplyStatus::ExecutionFailed,
-                    "the list ledger refused a claim (capacity)",
-                );
+                let reason = "the list ledger refused a claim (capacity)";
+                self.note_compute_dispatch_refusal("ledger", dispatches, reason);
+                self.note_refusal(ReplyStatus::ExecutionFailed, reason);
                 response(ReplyStatus::ExecutionFailed)
             }
         }
@@ -2563,28 +2620,23 @@ impl<E: BatchExecutor> IpcHost<E> {
         plan: Option<&RootParameterPlan>,
     ) -> Reply {
         // Count the compute dispatch commands this list carries. `attempted`
-        // is every `Dispatch1d`/`Dispatch3d` the guest sent; `encoded` is those
-        // the executor accepted. A boot with `attempted > 0` and `encoded == 0`
-        // therefore names the executor, not the guest registration path.
-        let dispatches = submission
-            .commands
-            .iter()
-            .filter(|command| {
-                matches!(
-                    command,
-                    CommandV3::Dispatch1d(_) | CommandV3::Dispatch3d(_)
-                )
-            })
-            .count() as u64;
-        let reply = match self.executor.submit_v3_with_root_plan(submission, allocations, plan) {
+        // is every `Dispatch1d`/`Dispatch3d` the host considered; `encoded` is
+        // those the executor accepted and `refused` is the rest. A boot with
+        // `attempted > 0` and `encoded == 0` therefore names the executor, not
+        // the guest registration path.
+        let dispatches = Self::v3_dispatch_count(submission);
+        let (reply, refusal_reason) = match self.executor.submit_v3_with_root_plan(
+            submission,
+            allocations,
+            plan,
+        ) {
             Ok(reply) => {
-                if reply.status != ReplyStatus::Ok {
-                    self.note_refusal(
-                        reply.status,
-                        format!("the executor answered {:?}", reply.status),
-                    );
+                let reason = (reply.status != ReplyStatus::Ok)
+                    .then(|| format!("the executor answered {:?}", reply.status));
+                if let Some(reason) = &reason {
+                    self.note_refusal(reply.status, reason);
                 }
-                reply
+                (reply, reason)
             }
             Err(error) => {
                 // The Metal diagnostic (for example `not supported: ...`, a
@@ -2592,22 +2644,32 @@ impl<E: BatchExecutor> IpcHost<E> {
                 // kept for telemetry; the guest status stays ExecutionFailed.
                 let reason = format!("Metal execution failed: {error}");
                 tracing::error!(sequence = submission.sequence, reason = %reason, "Metal submission failed");
-                self.note_refusal(ReplyStatus::ExecutionFailed, reason);
-                Reply {
-                    sequence: submission.sequence,
-                    status: ReplyStatus::ExecutionFailed,
-                }
+                self.note_refusal(ReplyStatus::ExecutionFailed, &reason);
+                (
+                    Reply {
+                        sequence: submission.sequence,
+                        status: ReplyStatus::ExecutionFailed,
+                    },
+                    Some(reason),
+                )
             }
         };
         if dispatches != 0 {
-            self.host_compute_dispatch_attempted =
-                self.host_compute_dispatch_attempted.saturating_add(dispatches);
             if reply.status == ReplyStatus::Ok {
-                self.host_compute_dispatch_encoded =
-                    self.host_compute_dispatch_encoded.saturating_add(dispatches);
+                self.host_compute_dispatch_attempted = self
+                    .host_compute_dispatch_attempted
+                    .saturating_add(dispatches);
+                self.host_compute_dispatch_encoded = self
+                    .host_compute_dispatch_encoded
+                    .saturating_add(dispatches);
             } else {
-                self.host_compute_dispatch_refused =
-                    self.host_compute_dispatch_refused.saturating_add(dispatches);
+                // ADR-008: a refusal is named, never silent. Any dispatch the
+                // executor refuses is classified, so `refusal_classes` cannot
+                // be empty while `dispatch_refused` is nonzero.
+                let reason = refusal_reason
+                    .as_deref()
+                    .unwrap_or("the executor refused the compute dispatch");
+                self.note_compute_dispatch_refusal("pipeline", dispatches, reason);
             }
         }
         reply
@@ -2824,13 +2886,10 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// Executes one submission, enforcing exactly-once for list-bound batches.
     ///
     /// Host-side binding validation (`UnknownHandle`) runs before the ledger
-    /// claim is taken, so a refused batch never consumes a claim. That is the
-    /// observable equivalent of claiming and then releasing: no GPU work runs
-    /// and the same list may be retried with corrected bindings once it passes
-    /// validation. [`ListLedger`] has no separate abort, so only a claim that
-    /// reached execution is retained; it is retired with `complete` on success
-    /// and deliberately left in flight after an uncertain execution failure so
-    /// the list is never executed twice.
+    /// claim is taken, so a refused batch never consumes a claim. A claim that
+    /// did reach the executor is retired with `complete` on success and
+    /// released with [`ListLedger::release`] on a named refusal, so refusals do
+    /// not accumulate live entries; a completed list is never re-executed.
     ///
     /// A replay of an executed list is refused with
     /// [`ReplyStatus::AlreadyExecuted`] and performs no GPU work. A submission
@@ -2858,6 +2917,11 @@ impl<E: BatchExecutor> IpcHost<E> {
                 let reply = self.execute_submission(submission);
                 if reply.status == ReplyStatus::Ok {
                     self.ledger.complete(identity, submission.sequence);
+                } else {
+                    // A refused submission is resolved: release the claim so a
+                    // run of refusals cannot exhaust the live-claim bound and
+                    // poison every later frame.
+                    self.ledger.release(identity, submission.sequence);
                 }
                 reply
             }
@@ -8271,6 +8335,150 @@ exit 0
             stats.compute.last_refusal_reason.as_deref(),
             Some(reason.as_str())
         );
+    }
+
+    /// The class invariant: a bare refused count is not diagnosable, and every
+    /// counted dispatch refusal must arrive with at least one named class.
+    #[test]
+    fn a_nonzero_dispatch_refusal_always_has_a_class() {
+        let mut telemetry = ComputeTelemetry::default();
+        assert!(
+            telemetry.refusals_are_classified(),
+            "zero refusals need no class"
+        );
+        telemetry.dispatch_refused = 3;
+        assert!(
+            !telemetry.refusals_are_classified(),
+            "a bare refusal count must fail the invariant"
+        );
+        telemetry.refusal_classes.insert("ledger", 3);
+        assert!(telemetry.refusals_are_classified());
+    }
+
+    /// An executor refusal of a list carrying a compute dispatch is counted and
+    /// named (`pipeline`), so a boot can no longer report refusals with an
+    /// empty class map. The refused list's ledger claim is released at the same
+    /// time, so the identity stays retryable.
+    #[test]
+    fn a_refused_compute_dispatch_is_classified() {
+        let dir = TestDir::new();
+        dir.write_allocation(ALLOCATION_ID, &vec![0u8; BYTES]);
+        let executor = StubExecutor::new(4096);
+        executor.state().v3_not_supported = true;
+        let server = start(host(&dir, executor));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
+        expect_ack(&mut client, true);
+
+        let identity = list_identity(90, 1);
+        let refused = v3_submission(1, Some(identity), full_binding(BYTES as u64));
+        assert_eq!(
+            roundtrip_v3(&mut client, &refused),
+            Reply {
+                sequence: 1,
+                status: ReplyStatus::ExecutionFailed,
+            }
+        );
+
+        drop(client);
+        let (result, host) = server.handle.join().expect("server thread");
+        result.expect("session succeeds");
+        let stats = host.session_stats();
+        assert_eq!(stats.compute.dispatch_attempted, 1);
+        assert_eq!(stats.compute.dispatch_encoded, 0);
+        assert_eq!(stats.compute.dispatch_refused, 1);
+        assert_eq!(
+            stats.compute.refusal_classes.get("pipeline"),
+            Some(&1),
+            "a refused dispatch must name its class"
+        );
+        assert!(stats.compute.refusals_are_classified());
+        assert!(
+            stats
+                .compute
+                .last_refusal_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("synthetic v3 refusal")
+        );
+    }
+
+    /// A refused list submission releases its ledger claim. More refusals than
+    /// the live-claim bound must not exhaust the ledger: the submission after
+    /// them still reaches the executor.
+    #[test]
+    fn refused_v3_list_submissions_release_their_claim() {
+        use crate::cmdlist::LEDGER_INFLIGHT_CAPACITY;
+
+        let dir = TestDir::new();
+        dir.write_allocation(ALLOCATION_ID, &vec![0u8; BYTES]);
+        let executor = StubExecutor::new(4096);
+        {
+            let mut state = executor.state();
+            for index in 0..LEDGER_INFLIGHT_CAPACITY {
+                state
+                    .v3_failure_reasons
+                    .push(format!("synthetic refusal {index}"));
+            }
+        }
+        let server = start(host(&dir, executor));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+        write_frame(
+            &mut client,
+            KIND_REGISTER,
+            &registration(ALLOCATION_ID, BYTES as u64),
+        )
+        .expect("send register");
+        expect_ack(&mut client, true);
+
+        for index in 0..LEDGER_INFLIGHT_CAPACITY {
+            let sequence = u32::try_from(index).expect("small index") + 1;
+            let identity = list_identity(1000 + index as u64, 1);
+            let refused = v3_submission(sequence, Some(identity), full_binding(BYTES as u64));
+            assert_eq!(
+                roundtrip_v3(&mut client, &refused).status,
+                ReplyStatus::ExecutionFailed,
+                "refusal {index}"
+            );
+        }
+
+        let sequence = u32::try_from(LEDGER_INFLIGHT_CAPACITY).expect("small bound") + 1;
+        let accepted = v3_submission(
+            sequence,
+            Some(list_identity(9000, 1)),
+            full_binding(BYTES as u64),
+        );
+        assert_eq!(
+            roundtrip_v3(&mut client, &accepted),
+            Reply {
+                sequence,
+                status: ReplyStatus::Ok,
+            },
+            "refused claims must not exhaust the live ledger"
+        );
+
+        drop(client);
+        let (result, host) = server.handle.join().expect("server thread");
+        result.expect("session succeeds");
+        let stats = host.session_stats();
+        assert_eq!(stats.refused_submissions, LEDGER_INFLIGHT_CAPACITY as u64);
+        assert_eq!(
+            stats.compute.dispatch_refused,
+            LEDGER_INFLIGHT_CAPACITY as u64
+        );
+        assert_eq!(stats.compute.dispatch_encoded, 1);
+        assert_eq!(
+            stats.compute.refusal_classes.get("pipeline"),
+            Some(&(LEDGER_INFLIGHT_CAPACITY as u64))
+        );
+        assert_eq!(host.executor.state().v3_executions, 1);
     }
 
     fn title_range(allocation_id: u64) -> crate::title_map::Range {
