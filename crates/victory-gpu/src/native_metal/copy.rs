@@ -1,0 +1,396 @@
+#![cfg(any(windows, test, target_os = "macos"))]
+//! Guest half of the xmem -> texture upload seam (ADR-069, texture half).
+//!
+//! A title can write a texture's contents into guest RAM (a mapped upload
+//! heap, a `DStorage`-style CPU write) and then sample that texture. The host
+//! registers the texture handle without a guest address, so the guest is the
+//! only side that can name the bytes. This module turns one guest byte range
+//! plus one destination subresource into the existing version 3
+//! `CopyBufferToTexture` command:
+//!
+//! 1. [`register_guest_buffer`] resolves the range to a share allocation and
+//!    registers it with the host (kind 2), exactly as a buffer binding does;
+//! 2. [`plan_guest_texture_upload`] validates the range and computes the
+//!    in-allocation byte offset, the pitch and the destination box;
+//! 3. [`MetalProducer::copy_buffer_to_texture`] records the command, so the
+//!    wire encoding is the one the producer already owns (no second framing);
+//! 4. the producer's own [`WireV3Sink`] submission carries it.
+//!
+//! Nothing here reads the guest bytes: the host performs the copy from the
+//! registered share file. An unregistered or unrepresentable range is a named
+//! [`GuestTextureUploadError`], never a silent skip.
+
+use victory_metal::wire::Reply;
+use victory_metal::wire_v3::TextureSubresource;
+
+use crate::native_metal::bindings::{GuestRange, PAGE};
+use crate::native_metal::producer::{MetalProducer, ProducerError, ResourceId, WireV3Sink};
+use crate::native_metal::queue::{BufferRegistrationError, register_guest_buffer};
+
+/// One guest CPU-written texture upload.
+///
+/// `guest_address` is the GPU virtual address of the first source row and
+/// `guest_len` its byte extent; both name a range the installed
+/// [`GuestRangeResolver`](crate::native_metal::bindings::GuestRangeResolver)
+/// can resolve. `destination` is the host-registered texture allocation and
+/// the exact mip/slice the box writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestTextureUpload {
+    /// Guest GPU virtual address of the first source row; never zero.
+    pub guest_address: u64,
+    /// Byte length of the pitched source data; never zero.
+    pub guest_len: u64,
+    /// Command-list identity the upload is submitted under.
+    pub list_id: u64,
+    /// Command-list generation; never zero.
+    pub list_generation: u32,
+    /// Destination texture subresource.
+    pub destination: TextureSubresource,
+    /// Source row pitch in bytes; never zero.
+    pub bytes_per_row: u32,
+    /// Destination box size in texels; every component nonzero and depth 1.
+    pub extent: [u32; 3],
+    /// Destination box origin in texels.
+    pub origin: [u32; 3],
+}
+
+/// The validated shape of one guest upload, before any command exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestTextureUploadPlan {
+    /// Share allocation id the source range resolved to.
+    pub allocation_id: u64,
+    /// Allocation generation the host registered.
+    pub generation: u32,
+    /// Byte offset of the first source row inside the share allocation.
+    pub source_offset: u64,
+    /// Source row pitch in bytes.
+    pub bytes_per_row: u32,
+    /// Destination box size in texels.
+    pub extent: [u32; 3],
+    /// Destination box origin in texels.
+    pub origin: [u32; 3],
+    /// Destination texture subresource.
+    pub destination: TextureSubresource,
+}
+
+/// Why a guest texture upload could not be planned or issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestTextureUploadError {
+    /// The guest range names no registered share allocation.
+    UnregisteredRange {
+        /// Guest GPU virtual address the upload named.
+        address: u64,
+        /// Byte length the upload named.
+        len: u64,
+    },
+    /// The range or box cannot be carried as one pitched copy.
+    InvalidRange(&'static str),
+    /// The share allocation could not be registered with the host.
+    Registration(BufferRegistrationError),
+    /// The producer or its sink refused the copy.
+    Producer(ProducerError),
+}
+
+impl std::fmt::Display for GuestTextureUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnregisteredRange { address, len } => write!(
+                f,
+                "guest upload 0x{address:x}+{len} does not resolve to a registered share allocation"
+            ),
+            Self::InvalidRange(why) => write!(f, "guest upload cannot be carried: {why}"),
+            Self::Registration(error) => write!(f, "{error}"),
+            Self::Producer(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for GuestTextureUploadError {}
+
+impl From<BufferRegistrationError> for GuestTextureUploadError {
+    fn from(error: BufferRegistrationError) -> Self {
+        Self::Registration(error)
+    }
+}
+
+impl From<ProducerError> for GuestTextureUploadError {
+    fn from(error: ProducerError) -> Self {
+        Self::Producer(error)
+    }
+}
+
+/// Validates one guest upload against the registered range it resolved to.
+///
+/// `None` is the unregistered case: the guest range did not resolve to a share
+/// allocation, so no submission could name it. The in-allocation offset is
+/// `byte_offset + (address & (PAGE - 1))`, the same relation a root buffer view
+/// uses, so an unaligned address stays exact.
+pub fn plan_guest_texture_upload(
+    range: Option<&GuestRange>,
+    request: &GuestTextureUpload,
+) -> Result<GuestTextureUploadPlan, GuestTextureUploadError> {
+    let Some(range) = range else {
+        return Err(GuestTextureUploadError::UnregisteredRange {
+            address: request.guest_address,
+            len: request.guest_len,
+        });
+    };
+    if request.guest_address == 0 {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "the guest upload address is zero",
+        ));
+    }
+    if request.guest_len == 0 {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "the guest upload byte range is empty",
+        ));
+    }
+    if request.bytes_per_row == 0 {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "the guest upload row pitch is zero",
+        ));
+    }
+    if request.extent.contains(&0) {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "the guest upload box has a zero extent",
+        ));
+    }
+    if request.extent[2] != 1 {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "a guest upload covers exactly one destination depth slice",
+        ));
+    }
+    if request.destination.allocation_id == 0 || request.destination.generation == 0 {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "the destination texture identity is zero",
+        ));
+    }
+
+    let within = request.guest_address & (PAGE - 1);
+    let end =
+        within
+            .checked_add(request.guest_len)
+            .ok_or(GuestTextureUploadError::InvalidRange(
+                "the guest upload range overflows",
+            ))?;
+    if end > range.size {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "the guest range leaves the backing window it resolved to",
+        ));
+    }
+    let source_offset =
+        range
+            .byte_offset
+            .checked_add(within)
+            .ok_or(GuestTextureUploadError::InvalidRange(
+                "the guest upload offset overflows",
+            ))?;
+    if !source_offset.is_multiple_of(4) {
+        return Err(GuestTextureUploadError::InvalidRange(
+            "the guest upload offset is not 4-byte aligned",
+        ));
+    }
+
+    Ok(GuestTextureUploadPlan {
+        allocation_id: range.allocation_id,
+        generation: range.generation,
+        source_offset,
+        bytes_per_row: request.bytes_per_row,
+        extent: request.extent,
+        origin: request.origin,
+        destination: request.destination,
+    })
+}
+
+/// Records and submits one upload for an already registered range.
+///
+/// This is the seam the tests drive directly: it does no resolution, so a
+/// recorded sink sees exactly the version 3 submission the producer builds.
+fn submit_resolved_upload<S: WireV3Sink + ?Sized>(
+    sink: &mut S,
+    range: &GuestRange,
+    request: &GuestTextureUpload,
+) -> Result<Reply, GuestTextureUploadError> {
+    let plan = plan_guest_texture_upload(Some(range), request)?;
+    let source = ResourceId::new(plan.allocation_id, plan.generation)?;
+    let mut producer = MetalProducer::new(request.list_id, request.list_generation)?;
+    producer.copy_buffer_to_texture(
+        source,
+        plan.destination,
+        plan.source_offset,
+        plan.bytes_per_row,
+        plan.extent,
+        plan.origin,
+    )?;
+    // `MetalProducer::submit` already maps a non-`Ok` host status to
+    // `ProducerError::SinkRejected`; no second status check belongs here.
+    producer
+        .submit(sink)
+        .map_err(GuestTextureUploadError::Producer)
+}
+
+/// Resolves a guest byte range and submits one buffer -> texture copy.
+///
+/// The share allocation is registered first (idempotent for a range another
+/// bind already registered), then the copy is recorded through the producer
+/// and carried by `sink`. The host performs the copy from the share file, so
+/// this function never dereferences `guest_address`.
+pub fn upload_guest_texture_range<S: WireV3Sink + ?Sized>(
+    sink: &mut S,
+    request: &GuestTextureUpload,
+) -> Result<Reply, GuestTextureUploadError> {
+    let range = register_guest_buffer(request.guest_address, request.guest_len)?;
+    submit_resolved_upload(sink, &range, request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_metal::producer::RecordingSink;
+    use victory_metal::wire::ReplyStatus;
+    use victory_metal::wire_v3::CommandV3;
+
+    const ALLOCATION: u64 = 7;
+
+    fn registered(byte_offset: u64) -> GuestRange {
+        GuestRange {
+            allocation_id: ALLOCATION,
+            generation: 1,
+            byte_offset,
+            size: PAGE,
+        }
+    }
+
+    fn request(address: u64, len: u64) -> GuestTextureUpload {
+        GuestTextureUpload {
+            guest_address: address,
+            guest_len: len,
+            list_id: 3,
+            list_generation: 1,
+            destination: TextureSubresource {
+                allocation_id: 11,
+                generation: 1,
+                mip_level: 2,
+                slice: 1,
+            },
+            bytes_per_row: 256,
+            extent: [4, 4, 1],
+            origin: [1, 2, 0],
+        }
+    }
+
+    #[test]
+    fn an_unregistered_guest_range_is_refused_by_name() {
+        let error = plan_guest_texture_upload(None, &request(0x1000, 4096))
+            .expect_err("an unregistered range cannot be uploaded");
+        assert_eq!(
+            error,
+            GuestTextureUploadError::UnregisteredRange {
+                address: 0x1000,
+                len: 4096,
+            }
+        );
+        assert!(error.to_string().contains("does not resolve"));
+    }
+
+    #[test]
+    fn a_registered_range_plans_the_exact_copy_shape() {
+        // The second share page carries the data, the guest address is 0x41c
+        // bytes into it.
+        let range = registered(2 * PAGE);
+        let plan = plan_guest_texture_upload(Some(&range), &request(0x41c, 4096))
+            .expect("a registered range with a 4-byte aligned offset");
+        assert_eq!(plan.allocation_id, ALLOCATION);
+        assert_eq!(plan.generation, 1);
+        assert_eq!(plan.source_offset, 2 * PAGE + 0x41c);
+        assert_eq!(plan.bytes_per_row, 256);
+        assert_eq!(plan.extent, [4, 4, 1]);
+        assert_eq!(plan.origin, [1, 2, 0]);
+        assert_eq!(plan.destination.allocation_id, 11);
+        assert_eq!(plan.destination.mip_level, 2);
+        assert_eq!(plan.destination.slice, 1);
+    }
+
+    #[test]
+    fn a_registered_range_issues_one_buffer_to_texture_command() {
+        let mut sink = RecordingSink::new();
+        let reply = submit_resolved_upload(&mut sink, &registered(0), &request(0x40, 4096))
+            .expect("a registered upload must be expressible");
+        assert_eq!(reply.status, ReplyStatus::Ok);
+        let submissions = sink.submissions();
+        assert_eq!(submissions.len(), 1, "one submission per upload");
+        assert_eq!(submissions[0].commands.len(), 1, "one copy command");
+        match &submissions[0].commands[0] {
+            CommandV3::CopyBufferToTexture(copy) => {
+                assert_eq!(copy.allocation_id, ALLOCATION);
+                assert_eq!(copy.generation, 1);
+                assert_eq!(copy.destination_allocation_id, 11);
+                assert_eq!(copy.destination_generation, 1);
+                assert_eq!(copy.offset, 0x40);
+                assert_eq!(copy.bytes_per_row, 256);
+                assert_eq!(copy.bytes_per_image, 0);
+                assert_eq!(copy.extent, [4, 4, 1]);
+                assert_eq!(copy.origin, [1, 2, 0]);
+                assert_eq!(copy.mip_level, 2);
+                assert_eq!(copy.slice, 1);
+            }
+            other => panic!("expected one CopyBufferToTexture, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_range_that_leaves_its_backing_window_is_refused() {
+        let range = registered(0);
+        let error = plan_guest_texture_upload(Some(&range), &request(PAGE - 4, 16))
+            .expect_err("the range must stay inside the resolved window");
+        assert_eq!(
+            error,
+            GuestTextureUploadError::InvalidRange(
+                "the guest range leaves the backing window it resolved to"
+            )
+        );
+    }
+
+    #[test]
+    fn a_misaligned_deep_or_empty_upload_is_refused_before_any_command() {
+        let range = registered(0);
+        let planar = plan_guest_texture_upload(Some(&range), &request(0x42, 4096))
+            .expect_err("a 2-byte-aligned source offset cannot be copied");
+        assert_eq!(
+            planar,
+            GuestTextureUploadError::InvalidRange("the guest upload offset is not 4-byte aligned")
+        );
+
+        let mut deep = request(0x40, 4096);
+        deep.extent = [4, 4, 2];
+        assert_eq!(
+            plan_guest_texture_upload(Some(&range), &deep).expect_err("one depth slice per copy"),
+            GuestTextureUploadError::InvalidRange(
+                "a guest upload covers exactly one destination depth slice"
+            )
+        );
+
+        assert_eq!(
+            plan_guest_texture_upload(Some(&range), &request(0x40, 0))
+                .expect_err("an empty range is not a copy"),
+            GuestTextureUploadError::InvalidRange("the guest upload byte range is empty")
+        );
+        assert_eq!(
+            plan_guest_texture_upload(Some(&range), &request(0, 4096))
+                .expect_err("a zero address is not a range"),
+            GuestTextureUploadError::InvalidRange("the guest upload address is zero")
+        );
+    }
+
+    #[test]
+    fn a_zero_destination_identity_is_refused() {
+        let range = registered(0);
+        let mut unbound = request(0x40, 4096);
+        unbound.destination.allocation_id = 0;
+        assert_eq!(
+            plan_guest_texture_upload(Some(&range), &unbound)
+                .expect_err("the destination texture must be named"),
+            GuestTextureUploadError::InvalidRange("the destination texture identity is zero")
+        );
+    }
+}

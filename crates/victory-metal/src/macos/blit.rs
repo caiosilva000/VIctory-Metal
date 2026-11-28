@@ -22,6 +22,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::macos::device::DirectMetalTransport;
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
+use crate::macos::registry::TextureFormat;
 use crate::macos::render::{PixelFormat, RenderTarget};
 use crate::transport::MetalError;
 
@@ -606,6 +607,201 @@ pub(crate) fn copy_buffer_to_texture(
     Ok(())
 }
 
+/// Exact row layout of one texel box in a texture's storage format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RegionLayout {
+    /// Exact bytes one copied row occupies, without any pitch padding.
+    pub(crate) row_bytes: usize,
+    /// Byte alignment one row pitch and source offset must respect: one texel
+    /// for an uncompressed format, one 4x4 block for a BC format.
+    pub(crate) alignment: usize,
+}
+
+/// Exact row layout of `size` texels starting at `origin` in `format`.
+///
+/// A depth/stencil format has no CPU texel layout here and is
+/// [`MetalError::NotSupported`]. A block-compressed box must cover whole 4x4
+/// blocks in X and Y: Metal refuses a partially covered block, so the origin
+/// and extent are checked before any encoder call.
+pub(crate) fn region_layout(
+    format: TextureFormat,
+    origin: [usize; 3],
+    size: [usize; 3],
+) -> Result<RegionLayout, MetalError> {
+    if size.contains(&0) {
+        return Err(MetalError::InvalidArg(
+            "texture region width, height and depth must be nonzero",
+        ));
+    }
+    if format.is_depth_stencil() {
+        return Err(MetalError::NotSupported(
+            "a depth or stencil texture has no CPU texel byte layout",
+        ));
+    }
+    if let Some(bytes_per_pixel) = format.bytes_per_pixel() {
+        let alignment = bytes_per_pixel as usize;
+        let row_bytes = size[0]
+            .checked_mul(alignment)
+            .ok_or(MetalError::InvalidArg("texture row size overflows usize"))?;
+        return Ok(RegionLayout {
+            row_bytes,
+            alignment,
+        });
+    }
+    let block_bytes = format.block_bytes().ok_or(MetalError::NotSupported(
+        "texture format has no texel byte layout",
+    ))? as usize;
+    for axis in 0..2 {
+        if !origin[axis].is_multiple_of(4) || !size[axis].is_multiple_of(4) {
+            return Err(MetalError::InvalidArg(
+                "a block-compressed region must cover whole 4x4 blocks",
+            ));
+        }
+    }
+    let row_bytes = (size[0] / 4)
+        .checked_mul(block_bytes)
+        .ok_or(MetalError::InvalidArg("texture row size overflows usize"))?;
+    Ok(RegionLayout {
+        row_bytes,
+        alignment: block_bytes,
+    })
+}
+
+/// Validates one CPU byte range against the destination box it uploads.
+///
+/// Returns the exact row size. The pitch must be at least one exact row,
+/// aligned to one texel (or one BC block), and `len` must cover the pitched
+/// rows plus the exact bytes of the final row. `size[2]` must be one: the seam
+/// copies one destination depth slice per call, so a deeper box is a named
+/// error rather than a silently truncated copy.
+fn upload_layout(
+    format: TextureFormat,
+    origin: [usize; 3],
+    size: [usize; 3],
+    bytes_per_row: usize,
+    len: usize,
+) -> Result<usize, MetalError> {
+    if size[2] != 1 {
+        return Err(MetalError::InvalidArg(
+            "a CPU upload covers exactly one destination depth slice",
+        ));
+    }
+    let layout = region_layout(format, origin, size)?;
+    if bytes_per_row == 0 {
+        return Err(MetalError::InvalidArg(
+            "texture upload row pitch must be nonzero",
+        ));
+    }
+    if bytes_per_row < layout.row_bytes {
+        return Err(MetalError::InvalidArg(
+            "texture upload row pitch is smaller than one exact row",
+        ));
+    }
+    if !bytes_per_row.is_multiple_of(layout.alignment) {
+        return Err(MetalError::InvalidArg(
+            "texture upload row pitch is not aligned to one texel or block",
+        ));
+    }
+    // A block-compressed copy has one buffer row per 4x4 block row, so an
+    // 8-texel-tall BC box is two buffer rows, not eight.
+    let rows = if format.is_block_compressed() {
+        size[1] / 4
+    } else {
+        size[1]
+    };
+    let needed = bytes_per_row
+        .checked_mul(rows - 1)
+        .and_then(|pitched_rows| pitched_rows.checked_add(layout.row_bytes))
+        .ok_or(MetalError::InvalidArg(
+            "texture upload byte range overflows",
+        ))?;
+    if len < needed {
+        return Err(MetalError::InvalidArg(
+            "the CPU byte range is smaller than the pitched upload box",
+        ));
+    }
+    Ok(layout.row_bytes)
+}
+
+/// Uploads a host byte range into one texture subresource (ADR-069).
+///
+/// The bytes are staged into a shared `MTLBuffer` and encoded with the same
+/// `copyFromBuffer:...toTexture:...` selector as [`copy_buffer_to_texture`];
+/// the caller owns the command buffer and must commit and complete it before
+/// the texture is read. `bytes` is host memory: this function never
+/// dereferences a guest address, so an xmem-backed texture must first copy or
+/// otherwise resolve its guest range to host bytes.
+///
+/// The live texture's pixel format decides the exact row size, so a format
+/// without a CPU texel layout (depth/stencil) is [`MetalError::NotSupported`].
+/// An out-of-range subresource or box, a short pitch or a short byte range is
+/// a named [`MetalError`], never a silent no-op.
+pub(crate) fn upload_texture_bytes(
+    enc: objc::Id,
+    texture: objc::Id,
+    subresource: TextureSubresourceRef,
+    bytes: &[u8],
+    bytes_per_row: usize,
+    origin: [usize; 3],
+    size: [usize; 3],
+) -> Result<(), MetalError> {
+    if enc.is_null() {
+        return Err(MetalError::InternalError("blit encoder is nil".to_string()));
+    }
+    if bytes.is_empty() {
+        return Err(MetalError::InvalidArg("texture upload byte range is empty"));
+    }
+    let geometry = validate_subresource("destination", subresource)?;
+    validate_box("destination", subresource, origin, size)?;
+    let format = TextureFormat::from_mtl_pixel_format(geometry.pixel_format).ok_or(
+        MetalError::NotSupported("texture pixel format has no CPU upload layout"),
+    )?;
+    upload_layout(format, origin, size, bytes_per_row, bytes.len())?;
+
+    // Stage into a shared buffer so the GPU reads host bytes without a
+    // second copy on the guest side. The blit encoder references the buffer
+    // until the command buffer completes, so releasing our +1 here is safe.
+    // SAFETY: `texture` is live; `device` is its MTLDevice property.
+    let device = unsafe { objc::msg_send_id_0(texture, objc::sel(c"device")) };
+    if device.is_null() {
+        return Err(MetalError::InternalError(
+            "MTLTexture.device is nil".to_string(),
+        ));
+    }
+    // SAFETY: `device` is live, `bytes.len()` is nonzero, and storage mode `0`
+    // is `MTLResourceStorageModeShared`; the result is retained (+1).
+    let buffer =
+        ObjcObject::from_retained(unsafe { objc::msg_send_new_buffer(device, bytes.len(), 0) })
+            .ok_or_else(|| {
+                MetalError::InternalError("texture upload staging buffer is null".to_string())
+            })?;
+    // SAFETY: a shared buffer exposes writable `contents` for its length.
+    let contents = unsafe { objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents")) };
+    if contents.is_null() {
+        return Err(MetalError::InternalError(
+            "texture upload staging buffer has no CPU-visible contents".to_string(),
+        ));
+    }
+    // SAFETY: `bytes` is valid for `bytes.len()` reads and `contents` is
+    // writable for the same length; the ranges do not overlap.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), bytes.len());
+    }
+
+    copy_buffer_to_texture(
+        enc,
+        &BufferTextureCopy {
+            buffer: buffer.as_raw(),
+            source_offset: 0,
+            bytes_per_row,
+            bytes_per_image: 0,
+            destination: subresource,
+            destination_origin: origin,
+            size,
+        },
+    )
+}
+
 /// Validates a multisample resolve against both live textures.
 pub(crate) fn validate_resolve(
     source: TextureSubresourceRef,
@@ -840,6 +1036,110 @@ pub fn create_multisample_render_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::registry::TextureFormat;
+
+    /// Exact rows, padded pitches, block layouts and every rejection the seam
+    /// makes before an encoder selector exists.
+    #[test]
+    fn upload_layout_accepts_padded_pitches_and_rejects_short_ranges() {
+        let rgba8 = TextureFormat::Rgba8Unorm;
+        // Width 6 is 24 exact bytes; pitch 32 is legal padding.
+        assert_eq!(
+            upload_layout(rgba8, [0, 0, 0], [6, 5, 1], 32, 32 * 4 + 24)
+                .expect("a padded pitch with a full final row"),
+            24
+        );
+        assert!(upload_layout(rgba8, [0, 0, 0], [6, 5, 1], 32, 32 * 4 + 23).is_err());
+        // A pitch below one exact row, misaligned, or zero is named.
+        assert!(upload_layout(rgba8, [0, 0, 0], [6, 5, 1], 20, 4096).is_err());
+        assert!(upload_layout(rgba8, [0, 0, 0], [6, 5, 1], 30, 4096).is_err());
+        assert!(upload_layout(rgba8, [0, 0, 0], [6, 5, 1], 0, 4096).is_err());
+        // One call copies one destination depth slice.
+        assert!(upload_layout(rgba8, [0, 0, 0], [6, 5, 2], 32, 1 << 20).is_err());
+    }
+
+    #[test]
+    fn upload_layout_handles_rgba16f_and_block_compressed_rows() {
+        let rgba16f = TextureFormat::Rgba16Float;
+        // 5 texels * 8 bytes = 40 exact bytes; 48 is a legal pitch.
+        assert_eq!(
+            upload_layout(rgba16f, [0, 0, 0], [5, 3, 1], 48, 48 * 2 + 40)
+                .expect("an 8-byte texel pitch"),
+            40
+        );
+        // 44 is not a multiple of the 8-byte texel.
+        assert!(upload_layout(rgba16f, [0, 0, 0], [5, 3, 1], 44, 4096).is_err());
+
+        let bc1 = TextureFormat::Bc1Rgba;
+        // 8x8 is 2x2 blocks: 16 bytes per block row, two block rows of data.
+        assert_eq!(
+            upload_layout(bc1, [0, 0, 0], [8, 8, 1], 16, 16 * 1 + 16)
+                .expect("a block-aligned BC1 box"),
+            16
+        );
+        // A 6-wide or 6-tall box does not cover whole blocks.
+        assert!(upload_layout(bc1, [0, 0, 0], [6, 8, 1], 16, 4096).is_err());
+        assert!(upload_layout(bc1, [2, 0, 0], [4, 4, 1], 8, 8).is_err());
+        assert!(upload_layout(bc1, [4, 0, 0], [4, 4, 1], 8, 8).is_ok());
+
+        let bc3 = TextureFormat::Bc3Rgba;
+        // 16 bytes per block: an 8-wide row is 32 bytes, one block row.
+        assert_eq!(
+            upload_layout(bc3, [0, 0, 0], [8, 4, 1], 32, 32).expect("a BC3 block row"),
+            32
+        );
+
+        // A depth format has no CPU texel layout at all.
+        assert!(matches!(
+            upload_layout(TextureFormat::Depth32Float, [0, 0, 0], [4, 4, 1], 16, 64),
+            Err(MetalError::NotSupported(_))
+        ));
+    }
+
+    #[test]
+    fn upload_texture_bytes_rejects_nil_resources_and_empty_bytes() {
+        let subresource = TextureSubresourceRef {
+            texture: std::ptr::null_mut(),
+            slice: 0,
+            level: 0,
+        };
+        assert!(matches!(
+            upload_texture_bytes(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                subresource,
+                &[1, 2, 3, 4],
+                4,
+                [0; 3],
+                [1, 1, 1],
+            ),
+            Err(MetalError::InternalError(_))
+        ));
+        assert!(matches!(
+            upload_texture_bytes(
+                0x10 as objc::Id,
+                std::ptr::null_mut(),
+                subresource,
+                &[],
+                4,
+                [0; 3],
+                [1, 1, 1],
+            ),
+            Err(MetalError::InvalidArg("texture upload byte range is empty"))
+        ));
+        assert!(matches!(
+            upload_texture_bytes(
+                0x10 as objc::Id,
+                std::ptr::null_mut(),
+                subresource,
+                &[1, 2, 3, 4],
+                4,
+                [0; 3],
+                [1, 1, 1],
+            ),
+            Err(MetalError::InvalidArg("texture is nil"))
+        ));
+    }
 
     #[test]
     fn macos_blit_level_extent_halves_and_floors_at_one() {
