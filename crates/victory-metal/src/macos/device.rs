@@ -35,6 +35,7 @@ use crate::macos::residency::ResidencySet;
 use crate::macos::retire::{BackpressureBudget, RetireQueue};
 use crate::macos::state::{self, DepthStencilCache, RasterizerSource};
 use crate::macos::texture::VmTextureId;
+use crate::macos::trace;
 use crate::macos::{blit, indirect};
 use crate::root_arguments::{PlanArgumentKind, RootParameterPlan, RootPlanEntry};
 use crate::transport::{MetalError, MetalTransport};
@@ -6398,11 +6399,20 @@ fn planned_root_parameter(
         return match fallback_root_argument(abi, wire_slot, site.kind) {
             Some(slot) => {
                 transport.count_plan_fallback();
-                note_plan_fallback(pipeline_id, site.domain, wire_slot, entry, slot);
+                note_plan_fallback(abi, pipeline_id, site.domain, wire_slot, entry, slot);
                 Ok(slot)
             }
             None => {
                 transport.count_abi_refusal();
+                note_root_argument_census(
+                    abi,
+                    pipeline_id,
+                    site.domain,
+                    wire_slot,
+                    entry.kind,
+                    trace::OUTCOME_REFUSED,
+                    trace::ROOT_REASON_PLAN_KIND_MISMATCH,
+                );
                 root_refusal_census::note(
                     site.domain,
                     wire_slot,
@@ -6418,11 +6428,20 @@ fn planned_root_parameter(
         PlannedArgument::Declared(slot) => Ok(slot),
         PlannedArgument::Fallback(slot) => {
             transport.count_plan_fallback();
-            note_plan_fallback(pipeline_id, site.domain, wire_slot, entry, slot);
+            note_plan_fallback(abi, pipeline_id, site.domain, wire_slot, entry, slot);
             Ok(slot)
         }
         PlannedArgument::Unresolved => {
             transport.count_abi_refusal();
+            note_root_argument_census(
+                abi,
+                pipeline_id,
+                site.domain,
+                wire_slot,
+                entry.kind,
+                trace::OUTCOME_REFUSED,
+                trace::ROOT_REASON_PLAN_IDENTITY_UNDECLARED,
+            );
             let reason = undeclared_plan_refusal(site.domain);
             root_refusal_census::note(
                 site.domain,
@@ -7057,6 +7076,55 @@ fn bindable_root_kind_count(abi: &PipelineAbi, kind: PlanArgumentKind) -> usize 
     identities.len()
 }
 
+/// Declared `[constants, views, tables]` of the bound pipeline, summed over the
+/// stage layouts.
+///
+/// These are the bindable declarations the resolver decides on (the same set
+/// [`bindable_root_kind_count`] reads), so the census publishes what the host
+/// could actually fill rather than a map-only identity no shader can read.
+fn declared_root_shape(abi: &PipelineAbi) -> [u16; 3] {
+    let mut counts = [0u16; 3];
+    for parameter in abi
+        .layouts()
+        .flat_map(|layout| layout.parameters().iter())
+    {
+        let index = match parameter.kind() {
+            RootParameterKind::Constants => 0,
+            RootParameterKind::ConstantBufferView
+            | RootParameterKind::ShaderResourceView
+            | RootParameterKind::UnorderedAccessView => 1,
+            RootParameterKind::DescriptorTable(_) => 2,
+        };
+        counts[index] = counts[index].saturating_add(1);
+    }
+    counts
+}
+
+/// Counts one root-argument decision in the bounded telemetry census.
+///
+/// The identity is exactly what the resolver decided on - pipeline, domain, wire
+/// slot, plan kind - plus the fixed outcome/reason words and the bound
+/// pipeline's declared shape. No title text, bytes or paths can reach it.
+fn note_root_argument_census(
+    abi: &PipelineAbi,
+    pipeline_id: u64,
+    domain: RootDomain,
+    wire_slot: u16,
+    plan_kind: PlanArgumentKind,
+    outcome: &'static str,
+    reason: &'static str,
+) {
+    trace::note_root_argument(trace::RootArgumentKey::new(
+        pipeline_id,
+        domain.noun(),
+        wire_slot,
+        trace::plan_kind_word(plan_kind),
+        outcome,
+        reason,
+        declared_root_shape(abi),
+    ));
+}
+
 /// Accepts one wire root-constants write inertly when, and only when, no stage
 /// layout of the bound pipeline declares a constants parameter the host can fill.
 ///
@@ -7088,6 +7156,15 @@ fn accept_inert_undeclared_constants(
         return false;
     }
     transport.count_inert_undeclared_constants();
+    note_root_argument_census(
+        abi,
+        pipeline_id,
+        domain,
+        wire_slot,
+        PlanArgumentKind::Constants,
+        trace::OUTCOME_INERT,
+        trace::ROOT_REASON_NO_DECLARED_PARAMETER,
+    );
     note_inert_root_argument(pipeline_id, domain, wire_slot, PlanArgumentKind::Constants);
     true
 }
@@ -7122,12 +7199,22 @@ fn note_inert_root_argument(
 /// own identity and the parameter the ladder bound. A boot log therefore shows
 /// which entries were rerouted and onto what; no title text is reproduced.
 fn note_plan_fallback(
+    abi: &PipelineAbi,
     pipeline_id: u64,
     domain: RootDomain,
     wire_slot: u16,
     entry: &RootPlanEntry,
     bound: RootParameterSlot,
 ) {
+    note_root_argument_census(
+        abi,
+        pipeline_id,
+        domain,
+        wire_slot,
+        entry.kind,
+        trace::OUTCOME_FALLBACK,
+        trace::ROOT_REASON_PLAN_IDENTITY_UNDECLARED,
+    );
     use std::sync::atomic::{AtomicU64, Ordering};
     static NOTES: AtomicU64 = AtomicU64::new(0);
     if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
