@@ -3118,16 +3118,63 @@ fn sorted_merge(target: &mut Vec<usize>, extra: &mut Vec<usize>) {
     target.sort_unstable();
 }
 
+/// The D3D12 state machine a wire root argument belongs to.
+///
+/// The wire carries `SetRootConstants`/`SetDescriptorTable`/
+/// `SetRootBufferView` without a domain tag, but D3D12 has two independent
+/// root signatures. The planner attributes each root argument to the domain of
+/// the pipeline selection that is active when it is recorded, so a graphics
+/// constant is never handed to the compute encoder (and the reverse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootDomain {
+    /// The graphics/mesh state machine: applied by a render encoder.
+    Graphics,
+    /// The compute state machine: applied by a compute encoder.
+    Compute,
+}
+
+impl RootDomain {
+    /// Fixed word that names this domain in a refusal reason.
+    pub(crate) fn noun(self) -> &'static str {
+        match self {
+            Self::Graphics => "graphics",
+            Self::Compute => "compute",
+        }
+    }
+}
+
+/// Moves root arguments recorded before any pipeline selection to the domain of
+/// the selection that follows them.
+///
+/// A root argument recorded before the first pipeline selection has no domain
+/// of its own. D3D12 keeps the bindings of the root signature the list has
+/// set, so the first pipeline selection that follows names the domain the
+/// arguments become visible in; until then they stay unattributed.
+fn attribute_unattributed_roots(
+    domain: RootDomain,
+    graphics_root_run: &mut Vec<usize>,
+    compute_root_run: &mut Vec<usize>,
+    unattributed_root_run: &mut Vec<usize>,
+) {
+    let target = match domain {
+        RootDomain::Graphics => graphics_root_run,
+        RootDomain::Compute => compute_root_run,
+    };
+    sorted_merge(target, unattributed_root_run);
+}
+
 /// Opens or extends the compute segment consumed by one dispatch.
 ///
 /// Only compute-domain state and neutral commands join the segment: graphics
-/// state stays carried for the next render pass, so a graphics-only command can
-/// never land in a compute range and cause a compute refusal.
+/// state (including graphics root arguments) stays carried for the next render
+/// pass, so a graphics-only command can never land in a compute range and cause
+/// a compute refusal.
 fn open_compute_segment(
     segments: &mut Vec<Segment>,
     current: &mut Option<(WorkKind, usize)>,
     compute_run: &mut Vec<usize>,
-    root_run: &mut Vec<usize>,
+    compute_root_run: &mut Vec<usize>,
+    unattributed_root_run: &mut Vec<usize>,
     barrier_run: &mut Vec<usize>,
     index: usize,
 ) {
@@ -3137,14 +3184,18 @@ fn open_compute_segment(
         // Consecutive dispatches share one encoder, so state recorded between
         // them (root arguments, barriers) is appended in place.
         sorted_merge(indexes, compute_run);
-        sorted_merge(indexes, root_run);
+        sorted_merge(indexes, compute_root_run);
+        // A dispatch recorded before any pipeline selection names the compute
+        // domain for arguments that preceded it (today's behaviour).
+        sorted_merge(indexes, unattributed_root_run);
         sorted_merge(indexes, barrier_run);
         indexes.push(index);
         return;
     }
     let mut indexes = Vec::new();
     sorted_merge(&mut indexes, compute_run);
-    sorted_merge(&mut indexes, root_run);
+    sorted_merge(&mut indexes, compute_root_run);
+    sorted_merge(&mut indexes, unattributed_root_run);
     sorted_merge(&mut indexes, barrier_run);
     indexes.push(index);
     segments.push(Segment {
@@ -3155,26 +3206,23 @@ fn open_compute_segment(
 
 /// Opens or extends the blit segment consumed by one copy.
 ///
-/// Domain-heavy state (graphics, compute) is carried past the copy exactly as
-/// D3D12 keeps it; only neutral root arguments and barriers join the blit
-/// list, where a command the blit encoder cannot encode is refused by name.
+/// Domain state (graphics, compute and their root arguments) is carried past
+/// the copy exactly as D3D12 keeps it; only barriers join the blit list, where
+/// a command the blit encoder cannot encode is refused by name.
 fn open_blit_segment(
     segments: &mut Vec<Segment>,
     current: &mut Option<(WorkKind, usize)>,
-    root_run: &mut Vec<usize>,
     barrier_run: &mut Vec<usize>,
     index: usize,
 ) {
     if let Some((WorkKind::Blit, segment_index)) = *current
         && let SegmentKind::Blit(indexes) = &mut segments[segment_index].kind
     {
-        sorted_merge(indexes, root_run);
         sorted_merge(indexes, barrier_run);
         indexes.push(index);
         return;
     }
     let mut indexes = Vec::new();
-    sorted_merge(&mut indexes, root_run);
     sorted_merge(&mut indexes, barrier_run);
     indexes.push(index);
     segments.push(Segment {
@@ -3198,9 +3246,22 @@ fn open_blit_segment(
 /// * Compute state (`SetComputePipeline`) is carried to the next compute
 ///   segment, including across an intervening render pass, and never enters a
 ///   render range.
-/// * Root constants, descriptor tables, root buffer views and resource
-///   barriers are domain-neutral: whichever encoder opens next applies them,
-///   in recording order.
+/// * Root arguments (`SetRootConstants`, `SetDescriptorTable`,
+///   `SetRootBufferView`) belong to the D3D12 state machine of the pipeline
+///   selection that is active when they are recorded, as
+///   [`RootDomain`] states: a graphics/mesh selection makes them graphics root
+///   arguments, a compute selection makes them compute root arguments. A
+///   graphics root argument is only ever applied by a render encoder and a
+///   compute root argument only ever by a compute encoder; each waits for the
+///   next segment of its own domain, including across segments of the other
+///   domain. A root argument recorded before any pipeline selection is
+///   unattributed and joins the next segment of whichever domain opens next,
+///   exactly as before, so an old producer that selects no pipeline keeps its
+///   behaviour. `SetPipeline` is ambiguous on the wire (it serves both state
+///   machines), so it leaves root arguments unattributed; they join the
+///   segment of the dispatch or draw they were recorded for.
+/// * Resource barriers are domain-neutral: each joins the next segment that
+///   opens, in recording order.
 /// * `SetDescriptorHeaps` is list-wide state with no encoder command of its
 ///   own; it is legal anywhere on a list and is never a refusal.
 /// * Consecutive compute dispatches (including neutral commands between them)
@@ -3235,7 +3296,13 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
     // encoder class can apply.
     let mut graphics_run: Vec<usize> = Vec::new();
     let mut compute_run: Vec<usize> = Vec::new();
-    let mut root_run: Vec<usize> = Vec::new();
+    // Root arguments are per-domain state: each run is applied only by an
+    // encoder of its own class. `unattributed_root_run` holds arguments
+    // recorded before any pipeline selection.
+    let mut graphics_root_run: Vec<usize> = Vec::new();
+    let mut compute_root_run: Vec<usize> = Vec::new();
+    let mut unattributed_root_run: Vec<usize> = Vec::new();
+    let mut active_root_domain: Option<RootDomain> = None;
     let mut barrier_run: Vec<usize> = Vec::new();
     let mut pending_work_state = 0usize;
     let mut presented = false;
@@ -3261,7 +3328,8 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     &mut segments,
                     &mut current,
                     &mut compute_run,
-                    &mut root_run,
+                    &mut compute_root_run,
+                    &mut unattributed_root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3284,7 +3352,8 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     &mut segments,
                     &mut current,
                     &mut compute_run,
-                    &mut root_run,
+                    &mut compute_root_run,
+                    &mut unattributed_root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3310,7 +3379,8 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     &mut segments,
                     &mut current,
                     &mut compute_run,
-                    &mut root_run,
+                    &mut compute_root_run,
+                    &mut unattributed_root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3381,7 +3451,6 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 open_blit_segment(
                     &mut segments,
                     &mut current,
-                    &mut root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3399,7 +3468,6 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 open_blit_segment(
                     &mut segments,
                     &mut current,
-                    &mut root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3417,7 +3485,6 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 open_blit_segment(
                     &mut segments,
                     &mut current,
-                    &mut root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3435,7 +3502,6 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 open_blit_segment(
                     &mut segments,
                     &mut current,
-                    &mut root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3448,7 +3514,6 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 open_blit_segment(
                     &mut segments,
                     &mut current,
-                    &mut root_run,
                     &mut barrier_run,
                     index,
                 );
@@ -3484,7 +3549,11 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 // original stream.
                 let mut carried = Vec::new();
                 sorted_merge(&mut carried, &mut graphics_run);
-                sorted_merge(&mut carried, &mut root_run);
+                sorted_merge(&mut carried, &mut graphics_root_run);
+                // Root arguments recorded before any pipeline selection are
+                // applied by the first encoder that opens, as before; a pass
+                // recorded before any selection is the render encoder.
+                sorted_merge(&mut carried, &mut unattributed_root_run);
                 sorted_merge(&mut carried, &mut barrier_run);
                 segments.push(Segment {
                     kind: SegmentKind::Render {
@@ -3550,6 +3619,15 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 }
                 graphics_pipeline_selected = true;
                 mesh_pipeline_selected = false;
+                // The graphics state machine is now the active selection: root
+                // arguments recorded from here belong to it.
+                attribute_unattributed_roots(
+                    RootDomain::Graphics,
+                    &mut graphics_root_run,
+                    &mut compute_root_run,
+                    &mut unattributed_root_run,
+                );
+                active_root_domain = Some(RootDomain::Graphics);
                 if pass_open.is_none() {
                     // Host-side state carried to the next render pass. It is
                     // not "state that must be followed by work": selecting a
@@ -3566,6 +3644,16 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 // must select a mesh pipeline again.
                 graphics_pipeline_selected = false;
                 mesh_pipeline_selected = true;
+                // A mesh pipeline is graphics-domain work for the root state
+                // machine: its root arguments are applied by the render
+                // encoder.
+                attribute_unattributed_roots(
+                    RootDomain::Graphics,
+                    &mut graphics_root_run,
+                    &mut compute_root_run,
+                    &mut unattributed_root_run,
+                );
+                active_root_domain = Some(RootDomain::Graphics);
                 if pass_open.is_none() {
                     graphics_run.push(index);
                 }
@@ -3576,6 +3664,12 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 }
                 graphics_pipeline_selected = true;
                 mesh_pipeline_selected = false;
+                // `SetPipeline` serves both state machines on the wire and is
+                // the legacy producer's compute selection too, so it cannot
+                // name a root-argument domain by itself. Root arguments that
+                // follow it stay unattributed and join the next segment, which
+                // is the domain of the work they were recorded for.
+                active_root_domain = None;
                 if pass_open.is_none() {
                     graphics_run.push(index);
                 }
@@ -3587,6 +3681,15 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 if pass_open.is_some() {
                     return Err(plan_error("compute pipeline inside an open render pass"));
                 }
+                // The compute state machine is now the active selection: root
+                // arguments recorded from here belong to it.
+                attribute_unattributed_roots(
+                    RootDomain::Compute,
+                    &mut graphics_root_run,
+                    &mut compute_root_run,
+                    &mut unattributed_root_run,
+                );
+                active_root_domain = Some(RootDomain::Compute);
                 // Compute PSO state persists across an intervening render pass
                 // and is re-applied on the next compute encoder.
                 compute_run.push(index);
@@ -3660,9 +3763,17 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                     // machine; they stay out of both pending runs.
                     continue;
                 }
-                // Shared root arguments are applied by whichever encoder opens
-                // next, in recording order.
-                root_run.push(index);
+                // A root argument belongs to the state machine of the active
+                // pipeline selection. It is applied only by an encoder of that
+                // domain; a cross-domain argument waits for the next segment of
+                // its own domain. With no selection yet it stays unattributed
+                // and joins the next segment that opens (the historical
+                // behaviour for a producer that never selects a pipeline).
+                match active_root_domain {
+                    Some(RootDomain::Graphics) => graphics_root_run.push(index),
+                    Some(RootDomain::Compute) => compute_root_run.push(index),
+                    None => unattributed_root_run.push(index),
+                }
                 pending_work_state += 1;
             }
             // ADR-064: `SetDescriptorHeaps` carries no GPU work of its own; the
@@ -3691,10 +3802,14 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
     }
     // A run that survives the list is state no encoder ever applied. A pure
     // pipeline selection has no encoder effect and stays legal; anything else
-    // is an error rather than a silent drop.
+    // is an error rather than a silent drop. Root arguments are held to the
+    // same rule: an argument of a domain whose encoder never opened would be
+    // dropped, so it is named instead.
     let unapplied_state = !graphics_run.is_empty()
         || !compute_run.is_empty()
-        || !root_run.is_empty()
+        || !graphics_root_run.is_empty()
+        || !compute_root_run.is_empty()
+        || !unattributed_root_run.is_empty()
         || !barrier_run.is_empty();
     if unapplied_state {
         let selections_only = graphics_run
@@ -3703,7 +3818,9 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
             && compute_run
                 .iter()
                 .all(|&index| is_pipeline_selection(&commands[index]))
-            && root_run.is_empty()
+            && graphics_root_run.is_empty()
+            && compute_root_run.is_empty()
+            && unattributed_root_run.is_empty()
             && barrier_run.is_empty();
         if !selections_only {
             return Err(plan_error(
@@ -5733,8 +5850,9 @@ mod tests {
     use crate::wire::{BarrierEntry, Dispatch1d, Dispatch3d, DispatchMesh, ResourceBarrier};
     use crate::wire_v3::{
         BeginRenderPass, ClearRenderTargetView, ColorAttachment, CommandV3, CopyBuffer, CopyTexture,
-        DescriptorHeapsV3, DrawIndexedState, DrawState, IndexBufferBinding, IndexFormat, LoadOp,
-        PipelineRef, Present, ScissorRect as WireScissor, StoreOp, VertexBuffer, VertexBufferSet,
+        DescriptorHeapsV3, DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3,
+        DrawIndexedState, DrawState, IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, Present,
+        RootConstantsV3, ScissorRect as WireScissor, StoreOp, VertexBuffer, VertexBufferSet,
         Viewport as WireViewport,
     };
 
@@ -5745,6 +5863,49 @@ mod tests {
             threads_per_group: 64,
             bindings: Vec::new(),
         })
+    }
+
+    fn segment_compute_pipeline(pipeline_id: u64) -> CommandV3 {
+        CommandV3::SetComputePipeline(PipelineRef { pipeline_id })
+    }
+
+    fn segment_root_constants(slot: u16) -> CommandV3 {
+        CommandV3::SetRootConstants(RootConstantsV3 {
+            slot,
+            bytes: vec![1, 2, 3, 4],
+        })
+    }
+
+    fn segment_root_table(set: u16) -> CommandV3 {
+        CommandV3::SetDescriptorTable(DescriptorTableV3 {
+            set,
+            base_register: 0,
+            kind: DescriptorKind::Srv,
+            bindings: vec![DescriptorTableEntryV3::Buffer(
+                crate::wire::BufferBinding {
+                    allocation_id: 3,
+                    generation: 1,
+                    offset: 0,
+                    length: 16,
+                },
+            )],
+        })
+    }
+
+    /// Root arguments that a compute segment carries (compute-domain ones).
+    fn compute_domain_roots(commands: &[CommandV3], indexes: &[usize]) -> Vec<usize> {
+        indexes
+            .iter()
+            .copied()
+            .filter(|&index| {
+                matches!(
+                    commands[index],
+                    CommandV3::SetRootConstants(_)
+                        | CommandV3::SetDescriptorTable(_)
+                        | CommandV3::SetRootBufferView(_)
+                )
+            })
+            .collect()
     }
 
     fn segment_begin() -> CommandV3 {
@@ -6388,6 +6549,167 @@ mod tests {
                 body: 3..6,
             },
             "the pass replays the viewport and scissor recorded before the dispatch"
+        );
+    }
+
+    /// A graphics root constant recorded before a dispatch belongs to the
+    /// graphics state machine: it is replayed by the render pass that follows
+    /// and never enters the compute segment.
+    #[test]
+    fn graphics_root_constants_before_a_dispatch_stay_out_of_the_compute_segment() {
+        let commands = vec![
+            segment_pipeline(),
+            segment_root_constants(0),
+            segment_root_table(1),
+            segment_dispatch(5),
+            segment_begin(),
+            segment_draw(),
+            CommandV3::EndRenderPass,
+        ];
+        let plan = plan_encoder_segments(&commands).expect("the mixed list must plan");
+        assert_eq!(
+            plan[0].kind,
+            SegmentKind::Compute(vec![3]),
+            "the compute segment holds only the dispatch"
+        );
+        assert_eq!(
+            compute_domain_roots(&commands, match &plan[0].kind {
+                SegmentKind::Compute(indexes) => indexes,
+                other => panic!("expected a compute segment: {other:?}"),
+            }),
+            Vec::<usize>::new(),
+            "no graphics root argument may reach the compute encoder"
+        );
+        assert_eq!(
+            plan[1].kind,
+            SegmentKind::Render {
+                pass_index: 0,
+                carried: vec![0, 1, 2],
+                body: 4..6,
+            },
+            "the graphics root constant and table are carried to the pass"
+        );
+    }
+
+    /// A compute root constant recorded before a render pass belongs to the
+    /// compute state machine: it waits for the next compute segment and is
+    /// never applied by the render encoder.
+    #[test]
+    fn compute_root_constants_before_a_pass_stay_out_of_the_render_segment() {
+        let commands = vec![
+            segment_compute_pipeline(5),
+            segment_root_constants(0),
+            segment_begin(),
+            segment_pipeline(),
+            segment_draw(),
+            CommandV3::EndRenderPass,
+            segment_dispatch(5),
+        ];
+        let plan = plan_encoder_segments(&commands).expect("the mixed list must plan");
+        assert_eq!(
+            plan[0].kind,
+            SegmentKind::Render {
+                pass_index: 0,
+                carried: Vec::new(),
+                body: 2..5,
+            },
+            "the pass carries no compute root argument"
+        );
+        assert_eq!(
+            plan[1].kind,
+            SegmentKind::Compute(vec![0, 1, 6]),
+            "the compute pipeline and constant wait for the dispatch"
+        );
+    }
+
+    /// A root argument recorded before any pipeline selection is unattributed:
+    /// it joins the next segment of whichever domain opens first, which is the
+    /// historical behaviour for an old producer.
+    #[test]
+    fn an_unattributed_root_argument_joins_the_next_segment() {
+        let compute = vec![segment_root_constants(0), segment_dispatch(5)];
+        let plan = plan_encoder_segments(&compute).expect("a dispatch defines the domain");
+        assert_eq!(plan, vec![Segment {
+            kind: SegmentKind::Compute(vec![0, 1]),
+        }]);
+
+        let render = vec![
+            segment_root_constants(0),
+            segment_begin(),
+            segment_pipeline(),
+            segment_draw(),
+            CommandV3::EndRenderPass,
+        ];
+        let plan = plan_encoder_segments(&render).expect("a pass defines the domain");
+        assert_eq!(
+            plan,
+            vec![Segment {
+                kind: SegmentKind::Render {
+                    pass_index: 0,
+                    carried: vec![0],
+                    body: 1..4,
+                }
+            }]
+        );
+    }
+
+    /// `SetPipeline` serves both state machines on the wire. Root arguments
+    /// recorded after it join the next work's segment, so a legacy compute
+    /// selection keeps its roots in the compute encoder.
+    #[test]
+    fn a_setpipeline_root_argument_joins_the_next_works_domain() {
+        let compute = vec![
+            CommandV3::SetPipeline(crate::wire::SetPipeline { pipeline_id: 5 }),
+            segment_root_constants(0),
+            segment_dispatch(5),
+        ];
+        let plan = plan_encoder_segments(&compute).expect("the dispatch defines the domain");
+        assert_eq!(
+            plan,
+            vec![Segment {
+                kind: SegmentKind::Compute(vec![1, 2]),
+            }],
+            "the root constant follows the dispatch, not the pipeline selection"
+        );
+
+        let render = vec![
+            CommandV3::SetPipeline(crate::wire::SetPipeline { pipeline_id: 5 }),
+            segment_root_constants(0),
+            segment_begin(),
+            segment_draw(),
+            CommandV3::EndRenderPass,
+        ];
+        let plan = plan_encoder_segments(&render).expect("the pass defines the domain");
+        assert_eq!(
+            plan,
+            vec![Segment {
+                kind: SegmentKind::Render {
+                    pass_index: 0,
+                    carried: vec![0, 1],
+                    body: 2..4,
+                }
+            }]
+        );
+    }
+
+    /// A domain-attributed root argument that no encoder of its domain ever
+    /// applies is named instead of silently dropped.
+    #[test]
+    fn a_trailing_domain_root_argument_is_named_not_dropped() {
+        let graphics = plan_encoder_segments(&[segment_pipeline(), segment_root_constants(0)])
+            .expect_err("a graphics root constant with no render pass must be named");
+        assert!(
+            matches!(graphics, MetalError::InvalidArg(message) if message.contains("not followed")),
+            "unexpected error: {graphics:?}"
+        );
+        let compute = plan_encoder_segments(&[
+            segment_compute_pipeline(5),
+            segment_root_constants(0),
+        ])
+        .expect_err("a compute root constant with no dispatch must be named");
+        assert!(
+            matches!(compute, MetalError::InvalidArg(message) if message.contains("not followed")),
+            "unexpected error: {compute:?}"
         );
     }
 

@@ -27,8 +27,8 @@ use crate::macos::registry::{
 use crate::macos::render::{
     GraphicsPipeline, IndexType, LoadAction, MTL_BARRIER_SCOPE_BUFFERS, MTL_BARRIER_SCOPE_TEXTURES,
     PixelFormat, PrimitiveType, RawColorAttachment, RawDepthAttachment, RenderAttachment,
-    RenderEncoder, RenderPass, RenderTarget, ScissorRect as RenderScissorRect, SegmentKind,
-    StoreAction, Viewport as RenderViewport, build_mrt_render_pass_descriptor,
+    RenderEncoder, RenderPass, RenderTarget, RootDomain, ScissorRect as RenderScissorRect,
+    SegmentKind, StoreAction, Viewport as RenderViewport, build_mrt_render_pass_descriptor,
     plan_encoder_segments, texture_info,
 };
 use crate::macos::residency::ResidencySet;
@@ -6275,21 +6275,33 @@ fn planned_root_parameter(
     transport: &DirectMetalTransport,
     abi: &PipelineAbi,
     entry: &RootPlanEntry,
-    kind: PlanArgumentKind,
-    mismatched: &'static str,
+    wire_slot: u16,
+    site: RootArgumentSite,
 ) -> Result<RootParameterSlot, PrepareAbort> {
-    if entry.kind != kind {
+    if entry.kind != site.kind {
         transport.count_abi_refusal();
-        return Err(MetalError::InvalidArg(mismatched).into());
+        root_refusal_census::note(
+            site.domain,
+            wire_slot,
+            Some(entry.space),
+            Some(entry.register),
+            site.mismatched,
+        );
+        return Err(MetalError::InvalidArg(site.mismatched).into());
     }
-    if let Some(slot) = abi.root_parameter_for_argument(entry.space, entry.register, kind) {
+    if let Some(slot) = abi.root_parameter_for_argument(entry.space, entry.register, site.kind) {
         return Ok(slot);
     }
     transport.count_abi_refusal();
-    Err(MetalError::InvalidArg(
-        "a wire root argument names a translated parameter the root signature does not declare",
-    )
-    .into())
+    let reason = undeclared_plan_refusal(site.domain);
+    root_refusal_census::note(
+        site.domain,
+        wire_slot,
+        Some(entry.space),
+        Some(entry.register),
+        reason,
+    );
+    Err(MetalError::InvalidArg(reason).into())
 }
 
 /// Which root argument a `SetRoot...` command names, and the refusals that
@@ -6298,6 +6310,9 @@ fn planned_root_parameter(
 struct RootArgumentSite {
     /// The translated argument kind the command consumes.
     kind: PlanArgumentKind,
+    /// The state machine the argument belongs to. Named in every refusal so a
+    /// title-side signature mismatch is attributed to the right domain.
+    domain: RootDomain,
     /// Name of the refusal when no parameter is declared for the wire slot.
     undeclared: &'static str,
     /// Name of the refusal when the plan entry is another argument kind.
@@ -6305,16 +6320,202 @@ struct RootArgumentSite {
 }
 
 impl RootArgumentSite {
-    const CONSTANTS: Self = Self {
-        kind: PlanArgumentKind::Constants,
-        undeclared: "root constants name no declared root parameter",
-        mismatched: "root constants plan names a non-constant root argument",
-    };
-    const ROOT_VIEW: Self = Self {
-        kind: PlanArgumentKind::RootView,
-        undeclared: "root buffer view names no declared root parameter",
-        mismatched: "root buffer view plan names a non-view root argument",
-    };
+    fn constants(domain: RootDomain) -> Self {
+        let (undeclared, mismatched) = match domain {
+            RootDomain::Graphics => (
+                "graphics root constants name no declared parameter in the render root signature",
+                "graphics root constants plan names a non-constant root argument",
+            ),
+            RootDomain::Compute => (
+                "compute root constants name no declared parameter in the compute root signature",
+                "compute root constants plan names a non-constant root argument",
+            ),
+        };
+        Self {
+            kind: PlanArgumentKind::Constants,
+            domain,
+            undeclared,
+            mismatched,
+        }
+    }
+
+    fn root_view(domain: RootDomain) -> Self {
+        let (undeclared, mismatched) = match domain {
+            RootDomain::Graphics => (
+                "graphics root buffer view names no declared parameter in the render signature",
+                "graphics root buffer view plan names a non-view root argument",
+            ),
+            RootDomain::Compute => (
+                "compute root buffer view names no declared parameter in the compute signature",
+                "compute root buffer view plan names a non-view root argument",
+            ),
+        };
+        Self {
+            kind: PlanArgumentKind::RootView,
+            domain,
+            undeclared,
+            mismatched,
+        }
+    }
+}
+
+/// The refusal a resolved root-constants slot reports when it is another kind.
+/// The refusal a planned root argument reports when its translated identity is
+/// not declared by the bound pipeline's root signature.
+fn undeclared_plan_refusal(domain: RootDomain) -> &'static str {
+    match domain {
+        RootDomain::Graphics => {
+            "graphics root argument names a parameter the render signature does not declare"
+        }
+        RootDomain::Compute => {
+            "compute root argument names a parameter the compute signature does not declare"
+        }
+    }
+}
+
+/// The refusal a resolved root-constants slot reports when it is another kind.
+fn non_constant_root_refusal(domain: RootDomain) -> &'static str {
+    match domain {
+        RootDomain::Graphics => "graphics root constants name a non-constant root parameter",
+        RootDomain::Compute => "compute root constants name a non-constant root parameter",
+    }
+}
+
+/// The refusal a resolved root-buffer-view slot reports when it is another kind.
+fn non_buffer_root_refusal(domain: RootDomain) -> &'static str {
+    match domain {
+        RootDomain::Graphics => "graphics root buffer view names a non-buffer root parameter",
+        RootDomain::Compute => "compute root buffer view names a non-buffer root parameter",
+    }
+}
+
+/// The wire `(space, register)` identity of a resolved slot, clamped to the
+/// wire's 16-bit fields. Used only to name a refusal in the census.
+fn wire_slot_identity(slot: &RootParameterSlot) -> (Option<u16>, Option<u16>) {
+    (
+        Some(u16::try_from(slot.space()).unwrap_or(u16::MAX)),
+        Some(u16::try_from(slot.register()).unwrap_or(u16::MAX)),
+    )
+}
+
+/// Bounded evidence for root-argument refusals: how often each `(domain, wire
+/// slot)` was refused and the last formatted reason.
+///
+/// `MetalError::InvalidArg` carries a `&'static str`, so the wire slot and
+/// register space cannot travel in the error itself. The static reason names
+/// the domain and the kind; this census keeps the exact slot and space behind
+/// it, bounded to [`WIDTH`](root_refusal_census::WIDTH) slots per domain, so a
+/// genuine undeclared-slot error can be attributed without unbounded logging.
+pub(crate) mod root_refusal_census {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::RootDomain;
+
+    /// Distinct wire slots tracked per domain; higher slots share a counter.
+    pub(crate) const WIDTH: usize = 16;
+    /// Notes written to stderr before the census stays silent.
+    const NOTES: u64 = 8;
+
+    static GRAPHICS: [AtomicU64; WIDTH] = [const { AtomicU64::new(0) }; WIDTH];
+    static COMPUTE: [AtomicU64; WIDTH] = [const { AtomicU64::new(0) }; WIDTH];
+    static GRAPHICS_OTHER: AtomicU64 = AtomicU64::new(0);
+    static COMPUTE_OTHER: AtomicU64 = AtomicU64::new(0);
+    static LAST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+    /// One domain's refusal counts.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct DomainCounts {
+        /// `(wire slot, refusals)` for slots below [`WIDTH`](self::WIDTH).
+        pub slots: Vec<(u16, u64)>,
+        /// Refusals of wire slots at or above [`WIDTH`](self::WIDTH).
+        pub other_slots: u64,
+    }
+
+    /// Process-wide root-argument refusal evidence.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct RootArgumentRefusals {
+        /// Graphics-domain refusals.
+        pub graphics: DomainCounts,
+        /// Compute-domain refusals.
+        pub compute: DomainCounts,
+        /// The last formatted reason (`domain`, wire slot, space, register).
+        pub last_reason: Option<String>,
+    }
+
+    pub(crate) fn note(
+        domain: RootDomain,
+        slot: u16,
+        space: Option<u16>,
+        register: Option<u16>,
+        reason: &'static str,
+    ) {
+        let counters = match domain {
+            RootDomain::Graphics => &GRAPHICS,
+            RootDomain::Compute => &COMPUTE,
+        };
+        let slot_usize = usize::from(slot);
+        let attempts = match counters.get(slot_usize) {
+            Some(counter) => counter.fetch_add(1, Ordering::Relaxed) + 1,
+            None => {
+                let other = match domain {
+                    RootDomain::Graphics => &GRAPHICS_OTHER,
+                    RootDomain::Compute => &COMPUTE_OTHER,
+                };
+                other.fetch_add(1, Ordering::Relaxed) + 1
+            }
+        };
+        let describe = |value: Option<u16>| match value {
+            Some(value) => value.to_string(),
+            None => "unknown".to_string(),
+        };
+        let formatted = format!(
+            "domain={} slot={slot} space={} register={} reason={reason}",
+            domain.noun(),
+            describe(space),
+            describe(register),
+        );
+        if let Some(last) = LAST.get_or_init(|| Mutex::new(None)).lock().ok().as_mut() {
+            **last = Some(formatted.clone());
+        }
+        // Bounded stderr: the daemon installs no tracing subscriber.
+        if attempts <= NOTES {
+            eprintln!("victory-metal-host: root argument refused {formatted}");
+        }
+    }
+
+    /// Current census. Bounded and allocation-light; safe to call at any time.
+    pub fn snapshot() -> RootArgumentRefusals {
+        fn domain(counters: &[AtomicU64; WIDTH], other: &AtomicU64) -> DomainCounts {
+            DomainCounts {
+                slots: counters
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, counter)| {
+                        let count = counter.load(Ordering::Relaxed);
+                        (count != 0).then_some((u16::try_from(slot).unwrap_or(u16::MAX), count))
+                    })
+                    .collect(),
+                other_slots: other.load(Ordering::Relaxed),
+            }
+        }
+        RootArgumentRefusals {
+            graphics: domain(&GRAPHICS, &GRAPHICS_OTHER),
+            compute: domain(&COMPUTE, &COMPUTE_OTHER),
+            last_reason: LAST
+                .get()
+                .and_then(|last| last.lock().ok().and_then(|last| last.clone())),
+        }
+    }
+}
+
+/// Process-wide root-argument refusal evidence.
+///
+/// See [`root_refusal_census`]: the static error names the domain and kind, and
+/// this returns the exact `(slot, space, register)` attribution for the last
+/// refusal plus per-slot counts.
+pub fn root_argument_refusals() -> root_refusal_census::RootArgumentRefusals {
+    root_refusal_census::snapshot()
 }
 
 /// Resolves the wire root-parameter slot `wire_slot` of `site` against the
@@ -6333,7 +6534,7 @@ fn resolve_wire_root_argument(
     site: RootArgumentSite,
 ) -> Result<RootParameterSlot, PrepareAbort> {
     if let Some(entry) = plan.and_then(|plan| plan.entry(wire_slot)) {
-        return planned_root_parameter(transport, abi, entry, site.kind, site.mismatched);
+        return planned_root_parameter(transport, abi, entry, wire_slot, site);
     }
     // Without a plan entry, a translated parameter is still derivable from the
     // converter's own reflection: its register numbers follow the shader's
@@ -6405,6 +6606,10 @@ fn resolve_wire_root_argument(
     }
     abi.root_parameter(usize::from(wire_slot)).ok_or_else(|| {
         transport.count_abi_refusal();
+        // The wire carries no register space: without a plan entry the space
+        // of the refused argument is unknown, and the census says so instead
+        // of inventing one.
+        root_refusal_census::note(site.domain, wire_slot, None, None, site.undeclared);
         MetalError::InvalidArg(site.undeclared).into()
     })
 }
@@ -7767,14 +7972,20 @@ fn prepare_compute_segment(
                         active,
                         root_plan,
                         constants.slot,
-                        RootArgumentSite::CONSTANTS,
+                        RootArgumentSite::constants(RootDomain::Compute),
                     )?;
                     if slot.kind() != RootParameterKind::Constants {
                         transport.count_abi_refusal();
-                        return Err(MetalError::InvalidArg(
-                            "root constants name a non-constant root parameter",
-                        )
-                        .into());
+                        let reason = non_constant_root_refusal(RootDomain::Compute);
+                        let (space, register) = wire_slot_identity(&slot);
+                        root_refusal_census::note(
+                            RootDomain::Compute,
+                            constants.slot,
+                            space,
+                            register,
+                            reason,
+                        );
+                        return Err(MetalError::InvalidArg(reason).into());
                     }
                     pending.set(PendingAbiBinding::Constants {
                         slot,
@@ -7871,7 +8082,7 @@ fn prepare_compute_segment(
                         active,
                         root_plan,
                         view.slot,
-                        RootArgumentSite::ROOT_VIEW,
+                        RootArgumentSite::root_view(RootDomain::Compute),
                     )?;
                     if !matches!(
                         slot.kind(),
@@ -7893,10 +8104,16 @@ fn prepare_compute_segment(
                                 slot.kind(),
                             );
                         }
-                        return Err(MetalError::InvalidArg(
-                            "root buffer view names a non-buffer root parameter",
-                        )
-                        .into());
+                        let reason = non_buffer_root_refusal(RootDomain::Compute);
+                        let (space, register) = wire_slot_identity(&slot);
+                        root_refusal_census::note(
+                            RootDomain::Compute,
+                            view.slot,
+                            space,
+                            register,
+                            reason,
+                        );
+                        return Err(MetalError::InvalidArg(reason).into());
                     }
                     let address = buffer_gpu_address(buffer)
                         .checked_add(offset as u64)
@@ -8158,10 +8375,18 @@ fn prepare_render_segment(
     }
 
     let mut passes = Vec::with_capacity(groups.len() + 1);
-    let mut cursor = body.start;
+    // Index of the clear that starts the final sub-pass; commands before it
+    // are replayed as state only, so its own work begins here.
+    let mut last_clear_at = body.start;
     let mut previous_clears: &[ClearSpec] = &[];
     let mut first = true;
     for (clear_at, clears) in &groups {
+        // The sub-pass replays the pass body from `BeginRenderPass` up to the
+        // clear as state (work commands in that prefix are skipped), so a
+        // continuation sub-pass starts from the same pipeline, viewport,
+        // vertex/index buffers and bindings the pass had before the clear.
+        // Without the prefix a clear recorded mid-pass would erase the index
+        // buffer (and every other binding) for the following draw.
         let ops = build_render_ops(
             device,
             state,
@@ -8170,7 +8395,8 @@ fn prepare_render_segment(
             commands,
             carried,
             body.start,
-            cursor..*clear_at,
+            body.start..*clear_at,
+            body.start,
             &color_formats,
             depth_format,
             width,
@@ -8197,7 +8423,7 @@ fn prepare_render_segment(
             trace_target,
             trace_clear: trace_clear_for(&descriptor_colors),
         });
-        cursor = *clear_at;
+        last_clear_at = *clear_at;
         previous_clears = clears;
         first = false;
     }
@@ -8209,7 +8435,8 @@ fn prepare_render_segment(
         commands,
         carried,
         body.start,
-        cursor..body.end,
+        body.start..body.end,
+        last_clear_at,
         &color_formats,
         depth_format,
         width,
@@ -8425,12 +8652,13 @@ fn pipeline_rasterizer_op(
 ///
 /// `carried` lists the graphics state commands recorded before `BeginRenderPass`
 /// (already ordered); they are applied first, so a pass whose state was recorded
-/// before an intervening compute dispatch starts from that state. `body_start`
-/// is the `BeginRenderPass` index: body commands in `body_start..emit.start` are
-/// replayed as state only (draws and barriers are skipped) so a sub-pass that
-/// follows an explicit clear starts from the same pipeline, viewport, buffers and
-/// bindings as the pass did. Clear commands are never replayed: each one is the
-/// load action of the sub-pass it starts.
+/// before an intervening compute dispatch starts from that state. `emit` is the
+/// sub-pass's contiguous command range and starts at `body_start`; body
+/// commands in `body_start..work_from` are replayed as state only (draws and
+/// barriers are skipped) so a sub-pass that follows an explicit clear starts
+/// from the same pipeline, viewport, buffers and bindings as the pass did.
+/// Clear commands are never replayed: each one is the load action of the
+/// sub-pass it starts.
 #[allow(clippy::too_many_arguments)]
 fn build_render_ops(
     device: objc::Id,
@@ -8441,6 +8669,7 @@ fn build_render_ops(
     carried: &[usize],
     body_start: usize,
     emit: Range<usize>,
+    work_from: usize,
     color_formats: &[PixelFormat],
     depth_format: Option<PixelFormat>,
     width: u32,
@@ -8484,9 +8713,9 @@ fn build_render_ops(
     let mut selected_blend: Option<Option<crate::wire_v3::BlendState>> = None;
     for index in carried.iter().copied().chain(emit.clone()) {
         // Carried state is always recorded before the pass and is applied in
-        // recording order; only body commands before the emit start are
-        // replayed as state in a continuation sub-pass.
-        if index >= body_start && index < emit.start && is_work_command(&commands[index]) {
+        // recording order; only body commands before this sub-pass's own work
+        // are replayed as state in a continuation sub-pass.
+        if index >= body_start && index < work_from && is_work_command(&commands[index]) {
             continue;
         }
         match &commands[index] {
@@ -8829,14 +9058,20 @@ fn build_render_ops(
                         active,
                         root_plan,
                         constants.slot,
-                        RootArgumentSite::CONSTANTS,
+                        RootArgumentSite::constants(RootDomain::Graphics),
                     )?;
                     if slot.kind() != RootParameterKind::Constants {
                         transport.count_abi_refusal();
-                        return Err(MetalError::InvalidArg(
-                            "root constants name a non-constant root parameter",
-                        )
-                        .into());
+                        let reason = non_constant_root_refusal(RootDomain::Graphics);
+                        let (space, register) = wire_slot_identity(&slot);
+                        root_refusal_census::note(
+                            RootDomain::Graphics,
+                            constants.slot,
+                            space,
+                            register,
+                            reason,
+                        );
+                        return Err(MetalError::InvalidArg(reason).into());
                     }
                     pending.set(PendingAbiBinding::Constants {
                         slot,
@@ -8941,7 +9176,7 @@ fn build_render_ops(
                         active,
                         root_plan,
                         view.slot,
-                        RootArgumentSite::ROOT_VIEW,
+                        RootArgumentSite::root_view(RootDomain::Graphics),
                     )?;
                     if !matches!(
                         slot.kind(),
@@ -8963,10 +9198,16 @@ fn build_render_ops(
                                 slot.kind(),
                             );
                         }
-                        return Err(MetalError::InvalidArg(
-                            "root buffer view names a non-buffer root parameter",
-                        )
-                        .into());
+                        let reason = non_buffer_root_refusal(RootDomain::Graphics);
+                        let (space, register) = wire_slot_identity(&slot);
+                        root_refusal_census::note(
+                            RootDomain::Graphics,
+                            view.slot,
+                            space,
+                            register,
+                            reason,
+                        );
+                        return Err(MetalError::InvalidArg(reason).into());
                     }
                     let address = buffer_gpu_address(buffer)
                         .checked_add(offset as u64)
