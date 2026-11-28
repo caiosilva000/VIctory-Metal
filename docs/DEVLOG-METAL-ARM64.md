@@ -3207,16 +3207,22 @@ What changed is that the frame is now attributable:
   `rt_readback_available = true`, and `rt_nonzero_bytes_after_draw = 0` with
   `distinct_pixels_after_draw = 1` on all 16 rows. `zero_source = "none"`: the
   readback is available and the zero is not attributable to a clear or a load.
+  The probe's RT fields follow the last sampled pass (the documented policy), so
+  the probe's swapchain identity and the `pass_classes` attribution are read
+  together, not interchangeably.
 - `pipeline_census`: `rt_sampled = true` for pipelines 1, 2, 3, 5 and 6, and
   `rt_nonzero_bytes_max = 0` for every one of them (`distinct_pixels_max = 1`).
+  These are per-pipeline samples of that pipeline's own first pass.
 - `state_trace`: `pass_sampled_passes = 6`, `pass_nonzero_after_draw = 0`,
   `pass_corner_nonzero = 0`, `pass_centre_nonzero = 0`.
 
-So the indexed draws reach the presented 4K surface, with non-zero vertex and index
-windows (`vb_nonzero_bytes` 180–228 of 256 probed, `ib_nonzero_bytes` 123–222),
-a full-screen viewport and scissor, triangle topology, depth testing disabled
+So the first sampled pass of every drawing pipeline — pipeline 6's 495 offscreen
+passes and pipeline 3's swapchain passes included — reads all-zero immediately
+after its draws. The indexed draws carry non-zero vertex and index windows
+(`vb_nonzero_bytes` 180–228 of 256 probed, `ib_nonzero_bytes` 123–222), a
+full-screen viewport and scissor, triangle topology, depth testing disabled
 (`depth_enable = 0`, `depth_func = always`) and full blend write masks where
-blending is baked — and the surface still reads all-zero immediately after them.
+blending is baked.
 
 The conclusion the cycle can defend is narrow: the encoded command stream is
 complete and the draw path executes, but these draws produce no fragments. The
