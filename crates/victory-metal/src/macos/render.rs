@@ -33,7 +33,7 @@ use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::texture::VmTextureId;
 use crate::transport::MetalError;
 use crate::wire_v3::{
-    BlendState, CommandV3, DepthStencilState, MAX_COLOR_ATTACHMENTS,
+    BlendState, CommandV3, DepthStencilState, IndexFormat, MAX_COLOR_ATTACHMENTS, PrimitiveTopology,
 };
 
 /// `MTLPixelFormatRGBA8Unorm`.
@@ -449,12 +449,331 @@ impl IndexType {
         }
     }
 
-    const fn alignment(self) -> usize {
+    /// Bytes per index element: the stride used by every index-offset and
+    /// index-range calculation.
+    pub const fn stride(self) -> usize {
         match self {
             Self::Uint16 => 2,
             Self::Uint32 => 4,
         }
     }
+
+    /// The Metal index width for one wire `IndexFormat`.
+    pub const fn from_format(format: IndexFormat) -> Self {
+        match format {
+            IndexFormat::Uint16 => Self::Uint16,
+            IndexFormat::Uint32 => Self::Uint32,
+        }
+    }
+
+    const fn alignment(self) -> usize {
+        self.stride()
+    }
+}
+
+/// Why an indexed draw encoded nothing.
+///
+/// A refusal is counted by [`indexed_draw_stats`] under its own stable name and
+/// returns `Ok` from [`RenderEncoder::draw_indexed`], so one refused draw never
+/// aborts the rest of the pass. A refusal always means "no GPU work for this
+/// draw", never "draw something with a guessed shape".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedDrawRefusal {
+    /// The draw named no index buffer (nil `MTLBuffer`).
+    MissingIndexBuffer,
+    /// The bound index buffer has zero bytes.
+    EmptyIndexBuffer,
+    /// The draw names zero instances.
+    ZeroInstanceCount,
+    /// `binding offset + (first index + index count) * width` overflowed.
+    IndexOffsetOverflow,
+    /// The index window the draw reads exceeds the bound buffer length.
+    IndexRangeOutOfBounds,
+    /// The binding offset is not a multiple of the index width.
+    UnalignedIndexBufferOffset,
+    /// The wire topology has no Metal primitive (Xbox `RECTLIST`).
+    UnsupportedTopology,
+}
+
+impl IndexedDrawRefusal {
+    /// Stable index used by the bounded refusal histogram.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::MissingIndexBuffer => 0,
+            Self::EmptyIndexBuffer => 1,
+            Self::ZeroInstanceCount => 2,
+            Self::IndexOffsetOverflow => 3,
+            Self::IndexRangeOutOfBounds => 4,
+            Self::UnalignedIndexBufferOffset => 5,
+            Self::UnsupportedTopology => 6,
+        }
+    }
+
+    /// Stable name reported in diagnostics and counters.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MissingIndexBuffer => "missing_index_buffer",
+            Self::EmptyIndexBuffer => "empty_index_buffer",
+            Self::ZeroInstanceCount => "zero_instance_count",
+            Self::IndexOffsetOverflow => "index_offset_overflow",
+            Self::IndexRangeOutOfBounds => "index_range_out_of_bounds",
+            Self::UnalignedIndexBufferOffset => "unaligned_index_buffer_offset",
+            Self::UnsupportedTopology => "unsupported_topology",
+        }
+    }
+}
+
+/// Why an indexed draw is a named, counted no-op rather than a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedDrawNoOp {
+    /// The wire states zero indices; Metal would reject the encoder call, so
+    /// none is emitted.
+    ZeroIndexCount,
+}
+
+impl IndexedDrawNoOp {
+    /// Stable name reported in diagnostics.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ZeroIndexCount => "zero_index_count",
+        }
+    }
+}
+
+/// The exact values one indexed draw passes to Metal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedDrawPlan {
+    /// Metal primitive selected from the wire topology.
+    pub primitive: PrimitiveType,
+    /// Index element width.
+    pub index_type: IndexType,
+    /// `indexBufferOffset`: binding offset plus `first_index * width`.
+    pub index_buffer_offset: usize,
+    /// `indexCount`: exactly the wire's index count.
+    pub index_count: usize,
+    /// `instanceCount`: exactly the wire's instance count.
+    pub instance_count: usize,
+    /// `baseVertex`: the wire's signed base vertex, sign preserved.
+    pub base_vertex: isize,
+    /// `baseInstance`: exactly the wire's first instance.
+    pub base_instance: usize,
+}
+
+/// One indexed draw as the wire states it, plus the bound buffer's geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedDrawRequest {
+    /// Wire primitive topology.
+    pub topology: PrimitiveTopology,
+    /// Index element width.
+    pub index_type: IndexType,
+    /// `IndexBufferBinding.offset`: byte offset of element zero.
+    pub binding_offset: usize,
+    /// `MTLBuffer.length`, or `None` when no buffer is bound (nil).
+    pub buffer_length: Option<usize>,
+    /// Indices this draw reads (`index_count_per_instance` when instanced).
+    pub index_count: u32,
+    /// Instances this draw encodes.
+    pub instance_count: u32,
+    /// First index element read.
+    pub first_index: u32,
+    /// Signed value added to every fetched index.
+    pub base_vertex: i32,
+    /// First instance.
+    pub base_instance: u32,
+}
+
+/// Result of one [`RenderEncoder::draw_indexed`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedDrawOutcome {
+    /// The indexed draw was encoded with the planned values.
+    Drawn(IndexedDrawPlan),
+    /// Nothing was encoded; the draw is a named, counted no-op.
+    NoOp {
+        /// Named no-op reason.
+        reason: IndexedDrawNoOp,
+    },
+    /// Nothing was encoded; the draw is a named, counted refusal.
+    Refused {
+        /// Named refusal reason.
+        reason: IndexedDrawRefusal,
+    },
+}
+
+/// Aggregate indexed-draw counters (bounded: counters only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexedDrawStats {
+    /// Indexed draws that reached Metal.
+    pub encoded: u64,
+    /// Indexed draws counted as no-ops.
+    pub noops: u64,
+    /// Refusals per [`IndexedDrawRefusal`], indexed by
+    /// [`IndexedDrawRefusal::index`].
+    pub refusals: [u64; 7],
+}
+
+static INDEXED_DRAW_ENCODED: AtomicU64 = AtomicU64::new(0);
+static INDEXED_DRAW_NOOPS: AtomicU64 = AtomicU64::new(0);
+static INDEXED_DRAW_REFUSALS: [AtomicU64; 7] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Reads the indexed-draw counters without clearing them.
+pub fn indexed_draw_stats() -> IndexedDrawStats {
+    let mut refusals = [0u64; 7];
+    for (slot, counter) in refusals.iter_mut().zip(INDEXED_DRAW_REFUSALS.iter()) {
+        *slot = counter.load(Ordering::Relaxed);
+    }
+    IndexedDrawStats {
+        encoded: INDEXED_DRAW_ENCODED.load(Ordering::Relaxed),
+        noops: INDEXED_DRAW_NOOPS.load(Ordering::Relaxed),
+        refusals,
+    }
+}
+
+/// Clears the indexed-draw counters (test/diagnostic only).
+pub fn reset_indexed_draw_stats() {
+    INDEXED_DRAW_ENCODED.store(0, Ordering::Relaxed);
+    INDEXED_DRAW_NOOPS.store(0, Ordering::Relaxed);
+    for counter in &INDEXED_DRAW_REFUSALS {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+fn note_indexed_draw_encoded() {
+    INDEXED_DRAW_ENCODED.fetch_add(1, Ordering::Relaxed);
+}
+
+fn note_indexed_draw_noop() {
+    INDEXED_DRAW_NOOPS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn note_indexed_draw_refusal(reason: IndexedDrawRefusal) {
+    INDEXED_DRAW_REFUSALS[reason.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one plan outcome under its own bucket.
+///
+/// A drawn outcome is recorded only after the encoder call returned, so a
+/// Metal failure never inflates `encoded`.
+fn note_indexed_draw_outcome(outcome: IndexedDrawOutcome) {
+    match outcome {
+        IndexedDrawOutcome::Drawn(_) => note_indexed_draw_encoded(),
+        IndexedDrawOutcome::NoOp { .. } => note_indexed_draw_noop(),
+        IndexedDrawOutcome::Refused { reason } => note_indexed_draw_refusal(reason),
+    }
+}
+
+/// The Metal primitive for one wire topology, or `None` when Metal cannot
+/// express it.
+///
+/// `RECTLIST` is refused rather than collapsed into a triangle: a rect list
+/// carries three vertices per rectangle and synthesizes the fourth from vertex
+/// data (ADR-065), which an indexed draw cannot do without the vertex side, so
+/// forwarding the same index count would paint half of every rectangle.
+pub const fn indexed_primitive(topology: PrimitiveTopology) -> Option<PrimitiveType> {
+    match topology {
+        PrimitiveTopology::PointList => Some(PrimitiveType::Point),
+        PrimitiveTopology::LineList => Some(PrimitiveType::Line),
+        PrimitiveTopology::LineStrip => Some(PrimitiveType::LineStrip),
+        PrimitiveTopology::TriangleList => Some(PrimitiveType::Triangle),
+        PrimitiveTopology::TriangleStrip => Some(PrimitiveType::TriangleStrip),
+        PrimitiveTopology::RectList => None,
+    }
+}
+
+/// Validates one indexed draw and computes the exact Metal arguments.
+///
+/// This is pure: it never touches Metal, so every refusal and every offset can
+/// be unit-tested. The live encoder calls it with the bound buffer's real
+/// length before any encoder work happens.
+///
+/// Order of checks: a missing or empty buffer is a refusal (the draw cannot be
+/// correct), then a zero index count is a counted no-op (Metal rejects the
+/// call, and no indices were requested), then topology, instance count, offset
+/// alignment and the guarded range arithmetic.
+pub fn plan_indexed_draw(request: IndexedDrawRequest) -> IndexedDrawOutcome {
+    let Some(buffer_length) = request.buffer_length else {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::MissingIndexBuffer,
+        };
+    };
+    if buffer_length == 0 {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::EmptyIndexBuffer,
+        };
+    }
+    if request.index_count == 0 {
+        return IndexedDrawOutcome::NoOp {
+            reason: IndexedDrawNoOp::ZeroIndexCount,
+        };
+    }
+    let Some(primitive) = indexed_primitive(request.topology) else {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::UnsupportedTopology,
+        };
+    };
+    if request.instance_count == 0 {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::ZeroInstanceCount,
+        };
+    }
+    let width = request.index_type.stride();
+    if !request.binding_offset.is_multiple_of(width) {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::UnalignedIndexBufferOffset,
+        };
+    }
+    let (Ok(index_count), Ok(first_index), Ok(instance_count), Ok(base_instance), Ok(base_vertex)) = (
+        usize::try_from(request.index_count),
+        usize::try_from(request.first_index),
+        usize::try_from(request.instance_count),
+        usize::try_from(request.base_instance),
+        isize::try_from(request.base_vertex),
+    ) else {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::IndexOffsetOverflow,
+        };
+    };
+    let Some(first_byte) = first_index.checked_mul(width) else {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::IndexOffsetOverflow,
+        };
+    };
+    let Some(window_bytes) = index_count.checked_mul(width) else {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::IndexOffsetOverflow,
+        };
+    };
+    let Some(index_buffer_offset) = request.binding_offset.checked_add(first_byte) else {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::IndexOffsetOverflow,
+        };
+    };
+    let Some(absolute_end) = index_buffer_offset.checked_add(window_bytes) else {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::IndexOffsetOverflow,
+        };
+    };
+    if absolute_end > buffer_length {
+        return IndexedDrawOutcome::Refused {
+            reason: IndexedDrawRefusal::IndexRangeOutOfBounds,
+        };
+    }
+    IndexedDrawOutcome::Drawn(IndexedDrawPlan {
+        primitive,
+        index_type: request.index_type,
+        index_buffer_offset,
+        index_count,
+        instance_count,
+        base_vertex,
+        base_instance,
+    })
 }
 
 /// Explicit viewport rectangle.
@@ -2011,6 +2330,29 @@ impl<'a> RenderEncoder<'a> {
                 "index buffer offset is not aligned to the index type",
             ));
         }
+        // The caller passes the already-combined offset (`binding offset +
+        // first_index * width`), so the window this draw reads is
+        // `offset + indexCount * width`. A window past the live buffer's
+        // declared length is a mistyped read: refuse it before Metal can fault
+        // on it instead of encoding a draw that reads the next allocation.
+        // SAFETY: `index_buffer` is a live `MTLBuffer` (non-null, checked
+        // above); `length` is immutable and unsigned.
+        let buffer_length = unsafe { objc::msg_send_usize_0(index_buffer, objc::sel(c"length")) };
+        let Some(window_bytes) = index_count.checked_mul(index_type.stride()) else {
+            return Err(MetalError::InvalidArg(
+                "indexed draw range overflows the host usize",
+            ));
+        };
+        let Some(window_end) = index_buffer_offset.checked_add(window_bytes) else {
+            return Err(MetalError::InvalidArg(
+                "indexed draw range overflows the host usize",
+            ));
+        };
+        if window_end > buffer_length {
+            return Err(MetalError::InvalidArg(
+                "indexed draw range exceeds the index buffer length",
+            ));
+        }
         self.ensure_encoder()?;
         // SAFETY: `self.enc` is a live render encoder, `index_buffer` is a
         // caller-provided live `MTLBuffer` (non-null, checked above), and the
@@ -2034,6 +2376,81 @@ impl<'a> RenderEncoder<'a> {
         }
         self.note_draw_depth();
         Ok(())
+    }
+
+    /// Encodes one indexed draw exactly as the wire states it.
+    ///
+    /// `binding_offset` is the byte offset of index element zero (the wire
+    /// `IndexBufferBinding.offset`), not the offset Metal receives: the encoder
+    /// adds `first_index * width` itself and passes
+    /// `indexBufferOffset = binding_offset + first_index * width`, plus the
+    /// wire's `base_vertex` (negative preserved), `instance_count`,
+    /// `base_instance` and `index_count`.
+    ///
+    /// A missing/empty index buffer, an unsupported topology, a zero instance
+    /// count, an unaligned binding offset, an arithmetic overflow or a window
+    /// past the buffer's `length` is a counted [`IndexedDrawRefusal`] and
+    /// returns `Ok`: one refused draw never aborts the rest of the pass. A
+    /// zero index count is a counted [`IndexedDrawNoOp`] and emits no encoder
+    /// call, because Metal would reject it.
+    ///
+    /// # Safety
+    ///
+    /// `index_buffer` must be a live `id<MTLBuffer>` whose backing storage
+    /// stays valid until the pass's command buffer completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_indexed(
+        &mut self,
+        topology: PrimitiveTopology,
+        index_type: IndexType,
+        index_buffer: *mut c_void,
+        binding_offset: usize,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        base_instance: u32,
+    ) -> Result<IndexedDrawOutcome, MetalError> {
+        let buffer_length = if index_buffer.is_null() {
+            None
+        } else {
+            // SAFETY: the caller guarantees a live `MTLBuffer`; `length` is
+            // immutable and unsigned and creates no GPU work.
+            Some(unsafe { objc::msg_send_usize_0(index_buffer, objc::sel(c"length")) })
+        };
+        let outcome = plan_indexed_draw(IndexedDrawRequest {
+            topology,
+            index_type,
+            binding_offset,
+            buffer_length,
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex,
+            base_instance,
+        });
+        match outcome {
+            IndexedDrawOutcome::Drawn(plan) => {
+                // SAFETY: the plan was validated against the live buffer's
+                // length, the buffer is live for the pass, and every count is
+                // the wire's own value.
+                unsafe {
+                    self.draw_indexed_primitives_instanced(
+                        plan.primitive,
+                        plan.index_count,
+                        plan.index_type,
+                        index_buffer,
+                        plan.index_buffer_offset,
+                        plan.instance_count,
+                        plan.base_vertex,
+                        plan.base_instance,
+                    )?;
+                }
+            }
+            IndexedDrawOutcome::NoOp { .. } | IndexedDrawOutcome::Refused { .. } => {}
+        }
+        note_indexed_draw_outcome(outcome);
+        Ok(outcome)
     }
 
     /// Expands one D3D/Xbox rect list into triangles and encodes it.
@@ -5437,6 +5854,414 @@ mod tests {
         assert_eq!(seen.len(), 5, "five distinct Metal primitive values");
     }
 
+    /// The process-wide indexed-draw counters are shared, so the cases that
+    /// reset and read them run one at a time.
+    static INDEXED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn indexed_request(
+        topology: PrimitiveTopology,
+        index_type: IndexType,
+        binding_offset: usize,
+        buffer_length: Option<usize>,
+        index_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+    ) -> IndexedDrawRequest {
+        IndexedDrawRequest {
+            topology,
+            index_type,
+            binding_offset,
+            buffer_length,
+            index_count,
+            instance_count: 1,
+            first_index,
+            base_vertex,
+            base_instance: 0,
+        }
+    }
+
+    fn drawn_plan(outcome: IndexedDrawOutcome) -> IndexedDrawPlan {
+        match outcome {
+            IndexedDrawOutcome::Drawn(plan) => plan,
+            other => panic!("expected an encoded indexed draw, got {other:?}"),
+        }
+    }
+
+    fn refusal(outcome: IndexedDrawOutcome) -> IndexedDrawRefusal {
+        match outcome {
+            IndexedDrawOutcome::Refused { reason } => reason,
+            other => panic!("expected a named refusal, got {other:?}"),
+        }
+    }
+
+    /// 16-bit and 32-bit wire formats must select their own `MTLIndexType`
+    /// (0 vs 1) and their own element width. A collapsed mapping reads every
+    /// index as the wrong width and every range check is then wrong too.
+    #[test]
+    fn index_format_selects_the_matching_metal_index_width() {
+        assert_eq!(
+            IndexType::from_format(IndexFormat::Uint16),
+            IndexType::Uint16
+        );
+        assert_eq!(
+            IndexType::from_format(IndexFormat::Uint32),
+            IndexType::Uint32
+        );
+        assert_eq!(IndexType::Uint16.mtl_value(), MTL_INDEX_TYPE_UINT16);
+        assert_eq!(IndexType::Uint32.mtl_value(), MTL_INDEX_TYPE_UINT32);
+        assert_ne!(IndexType::Uint16.mtl_value(), IndexType::Uint32.mtl_value());
+        assert_eq!(IndexType::Uint16.stride(), 2);
+        assert_eq!(IndexType::Uint32.stride(), 4);
+    }
+
+    #[test]
+    fn indexed_draw_16bit_happy_path_keeps_the_wire_index_count() {
+        let plan = drawn_plan(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            Some(12),
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(plan.primitive, PrimitiveType::Triangle);
+        assert_eq!(plan.index_buffer_offset, 0);
+        assert_eq!(plan.index_count, 6, "the wire's index count is forwarded");
+        assert_eq!(plan.instance_count, 1);
+        assert_eq!(plan.base_vertex, 0);
+        assert_eq!(plan.base_instance, 0);
+    }
+
+    #[test]
+    fn indexed_draw_32bit_happy_path_keeps_the_wire_index_count() {
+        let plan = drawn_plan(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleStrip,
+            IndexType::Uint32,
+            0,
+            Some(24),
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(plan.primitive, PrimitiveType::TriangleStrip);
+        assert_eq!(plan.index_buffer_offset, 0);
+        assert_eq!(plan.index_count, 6);
+    }
+
+    /// A non-zero binding offset alone reaches Metal unchanged.
+    #[test]
+    fn indexed_draw_offset_only_is_forwarded() {
+        let plan = drawn_plan(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            8,
+            Some(20),
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(plan.index_buffer_offset, 8);
+    }
+
+    /// `first_index` is multiplied by the element width, not added raw.
+    #[test]
+    fn indexed_draw_first_index_only_advances_by_the_element_width() {
+        let u16_plan = drawn_plan(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            Some(32),
+            6,
+            5,
+            0,
+        )));
+        assert_eq!(u16_plan.index_buffer_offset, 10, "5 indices * 2 bytes");
+
+        let u32_plan = drawn_plan(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint32,
+            0,
+            Some(64),
+            6,
+            5,
+            0,
+        )));
+        assert_eq!(u32_plan.index_buffer_offset, 20, "5 indices * 4 bytes");
+    }
+
+    /// A negative base vertex must reach Metal with its sign intact.
+    #[test]
+    fn indexed_draw_base_vertex_only_preserves_the_sign() {
+        let plan = drawn_plan(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            Some(12),
+            6,
+            0,
+            -3,
+        )));
+        assert_eq!(plan.base_vertex, -3);
+        assert_eq!(plan.index_buffer_offset, 0, "baseVertex is not an offset");
+    }
+
+    /// The combined shape a real title sends: non-zero binding offset,
+    /// non-zero first index, negative base vertex, several instances and a
+    /// non-zero first instance.
+    #[test]
+    fn indexed_draw_combined_offsets_instances_and_base_vertex() {
+        let mut request = indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint32,
+            12,
+            Some(64),
+            4,
+            3,
+            -5,
+        );
+        request.instance_count = 7;
+        request.base_instance = 2;
+        let plan = drawn_plan(plan_indexed_draw(request));
+        assert_eq!(plan.index_buffer_offset, 24, "12 + 3 indices * 4 bytes");
+        assert_eq!(plan.base_vertex, -5);
+        assert_eq!(plan.instance_count, 7);
+        assert_eq!(plan.base_instance, 2);
+        assert_eq!(plan.index_count, 4);
+    }
+
+    #[test]
+    fn indexed_draw_window_past_the_buffer_is_a_named_refusal() {
+        let reason = refusal(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            Some(20),
+            11,
+            0,
+            0,
+        )));
+        assert_eq!(reason, IndexedDrawRefusal::IndexRangeOutOfBounds);
+        assert_eq!(reason.name(), "index_range_out_of_bounds");
+
+        // The binding offset counts against the same window.
+        let offset_reason = refusal(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint32,
+            20,
+            Some(40),
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(offset_reason, IndexedDrawRefusal::IndexRangeOutOfBounds);
+    }
+
+    #[test]
+    fn indexed_draw_offset_arithmetic_overflow_is_a_named_refusal() {
+        let reason = refusal(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            usize::MAX - 1,
+            Some(usize::MAX),
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(reason, IndexedDrawRefusal::IndexOffsetOverflow);
+        assert_eq!(reason.name(), "index_offset_overflow");
+    }
+
+    #[test]
+    fn indexed_draw_zero_index_count_is_a_counted_noop() {
+        let _guard = INDEXED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reset_indexed_draw_stats();
+        let outcome = plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            Some(12),
+            0,
+            0,
+            0,
+        ));
+        assert_eq!(
+            outcome,
+            IndexedDrawOutcome::NoOp {
+                reason: IndexedDrawNoOp::ZeroIndexCount
+            }
+        );
+        note_indexed_draw_outcome(outcome);
+        let stats = indexed_draw_stats();
+        assert_eq!(stats.noops, 1, "the no-op is counted");
+        assert_eq!(stats.encoded, 0, "a no-op is not an encoded draw");
+        assert_eq!(stats.refusals, [0; 7], "a no-op is not a refusal");
+        reset_indexed_draw_stats();
+    }
+
+    /// Each named refusal lands in its own bucket and never in `encoded`.
+    #[test]
+    fn indexed_draw_refusals_are_counted_under_their_own_names() {
+        let _guard = INDEXED_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reset_indexed_draw_stats();
+        let cases = [
+            (
+                indexed_request(
+                    PrimitiveTopology::TriangleList,
+                    IndexType::Uint16,
+                    0,
+                    None,
+                    6,
+                    0,
+                    0,
+                ),
+                IndexedDrawRefusal::MissingIndexBuffer,
+            ),
+            (
+                indexed_request(
+                    PrimitiveTopology::RectList,
+                    IndexType::Uint16,
+                    0,
+                    Some(12),
+                    6,
+                    0,
+                    0,
+                ),
+                IndexedDrawRefusal::UnsupportedTopology,
+            ),
+        ];
+        for (request, expected) in cases {
+            let outcome = plan_indexed_draw(request);
+            assert_eq!(outcome, IndexedDrawOutcome::Refused { reason: expected });
+            note_indexed_draw_outcome(outcome);
+        }
+        let stats = indexed_draw_stats();
+        assert_eq!(stats.encoded, 0);
+        assert_eq!(stats.noops, 0);
+        assert_eq!(
+            stats.refusals[IndexedDrawRefusal::MissingIndexBuffer.index()],
+            1
+        );
+        assert_eq!(
+            stats.refusals[IndexedDrawRefusal::UnsupportedTopology.index()],
+            1
+        );
+        assert_eq!(
+            stats.refusals.iter().sum::<u64>(),
+            2,
+            "exactly the two refusals are counted"
+        );
+        reset_indexed_draw_stats();
+    }
+
+    #[test]
+    fn indexed_draw_missing_or_empty_index_buffer_is_a_named_refusal() {
+        let missing = refusal(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            None,
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(missing, IndexedDrawRefusal::MissingIndexBuffer);
+        assert_eq!(missing.name(), "missing_index_buffer");
+
+        let empty = refusal(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            Some(0),
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(empty, IndexedDrawRefusal::EmptyIndexBuffer);
+        assert_eq!(empty.name(), "empty_index_buffer");
+    }
+
+    #[test]
+    fn indexed_draw_zero_instance_count_is_a_named_refusal() {
+        let mut request = indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint16,
+            0,
+            Some(12),
+            6,
+            0,
+            0,
+        );
+        request.instance_count = 0;
+        let reason = refusal(plan_indexed_draw(request));
+        assert_eq!(reason, IndexedDrawRefusal::ZeroInstanceCount);
+        assert_eq!(reason.name(), "zero_instance_count");
+    }
+
+    #[test]
+    fn indexed_draw_unaligned_binding_offset_is_a_named_refusal() {
+        let reason = refusal(plan_indexed_draw(indexed_request(
+            PrimitiveTopology::TriangleList,
+            IndexType::Uint32,
+            2,
+            Some(32),
+            6,
+            0,
+            0,
+        )));
+        assert_eq!(reason, IndexedDrawRefusal::UnalignedIndexBufferOffset);
+        assert_eq!(reason.name(), "unaligned_index_buffer_offset");
+    }
+
+    /// Every non-rect topology keeps its own Metal primitive and its wire
+    /// index count; a rect list is refused by name instead of being drawn as
+    /// a half-covered triangle (ADR-065).
+    #[test]
+    fn indexed_topologies_keep_their_primitive_or_refuse_by_name() {
+        let cases = [
+            (PrimitiveTopology::PointList, Some(PrimitiveType::Point)),
+            (PrimitiveTopology::LineList, Some(PrimitiveType::Line)),
+            (PrimitiveTopology::LineStrip, Some(PrimitiveType::LineStrip)),
+            (
+                PrimitiveTopology::TriangleList,
+                Some(PrimitiveType::Triangle),
+            ),
+            (
+                PrimitiveTopology::TriangleStrip,
+                Some(PrimitiveType::TriangleStrip),
+            ),
+            (PrimitiveTopology::RectList, None),
+        ];
+        for (topology, primitive) in cases {
+            assert_eq!(indexed_primitive(topology), primitive, "{topology:?}");
+            let outcome = plan_indexed_draw(indexed_request(
+                topology,
+                IndexType::Uint16,
+                0,
+                Some(18),
+                9,
+                0,
+                0,
+            ));
+            match primitive {
+                Some(primitive) => {
+                    let plan = drawn_plan(outcome);
+                    assert_eq!(plan.primitive, primitive, "{topology:?}");
+                    assert_eq!(plan.index_count, 9, "{topology:?} keeps the count");
+                }
+                None => {
+                    let reason = refusal(outcome);
+                    assert_eq!(reason, IndexedDrawRefusal::UnsupportedTopology);
+                    assert_eq!(reason.name(), "unsupported_topology");
+                }
+            }
+        }
+    }
+
     /// Apple's `MTLPixelFormatDepth32Float_Stencil8` is 260, not 253
     /// (`Depth24Unorm_Stencil8` is 253). The wrong constant here made every
     /// `D32_FLOAT_S8X24_UINT` render attachment unresolvable and was the true
@@ -5691,6 +6516,117 @@ mod tests {
             device.name_str(),
             pixels[CENTRE],
             pixels[CORNER]
+        );
+    }
+
+    /// A refused indexed draw returns `Ok` and leaves the pass encodable: the
+    /// full-screen draw that follows still covers every pixel, so one bad
+    /// indexed draw cannot cost the rest of the pass.
+    #[test]
+    fn refused_indexed_draw_does_not_abort_the_pass() {
+        const GREEN_BGRA: [u8; 4] = [0, 255, 0, 255];
+
+        let transport = open_transport();
+        let color = color_target(&transport);
+        let pass = RenderPass::new(RenderAttachment::color(color))
+            .expect("colour-only render pass should validate");
+        let pipeline = GraphicsPipeline::compile(
+            &transport,
+            FULLSCREEN_MSL,
+            "vm_fullscreen_vertex",
+            "vm_fullscreen_fragment",
+            PixelFormat::Bgra8Unorm,
+            None,
+        )
+        .expect("full-screen pipeline should compile");
+
+        let indices: [u16; 3] = [0, 1, 2];
+        let index_buffer = shared_buffer(&transport, as_bytes(&indices));
+        let positions: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+        let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+
+        let mut encoder =
+            RenderEncoder::new(&transport, &pass, &pipeline).expect("encoder should be created");
+        encoder
+            .set_viewport(Viewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: WIDTH as f64,
+                height: HEIGHT as f64,
+                znear: 0.0,
+                zfar: 1.0,
+            })
+            .expect("viewport should be valid");
+        encoder
+            .set_scissor_rect(ScissorRect {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT,
+            })
+            .expect("scissor should be valid");
+        // SAFETY: the real buffer is live for the whole encoder scope; the null
+        // case never dereferences it.
+        unsafe {
+            let missing = encoder
+                .draw_indexed(
+                    PrimitiveTopology::TriangleList,
+                    IndexType::Uint16,
+                    std::ptr::null_mut(),
+                    0,
+                    6,
+                    1,
+                    0,
+                    0,
+                    0,
+                )
+                .expect("a refused indexed draw returns Ok");
+            assert_eq!(
+                missing,
+                IndexedDrawOutcome::Refused {
+                    reason: IndexedDrawRefusal::MissingIndexBuffer
+                }
+            );
+            let zero = encoder
+                .draw_indexed(
+                    PrimitiveTopology::TriangleList,
+                    IndexType::Uint16,
+                    index_buffer.as_raw(),
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                )
+                .expect("a zero-count indexed draw is a no-op");
+            assert_eq!(
+                zero,
+                IndexedDrawOutcome::NoOp {
+                    reason: IndexedDrawNoOp::ZeroIndexCount
+                }
+            );
+        }
+        encoder
+            .set_vertex_bytes(as_bytes(&positions), 0)
+            .expect("vertex root constants should bind");
+        encoder
+            .set_fragment_bytes(as_bytes(&green), 0)
+            .expect("fragment root constants should bind");
+        encoder
+            .draw_primitives(PrimitiveType::Triangle, 0, 3)
+            .expect("the pass still encodes after the refusal");
+        encoder.finish().expect("render pass should complete");
+
+        let pixels = read_back(&transport, pass.color_target());
+        assert!(
+            pixels.iter().all(|pixel| *pixel == GREEN_BGRA),
+            "every pixel should be green after the refused draw"
+        );
+        let device = transport.device_info().expect("device_info should succeed");
+        eprintln!(
+            "render refused indexed draw: device={}, pixels={PIXEL_COUNT}",
+            device.name_str()
         );
     }
 
