@@ -3105,3 +3105,159 @@ worktree clean; annotated local tag `cycle-25` on `integrate/metal-arm64`; no
 pushes. Boots used the existing human-authorized local launcher configuration
 (ADR-086 superseded by explicit human re-authorization); no external asset was
 added, and this record names no proprietary binary, package or path.
+
+# Cycle 26 — the draws do not rasterize: identity aliases, per-pipeline RT truth, and a measured dead end
+
+Tag `cycle-26`, base `1c24987c` (tag `cycle-25`). Cycle 25 removed the last
+refusal class and took `draw_indexed_encoded` from 0 to 8,470 while the presented
+surface stayed uniformly transparent black. Cycle 26 asked the two questions that
+frame left open: why the composition samples its own target, and why every
+encoded draw leaves the target at zero. Two waves and two clean-room boots later
+the second question has a measured answer, and it is not the expected one.
+
+### 26.1 Boot #48: the snapshot never fired
+
+Wave 26A's snapshot fix (`6c70dffc`) detects a vertex/fragment SRV that aliases an
+active colour or depth attachment immediately before the encoder opens, blits the
+attachment into a bounded cached scratch texture (8 shapes, LRU, 256 MiB) and
+binds the snapshot instead. On M4 Max its proof writes `[32,64,96,255]`, reads the
+transformed `[64,128,192,255]`, and fails without the change at pixel 131,328 with
+`[128,255,255,255]` — the undefined live read.
+
+Boot #48 (`4a1712be` + wiring `3d58b1cf`) presented 543 frames with 0 refused
+submissions, 1,627 draws, 8,202 indexed draws, 495 dispatches and 1,629 passes.
+`pass_target_snapshots = 0`, `pass_target_snapshot_skips = 0`,
+`sampled_is_pass_target = 3 / 3`, `surface_path_pass_target = 541`,
+`descriptor_table_inert_acceptances = 9,687`, `unique_luma_buckets = 1`,
+`frame_crc = 0`.
+
+The reason the detector matched nothing is measured, not inferred:
+`present_trace.texture_objects_per_descriptor = [{objects: 2}, {objects: 1}]` and
+`surface_pass_target_same_descriptor_other_object = 1`. One 3840×2160
+`rgba8unorm` descriptor is wrapped by two `MTLTexture` objects, and a pointer
+comparison cannot see that alias.
+
+Boot #48 also closed the copy question with numbers. The guest command census over
+13,181 recorded commands reports `copy_tex_calls = 0`, `copy_res_calls = 0`,
+`copy_buf_calls = 0`, `write_subresource_calls = 0`, `guest_texture_uploads = 0`
+and `xmem_tex_uploads = 0` with 3 refusals. Nothing is silently dropped on the
+copy seam: the guest never issues a copy in a whole boot.
+
+### 26.2 The 10,009 inert tables are not dropped inputs (ADR-094)
+
+The read-only audit answers the Cycle 25 #2 lead with an invariant rather than an
+opinion. A wire table can only bind to a root parameter of kind
+`DescriptorTable`; the generator emits none (`root_signature.rs:458-527`) and the
+converter reflection of pipelines 2/4/5/6 declares none, so `Ok(None)` is the
+only reachable outcome and the shader cannot address those tables. Per pipeline:
+p2 542 inert at `no-declared-table`, p4 1,026 across its compute arm, p5 2,
+p6 8,468. Nothing from wrong space, wrong register, vertex/fragment visibility, a
+missing `MEMORY_SPACE` table or mixed kinds.
+
+Two adjacent facts stay open. p3's 564 tables are not inert: the plan reroutes
+them and ADR-066 adopts the 24-byte descriptor array into the pipeline's single
+reflected descriptor-array field, whose kind the converter guessed as `Sampler`.
+If that field is a real sampler array, p3's sampler slot receives resource
+descriptors — a type confusion, not a drop. And 9,034 draws declare no fragment
+texture source at all, which is a translation/reflection question upstream of
+`device.rs`; declaring tables would change the shader ABI for every pipeline and
+is explicitly not the fix.
+
+### 26.3 Wave 26B: identity aliases below the pointer, and one dead end
+
+`C26B-ALIAS-SNAPSHOT-BY-IDENTITY` (`57799170`) classifies an alias as `object`,
+`allocation`, `descriptor+alloc` or `descriptor`, snapshots the attachment the
+pass actually writes, and publishes the class. Its GPU proof uses one allocation
+with two `MTLTexture` objects: filled `[32,64,96,255]`, doubled
+`[64,128,192,255]`, unrelated control `[20,40,60,255]`,
+`pass_target_snapshots = 1`, `pass_target_snapshot_bytes = 16,384`,
+`reasons = [0,1,0,0]` (`allocation`). It also fixed a latent evidence bug:
+`trace::last_target` was consumed during readback, which is why sampled offscreen
+passes still reported `rt_known = false`.
+
+`C26B-XMEM-UPLOAD-REFUSAL-ROOT` (`97fbb972`) named every guest texture-upload
+refusal with a bounded fixed-word reason, lowered `CopyMemoryToMemoryX` to the same
+range path `copy_buffer_region` uses, and counted the created-range refusal. The
+three refused uploads of Boot #48 are zero in Boot #49.
+
+`C26B-COMPOSITION-WRITER-ACCOUNTING` is **discarded, not delivered**. Its new GPU
+case `a_self_sampled_composition_resolves_from_a_measured_offscreen_target` never
+returns from `waitUntilCompleted`: three attempts, 12–19 minutes each at 100% CPU,
+the command buffer never completing, and it blocked every peer GPU suite through
+the exclusive lock. A present-path substitution that hangs the GPU cannot ship on
+the strength of an unmeasured intent; the worktree is kept as the Cycle 27 lead.
+ADR-096 records the rule.
+
+### 26.4 Boot #49: the frame is drawn into the surface and the surface stays zero
+
+Boot #49 (`c3cebca4`) presented 579 frames with 0 refusals, 1,735 draws, 8,858
+indexed draws, 533 dispatches and 1,737 passes;
+`descriptor_table_inert_acceptances = 10,457`, p50/p95/p99
+`0.006 / 4.859 / 5.267` ms, 0 D3DMetal. Still `unique_luma_buckets = 1`,
+`non_black_pixels = 0`, `frame_crc = 0`, `rt_nonzero_bytes = 0`.
+
+What changed is that the frame is now attributable:
+
+- `pass_classes`: pipeline 6 renders 495 passes / 9,846 draws into an
+  **offscreen** attachment; pipeline 3 renders 578 passes / 578 draws into the
+  **swapchain**; pipeline 2 splits 51 offscreen / 30 swapchain; pipeline 1 one
+  pass; pipeline 5 two passes / 6 draws.
+- `indexed_probe`: `rt_known = true`, `rt_width/height = 3840×2160`,
+  `rt_format = rgba8unorm`, `rt_is_swapchain = true`,
+  `rt_readback_available = true`, and `rt_nonzero_bytes_after_draw = 0` with
+  `distinct_pixels_after_draw = 1` on all 16 rows. `zero_source = "none"`: the
+  readback is available and the zero is not attributable to a clear or a load.
+- `pipeline_census`: `rt_sampled = true` for pipelines 1, 2, 3, 5 and 6, and
+  `rt_nonzero_bytes_max = 0` for every one of them (`distinct_pixels_max = 1`).
+- `state_trace`: `pass_sampled_passes = 6`, `pass_nonzero_after_draw = 0`,
+  `pass_corner_nonzero = 0`, `pass_centre_nonzero = 0`.
+
+So the indexed draws reach the presented 4K surface, with non-zero vertex and index
+windows (`vb_nonzero_bytes` 180–228 of 256 probed, `ib_nonzero_bytes` 123–222),
+a full-screen viewport and scissor, triangle topology, depth testing disabled
+(`depth_enable = 0`, `depth_func = always`) and full blend write masks where
+blending is baked — and the surface still reads all-zero immediately after them.
+
+The conclusion the cycle can defend is narrow: the encoded command stream is
+complete and the draw path executes, but these draws produce no fragments. The
+next measurement must be the vertex stage itself — the position attribute, the
+stride/step and the viewport transform of the geometry pipeline — not another
+pass or present hypothesis.
+
+### 26.5 Cycle 26 regression
+
+`victory-metal` **615/0/10** (13 new across the two waves), `victory-shader`
+**263/0/3**, `victory-gpu --lib` **509/0/1** plus `root_argument_plan` 11/0,
+`victory` bin 20/0, Wine `victory-hle` **201/0/2**, Win64 `diag` build and Win64
+all-target checks for `victory-metal`, `victory-gpu` (diag) and `victory-hle`,
+both converters, ARM64 host and all-target check, `git diff --check` clean.
+Hardware, serialized on M4 Max, no outer lock on the self-locking suites: the two
+new proofs (`self_sample_alias_gpu`, `offscreen_rt_probe_gpu`) plus
+`self_sample_gpu`, `root_constants_gpu`, `draw_trace_gpu`,
+`descriptor_table_kind_gpu` and both `vrab` proofs, with zero `PARTIAL` lock
+skips; 38/38 steps exit 0. Gate PASS both runs, checksum
+`11527919792119713699` unchanged since Cycle 21.
+
+### 26.6 Cycle 27 blockers
+
+1. **Vertex stage.** Decode the geometry pipeline's first vertices (numeric
+   min/max only), the vertex descriptor stride/step/slot and the viewport
+   transform, then prove one triangle taken from the guest's own vertex buffer
+   reaches a fresh 4K target with exact pixels.
+2. **Composition resolution needs a design that cannot hang.** The discarded
+   worktree shows the intended accounting and substitution; the deadlock is
+   attributed to that path and must be reproduced in isolation first.
+3. **p3's 564 ADR-066 adoptions** into a field the converter typed `Sampler`.
+4. **30 refused xmem ranges / 336.5 MB** need a sharing decision for fragmented
+   and backend-committed memory.
+5. **9,034 draws with no declared fragment texture source** — a translator
+   question, not a binding one.
+
+### 26.7 Hygiene
+
+SSD free 119 GB; zero `victory-title.*` and `victory-aaa-*` entries; zero
+surviving host, converter, Wine or guest processes; GPU lock free; every Wave 26A
+and 26B worker `target/` pruned; worktree clean; annotated local tag `cycle-26` on
+`integrate/metal-arm64`; no pushes. Boots used the existing human-authorized local
+launcher configuration; no external asset was added, and this record names no
+proprietary binary, package or path.
