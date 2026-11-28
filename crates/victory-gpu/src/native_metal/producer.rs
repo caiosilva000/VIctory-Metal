@@ -1286,6 +1286,9 @@ impl MetalProducer {
                 continue;
             }
             let entries = u32::try_from(table.bindings.len()).unwrap_or(u32::MAX);
+            // The declaration identity is the title root-parameter index
+            // (`table.set`); the plan's `register` is derived from it, never
+            // from the table's wire base register.
             plan.push(RootArgument::descriptor_table(
                 table.set,
                 space,

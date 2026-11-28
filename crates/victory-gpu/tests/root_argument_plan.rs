@@ -485,3 +485,376 @@ fn a_write_past_the_declared_slot_block_is_refused_by_name() {
         Some("Set*Root32BitConstants: the write is past the declared root-constant block")
     );
 }
+
+// ------------------------------------------------- declaration identities
+//
+// A plan entry names the declaration the translated root signature makes, not
+// the title's descriptor placement: a root view and a descriptor table are
+// declared at the title's root-parameter index, and the stage's one constants
+// block is declared at `(USER_DATA_SPACE, 0)` with the title slot's dword
+// offset. The host resolves a plan entry by exactly that
+// `(space, register, kind)` identity, so these proofs drive the host's own
+// `RootParameterMap` / `PipelineAbi` with the guest plan.
+
+/// A graphics plan with one entry of every kind the wire carries: constants at
+/// title slot 0, a root view at 1, a table at 2 and a sampler table at 3.
+///
+/// The tables' wire base registers (`5` and `6`) deliberately differ from
+/// their title slots, so a plan that recorded the descriptor placement instead
+/// of the declaration is visible.
+#[cfg(target_os = "macos")]
+fn mixed_graphics_plan() -> Vec<bindings::RootArgument> {
+    use victory_metal::wire::BufferBinding;
+    use victory_metal::wire_v3::{
+        DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3, RootBufferView,
+    };
+
+    let mut producer = MetalProducer::new(41, 1).expect("a list generation");
+    producer.declare_root_constant_layout(
+        RootSignatureStage::Graphics,
+        &[ConstantsSlot::new(0, 0, 4)],
+    );
+    producer
+        .set_graphics_root_constants(0, &[1, 2, 3, 4], 0)
+        .expect("title slot 0 is a constants block");
+    producer
+        .set_graphics_root_buffer_view(RootBufferView {
+            slot: 1,
+            allocation_id: 0x30_0000,
+            generation: 1,
+            offset: 0,
+            length: 64,
+        })
+        .expect("title slot 1 is a root view");
+    producer
+        .set_graphics_descriptor_table(DescriptorTableV3 {
+            set: 2,
+            base_register: 5,
+            kind: DescriptorKind::Cbv,
+            bindings: vec![DescriptorTableEntryV3::Buffer(BufferBinding {
+                allocation_id: 0x40_0000,
+                generation: 1,
+                offset: 0,
+                length: 256,
+            })],
+        })
+        .expect("title slot 2 is a table");
+    producer
+        .set_graphics_descriptor_table(DescriptorTableV3 {
+            set: 3,
+            base_register: 6,
+            kind: DescriptorKind::Sampler,
+            bindings: vec![DescriptorTableEntryV3::Texture(0x2100)],
+        })
+        .expect("title slot 3 is a sampler table");
+    producer.plan_for_submission()
+}
+
+/// A root signature serialized in the versioned (`RTS0`) shape the translator
+/// writes, declaring one parameter of each kind at the documented identity:
+/// constants at `(USER_DATA_SPACE, 0)`, a root CBV at `(ROOT_CBV_SPACE, 1)`,
+/// a CBV/SRV/UAV table at `(ROOT_CBV_SPACE, 2)` and a sampler table at
+/// `(SAMPLER_SPACE, 3)`.
+///
+/// `victory_shader::emit` never declares a table (a translated shader indexes
+/// the heaps directly), so this is the only way to put a table declaration in
+/// front of the host's parser. The parser is the host's own
+/// `RootParameterMap::from_versioned_blob`, and a table's declared register is
+/// its first range's.
+#[cfg(target_os = "macos")]
+fn declared_signature_blob() -> Vec<u8> {
+    use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE};
+
+    const HEADER_BYTES: usize = 24;
+    const PARAMETER_BYTES: usize = 12;
+    const RECORD_BYTES: usize = 12;
+    const TABLE_HEADER_BYTES: usize = 8;
+    const RANGE_BYTES: usize = 24;
+
+    let array = HEADER_BYTES;
+    let constants = array + 4 * PARAMETER_BYTES;
+    let cbv = constants + RECORD_BYTES;
+    let table = cbv + RECORD_BYTES;
+    let sampler_table = table + TABLE_HEADER_BYTES + RANGE_BYTES;
+    let mut blob = vec![0u8; sampler_table + TABLE_HEADER_BYTES + RANGE_BYTES];
+    let mut put = |at: usize, value: u32| {
+        blob[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+
+    put(0, 2); // D3D_ROOT_SIGNATURE_VERSION_1_1
+    put(4, 4); // parameters
+    put(8, array as u32); // parameter array offset (bytes)
+
+    // Parameter array: (type, visibility, record offset in bytes).
+    for (index, (parameter_type, record)) in [
+        (1u32, constants),
+        (2, cbv), // D3D12_ROOT_PARAMETER_TYPE_CBV
+        (0, table),
+        (0, sampler_table),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = array + index * PARAMETER_BYTES;
+        put(at, parameter_type);
+        put(at + 8, record as u32);
+    }
+
+    // Root constants at (USER_DATA_SPACE, register 0), four dwords.
+    put(constants, 0);
+    put(constants + 4, USER_DATA_SPACE);
+    put(constants + 8, 4);
+
+    // A root CBV at (ROOT_CBV_SPACE, register 1).
+    put(cbv, 1);
+    put(cbv + 4, ROOT_CBV_SPACE);
+
+    // A table whose first (only) range is SRV(t2) in ROOT_CBV_SPACE.
+    put(table, 1);
+    put(table + 4, (table + TABLE_HEADER_BYTES) as u32);
+    let range = table + TABLE_HEADER_BYTES;
+    put(range, 0); // D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+    put(range + 4, 4);
+    put(range + 8, 2); // register = the title root-parameter index
+    put(range + 12, ROOT_CBV_SPACE);
+    put(range + 20, u32::MAX); // append
+
+    // A table whose first (only) range is a sampler at SAMPLER_SPACE.
+    put(sampler_table, 1);
+    put(sampler_table + 4, (sampler_table + TABLE_HEADER_BYTES) as u32);
+    let range = sampler_table + TABLE_HEADER_BYTES;
+    put(range, 3); // D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
+    put(range + 4, 2);
+    put(range + 8, 3);
+    put(range + 12, SAMPLER_SPACE);
+    put(range + 20, u32::MAX);
+
+    blob
+}
+
+/// Every kind now records the declaration identity: the title's
+/// root-parameter index as the register, the kind's translated space, and the
+/// constants block at `(USER_DATA_SPACE, 0)` with its packed dword extents.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mixed_plan_names_every_argument_by_its_declared_identity() {
+    use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE};
+
+    let plan = mixed_graphics_plan();
+    assert_eq!(plan.len(), 4, "one entry per title root parameter");
+    let entry = |root_parameter: u16| {
+        plan.iter()
+            .find(|argument| argument.root_parameter == root_parameter)
+            .copied()
+            .unwrap_or_else(|| panic!("title slot {root_parameter} has no plan entry"))
+    };
+
+    let constants = entry(0);
+    assert_eq!(
+        (constants.space, constants.register),
+        (USER_DATA_SPACE as u16, 0),
+        "the one translated constants block is (space 0, register 0)"
+    );
+    assert_eq!(constants.kind, bindings::RootArgumentKind::Constants);
+    assert_eq!((constants.offset, constants.size), (0, 16), "four dwords at 0");
+
+    let view = entry(1);
+    assert_eq!(
+        (view.space, view.register),
+        (ROOT_CBV_SPACE as u16, 1),
+        "a root view is declared at the title root-parameter index"
+    );
+    assert_eq!(view.kind, bindings::RootArgumentKind::RootView);
+    assert_eq!(view.size, 64, "the view's range length is unchanged");
+
+    let table = entry(2);
+    assert_eq!(
+        (table.space, table.register),
+        (ROOT_CBV_SPACE as u16, 2),
+        "the declaration is the title index, not the wire base register 5"
+    );
+    assert_eq!(table.kind, bindings::RootArgumentKind::DescriptorTable);
+    assert_eq!(table.size, 1, "entries are unchanged");
+
+    let sampler = entry(3);
+    assert_eq!(
+        (sampler.space, sampler.register),
+        (SAMPLER_SPACE as u16, 3),
+        "the sampler table's declaration is the title index, not the wire base register 6"
+    );
+    assert_eq!(sampler.kind, bindings::RootArgumentKind::SamplerTable);
+    assert_eq!(sampler.size, 1);
+}
+
+/// Every mixed-plan entry resolves through the host's root-parameter map at
+/// exactly its declared `(space, register, kind)`, and each resolution lands on
+/// the declaration of its own kind.
+#[cfg(target_os = "macos")]
+#[test]
+fn every_mixed_plan_entry_resolves_at_its_declared_identity() {
+    use victory_metal::macos::bindings::{
+        DescriptorTableKind, RootParameterKind, RootParameterMap,
+    };
+    use victory_metal::macos::device::PipelineAbi;
+    use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE};
+
+    let map = RootParameterMap::from_versioned_blob(&declared_signature_blob())
+        .expect("the declared root signature parses");
+    let abi = PipelineAbi {
+        root_parameters: Some(map),
+        ..PipelineAbi::default()
+    };
+
+    for argument in &mixed_graphics_plan() {
+        // The executor resolves every descriptor-table set through the table
+        // arm, sampler tables included.
+        let kind = match argument.kind {
+            bindings::RootArgumentKind::Constants => PlanArgumentKind::Constants,
+            bindings::RootArgumentKind::RootView => PlanArgumentKind::RootView,
+            bindings::RootArgumentKind::DescriptorTable
+            | bindings::RootArgumentKind::SamplerTable => PlanArgumentKind::DescriptorTable,
+        };
+        assert!(
+            abi.root_parameter_for_argument(argument.space, argument.register, kind)
+                .is_some(),
+            "title slot {} names (space {}, register {}) but the signature does not declare it",
+            argument.root_parameter,
+            argument.space,
+            argument.register
+        );
+    }
+
+    let constants = abi
+        .root_parameter_for_argument(USER_DATA_SPACE as u16, 0, PlanArgumentKind::Constants)
+        .expect("the constants block is declared at (space 0, register 0)");
+    assert_eq!(constants.kind(), RootParameterKind::Constants);
+    assert_eq!(constants.size(), 16, "the four-dword packed block");
+
+    let table = abi
+        .root_parameter_for_argument(ROOT_CBV_SPACE as u16, 2, PlanArgumentKind::DescriptorTable)
+        .expect("the table is declared at (space 1, register 2)");
+    assert_eq!(
+        table.kind(),
+        RootParameterKind::DescriptorTable(DescriptorTableKind::ShaderResourceView)
+    );
+
+    let sampler = abi
+        .root_parameter_for_argument(SAMPLER_SPACE as u16, 3, PlanArgumentKind::DescriptorTable)
+        .expect("the sampler table is declared at (space 0, register 3)");
+    assert_eq!(
+        sampler.kind(),
+        RootParameterKind::DescriptorTable(DescriptorTableKind::Sampler)
+    );
+}
+
+/// The translator's own serialized signature declares the constants block and
+/// a root view at the identities the plan records, so a plan entry built from
+/// a real translated stage resolves instead of being refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_translated_signature_declares_the_plan_identities() {
+    use victory_metal::macos::bindings::{RootParameterKind, RootParameterMap};
+    use victory_metal::macos::device::PipelineAbi;
+    use victory_shader::emit::{translated_root_signature, HostShader, UserData};
+    use victory_shader::emit::ROOT_CBV_SPACE;
+    use victory_shader::{HwStage, RootType};
+
+    // Title slot 0 is four constant dwords; title slot 1 is a root CBV.
+    let host = HostShader {
+        stage: HwStage::Vs,
+        dxil: Vec::new(),
+        user_data: (0..4)
+            .map(|dword| UserData {
+                index: dword,
+                slot: 0,
+                root: RootType::Constants,
+                dword,
+            })
+            .collect(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: vec![1],
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_srv_bytes: Vec::new(),
+        memory: false,
+        memory_writes: false,
+        view_addresses: false,
+        heap: false,
+        heap_writes: false,
+        view_marks: false,
+    };
+    let signature = translated_root_signature(&host).expect("the translated signature");
+    let blob = signature
+        .to_versioned_blob()
+        .expect("the translated signature serializes");
+    let map = RootParameterMap::from_versioned_blob(&blob).expect("the host parses it");
+    let abi = PipelineAbi {
+        root_parameters: Some(map),
+        ..PipelineAbi::default()
+    };
+
+    let constants = abi
+        .root_parameter_for_argument(USER_DATA_SPACE as u16, 0, PlanArgumentKind::Constants)
+        .expect("the translated signature declares one constants block at (space 0, register 0)");
+    assert_eq!(constants.kind(), RootParameterKind::Constants);
+    assert_eq!(constants.size(), 16, "four dwords");
+
+    let view = abi
+        .root_parameter_for_argument(ROOT_CBV_SPACE as u16, 1, PlanArgumentKind::RootView)
+        .expect("a translated root view's register is the title root-parameter index");
+    assert_eq!(view.kind(), RootParameterKind::ConstantBufferView);
+}
+
+/// A plan entry at an identity the signature does not declare is still
+/// unresolvable, so the naming change is not a refusal removal.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_plan_entry_at_an_undeclared_identity_is_still_refused() {
+    use victory_metal::macos::bindings::RootParameterMap;
+    use victory_metal::macos::device::PipelineAbi;
+    use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE};
+
+    let map = RootParameterMap::from_versioned_blob(&declared_signature_blob())
+        .expect("the declared root signature parses");
+    let abi = PipelineAbi {
+        root_parameters: Some(map),
+        ..PipelineAbi::default()
+    };
+
+    // The title slot 2 table's wire base register is 5. A plan that kept that
+    // descriptor placement finds no declared table, which the host counts and
+    // refuses by name:
+    // "descriptor table set names a table the bound pipeline does not declare"
+    // (a signature that declares no table at all) or
+    // "a wire root argument names a translated parameter the root signature
+    // does not declare" (one that declares another table).
+    assert!(
+        abi.root_parameter_for_argument(
+            ROOT_CBV_SPACE as u16,
+            5,
+            PlanArgumentKind::DescriptorTable
+        )
+        .is_none(),
+        "a table keyed by its wire base register must stay unresolvable"
+    );
+
+    // A genuinely undeclared identity is refused, and the guest encoder keeps
+    // its own exact reason for an argument the translated signature cannot
+    // have.
+    let entry = bindings::RootArgument::descriptor_table(
+        2,
+        ROOT_CBV_SPACE as u16,
+        0,
+        bindings::RootArgumentKind::SamplerTable,
+        1,
+    );
+    let error = bindings::encode_root_arguments(&[entry])
+        .expect_err("a sampler table outside the sampler space is not translatable");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "a sampler table is in space {ROOT_CBV_SPACE}, not the sampler space {SAMPLER_SPACE}"
+        )
+    );
+}
