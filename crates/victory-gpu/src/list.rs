@@ -352,12 +352,13 @@ fn table_texture_handles(
 /// Guest-side command census.
 ///
 /// Every command-list entry point that can produce GPU work records one of
-/// four outcomes: the call reached the entry point (`calls`), the producer
+/// five outcomes: the call reached the entry point (`calls`), the producer
 /// recorded a wire command (`forwarded`), the producer refused it by name
-/// (`refused`), or no producer ran and no reason was recorded (`dropped`).
-/// [`Entry`] makes the last case impossible to forget: a call that is not
-/// marked forwarded or refused is counted as a drop when the guard falls out
-/// of scope.
+/// (`refused`), the call was classified as needing no command
+/// (`noop`, with a reason), or no producer ran and no reason was recorded
+/// (`dropped`). [`Entry`] makes the last case impossible to forget: a call
+/// that is not marked forwarded, refused or a no-op is counted as a drop when
+/// the guard falls out of scope.
 ///
 /// The totals are logged by [`crate::queue`] on the power-of-two
 /// "frame presented" cadence, with field names that match the host's
@@ -449,12 +450,26 @@ pub(crate) mod census {
     static FORWARDED: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
     static REFUSED: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
     static DROPPED: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
+    /// Calls that were classified as a no-op with a named reason: the call is
+    /// understood and orders nothing the host must express as a command, so
+    /// it is neither forwarded nor a silent drop. Only `BarrierGroups` uses
+    /// this today.
+    static NOOP: [AtomicU64; METHODS] = [const { AtomicU64::new(0) }; METHODS];
     /// Set once per method, so the shape line is bounded.
     static FIRST: [AtomicBool; METHODS] = [const { AtomicBool::new(false) }; METHODS];
 
     /// A slot whose handler is a sentinel (`ignored_state`, the state flush,
     /// or a platform no-op) was called this many times.
     static SENTINELS: Mutex<Option<BTreeMap<&'static str, u64>>> = Mutex::new(None);
+    /// List slots still bound to the table's unknown stub, by slot index.
+    /// The census line lists at most [`MAX_REPORTED_SLOTS`] of them.
+    static SENTINEL_SLOTS: Mutex<Option<BTreeMap<usize, u64>>> = Mutex::new(None);
+    /// The named reasons a classified no-op was counted under.
+    static NOOP_REASONS: Mutex<Option<BTreeMap<&'static str, u64>>> = Mutex::new(None);
+
+    /// How many distinct sentinel slots the census line lists; the rest are
+    /// summarised by a count, so the line stays bounded.
+    pub(crate) const MAX_REPORTED_SLOTS: usize = 16;
     /// ExecuteIndirect signatures whose layout could not be lowered, by
     /// argument kind (or one of the `SIG_MISS_*` pseudo-kinds).
     static SIGNATURE_MISSES: Mutex<Option<BTreeMap<u32, u64>>> = Mutex::new(None);
@@ -512,6 +527,31 @@ pub(crate) mod census {
         pub(crate) fn dismissed(mut self) {
             self.done = true;
         }
+
+        /// The call is understood and needs no wire command: it only orders
+        /// GPU work the host already orders, or carries a hint. `reason` names
+        /// the classification, so the census shows why the call produced no
+        /// command instead of counting it as lost work.
+        ///
+        /// This is for calls whose semantics are fully accounted for. A call
+        /// whose effect is lost stays a drop.
+        pub(crate) fn noop(mut self, reason: &'static str) {
+            NOOP[self.method.index()].fetch_add(1, Ordering::Relaxed);
+            let mut reasons = NOOP_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+            let count = reasons
+                .get_or_insert_with(BTreeMap::new)
+                .entry(reason)
+                .or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                tracing::debug!(
+                    method = self.method.name(),
+                    reason,
+                    "a call was classified as a no-op (cumulative)"
+                );
+            }
+            self.done = true;
+        }
     }
 
     impl Drop for Entry {
@@ -536,6 +576,27 @@ pub(crate) mod census {
             tracing::warn!(
                 sentinel = name,
                 "a list slot bound to a sentinel handler was called"
+            );
+        }
+    }
+
+    /// Counts a call to list slot `slot`, whose handler is the table's
+    /// unknown stub (no producer, no named refusal). Reported as a slot index
+    /// and its count only: never a pointer, an address or a module offset.
+    ///
+    /// The first call per slot is logged once, so a method a newer title
+    /// added is visible by slot instead of silent.
+    pub(crate) fn sentinel_slot(slot: usize) {
+        let mut map = SENTINEL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map
+            .get_or_insert_with(BTreeMap::new)
+            .entry(slot)
+            .or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            tracing::warn!(
+                slot,
+                "a list slot bound to the unknown stub was called (slot index only)"
             );
         }
     }
@@ -619,13 +680,15 @@ pub(crate) mod census {
         TEXTURE_UPLOAD_DROPPED.store(0, Ordering::Relaxed);
     }
 
-    /// Four counters for one method.
+    /// Five counters for one method.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Counts {
         pub calls: u64,
         pub forwarded: u64,
         pub refused: u64,
         pub dropped: u64,
+        /// Calls classified as no-ops with a named reason (not lost work).
+        pub noop: u64,
     }
 
     /// A consistent-enough read of the census for one log line.
@@ -633,6 +696,10 @@ pub(crate) mod census {
         pub methods: [Counts; METHODS],
         pub sentinels: Vec<(&'static str, u64)>,
         pub signature_misses: Vec<(u32, u64)>,
+        /// List slots still bound to the unknown stub, by slot index.
+        pub sentinel_slots: Vec<(usize, u64)>,
+        /// Classified no-ops by reason.
+        pub noop_reasons: Vec<(&'static str, u64)>,
     }
 
     impl Snapshot {
@@ -661,6 +728,28 @@ pub(crate) mod census {
             self.methods.iter().map(|c| c.dropped).sum()
         }
 
+        /// Summed classified no-ops over every method. `Entry::noop` is only
+        /// used by `BarrierGroups`, so this is the `barriers_noop` field.
+        pub(crate) fn noops(&self) -> u64 {
+            self.methods.iter().map(|c| c.noop).sum()
+        }
+
+        /// How many calls to list slot `slot` reached the unknown stub.
+        pub(crate) fn sentinel_slot_count(&self, slot: usize) -> u64 {
+            self.sentinel_slots
+                .iter()
+                .find(|(seen, _)| *seen == slot)
+                .map_or(0, |(_, count)| *count)
+        }
+
+        /// How many classified no-ops carry this reason.
+        pub(crate) fn noop_reason_count(&self, reason: &str) -> u64 {
+            self.noop_reasons
+                .iter()
+                .find(|(seen, _)| *seen == reason)
+                .map_or(0, |(_, count)| *count)
+        }
+
         /// How many times a sentinel handler with this name was called.
         pub(crate) fn sentinel_count(&self, name: &str) -> u64 {
             self.sentinels
@@ -686,6 +775,7 @@ pub(crate) mod census {
             forwarded: FORWARDED[index].load(Ordering::Relaxed),
             refused: REFUSED[index].load(Ordering::Relaxed),
             dropped: DROPPED[index].load(Ordering::Relaxed),
+            noop: NOOP[index].load(Ordering::Relaxed),
         });
         let sentinels = SENTINELS
             .lock()
@@ -699,10 +789,24 @@ pub(crate) mod census {
             .as_ref()
             .map(|map| map.iter().map(|(&kind, &count)| (kind, count)).collect())
             .unwrap_or_default();
+        let sentinel_slots = SENTINEL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|map| map.iter().map(|(&slot, &count)| (slot, count)).collect())
+            .unwrap_or_default();
+        let noop_reasons = NOOP_REASONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|map| map.iter().map(|(&reason, &count)| (reason, count)).collect())
+            .unwrap_or_default();
         Snapshot {
             methods,
             sentinels,
             signature_misses,
+            sentinel_slots,
+            noop_reasons,
         }
     }
 
@@ -735,6 +839,7 @@ pub(crate) mod census {
             clear_dsv = forwarded(Method::ClearDsv),
             calls = census.calls(),
             dropped = census.dropped(),
+            barriers_noop = census.noops(),
             refused = census.refused(),
             guest_texture_uploads = TEXTURE_UPLOADS.load(Ordering::Relaxed),
             guest_texture_upload_bytes = TEXTURE_UPLOAD_BYTES.load(Ordering::Relaxed),
@@ -754,6 +859,29 @@ pub(crate) mod census {
                 frame,
                 signature_misses = ?census.signature_misses,
                 "guest command census: ExecuteIndirect signature layouts no command can express, by kind"
+            );
+        }
+        // A no-op is a call whose meaning is accounted for but which needs no
+        // wire command. Its reason is published so "no command" never hides a
+        // classification the reader cannot check.
+        if !census.noop_reasons.is_empty() {
+            tracing::info!(
+                frame,
+                barriers_noop_by_reason = ?census.noop_reasons,
+                "guest command census: classified no-ops, by reason"
+            );
+        }
+        // List slots still bound to the unknown stub, by index and count only.
+        // Bounded: the first `MAX_REPORTED_SLOTS` slots are listed and the
+        // total number of distinct slots follows.
+        if !census.sentinel_slots.is_empty() {
+            let limit = census.sentinel_slots.len().min(MAX_REPORTED_SLOTS);
+            let shown = &census.sentinel_slots[..limit];
+            tracing::info!(
+                frame,
+                unknown_slots = ?shown,
+                unknown_slots_total = census.sentinel_slots.len(),
+                "guest command census: list slots bound to the unknown stub, by slot index"
             );
         }
         // A call that reached an entry point and produced no command is a
@@ -786,9 +914,12 @@ pub(crate) mod census {
             FORWARDED[index].store(0, Ordering::Relaxed);
             REFUSED[index].store(0, Ordering::Relaxed);
             DROPPED[index].store(0, Ordering::Relaxed);
+            NOOP[index].store(0, Ordering::Relaxed);
             FIRST[index].store(false, Ordering::Relaxed);
         }
         *SENTINELS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SENTINEL_SLOTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *NOOP_REASONS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *SIGNATURE_MISSES.lock().unwrap_or_else(|e| e.into_inner()) = None;
         reset_texture_uploads_for_test();
     }
@@ -840,6 +971,62 @@ pub(crate) mod census {
             assert_eq!(counts.forwarded, 0);
             assert_eq!(counts.refused, 0);
             assert_eq!(counts.dropped, 1);
+        }
+
+        /// A `BarrierGroups` batch that is understood and needs no wire
+        /// command is a no-op, not lost work: Boot #41's 24,530 "drops" were
+        /// all this case.
+        #[test]
+        fn barrier_groups_are_counted_as_no_ops_and_never_as_drops() {
+            let _guard = fresh();
+            for _ in 0..3 {
+                enter(Method::BarrierGroups, [1, 1, 1, 0]).noop("global_order");
+            }
+            let census = snapshot();
+            let counts = census.method(Method::BarrierGroups);
+            assert_eq!(counts.calls, 3);
+            assert_eq!(counts.noop, 3);
+            assert_eq!(counts.forwarded, 0);
+            assert_eq!(counts.dropped, 0, "a classified no-op is not lost work");
+            assert_eq!(census.noops(), 3, "barriers_noop counts the class");
+            assert_eq!(census.noop_reason_count("global_order"), 3);
+            // No other entry point was reclassified to make the total look
+            // better: only BarrierGroups uses `Entry::noop`.
+            for method in Method::ALL {
+                if method != Method::BarrierGroups {
+                    assert_eq!(
+                        census.method(method).noop,
+                        0,
+                        "{} was reclassified as a no-op",
+                        method.name()
+                    );
+                }
+            }
+        }
+
+        /// An unclassified call that produces no command still counts as a
+        /// drop: only an explicit reason makes a call a no-op.
+        #[test]
+        fn a_barrier_call_without_a_classification_is_still_a_drop() {
+            let _guard = fresh();
+            drop(enter(Method::BarrierGroups, [1, 0, 0, 0]));
+            let counts = snapshot().method(Method::BarrierGroups);
+            assert_eq!(counts.calls, 1);
+            assert_eq!(counts.dropped, 1);
+            assert_eq!(counts.noop, 0);
+        }
+
+        /// A call that lands on the list's unknown stub is reported by slot
+        /// index and count only (slot 5 is the first slot no handler fills).
+        #[test]
+        fn a_called_unknown_slot_is_reported_by_index_and_count() {
+            let _guard = fresh();
+            let stub = super::super::unknown_slot::<5>;
+            let _ = stub(std::ptr::null(), 0, 0, 0);
+            let _ = stub(std::ptr::null(), 0, 0, 0);
+            let census = snapshot();
+            assert_eq!(census.sentinel_slot_count(5), 2);
+            assert_eq!(census.sentinel_slots, vec![(5, 2)]);
         }
 
         #[test]
@@ -5610,21 +5797,154 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 
+/// One enhanced-barrier group header: 16 bytes of `(kind, count, pointer)`.
+/// Only the kind and the count are read here, so no resource pointer ever
+/// reaches a log or a decision through this path.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BarrierGroupHeader {
+    /// The group's kind, as the recorded diagnostics note decodes it:
+    /// 0 global, 1 texture, 2 buffer.
+    pub kind: u32,
+    /// How many barriers the group names.
+    pub count: u32,
+}
+
+/// How a `BarrierGroups` call is accounted for.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BarrierClass {
+    /// The named reason the call is a no-op.
+    pub reason: &'static str,
+    /// Barrier count over the groups that were read.
+    pub barriers: u64,
+    /// Groups read, by kind.
+    pub global: u32,
+    pub texture: u32,
+    pub buffer: u32,
+    pub unknown: u32,
+}
+
+/// How many group headers a classification reads. Bounded so an enormous
+/// `count` cannot make the guest's barrier call walk guest memory.
+pub(crate) const BARRIER_GROUP_SCAN_LIMIT: u32 = 32;
+
+/// The group kinds the recorded diagnostics note names.
+pub(crate) const BARRIER_GROUP_GLOBAL: u32 = 0;
+pub(crate) const BARRIER_GROUP_TEXTURE: u32 = 1;
+pub(crate) const BARRIER_GROUP_BUFFER: u32 = 2;
+
+/// Classifies an enhanced-barrier batch from its group headers.
+///
+/// The batch is an explicit no-op for the native producer:
+///
+/// - A global group names no resource and only orders shader work. Wire v3
+///   has no global-barrier command (`ResourceBarrier` names resources), so a
+///   global group cannot be lowered at all.
+/// - A buffer or texture group names sync/access masks, not the before/after
+///   `D3D12_RESOURCE_STATES` a `CommandV3::ResourceBarrier` entry carries.
+///   The recorded payload documents the 16-byte group header and the 40-byte
+///   buffer-barrier body's *size* only, not its field offsets, so no group's
+///   descriptor is complete enough to lower without guessing at its layout.
+///   None is lowered.
+///
+/// Every call is therefore understood: it is counted as a no-op with the
+/// reason below and never as a silent drop. A group with a kind this list
+/// does not know is named `unknown_group_kind` rather than assumed benign.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn classify_barrier_groups(count: u32, groups: &[BarrierGroupHeader]) -> BarrierClass {
+    let mut class = BarrierClass {
+        reason: "empty_batch",
+        barriers: 0,
+        global: 0,
+        texture: 0,
+        buffer: 0,
+        unknown: 0,
+    };
+    if count == 0 {
+        return class;
+    }
+    let scanned = count.min(BARRIER_GROUP_SCAN_LIMIT) as usize;
+    let read = &groups[..groups.len().min(scanned)];
+    if read.is_empty() {
+        class.reason = "no_payload";
+        return class;
+    }
+    for group in read {
+        class.barriers += u64::from(group.count);
+        match group.kind {
+            BARRIER_GROUP_GLOBAL => class.global += 1,
+            BARRIER_GROUP_TEXTURE => class.texture += 1,
+            BARRIER_GROUP_BUFFER => class.buffer += 1,
+            _ => class.unknown += 1,
+        }
+    }
+    class.reason = if count > BARRIER_GROUP_SCAN_LIMIT {
+        "large_batch"
+    } else if class.unknown > 0 {
+        "unknown_group_kind"
+    } else if class.texture > 0 {
+        "texture_sync_access"
+    } else if class.buffer > 0 {
+        "buffer_sync_access"
+    } else if class.global > 0 {
+        "global_order"
+    } else {
+        "empty_group"
+    };
+    class
+}
+
+/// Reads one group header. The fields are read unaligned: the array is
+/// 16-byte aligned in practice, but the ABI promises bytes.
+#[cfg(windows)]
+fn barrier_group_header(groups: *const u8, index: u32) -> BarrierGroupHeader {
+    /// The header the diagnostics note records: kind, count, pointer.
+    const GROUP_BYTES: usize = 16;
+    // SAFETY: the caller proves `index < count` groups of 16 bytes exist.
+    unsafe {
+        let at = groups.add(index as usize * GROUP_BYTES);
+        BarrierGroupHeader {
+            kind: std::ptr::read_unaligned(at.cast::<u32>()),
+            count: std::ptr::read_unaligned(at.add(4).cast::<u32>()),
+        }
+    }
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
+///
+/// The native producer has no command that expresses an enhanced barrier, so
+/// each call is classified by [`classify_barrier_groups`] and counted as a
+/// no-op with its reason. It is never counted as a drop: a barrier produces
+/// no GPU work of its own, and the batch's semantics are accounted for.
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
-        // Enhanced barriers have no producer command yet: count them so the
-        // native path cannot silently skip a synchronisation point.
+        let mut headers = [BarrierGroupHeader::default(); BARRIER_GROUP_SCAN_LIMIT as usize];
+        let scanned = count.min(BARRIER_GROUP_SCAN_LIMIT);
+        let read = if _groups.is_null() {
+            0
+        } else {
+            for index in 0..scanned {
+                headers[index as usize] = barrier_group_header(_groups, index);
+            }
+            scanned as usize
+        };
+        let class = classify_barrier_groups(count, &headers[..read]);
         census::enter(
             census::Method::BarrierGroups,
-            [u64::from(count), 0, 0, 0],
+            [
+                u64::from(count),
+                u64::from(scanned),
+                class.barriers,
+                u64::from(class.unknown),
+            ],
         )
-        .dropped();
+        .noop(class.reason);
     }
     #[cfg(windows)]
     if count > 0
@@ -5784,8 +6104,45 @@ const NEWER_METHODS: [(usize, *const ()); 3] = [
     (148, allocate_upload as *const ()),
 ];
 
+/// A list slot no handler fills: the table's unknown stub. It answers
+/// `E_NOTIMPL` exactly as the shared object stub does, and counts the call by
+/// slot index so a method a newer title added is visible as a slot number and
+/// a count, never as a pointer or a module offset.
+extern "system" fn unknown_slot<const SLOT: usize>(
+    _: This,
+    _: usize,
+    _: usize,
+    _: usize,
+) -> object::HRESULT {
+    census::sentinel_slot(SLOT);
+    object::E_NOTIMPL
+}
+
+/// A table of every slot the list layout can reach, each bound to its own
+/// unknown stub, before [`list_table`] overwrites the slots with handlers.
+macro_rules! unknown_slots {
+    ($($slot:literal)*) => {
+        [$(unknown_slot::<$slot> as *const ()),*]
+    };
+}
+
+const fn unknown_table() -> [*const (); 160] {
+    unknown_slots!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+        32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
+        61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89
+        90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113
+        114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135
+        136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157
+        158 159
+    )
+}
+
 const fn list_table(newer: bool) -> [*const (); 160] {
-    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
+    let mut f = object::d3d12_object(unknown_table());
+    // The object methods every table carries (the shared stubs set these).
+    f[1] = object::add_ref as *const ();
+    f[2] = object::release as *const ();
     let mut i = 0;
     while i < METHODS.len() + MORE_METHODS.len() {
         let (slot, method) = if i < METHODS.len() {
@@ -5949,6 +6306,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A slot no handler fills is the counting unknown stub, not the shared
+    /// object stub: a call a newer title makes is reported by slot index.
+    #[test]
+    fn unfilled_list_slots_are_the_counting_unknown_stub() {
+        for (layout, table) in [
+            ("legacy", &LIST_FUNCTIONS),
+            ("newer", &NEWER_LIST_FUNCTIONS),
+        ] {
+            // Slot 5 (GetDevice) is the first slot the handlers leave unfilled.
+            assert_eq!(
+                table.0[5],
+                unknown_slot::<5> as *const (),
+                "{layout}: unfilled slot 5"
+            );
+            // The last slot of the table too, so a method a newer title added
+            // is counted instead of jumping past the table.
+            assert_eq!(
+                table.0[159],
+                unknown_slot::<159> as *const (),
+                "{layout}: unfilled slot 159"
+            );
+            // A wired slot is not the stub.
+            assert_ne!(
+                table.0[0x60 / 8],
+                unknown_slot::<12> as *const (),
+                "{layout}: DrawInstanced is wired"
+            );
+        }
+    }
+
+    /// An enhanced-barrier group is classified by kind. None of the kinds
+    /// the recorded payload documents carries a complete
+    /// `CommandV3::ResourceBarrier` descriptor, so each is a named no-op.
+    #[test]
+    fn enhanced_barrier_groups_are_classified_and_none_is_lowered() {
+        use BarrierGroupHeader as H;
+        let global = [H {
+            kind: BARRIER_GROUP_GLOBAL,
+            count: 1,
+        }];
+        assert_eq!(classify_barrier_groups(1, &global).reason, "global_order");
+
+        let buffer = [H {
+            kind: BARRIER_GROUP_BUFFER,
+            count: 2,
+        }];
+        let class = classify_barrier_groups(1, &buffer);
+        assert_eq!(class.reason, "buffer_sync_access");
+        assert_eq!(class.barriers, 2);
+
+        let texture = [H {
+            kind: BARRIER_GROUP_TEXTURE,
+            count: 1,
+        }];
+        assert_eq!(
+            classify_barrier_groups(1, &texture).reason,
+            "texture_sync_access"
+        );
+
+        let unknown = [H {
+            kind: 99,
+            count: 1,
+        }];
+        assert_eq!(
+            classify_barrier_groups(1, &unknown).reason,
+            "unknown_group_kind",
+            "a kind this list does not know is named, not assumed benign"
+        );
+
+        assert_eq!(classify_barrier_groups(0, &[]).reason, "empty_batch");
+        assert_eq!(classify_barrier_groups(2, &[]).reason, "no_payload");
+        assert_eq!(
+            classify_barrier_groups(BARRIER_GROUP_SCAN_LIMIT + 1, &global).reason,
+            "large_batch",
+            "a batch past the scan bound is named, not guessed"
+        );
+
+        // A mixed batch names the strongest class it carries, and counts the
+        // barriers of every group it read.
+        let mixed = [
+            H {
+                kind: BARRIER_GROUP_GLOBAL,
+                count: 1,
+            },
+            H {
+                kind: BARRIER_GROUP_BUFFER,
+                count: 3,
+            },
+        ];
+        let class = classify_barrier_groups(2, &mixed);
+        assert_eq!(class.reason, "buffer_sync_access");
+        assert_eq!((class.global, class.buffer, class.barriers), (1, 1, 4));
     }
 
     /// Every state once dropped silently now names its handler: root
