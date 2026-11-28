@@ -3507,8 +3507,16 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
             // title-mapped address table, or the share table. A heap this
             // backend created that has no host-visible backing says so by
             // name instead of reading as an `xmem` miss.
-            let branch = guest_range_branch(address, len);
-            queue::note_refused_guest_range(address, len, branch, &error);
+            //
+            // The created-range wrapper counts a failed resolve itself; a
+            // second note here made every creation-time refusal count twice
+            // (Boot #49 logged each such range as a "refused" line followed by
+            // "still refused count=2"). Only the plain share resolver, which
+            // has no census of its own, needs this call.
+            if !queue::created_range_resolver_installed() {
+                let branch = guest_range_branch(address, len);
+                queue::note_refused_guest_range(address, len, branch, &error);
+            }
             return S_OK;
         }
     };
