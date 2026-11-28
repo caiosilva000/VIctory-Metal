@@ -1437,13 +1437,53 @@ fn frame_probe_json_for(
 /// tracer names one.
 #[cfg(target_os = "macos")]
 fn draw_trace_json() -> String {
-    draw_trace_json_for(&victory_metal::macos::trace::report())
+    draw_trace_json_for_with_transport(
+        &victory_metal::macos::trace::report(),
+        &transport_snapshot_totals(),
+    )
 }
 
-/// The pure half of [`draw_trace_json`], so a unit test can pin every key
-/// without arming the process-wide tracer.
+/// Cycle 26: the cumulative transport totals `draw_trace` republishes.
+///
+/// `composition_copies` comes from the present trace's own accessor. No
+/// transport accessor exposes `pass_target_snapshots` yet (a peer worker owns
+/// the producer counter in `device.rs`), so the value is published as `0` with
+/// an explicit `present: false` instead of failing to compile against a missing
+/// field.
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TransportSnapshotTotals {
+    pass_target_snapshots: u64,
+    pass_target_snapshots_present: bool,
+    composition_copies: u64,
+    composition_copies_present: bool,
+}
+
+/// The process's live transport totals for [`draw_trace_json_for_with_transport`].
+#[cfg(target_os = "macos")]
+fn transport_snapshot_totals() -> TransportSnapshotTotals {
+    let present = victory_metal::macos::present::present_trace_report();
+    TransportSnapshotTotals {
+        pass_target_snapshots: 0,
+        pass_target_snapshots_present: false,
+        composition_copies: present.composition_copies,
+        composition_copies_present: true,
+    }
+}
+
+/// The pure half of [`draw_trace_json`] with default transport totals, so a unit
+/// test can pin every key without arming the process-wide tracer.
+#[cfg(all(test, target_os = "macos"))]
 fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> String {
+    draw_trace_json_for_with_transport(report, &TransportSnapshotTotals::default())
+}
+
+/// [`draw_trace_json_for`] with the transport totals supplied explicitly.
+#[cfg(target_os = "macos")]
+fn draw_trace_json_for_with_transport(
+    report: &victory_metal::macos::trace::TraceReport,
+    totals: &TransportSnapshotTotals,
+) -> String {
     let failure = report.failure.as_deref().map_or_else(
         || "null".to_string(),
         |message| format!("\"{}\"", json_escape(message)),
@@ -1451,6 +1491,7 @@ fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> Str
     // Cycle 22: the same bounded report, plus the three words Boot #41 read
     // out of separate objects, plus the indexed/dispatch/clear detail the
     // tracer now retains. The pre-existing keys keep their names and order.
+    // Cycle 26 adds the cumulative sampled/composition totals beside them.
     let work_details = victory_metal::macos::trace::work_trace_evidence();
     let sampled_textures = report.sampled_textures();
     format!(
@@ -1465,6 +1506,10 @@ fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> Str
             "\"rt_nonzero_bytes\": {}, ",
             "\"rt_distinct_pixels\": {}, ",
             "\"sampled_textures_zero\": {}, ",
+            "\"pass_target_snapshots\": {}, ",
+            "\"pass_target_snapshots_present\": {}, ",
+            "\"composition_copies\": {}, ",
+            "\"composition_copies_present\": {}, ",
             "\"failure\": {}, ",
             "\"work_details\": {}, ",
             "\"rt_evidence\": {}, ",
@@ -1480,6 +1525,10 @@ fn draw_trace_json_for(report: &victory_metal::macos::trace::TraceReport) -> Str
         report.last_offscreen_nonzero_bytes,
         report.last_offscreen_distinct_pixels,
         sampled_textures.class_zero,
+        totals.pass_target_snapshots,
+        totals.pass_target_snapshots_present,
+        totals.composition_copies,
+        totals.composition_copies_present,
         failure,
         work_details.json_value(),
         report.rt_evidence().json_value(),
@@ -1626,6 +1675,7 @@ fn write_telemetry(
     let descriptor_table_census =
         victory_metal::macos::trace::descriptor_table_refusal_census().json_value();
     let root_argument_census = stats.root_argument_census.json_value();
+    let pipeline_census = victory_metal::macos::trace::pipeline_census().json_value();
     let present_trace = victory_metal::macos::present::present_trace_report().json_value();
     let memory_space = victory_metal::macos::memory_space_bind::telemetry();
     let render_output = render_output_json(stats);
@@ -1717,6 +1767,7 @@ fn write_telemetry(
             "  \"render_output\": {render_output},\n",
             "  \"descriptor_table_refusal_census\": {descriptor_table_census},\n",
             "  \"root_argument_census\": {root_argument_census},\n",
+            "  \"pipeline_census\": {pipeline_census},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
             "  \"state_trace\": {state_trace},\n",
@@ -1814,6 +1865,7 @@ fn write_telemetry(
         render_output = render_output,
         descriptor_table_census = descriptor_table_census,
         root_argument_census = root_argument_census,
+        pipeline_census = pipeline_census,
         present_trace = present_trace,
         images = images,
         loaded = !d3dmetal.is_empty(),
@@ -2341,7 +2393,7 @@ mod draw_trace_json_tests {
     use victory_metal::macos::trace::TraceReport;
 
     /// Every key `draw_trace` must carry, in the emitted order.
-    const DRAW_TRACE_KEYS: [&str; 13] = [
+    const DRAW_TRACE_KEYS: [&str; 17] = [
         "enabled",
         "traced_work",
         "traced_passes",
@@ -2351,6 +2403,10 @@ mod draw_trace_json_tests {
         "rt_nonzero_bytes",
         "rt_distinct_pixels",
         "sampled_textures_zero",
+        "pass_target_snapshots",
+        "pass_target_snapshots_present",
+        "composition_copies",
+        "composition_copies_present",
         "failure",
         "work_details",
         "rt_evidence",
@@ -2416,6 +2472,10 @@ mod draw_trace_json_tests {
             "\"rt_nonzero_bytes\": 0",
             "\"rt_distinct_pixels\": 0",
             "\"sampled_textures_zero\": 0",
+            "\"pass_target_snapshots\": 0",
+            "\"pass_target_snapshots_present\": false",
+            "\"composition_copies\": 0",
+            "\"composition_copies_present\": false",
             "\"failure\": null",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
@@ -2450,6 +2510,37 @@ mod draw_trace_json_tests {
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
+    }
+
+    /// Cycle 26: the transport totals are wired to their own members, and a
+    /// missing `pass_target_snapshots` accessor publishes `0` with
+    /// `present: false` instead of a fabricated value.
+    #[test]
+    fn the_transport_totals_are_wired_to_their_members() {
+        let totals = TransportSnapshotTotals {
+            pass_target_snapshots: 17,
+            pass_target_snapshots_present: true,
+            composition_copies: 23,
+            composition_copies_present: true,
+        };
+        let json = draw_trace_json_for_with_transport(&TraceReport::default(), &totals);
+        assert_complete_object(&json);
+        for expected in [
+            "\"pass_target_snapshots\": 17",
+            "\"pass_target_snapshots_present\": true",
+            "\"composition_copies\": 23",
+            "\"composition_copies_present\": true",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        // The live accessor path keeps the explicit unknown flag.
+        let unknown = TransportSnapshotTotals::default();
+        let json = draw_trace_json_for_with_transport(&TraceReport::default(), &unknown);
+        assert!(json.contains("\"pass_target_snapshots\": 0"), "{json}");
+        assert!(
+            json.contains("\"pass_target_snapshots_present\": false"),
+            "{json}"
+        );
     }
 
     /// Every top-level key telemetry carried before ADR-053 is still emitted,
@@ -2567,6 +2658,7 @@ mod draw_trace_json_tests {
             "render_output",
             "descriptor_table_refusal_census",
             "root_argument_census",
+            "pipeline_census",
             "present_trace",
             "draw_trace",
             "state_trace",
