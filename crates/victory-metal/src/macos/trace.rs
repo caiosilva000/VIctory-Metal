@@ -25,6 +25,16 @@
 //! (`never-sampled`)? The evidence lives in a [`MAX_RT_HISTORY`]-bounded
 //! history keyed by texture handle; no readback, allocation or state grows with
 //! the pass count.
+//!
+//! Cycle 26 adds two independent, always-on answers. The indexed probe keeps its
+//! own [`MAX_INDEXED_PROBE_DRAWS`] budget (never the general
+//! [`MAX_TRACED_WORK`] one, which Boot #47 exhausted on non-indexed draws before
+//! any `DrawIndexed` fired) and publishes the viewport, scissor, pass clear,
+//! RT shape/readback and declared-shape counters per draw. The
+//! [`MAX_PIPELINE_CENSUS`]-bounded per-pipeline census attributes draws,
+//! dispatches, bound and inert tables/constants and the inert reasons to each
+//! pipeline id, merged with the always-on device censuses that already carry the
+//! inert classes.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -2918,11 +2928,14 @@ pub const INDEX_FORMAT_UINT32: &str = "u32";
 
 /// Indexed draws the "why is this uniform" probe describes at most.
 ///
-/// The first [`MAX_INDEXED_PROBE_DRAWS`] real indexed draws of a process are
-/// retained with their pipeline, index range and buffer bindings. One uniform
-/// frame almost always comes from the first few draws of a pass, and a fixed
-/// cap keeps the object bounded on a pathological submission.
-pub const MAX_INDEXED_PROBE_DRAWS: usize = 8;
+/// Cycle 26: the probe has its own budget, completely independent of
+/// [`MAX_TRACED_WORK`]/[`MAX_TRACED_DETAILS`]. Boot #47 measured 8,470 encoded
+/// indexed draws and `indexed_probe: null` because the first ten draws of the
+/// frame were non-indexed and exhausted the general row budget; the first
+/// [`MAX_INDEXED_PROBE_DRAWS`] indexed draws of a process are now retained
+/// however many non-indexed draws precede or follow them. Rows past the cap are
+/// counted in [`IndexedProbeEvidence::omitted`].
+pub const MAX_INDEXED_PROBE_DRAWS: usize = 16;
 
 /// Bytes read from one bound vertex/index buffer at most.
 ///
@@ -2932,7 +2945,23 @@ pub const MAX_INDEXED_PROBE_DRAWS: usize = 8;
 pub const MAX_BUFFER_PROBE_BYTES: u64 = 256;
 
 /// Hard cap on the serialised `indexed_probe` object.
-pub const MAX_INDEXED_PROBE_JSON_BYTES: usize = 16 * 1024;
+///
+/// Sixteen maximal rows no longer fit the previous 16 KiB bound, so the cap is
+/// raised only as far as the doubled row count needs. It stays hard:
+/// [`IndexedProbeEvidence::json_members`] trims rows past it and counts every
+/// trimmed row in `omitted`, so a narrower cap is never silently lossy.
+pub const MAX_INDEXED_PROBE_JSON_BYTES: usize = 32 * 1024;
+
+/// Pipelines the per-pipeline census retains.
+///
+/// Boot #47 measured `descriptor_table_inert_acceptances = 10,009` without a
+/// per-pipeline attribution; 32 distinct pipelines cover the observed classes
+/// with room to spare. Pipelines past the cap are counted in
+/// [`PipelineCensus::omitted`] instead of growing host memory.
+pub const MAX_PIPELINE_CENSUS: usize = 32;
+
+/// Hard cap on the serialised `pipeline_census` object.
+pub const MAX_PIPELINE_CENSUS_JSON_BYTES: usize = 32 * 1024;
 
 /// `zero_source` word: probes ran and named no zero buffer, and an RT was
 /// sampled.
@@ -3048,6 +3077,8 @@ pub struct IndexedRtEvidence {
     pub height: u32,
     /// Attachment pixel format name.
     pub format: &'static str,
+    /// Whether the sampled attachment is a registered swapchain surface.
+    pub is_swapchain: bool,
     /// Non-zero bytes of the sampled attachment.
     pub nonzero_bytes: u64,
     /// Distinct RGBA texels of the sampled attachment.
@@ -3059,17 +3090,20 @@ impl IndexedRtEvidence {
     pub fn json_members(&self) -> String {
         if !self.known {
             return "\"rt_known\": false, \"rt_width\": null, \"rt_height\": null, \
-                    \"rt_format\": null, \"rt_nonzero_bytes\": null, \
+                    \"rt_format\": null, \"rt_is_swapchain\": null, \
+                    \"rt_nonzero_bytes\": null, \
                     \"distinct_pixels_after_draws\": null"
                 .to_string();
         }
         format!(
             "\"rt_known\": true, \"rt_width\": {}, \"rt_height\": {}, \
-             \"rt_format\": \"{}\", \"rt_nonzero_bytes\": {}, \
+             \"rt_format\": \"{}\", \"rt_is_swapchain\": {}, \
+             \"rt_nonzero_bytes\": {}, \
              \"distinct_pixels_after_draws\": {}",
             self.width,
             self.height,
             self.format,
+            self.is_swapchain,
             self.nonzero_bytes,
             self.distinct_pixels_after_draws
         )
@@ -3137,7 +3171,7 @@ impl Default for RootArgumentEvidence {
 }
 
 /// One traced indexed draw's exact wire parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndexedDrawDetail {
     /// One-based ordinal among traced indexed draws.
     pub ordinal: u32,
@@ -3164,19 +3198,72 @@ pub struct IndexedDrawDetail {
     pub vertex_buffer: IndexedBufferDetail,
     /// Bound index buffer of the draw.
     pub index_buffer: IndexedBufferDetail,
+    /// Cycle 26: viewport the draw encoded with, when one was set.
+    pub viewport: Option<[f64; 4]>,
+    /// Cycle 26: scissor rectangle the draw encoded with, when one was set.
+    pub scissor: Option<[u32; 4]>,
+    /// Cycle 26: clear colour of the pass's first colour attachment when that
+    /// attachment clears at pass start; `None` for a load.
+    pub clear_color: Option<[f64; 4]>,
+    /// Cycle 26: whether the pass's first colour attachment is a registered
+    /// present surface; `None` when no pass was open.
+    pub rt_is_swapchain: Option<bool>,
+    /// Wire descriptor tables bound under the pipeline before this draw.
+    pub bound_tables: u32,
+    /// Wire descriptor tables the bound pipeline's declared shape cannot
+    /// address (`no-declared-table` class), counted before this draw.
+    pub inert_tables: u32,
+    /// Wire root-constants writes the bound pipeline's declared shape cannot
+    /// fill, counted before this draw.
+    pub inert_constants: u32,
     /// Cycle 25: root-argument ABI evidence of the bound pipeline and plan.
     pub root: RootArgumentEvidence,
+}
+
+/// One optional array member: `[a, b, c, d]` or `null`.
+///
+/// A non-finite value would make the object invalid JSON, so it is published as
+/// `null` rather than a token no parser accepts.
+fn optional_f64_array(values: Option<[f64; 4]>) -> String {
+    values.map_or_else(
+        || "null".to_string(),
+        |[a, b, c, d]| {
+            if [a, b, c, d].iter().all(|value| value.is_finite()) {
+                format!("[{a}, {b}, {c}, {d}]")
+            } else {
+                "null".to_string()
+            }
+        },
+    )
+}
+
+/// One optional integer array member: `[a, b, c, d]` or `null`.
+fn optional_u32_array(values: Option<[u32; 4]>) -> String {
+    values.map_or_else(
+        || "null".to_string(),
+        |[a, b, c, d]| format!("[{a}, {b}, {c}, {d}]"),
+    )
 }
 
 impl IndexedDrawDetail {
     /// One bounded log line: counts and fixed words only.
     pub fn line(&self) -> String {
         let declared = self.root.declared.unwrap_or_default();
+        let viewport = self.viewport.map_or_else(
+            || "none".to_string(),
+            |[x, y, width, height]| format!("{x},{y},{width},{height}"),
+        );
+        let scissor = self.scissor.map_or_else(
+            || "none".to_string(),
+            |[x, y, width, height]| format!("{x},{y},{width},{height}"),
+        );
         format!(
             "draw_trace_indexed ordinal={} index_count={} instance_count={} \
              first_index={} base_vertex={} first_instance={} index_format={} \
              index_bytes={} pipeline={} vertex_bytes_nonzero={} \
              index_bytes_nonzero={} vertex_probed={} index_probed={} \
+             viewport={} scissor={} bound_tables={} inert_tables={} \
+             inert_constants={} \
              plan_kind={} root_command_kind={} plan_match={} \
              declared_root_known={} declared_constants={} declared_views={} \
              declared_tables={}",
@@ -3193,6 +3280,11 @@ impl IndexedDrawDetail {
             self.index_buffer.bytes_nonzero(),
             self.vertex_buffer.was_probed(),
             self.index_buffer.was_probed(),
+            viewport,
+            scissor,
+            self.bound_tables,
+            self.inert_tables,
+            self.inert_constants,
             self.root.plan_kind,
             self.root.root_command_kind,
             self.root.plan_match,
@@ -3234,14 +3326,53 @@ impl IndexedDrawDetail {
     }
 
     /// The detail as JSON members with the pass-level RT evidence stamped in.
+    ///
+    /// Cycle 26 adds the per-draw question the boot could not answer before:
+    /// which viewport/scissor/pass the draw encoded with, what the RT sampled
+    /// after it, and what the bound pipeline could and could not address
+    /// (`bound_tables`/`inert_tables`/`inert_constants`). The existing member
+    /// names (`pipeline`, `rt_nonzero_bytes`, `distinct_pixels_after_draws`, …)
+    /// are unchanged; the new fields sit beside them.
     pub fn json_members_with_rt(&self, rt: &IndexedRtEvidence) -> String {
         let declared = self.root.declared.unwrap_or_default();
+        let vb_nonzero = self
+            .vertex_buffer
+            .probe
+            .map_or_else(|| "null".to_string(), |probe| probe.nonzero_bytes.to_string());
+        let ib_nonzero = self
+            .index_buffer
+            .probe
+            .map_or_else(|| "null".to_string(), |probe| probe.nonzero_bytes.to_string());
+        let rt_nonzero_after_draw = if rt.known {
+            rt.nonzero_bytes.to_string()
+        } else {
+            "null".to_string()
+        };
+        let distinct_after_draw = if rt.known {
+            rt.distinct_pixels_after_draws.to_string()
+        } else {
+            "null".to_string()
+        };
+        let rt_is_swapchain = match self.rt_is_swapchain {
+            // The wire attachment the guest named is authoritative when the scan
+            // saw a pass; the sampled-pass target is the fallback.
+            Some(explicit) => explicit.to_string(),
+            None if rt.known => rt.is_swapchain.to_string(),
+            None => "null".to_string(),
+        };
         format!(
             "\"ordinal\": {}, \"index_count\": {}, \"instance_count\": {}, \
              \"first_index\": {}, \"base_vertex\": {}, \"first_instance\": {}, \
              \"index_format\": \"{}\", \"index_bytes\": {}, \"index_stride\": {}, \
-             \"pipeline\": {}, \
+             \"pipeline\": {}, \"pipeline_id\": {}, \
              \"vertex_bytes_nonzero\": {}, \"index_bytes_nonzero\": {}, \
+             \"vb_nonzero_bytes\": {}, \"ib_nonzero_bytes\": {}, \
+             \"viewport\": {}, \"scissor\": {}, \"clear_color\": {}, \
+             \"rt_width\": {}, \"rt_height\": {}, \"rt_format\": {}, \
+             \"rt_is_swapchain\": {}, \
+             \"rt_nonzero_bytes_after_draw\": {}, \
+             \"distinct_pixels_after_draw\": {}, \"rt_readback_available\": {}, \
+             \"bound_tables\": {}, \"inert_tables\": {}, \"inert_constants\": {}, \
              \"vertex_buffer\": {{{}}}, \"index_buffer\": {{{}}}, \
              {}, \"zero_source\": \"{}\", \
              \"declared_root_known\": {}, \"declared_constants\": {}, \
@@ -3258,8 +3389,36 @@ impl IndexedDrawDetail {
             self.index_element_bytes,
             self.index_stride,
             self.pipeline_id,
+            self.pipeline_id,
             self.vertex_buffer.bytes_nonzero(),
             self.index_buffer.bytes_nonzero(),
+            vb_nonzero,
+            ib_nonzero,
+            optional_f64_array(self.viewport),
+            optional_u32_array(self.scissor),
+            optional_f64_array(self.clear_color),
+            if rt.known {
+                rt.width.to_string()
+            } else {
+                "null".to_string()
+            },
+            if rt.known {
+                rt.height.to_string()
+            } else {
+                "null".to_string()
+            },
+            if rt.known {
+                format!("\"{}\"", rt.format)
+            } else {
+                "null".to_string()
+            },
+            rt_is_swapchain,
+            rt_nonzero_after_draw,
+            distinct_after_draw,
+            rt.known,
+            self.bound_tables,
+            self.inert_tables,
+            self.inert_constants,
             self.vertex_buffer.json_members(),
             self.index_buffer.json_members(),
             rt.json_members(),
@@ -3441,6 +3600,47 @@ enum WorkDraft {
     Clear(ClearDetail),
 }
 
+/// The binding and pass state one scan carries from command to command.
+///
+/// Cycle 26: the indexed probe publishes the viewport, scissor, pass clear
+/// colour and swapchain shape the draw actually encoded with, so the scan tracks
+/// them beside the pipeline and geometry bindings. The `*_seen` counters answer
+/// the per-draw "what could this pipeline address" question from the registered
+/// declared shape; they restart when the pipeline changes because a wire table
+/// or constants write is only inert relative to the pipeline bound at that
+/// moment.
+#[derive(Debug, Clone, Copy, Default)]
+struct DrawBindings {
+    pipeline_id: u64,
+    index_format: Option<(&'static str, u32)>,
+    index_binding: Option<IndexBufferBinding>,
+    vertex_binding: Option<(u16, VertexBuffer)>,
+    viewport: Option<[f64; 4]>,
+    scissor: Option<[u32; 4]>,
+    clear_color: Option<[f64; 4]>,
+    rt_is_swapchain: Option<bool>,
+    declared_tables: Option<u16>,
+    declared_constants: Option<u16>,
+    tables_seen: u32,
+    inert_tables_seen: u32,
+    inert_constants_seen: u32,
+}
+
+impl DrawBindings {
+    /// Rebinds every per-pipeline counter when the selected pipeline changes.
+    fn select_pipeline(&mut self, pipeline_id: u64, shape: Option<PipelineRootShape>) {
+        if self.pipeline_id == pipeline_id {
+            return;
+        }
+        self.pipeline_id = pipeline_id;
+        self.declared_tables = shape.map(|shape| shape.declared_tables);
+        self.declared_constants = shape.map(|shape| shape.declared_constants);
+        self.tables_seen = 0;
+        self.inert_tables_seen = 0;
+        self.inert_constants_seen = 0;
+    }
+}
+
 /// The bounded indexed-draw "why is this uniform" probe.
 ///
 /// It pairs the last sampled render-target evidence with the first
@@ -3453,30 +3653,41 @@ pub struct IndexedProbeEvidence {
     pub rt: IndexedRtEvidence,
     /// Retained rows, at most [`MAX_INDEXED_PROBE_DRAWS`].
     pub draws: Vec<IndexedDrawDetail>,
+    /// Indexed draws past the probe cap that were counted but not retained.
+    ///
+    /// The count is exact for the process (the probe budget is independent of
+    /// [`MAX_TRACED_DETAILS`]); it also includes rows trimmed to hold
+    /// [`MAX_INDEXED_PROBE_JSON_BYTES`], so the bounded object is never silently
+    /// lossy.
+    pub omitted: u64,
 }
 
 impl IndexedProbeEvidence {
     /// The evidence as JSON members (no surrounding braces).
     ///
     /// Rows are dropped from the end if the object would exceed
-    /// [`MAX_INDEXED_PROBE_JSON_BYTES`], so the cap holds even if a caller
-    /// builds an oversized vector. In practice [`MAX_INDEXED_PROBE_DRAWS`]
-    /// already keeps the bound.
+    /// [`MAX_INDEXED_PROBE_JSON_BYTES`]; every dropped row is added to
+    /// `omitted`, so the cap holds even if a caller builds an oversized vector
+    /// and a narrower cap is never a silent loss. In practice
+    /// [`MAX_INDEXED_PROBE_DRAWS`] already keeps the bound.
     pub fn json_members(&self) -> String {
         let rt = self.rt.json_members();
+        let mut omitted = self.omitted;
         let mut rows = self
             .draws
             .iter()
             .take(MAX_INDEXED_PROBE_DRAWS)
             .map(|detail| format!("{{{}}}", detail.json_members_with_rt(&self.rt)))
             .collect::<Vec<_>>();
+        omitted = omitted.saturating_add(self.draws.len().saturating_sub(rows.len()) as u64);
         loop {
             let draws = rows.join(", ");
-            let json = format!("{rt}, \"draws\": [{draws}]");
+            let json = format!("{rt}, \"omitted\": {omitted}, \"draws\": [{draws}]");
             if json.len() <= MAX_INDEXED_PROBE_JSON_BYTES || rows.is_empty() {
                 return json;
             }
             rows.pop();
+            omitted = omitted.saturating_add(1);
         }
     }
 
@@ -3633,12 +3844,413 @@ impl WorkTraceEvidence {
     }
 }
 
+/// One pipeline's bounded census row.
+///
+/// It names counts and the registered declared shape only: no shader bytes,
+/// resource contents, paths or title identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineCensusEntry {
+    /// Host pipeline handle the work was encoded with.
+    pub pipeline_id: u64,
+    /// Draw commands this pipeline encoded (refusals subtracted).
+    pub draws: u64,
+    /// Indexed draw commands this pipeline encoded (refusals subtracted).
+    pub draw_indexed: u64,
+    /// Direct compute dispatches this pipeline encoded.
+    pub dispatches: u64,
+    /// Wire descriptor tables bound under this pipeline that its declared shape
+    /// could address (`wire_tables - inert_tables`).
+    pub bound_tables: u64,
+    /// Descriptor tables the host accepted inertly under this pipeline
+    /// (the device-fed `descriptor_table_refusal_census` inert class).
+    pub inert_tables: u64,
+    /// Inert-table counts keyed by the existing fixed drop-reason vocabulary,
+    /// sorted by reason word.
+    pub inert_table_reasons: Vec<(&'static str, u64)>,
+    /// Root-constants writes the host accepted inertly under this pipeline
+    /// (the device-fed `root_argument_census` inert class).
+    pub inert_constants: u64,
+    /// Descriptor tables the registered declared shape carries, when the
+    /// pipeline was registered with one.
+    pub declared_tables: Option<u16>,
+    /// Root-constants parameters the registered declared shape carries.
+    pub declared_constants: Option<u16>,
+    /// Maximum post-draw non-zero bytes of a sampled RT this pipeline rendered
+    /// into; `0` with `rt_sampled: false` until the device feeds a sample.
+    pub rt_nonzero_bytes_max: u64,
+    /// Maximum distinct post-draw RT texels the same sample reported.
+    pub distinct_pixels_max: u32,
+    /// Whether `rt_nonzero_bytes_max`/`distinct_pixels_max` are real samples.
+    pub rt_sampled: bool,
+}
+
+impl PipelineCensusEntry {
+    fn json_value(&self) -> String {
+        let reasons = self
+            .inert_table_reasons
+            .iter()
+            .map(|(reason, count)| format!("\"{reason}\": {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{\"pipeline_id\": {}, \"draws\": {}, \"draw_indexed\": {}, \
+             \"dispatches\": {}, \"bound_tables\": {}, \"inert_tables\": {}, \
+             \"inert_table_reasons\": {{{reasons}}}, \"inert_constants\": {}, \
+             \"declared_tables\": {}, \"declared_constants\": {}, \
+             \"rt_nonzero_bytes_max\": {}, \"distinct_pixels_max\": {}, \
+             \"rt_sampled\": {}}}",
+            self.pipeline_id,
+            self.draws,
+            self.draw_indexed,
+            self.dispatches,
+            self.bound_tables,
+            self.inert_tables,
+            self.inert_constants,
+            self.declared_tables
+                .map_or_else(|| "null".to_string(), |value| value.to_string()),
+            self.declared_constants
+                .map_or_else(|| "null".to_string(), |value| value.to_string()),
+            self.rt_nonzero_bytes_max,
+            self.distinct_pixels_max,
+            self.rt_sampled
+        )
+    }
+}
+
+/// Bounded per-pipeline census: the attribution Boot #47 could not make.
+///
+/// `descriptor_table_inert_acceptances = 10,009` across 10,163 draws could not
+/// be split per pipeline, so "unused" and "silently dropped live binding" were
+/// indistinguishable. This object carries exact per-pipeline counts of draws,
+/// dispatches, bound and inert tables/constants, the inert reasons and the
+/// registered declared shape. Entries are sorted by `pipeline_id`, capped at
+/// [`MAX_PIPELINE_CENSUS`], and overflow is counted in `omitted`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineCensus {
+    /// Distinct pipelines observed at least once.
+    pub observed: u64,
+    /// Work events whose pipeline did not fit [`MAX_PIPELINE_CENSUS`], plus rows
+    /// trimmed by [`MAX_PIPELINE_CENSUS_JSON_BYTES`].
+    pub omitted: u64,
+    /// Retained rows, sorted by `pipeline_id`.
+    pub entries: Vec<PipelineCensusEntry>,
+}
+
+impl PipelineCensus {
+    /// Whether no pipeline was observed.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The census as the `pipeline_census` telemetry member.
+    pub fn json_fields(&self) -> String {
+        format!("\"pipeline_census\": {}", self.json_value())
+    }
+
+    /// The census as one bounded JSON object, sorted by `pipeline_id`.
+    ///
+    /// Rows past [`MAX_PIPELINE_CENSUS_JSON_BYTES`] are trimmed from the end
+    /// (the largest ids) and every trimmed row is added to `omitted`, so the
+    /// hard cap is never a silent loss.
+    pub fn json_value(&self) -> String {
+        let mut rows: Vec<String> = self
+            .entries
+            .iter()
+            .take(MAX_PIPELINE_CENSUS)
+            .map(PipelineCensusEntry::json_value)
+            .collect();
+        let mut omitted = self.omitted.saturating_add(
+            self.entries.len().saturating_sub(rows.len()) as u64,
+        );
+        loop {
+            let body = rows.join(", ");
+            let json = format!(
+                "{{\"observed\": {}, \"omitted\": {omitted}, \"pipelines\": [{body}]}}",
+                self.observed
+            );
+            if json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES || rows.is_empty() {
+                return json;
+            }
+            rows.pop();
+            omitted = omitted.saturating_add(1);
+        }
+    }
+}
+
+/// What one submission contributes to the per-pipeline census.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PipelineDelta {
+    draws: u64,
+    draw_indexed: u64,
+    dispatches: u64,
+    wire_tables: u64,
+}
+
+impl PipelineDelta {
+    fn for_command(command: &CommandV3) -> Option<Self> {
+        match command {
+            CommandV3::Draw(_) | CommandV3::DrawInstanced(_) => Some(Self {
+                draws: 1,
+                ..Self::default()
+            }),
+            CommandV3::DrawIndexed(_) | CommandV3::DrawIndexedInstanced(_) => Some(Self {
+                draw_indexed: 1,
+                ..Self::default()
+            }),
+            CommandV3::Dispatch1d(_) | CommandV3::Dispatch3d(_) | CommandV3::DispatchMesh(_) => {
+                Some(Self {
+                    dispatches: 1,
+                    ..Self::default()
+                })
+            }
+            CommandV3::SetDescriptorTable(_) => Some(Self {
+                wire_tables: 1,
+                ..Self::default()
+            }),
+            _ => None,
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.draws = self.draws.saturating_add(other.draws);
+        self.draw_indexed = self.draw_indexed.saturating_add(other.draw_indexed);
+        self.dispatches = self.dispatches.saturating_add(other.dispatches);
+        self.wire_tables = self.wire_tables.saturating_add(other.wire_tables);
+    }
+
+    fn subtract(&mut self, other: Self) {
+        self.draws = self.draws.saturating_sub(other.draws);
+        self.draw_indexed = self.draw_indexed.saturating_sub(other.draw_indexed);
+        self.dispatches = self.dispatches.saturating_sub(other.dispatches);
+        self.wire_tables = self.wire_tables.saturating_sub(other.wire_tables);
+    }
+}
+
+/// Live per-pipeline scan counters, always on and bounded.
+#[derive(Default)]
+struct PipelineCensusLog {
+    entries: Vec<(u64, PipelineDelta)>,
+    /// Distinct pipeline ids observed (including omitted ones).
+    observed: u64,
+    /// Work events whose pipeline id did not fit the cap.
+    omitted: u64,
+    /// Absorbs deltas of pipelines past the cap so the arithmetic never
+    /// reaches a retained row.
+    overflow: PipelineDelta,
+}
+
+impl PipelineCensusLog {
+    fn entry(&mut self, pipeline_id: u64) -> &mut PipelineDelta {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(candidate, _)| *candidate == pipeline_id)
+        {
+            return &mut self.entries[index].1;
+        }
+        self.observed = self.observed.saturating_add(1);
+        if self.entries.len() >= MAX_PIPELINE_CENSUS {
+            self.omitted = self.omitted.saturating_add(1);
+            // Never drop a retained row to make room: the overflow is counted
+            // and the bounded set stays stable.
+            return &mut self.overflow;
+        }
+        self.entries.push((pipeline_id, PipelineDelta::default()));
+        &mut self.entries.last_mut().expect("just pushed").1
+    }
+
+    fn apply(&mut self, pipeline_id: u64, delta: PipelineDelta, subtract: bool) {
+        if pipeline_id == 0 {
+            return;
+        }
+        let entry = self.entry(pipeline_id);
+        if subtract {
+            entry.subtract(delta);
+        } else {
+            entry.add(delta);
+        }
+    }
+}
+
+static PIPELINE_CENSUS: OnceLock<Mutex<PipelineCensusLog>> = OnceLock::new();
+
+fn pipeline_census_log() -> &'static Mutex<PipelineCensusLog> {
+    PIPELINE_CENSUS.get_or_init(|| Mutex::new(PipelineCensusLog::default()))
+}
+
+/// Counts one prepared submission's work per pipeline (always on).
+///
+/// This is telemetry only: it never changes a draw, refusal or acceptance
+/// decision. The scan is O(commands) with a bounded (32-row) ledger; a refused
+/// submission is moved back out by [`note_refused_pipeline_work`]. The declared
+/// shape is read at [`pipeline_census`] time, so no second registry is locked
+/// here.
+pub fn note_pipeline_work(commands: &[CommandV3]) {
+    if commands.is_empty() {
+        return;
+    }
+    apply_pipeline_work(commands, false);
+}
+
+/// Moves a refused submission's work back out of the per-pipeline census.
+pub fn note_refused_pipeline_work(commands: &[CommandV3]) {
+    if commands.is_empty() {
+        return;
+    }
+    apply_pipeline_work(commands, true);
+}
+
+fn apply_pipeline_work(commands: &[CommandV3], subtract: bool) {
+    let mut log = pipeline_census_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut current = 0u64;
+    for command in commands {
+        match command {
+            CommandV3::SetGraphicsPipeline(selected) => {
+                current = selected.pipeline_id;
+                continue;
+            }
+            CommandV3::SetPipeline(selected) => {
+                current = selected.pipeline_id;
+                continue;
+            }
+            CommandV3::SetComputePipeline(selected) | CommandV3::SetMeshPipeline(selected) => {
+                current = selected.pipeline_id;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(delta) = PipelineDelta::for_command(command) else {
+            continue;
+        };
+        log.apply(current, delta, subtract);
+    }
+}
+
+/// The bounded per-pipeline census, merged with the always-on device censuses.
+///
+/// Draws, indexed draws and dispatches come from the wire scan; bound tables are
+/// the wire tables minus the inert class; inert tables/constants and their
+/// reasons come from the device-fed `descriptor_table_refusal_census` and
+/// `root_argument_census`, which are keyed by pipeline id and independent of
+/// the opt-in draw tracer. Entries are sorted by `pipeline_id`.
+pub fn pipeline_census() -> PipelineCensus {
+    let (observed, omitted, scanned) = {
+        let log = pipeline_census_log()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (log.observed, log.omitted, log.entries.clone())
+    };
+    let tables = descriptor_table_refusal_census();
+    let roots = root_argument_census();
+    let mut entries: Vec<PipelineCensusEntry> = scanned
+        .into_iter()
+        .map(|(pipeline_id, delta)| {
+            let shape = pipeline_root_shape(pipeline_id);
+            let reasons = inert_table_reasons(&tables, pipeline_id);
+            let inert_tables = reasons.iter().fold(0u64, |total, (_, count)| {
+                total.saturating_add(*count)
+            });
+            PipelineCensusEntry {
+                pipeline_id,
+                draws: delta.draws,
+                draw_indexed: delta.draw_indexed,
+                dispatches: delta.dispatches,
+                bound_tables: delta.wire_tables.saturating_sub(inert_tables),
+                inert_tables,
+                inert_table_reasons: reasons,
+                inert_constants: inert_constants(&roots, pipeline_id),
+                declared_tables: shape.map(|shape| shape.declared_tables),
+                declared_constants: shape.map(|shape| shape.declared_constants),
+                rt_nonzero_bytes_max: 0,
+                distinct_pixels_max: 0,
+                rt_sampled: false,
+            }
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.pipeline_id);
+    PipelineCensus {
+        observed,
+        omitted,
+        entries,
+    }
+}
+
+/// Inert-table counts of one pipeline, keyed by the fixed drop-reason words.
+fn inert_table_reasons(
+    census: &DescriptorTableRefusalCensus,
+    pipeline_id: u64,
+) -> Vec<(&'static str, u64)> {
+    // The zero-table class: the bound signature declares no table at all.
+    let no_declared_table = census
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.key.pipeline_id == pipeline_id && entry.key.outcome == OUTCOME_INERT
+        })
+        .fold(0u64, |total, entry| total.saturating_add(entry.count));
+    // The mixed-table classes name their early return through the binding-drop
+    // census, which carries the fixed reason word.
+    let mut counts: Vec<(&'static str, u64)> = Vec::new();
+    let mut add = |reason: &'static str, count: u64| {
+        if count == 0 {
+            return;
+        }
+        if let Some(entry) = counts.iter_mut().find(|(known, _)| *known == reason) {
+            entry.1 = entry.1.saturating_add(count);
+        } else {
+            counts.push((reason, count));
+        }
+    };
+    add(DROP_NO_DECLARED_TABLE, no_declared_table);
+    for reason in [
+        DROP_NO_DECLARED_SLOT,
+        DROP_DECLARED_KIND_REJECTS_PARTITIONS,
+    ] {
+        let count = census
+            .binding_drops
+            .iter()
+            .filter(|entry| entry.key.pipeline_id == pipeline_id && entry.key.reason == reason)
+            .fold(0u64, |total, entry| total.saturating_add(entry.count));
+        add(reason, count);
+    }
+    counts.sort_by(|left, right| left.0.cmp(right.0));
+    counts
+}
+
+/// Inert root-constants writes of one pipeline from the device-fed census.
+fn inert_constants(census: &RootArgumentCensus, pipeline_id: u64) -> u64 {
+    census
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.key.pipeline_id == pipeline_id && entry.key.outcome == OUTCOME_INERT
+        })
+        .fold(0u64, |total, entry| total.saturating_add(entry.count))
+}
+
+/// Clears the per-pipeline census. Test-only seam, also used by [`reset`].
+#[doc(hidden)]
+pub fn reset_pipeline_census() {
+    let mut log = pipeline_census_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = PipelineCensusLog::default();
+}
+
 /// Process-wide bounded detail log. Only written while [`enabled`] is true.
 #[derive(Default)]
 struct WorkTraceLog {
     indexed: Vec<IndexedDrawDetail>,
     dispatches: Vec<DispatchDetail>,
     clears: Vec<ClearDetail>,
+    /// Cycle 26: the dedicated indexed-probe budget, independent of
+    /// [`MAX_TRACED_DETAILS`]. This is what Boot #47 emptied: the general row
+    /// cap was consumed by non-indexed draws before any `DrawIndexed` fired.
+    probe: Vec<IndexedDrawDetail>,
+    /// Indexed draws past [`MAX_INDEXED_PROBE_DRAWS`], counted exactly.
+    probe_omitted: u64,
     indexed_dropped: u64,
     dispatches_dropped: u64,
     clears_dropped: u64,
@@ -3722,14 +4334,26 @@ impl WorkTraceLog {
     fn push(&mut self, draft: WorkDraft) -> Option<String> {
         match draft {
             WorkDraft::Indexed(mut detail) => {
-                if self.indexed.len() >= MAX_TRACED_DETAILS {
-                    self.indexed_dropped = self.indexed_dropped.saturating_add(1);
-                    return None;
+                // Cycle 26: the probe owns a separate budget, so an indexed
+                // draw is captured even when the general row list is already
+                // full. The general list keeps its old [`MAX_TRACED_DETAILS`]
+                // meaning and counts the overflow as before.
+                let mut line = None;
+                if self.probe.len() < MAX_INDEXED_PROBE_DRAWS {
+                    detail.ordinal = self.probe.len() as u32 + 1;
+                    line = Some(detail.line());
+                    self.probe.push(detail);
+                } else {
+                    self.probe_omitted = self.probe_omitted.saturating_add(1);
                 }
-                detail.ordinal = self.indexed.len() as u32 + 1;
-                let line = detail.line();
-                self.indexed.push(detail);
-                Some(line)
+                if self.indexed.len() < MAX_TRACED_DETAILS {
+                    detail.ordinal = self.indexed.len() as u32 + 1;
+                    line.get_or_insert_with(|| detail.line());
+                    self.indexed.push(detail);
+                } else {
+                    self.indexed_dropped = self.indexed_dropped.saturating_add(1);
+                }
+                line
             }
             WorkDraft::Dispatch(mut detail) => {
                 if self.dispatches.len() >= MAX_TRACED_DETAILS {
@@ -3787,12 +4411,8 @@ impl WorkTraceLog {
             indexed_draws: self.indexed.clone(),
             indexed_probe: IndexedProbeEvidence {
                 rt: IndexedRtEvidence::default(),
-                draws: self
-                    .indexed
-                    .iter()
-                    .take(MAX_INDEXED_PROBE_DRAWS)
-                    .copied()
-                    .collect(),
+                draws: self.probe.clone(),
+                omitted: self.probe_omitted,
             },
             dispatches: self.dispatches.clone(),
             clears: self.clears.clone(),
@@ -3837,22 +4457,18 @@ fn visit_draws(commands: &[CommandV3], mut visit: impl FnMut(Option<u64>, bool))
 /// The probe reads at most [`MAX_BUFFER_PROBE_BYTES`] of the vertex window at
 /// the binding offset, and of the index window at `offset + first_index *
 /// stride` so an all-zero index range is named at the location the draw reads.
-#[allow(clippy::too_many_arguments)]
 fn indexed_draw_detail(
+    bindings: &DrawBindings,
     index_count: u32,
     instance_count: u32,
     first_index: u32,
     base_vertex: i32,
     first_instance: u32,
-    index_format: Option<(&'static str, u32)>,
-    index_binding: Option<&IndexBufferBinding>,
-    vertex_binding: Option<(u16, VertexBuffer)>,
-    pipeline_id: u64,
     root: RootArgumentEvidence,
     probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
 ) -> IndexedDrawDetail {
-    let element_bytes = index_format.map_or(0, |format| format.1);
-    let vertex_buffer = match vertex_binding {
+    let element_bytes = bindings.index_format.map_or(0, |format| format.1);
+    let vertex_buffer = match bindings.vertex_binding {
         Some((slot, binding)) => {
             let probed = probe(
                 binding.allocation_id,
@@ -3873,7 +4489,7 @@ fn indexed_draw_detail(
         }
         None => IndexedBufferDetail::default(),
     };
-    let index_buffer = match index_binding {
+    let index_buffer = match bindings.index_binding {
         Some(binding) => {
             let delta = u64::from(first_index).saturating_mul(u64::from(element_bytes));
             let probe_offset = binding.offset.saturating_add(delta);
@@ -3908,12 +4524,21 @@ fn indexed_draw_detail(
         first_index,
         base_vertex,
         first_instance,
-        index_format: index_format.map_or(INDEX_FORMAT_NONE, |format| format.0),
+        index_format: bindings
+            .index_format
+            .map_or(INDEX_FORMAT_NONE, |format| format.0),
         index_element_bytes: element_bytes,
-        pipeline_id,
+        pipeline_id: bindings.pipeline_id,
         index_stride: element_bytes,
         vertex_buffer,
         index_buffer,
+        viewport: bindings.viewport,
+        scissor: bindings.scissor,
+        clear_color: bindings.clear_color,
+        rt_is_swapchain: bindings.rt_is_swapchain,
+        bound_tables: bindings.tables_seen.saturating_sub(bindings.inert_tables_seen),
+        inert_tables: bindings.inert_tables_seen,
+        inert_constants: bindings.inert_constants_seen,
         root,
     }
 }
@@ -3968,7 +4593,7 @@ fn root_argument_evidence(
 /// host passes a probe over its session mappings; a pure caller passes a
 /// closure returning `None`, and the rows then publish `probe_available: false`.
 fn submission_work_drafts(commands: &[CommandV3]) -> Vec<WorkDraft> {
-    submission_work_drafts_probed(commands, None, &mut |_, _, _, _| None, &|_| None)
+    submission_work_drafts_probed(commands, None, &mut |_, _, _, _| None, &|_| None, &|_| false)
 }
 
 /// [`submission_work_drafts`] with a per-buffer nonzero-byte probe, the
@@ -3978,12 +4603,10 @@ fn submission_work_drafts_probed(
     plan: Option<&RootParameterPlan>,
     probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
     shape_of: &dyn Fn(u64) -> Option<PipelineRootShape>,
+    is_surface: &dyn Fn(u64) -> bool,
 ) -> Vec<WorkDraft> {
     let mut drafts = Vec::new();
-    let mut index_format: Option<(&'static str, u32)> = None;
-    let mut index_binding: Option<crate::wire_v3::IndexBufferBinding> = None;
-    let mut vertex_binding: Option<(u16, VertexBuffer)> = None;
-    let mut pipeline_id: u64 = 0;
+    let mut bindings = DrawBindings::default();
     // Cycle 25: the last wire root argument before the current draw, as
     // `(wire slot, argument kind the command consumes)`. Root arguments persist
     // until overwritten, so a draw publishes the identity the guest bound last.
@@ -3993,6 +4616,9 @@ fn submission_work_drafts_probed(
         match command {
             CommandV3::SetRootConstants(constants) => {
                 root_command = Some((constants.slot, PlanArgumentKind::Constants));
+                if bindings.declared_constants == Some(0) {
+                    bindings.inert_constants_seen = bindings.inert_constants_seen.saturating_add(1);
+                }
                 clear_group_open = false;
             }
             CommandV3::SetRootBufferView(view) => {
@@ -4005,63 +4631,81 @@ fn submission_work_drafts_probed(
                     _ => PlanArgumentKind::DescriptorTable,
                 };
                 root_command = Some((table.set, kind));
+                bindings.tables_seen = bindings.tables_seen.saturating_add(1);
+                if bindings.declared_tables == Some(0) {
+                    bindings.inert_tables_seen = bindings.inert_tables_seen.saturating_add(1);
+                }
                 clear_group_open = false;
             }
             CommandV3::SetGraphicsPipeline(selected) => {
-                pipeline_id = selected.pipeline_id;
+                bindings.select_pipeline(selected.pipeline_id, shape_of(selected.pipeline_id));
                 clear_group_open = false;
             }
             CommandV3::SetPipeline(selected) => {
-                pipeline_id = selected.pipeline_id;
+                bindings.select_pipeline(selected.pipeline_id, shape_of(selected.pipeline_id));
                 clear_group_open = false;
             }
-            CommandV3::SetMeshPipeline(_) => {
-                pipeline_id = 0;
+            CommandV3::SetComputePipeline(_) | CommandV3::SetMeshPipeline(_) => {
+                // Neither selects a graphics pipeline, so a later indexed draw
+                // belongs to no pipeline of its own.
+                bindings.select_pipeline(0, None);
                 clear_group_open = false;
             }
             CommandV3::SetVertexBuffers(set) => {
-                vertex_binding = set
+                bindings.vertex_binding = set
                     .buffers
                     .first()
                     .map(|buffer| (set.start_slot, *buffer));
                 clear_group_open = false;
             }
             CommandV3::SetIndexBuffer(binding) => {
-                index_format = Some(match binding.format {
+                bindings.index_format = Some(match binding.format {
                     IndexFormat::Uint16 => (INDEX_FORMAT_UINT16, 2),
                     IndexFormat::Uint32 => (INDEX_FORMAT_UINT32, 4),
                 });
-                index_binding = Some(*binding);
+                bindings.index_binding = Some(*binding);
+                clear_group_open = false;
+            }
+            CommandV3::SetViewport(viewport) => {
+                bindings.viewport = Some([viewport.x, viewport.y, viewport.width, viewport.height]);
+                clear_group_open = false;
+            }
+            CommandV3::SetScissor(scissor) => {
+                bindings.scissor = Some([scissor.x, scissor.y, scissor.width, scissor.height]);
                 clear_group_open = false;
             }
             CommandV3::DrawIndexed(draw) => {
-                let root = root_argument_evidence(pipeline_id, root_command, plan, shape_of);
+                let root = root_argument_evidence(
+                    bindings.pipeline_id,
+                    root_command,
+                    plan,
+                    shape_of,
+                );
                 drafts.push(WorkDraft::Indexed(indexed_draw_detail(
+                    &bindings,
                     draw.index_count,
                     draw.instance_count,
                     draw.start_index,
                     draw.base_vertex,
                     draw.start_instance,
-                    index_format,
-                    index_binding.as_ref(),
-                    vertex_binding,
-                    pipeline_id,
                     root,
                     probe,
                 )))
             }
             CommandV3::DrawIndexedInstanced(draw) => {
-                let root = root_argument_evidence(pipeline_id, root_command, plan, shape_of);
+                let root = root_argument_evidence(
+                    bindings.pipeline_id,
+                    root_command,
+                    plan,
+                    shape_of,
+                );
                 drafts.push(WorkDraft::Indexed(indexed_draw_detail(
+                    &bindings,
                     draw.index_count_per_instance,
                     draw.instance_count,
                     draw.start_index,
                     draw.base_vertex,
                     draw.start_instance,
-                    index_format,
-                    index_binding.as_ref(),
-                    vertex_binding,
-                    pipeline_id,
                     root,
                     probe,
                 )))
@@ -4081,6 +4725,18 @@ fn submission_work_drafts_probed(
                 total_threads: dispatch.checked_total_threads().unwrap_or(0),
             })),
             CommandV3::BeginRenderPass(pass) => {
+                // Cycle 26: the pass the following draws encode into. The first
+                // colour attachment names the RT; its load action names whether
+                // the draws started from a clear or from previous contents.
+                bindings.clear_color = pass
+                    .colors
+                    .first()
+                    .filter(|color| color.load == LoadOp::Clear)
+                    .map(|color| color.clear_color);
+                bindings.rt_is_swapchain = pass
+                    .colors
+                    .first()
+                    .map(|color| is_surface(color.allocation_id));
                 for (slot, color) in pass.colors.iter().enumerate() {
                     if color.load == LoadOp::Clear {
                         drafts.push(WorkDraft::Clear(ClearDetail {
@@ -4191,6 +4847,11 @@ fn submission_work_drafts_probed(
                 }
                 clear_group_open = true;
             }
+            CommandV3::EndRenderPass => {
+                bindings.clear_color = None;
+                bindings.rt_is_swapchain = None;
+                clear_group_open = false;
+            }
             _ => clear_group_open = false,
         }
     }
@@ -4232,7 +4893,7 @@ pub fn note_submission_work_with_probe(
     if commands.is_empty() || !work_details_enabled() {
         return;
     }
-    let drafts = submission_work_drafts_probed(commands, None, probe, &|_| None);
+    let drafts = submission_work_drafts_probed(commands, None, probe, &|_| None, &|_| false);
     record_work_drafts(commands, drafts);
 }
 
@@ -4250,10 +4911,27 @@ pub fn note_submission_work_with_probe_and_plan(
     plan: Option<&RootParameterPlan>,
     probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
 ) {
+    note_submission_work_with_probe_plan_and_surfaces(commands, plan, probe, &|_| false);
+}
+
+/// [`note_submission_work_with_probe_and_plan`] with the surface predicate.
+///
+/// `is_surface` answers whether a wire texture id is a registered present
+/// surface, so an indexed draw's pass can publish `rt_is_swapchain` from the
+/// attachment the guest actually named instead of guessing from a handle.
+/// The host passes its surface table; a pure caller passes `false` and the row
+/// publishes `null`.
+pub fn note_submission_work_with_probe_plan_and_surfaces(
+    commands: &[CommandV3],
+    plan: Option<&RootParameterPlan>,
+    probe: &mut dyn FnMut(u64, u32, u64, u64) -> Option<BufferByteProbe>,
+    is_surface: &dyn Fn(u64) -> bool,
+) {
     if commands.is_empty() || !work_details_enabled() {
         return;
     }
-    let drafts = submission_work_drafts_probed(commands, plan, probe, &pipeline_root_shape);
+    let drafts =
+        submission_work_drafts_probed(commands, plan, probe, &pipeline_root_shape, is_surface);
     record_work_drafts(commands, drafts);
 }
 
@@ -4282,11 +4960,16 @@ fn record_work_drafts(commands: &[CommandV3], drafts: Vec<WorkDraft>) {
 /// The bounded detail log keeps rows in the order work was prepared; this adds
 /// only counts so the boot can say whether a refused frame contained draw or
 /// indexed geometry even after the [`MAX_TRACED_DETAILS`] row cap, and so a
-/// refused draw is never folded into `draws_encoded`/`draw_indexed_encoded`. A
-/// no-op while the tracer is off and not part of the row budget, so it cannot
-/// grow memory.
+/// refused draw is never folded into `draws_encoded`/`draw_indexed_encoded`. The
+/// per-pipeline census is always on, so its decrement runs whether or not the
+/// tracer is armed; the detail log itself stays a no-op while it is off and is
+/// never part of the row budget, so it cannot grow memory.
 pub fn note_refused_work(commands: &[CommandV3]) {
-    if commands.is_empty() || !work_details_enabled() {
+    if commands.is_empty() {
+        return;
+    }
+    note_refused_pipeline_work(commands);
+    if !work_details_enabled() {
         return;
     }
     let mut log = work_trace()
@@ -4318,6 +5001,7 @@ pub fn work_trace_evidence() -> WorkTraceEvidence {
             width: target.width,
             height: target.height,
             format: target.format,
+            is_swapchain: target.swapchain,
             nonzero_bytes: evidence.rt_nonzero_bytes,
             distinct_pixels_after_draws: evidence.distinct_pixels_after_draws,
         },
@@ -5759,6 +6443,13 @@ mod tests {
             index_stride: 4,
             vertex_buffer: IndexedBufferDetail::default(),
             index_buffer: IndexedBufferDetail::default(),
+            viewport: None,
+            scissor: None,
+            clear_color: None,
+            rt_is_swapchain: None,
+            bound_tables: 0,
+            inert_tables: 0,
+            inert_constants: 0,
             root: RootArgumentEvidence::default(),
         };
         let dispatch = DispatchDetail {
@@ -6944,6 +7635,13 @@ mod indexed_probe_tests {
             index_stride: 2,
             vertex_buffer: vertex,
             index_buffer: index,
+            viewport: Some([0.0, 0.0, 1280.0, 720.0]),
+            scissor: Some([0, 0, 1280, 720]),
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            rt_is_swapchain: Some(false),
+            bound_tables: 2,
+            inert_tables: 0,
+            inert_constants: 1,
             root: RootArgumentEvidence::default(),
         }
     }
@@ -6964,6 +7662,7 @@ mod indexed_probe_tests {
             width: 1280,
             height: 720,
             format: "rgba8unorm",
+            is_swapchain: false,
             nonzero_bytes: 0,
             distinct_pixels_after_draws: 1,
         };
@@ -6974,6 +7673,7 @@ mod indexed_probe_tests {
         let evidence = IndexedProbeEvidence {
             rt,
             draws: vec![detail],
+            omitted: 0,
         };
         let json = evidence.json_value();
         println!("indexed_probe={json}");
@@ -7019,6 +7719,7 @@ mod indexed_probe_tests {
             width: 8,
             height: 8,
             format: "bgra8unorm",
+            is_swapchain: true,
             nonzero_bytes: 4,
             distinct_pixels_after_draws: 2,
         };
@@ -7067,14 +7768,62 @@ mod indexed_probe_tests {
         }
     }
 
-    /// Eight maximal rows still serialise under the hard cap.
+    /// Sixteen realistic rows fit the raised cap entirely; adversarial rows are
+    /// trimmed and every trimmed row is counted in `omitted`, so the hard byte
+    /// cap is never a silent loss.
     #[test]
     fn the_probe_json_stays_bounded() {
+        // A realistic frame: 1280x720, u32 indices, ordinary numbers.
+        let realistic_rt = IndexedRtEvidence {
+            known: true,
+            width: 1280,
+            height: 720,
+            format: "bgra8unorm",
+            is_swapchain: true,
+            nonzero_bytes: 3_686_400,
+            distinct_pixels_after_draws: 256,
+        };
+        let realistic: Vec<IndexedDrawDetail> = (0..MAX_INDEXED_PROBE_DRAWS)
+            .map(|index| IndexedDrawDetail {
+                ordinal: index as u32 + 1,
+                index_count: 96_240,
+                instance_count: 12,
+                first_index: 48_120,
+                base_vertex: -65_536,
+                first_instance: 3,
+                index_format: INDEX_FORMAT_UINT32,
+                index_element_bytes: 4,
+                pipeline_id: 12_345,
+                index_stride: 4,
+                vertex_buffer: buffer(9_000, 64, 1_048_576, 32, probed(256, 256)),
+                index_buffer: buffer(9_001, 0, 4_194_304, 4, probed(256, 128)),
+                viewport: Some([0.0, 0.0, 1280.0, 720.0]),
+                scissor: Some([0, 0, 1280, 720]),
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                rt_is_swapchain: Some(true),
+                bound_tables: 4,
+                inert_tables: 1,
+                inert_constants: 2,
+                root: RootArgumentEvidence::default(),
+            })
+            .collect();
+        let json = IndexedProbeEvidence {
+            rt: realistic_rt,
+            draws: realistic,
+            omitted: 0,
+        }
+        .json_value();
+        assert!(json.len() <= MAX_INDEXED_PROBE_JSON_BYTES, "{} bytes", json.len());
+        assert_eq!(json.matches("\"zero_source\"").count(), MAX_INDEXED_PROBE_DRAWS);
+        assert!(json.contains("\"omitted\": 0"), "{json}");
+
+        // Adversarial maximal rows: the cap trims and counts the loss.
         let rt = IndexedRtEvidence {
             known: true,
             width: u32::MAX,
             height: u32::MAX,
             format: "rgba16float",
+            is_swapchain: true,
             nonzero_bytes: u64::MAX,
             distinct_pixels_after_draws: u32::MAX,
         };
@@ -7098,13 +7847,36 @@ mod indexed_probe_tests {
                     probed(u32::MAX, u32::MAX),
                 ),
                 index_buffer: buffer(u64::MAX, u64::MAX, u64::MAX, 4, probed(u32::MAX, u32::MAX)),
+                viewport: Some([f64::MAX, f64::MAX, f64::MAX, f64::MAX]),
+                scissor: Some([u32::MAX; 4]),
+                clear_color: Some([f64::MIN; 4]),
+                rt_is_swapchain: Some(true),
+                bound_tables: u32::MAX,
+                inert_tables: u32::MAX,
+                inert_constants: u32::MAX,
                 root: RootArgumentEvidence::default(),
             })
             .collect();
-        let evidence = IndexedProbeEvidence { rt, draws };
-        let json = evidence.json_value();
-        assert!(json.len() <= MAX_INDEXED_PROBE_JSON_BYTES, "{} bytes", json.len());
-        assert_eq!(json.matches("\"zero_source\"").count(), MAX_INDEXED_PROBE_DRAWS);
+        let json = IndexedProbeEvidence {
+            rt,
+            draws,
+            omitted: 0,
+        }
+        .json_value();
+        assert!(
+            json.len() <= MAX_INDEXED_PROBE_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        let retained = json.matches("\"zero_source\"").count();
+        assert!(retained < MAX_INDEXED_PROBE_DRAWS, "{retained} retained");
+        assert!(
+            json.contains(&format!(
+                "\"omitted\": {}",
+                MAX_INDEXED_PROBE_DRAWS - retained
+            )),
+            "every trimmed row is counted: {json}"
+        );
     }
 
     /// The scan wires the current pipeline, vertex binding and index binding
@@ -7194,6 +7966,180 @@ mod indexed_probe_tests {
             detail.zero_source(&evidence.indexed_probe.rt),
             ZERO_SOURCE_NO_RT
         );
+        reset();
+    }
+
+    /// Boot #47's shape: more than ten non-indexed draws, then the first
+    /// `DrawIndexed`. The probe still captures it, with the viewport, scissor,
+    /// pass clear colour and declared-shape counters stamped in.
+    #[test]
+    fn the_probe_captures_the_first_indexed_draw_after_more_than_ten_non_indexed() {
+        use crate::wire_v3::{
+            BeginRenderPass, ColorAttachment, DrawIndexedState, DrawState, LoadOp, PipelineRef,
+            ScissorRect, StoreOp, Viewport,
+        };
+        reset();
+        reset_pipeline_census();
+        reset_root_argument_census();
+        set_work_details_only(true);
+        note_pipeline_root_shape(PipelineRootShape {
+            pipeline_id: 51,
+            domain: ROOT_DOMAIN_GRAPHICS,
+            declared_constants: 0,
+            declared_views: 1,
+            declared_tables: 0,
+        });
+        let mut commands = vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    allocation_id: 7,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear_color: [0.25, 0.5, 0.75, 1.0],
+                }],
+                depth_stencil: None,
+            }),
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 51 }),
+            CommandV3::SetViewport(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+                near: 0.0,
+                far: 1.0,
+            }),
+            CommandV3::SetScissor(ScissorRect {
+                x: 4,
+                y: 8,
+                width: 640,
+                height: 360,
+            }),
+        ];
+        for _ in 0..12 {
+            commands.push(CommandV3::Draw(DrawState {
+                vertex_count: 3,
+                instance_count: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            }));
+        }
+        commands.push(CommandV3::DrawIndexed(DrawIndexedState {
+            index_count: 6,
+            instance_count: 1,
+            start_index: 1,
+            base_vertex: 0,
+            start_instance: 0,
+        }));
+        note_submission_work_with_probe_plan_and_surfaces(
+            &commands,
+            None,
+            &mut |_, _, _, _| None,
+            &|texture| texture == 7,
+        );
+        let evidence = work_trace_evidence();
+        assert_eq!(evidence.indexed_probe.draws.len(), 1);
+        assert_eq!(evidence.indexed_probe.omitted, 0);
+        let detail = &evidence.indexed_probe.draws[0];
+        assert_eq!(detail.pipeline_id, 51);
+        assert_eq!(detail.index_count, 6);
+        assert_eq!(detail.first_index, 1);
+        assert_eq!(detail.viewport, Some([0.0, 0.0, 1280.0, 720.0]));
+        assert_eq!(detail.scissor, Some([4, 8, 640, 360]));
+        assert_eq!(detail.clear_color, Some([0.25, 0.5, 0.75, 1.0]));
+        assert_eq!(detail.rt_is_swapchain, Some(true));
+        // Nothing was bound under the pipeline, so the counters are zero.
+        assert_eq!(detail.bound_tables, 0);
+        assert_eq!(detail.inert_tables, 0);
+        assert_eq!(detail.inert_constants, 0);
+        let json = evidence.indexed_probe.json_value();
+        for expected in [
+            "\"pipeline_id\": 51",
+            "\"viewport\": [0, 0, 1280, 720]",
+            "\"scissor\": [4, 8, 640, 360]",
+            "\"clear_color\": [0.25, 0.5, 0.75, 1]",
+            "\"rt_is_swapchain\": true",
+            "\"bound_tables\": 0",
+            "\"inert_tables\": 0",
+            "\"inert_constants\": 0",
+            "\"rt_readback_available\": false",
+            "\"rt_nonzero_bytes_after_draw\": null",
+            "\"distinct_pixels_after_draw\": null",
+            "\"zero_source\": \"no_rt\"",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        reset();
+        reset_pipeline_census();
+        reset_root_argument_census();
+    }
+
+    /// The probe has its own 16-row budget: twenty indexed draws fill it and the
+    /// four past the cap are counted in `omitted`, while the general indexed
+    /// row list keeps its ten-row [`MAX_TRACED_DETAILS`] meaning.
+    #[test]
+    fn the_probe_budget_is_independent_and_counts_its_overflow() {
+        use crate::wire_v3::{DrawIndexedState, PipelineRef};
+        reset();
+        set_work_details_only(true);
+        let mut commands = vec![CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 61 })];
+        for _ in 0..20 {
+            commands.push(CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 3,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }));
+        }
+        note_submission_work(&commands);
+        let evidence = work_trace_evidence();
+        // The required budget is exactly sixteen, independent of the general
+        // ten-row detail cap.
+        assert_eq!(MAX_INDEXED_PROBE_DRAWS, 16);
+        assert_eq!(evidence.indexed_probe.draws.len(), 16);
+        assert_eq!(evidence.indexed_probe.omitted, 4);
+        assert_eq!(evidence.indexed_traced, MAX_TRACED_DETAILS as u64);
+        assert_eq!(evidence.indexed_dropped, 20 - MAX_TRACED_DETAILS as u64);
+        assert_eq!(evidence.indexed_probe.draws[0].ordinal, 1);
+        assert_eq!(
+            evidence.indexed_probe.draws[MAX_INDEXED_PROBE_DRAWS - 1].ordinal,
+            MAX_INDEXED_PROBE_DRAWS as u32
+        );
+        let json = evidence.indexed_probe.json_value();
+        assert!(json.contains("\"omitted\": 4"), "{json}");
+        assert_eq!(
+            json.matches("\"zero_source\"").count(),
+            MAX_INDEXED_PROBE_DRAWS
+        );
+        assert!(
+            !json.contains("\"ordinal\": 17"),
+            "the probe never retains a row past its cap: {json}"
+        );
+        // The existing general key set is unchanged.
+        for legacy in [
+            "\"indexed_traced\"",
+            "\"indexed_dropped\"",
+            "\"dispatches_traced\"",
+            "\"clears_traced\"",
+            "\"refused_indexed\"",
+            "\"draws_prepared\"",
+            "\"draw_indexed_prepared\"",
+            "\"draws_encoded\"",
+            "\"draw_indexed_encoded\"",
+            "\"unique_pipelines_drawn\"",
+            "\"indexed_draws\"",
+            "\"dispatches\"",
+            "\"clears\"",
+            "\"indexed_probe\"",
+        ] {
+            assert!(
+                evidence.json_value().contains(legacy),
+                "{legacy} missing from work details"
+            );
+        }
         reset();
     }
 }
@@ -7572,5 +8518,259 @@ mod root_argument_census_tests {
 
         reset();
         reset_root_argument_census();
+    }
+}
+
+/// Cycle 26: the bounded per-pipeline census.
+///
+/// These proofs are synthetic: they note wire commands and census keys directly
+/// and never arm the tracer, map memory or read asset bytes.
+#[cfg(test)]
+mod pipeline_census_tests {
+    use super::*;
+    use crate::wire_v3::{
+        DescriptorKind, DescriptorTableV3, DrawIndexedState, DrawState, PipelineRef,
+    };
+
+    fn draw(pipeline_id: u64, indexed: usize, plain: usize, tables: usize) -> Vec<CommandV3> {
+        let mut commands = vec![CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id })];
+        for _ in 0..tables {
+            commands.push(CommandV3::SetDescriptorTable(DescriptorTableV3 {
+                set: 0,
+                base_register: 0,
+                kind: DescriptorKind::Cbv,
+                bindings: Vec::new(),
+            }));
+        }
+        for _ in 0..indexed {
+            commands.push(CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 3,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }));
+        }
+        for _ in 0..plain {
+            commands.push(CommandV3::Draw(DrawState {
+                vertex_count: 3,
+                instance_count: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            }));
+        }
+        commands
+    }
+
+    /// Two pipelines aggregate their exact counts and the object is sorted by
+    /// `pipeline_id`, not by first-seen order.
+    #[test]
+    fn the_census_aggregates_every_field_and_sorts_by_pipeline_id() {
+        reset_pipeline_census();
+        reset_root_argument_census();
+        reset_descriptor_table_refusal_census();
+        note_pipeline_root_shape(PipelineRootShape {
+            pipeline_id: 90,
+            domain: ROOT_DOMAIN_GRAPHICS,
+            declared_constants: 2,
+            declared_views: 1,
+            declared_tables: 3,
+        });
+        // Pipeline 90 is seen first, pipeline 7 second: the output sorts.
+        note_pipeline_work(&draw(90, 3, 2, 2));
+        note_pipeline_work(&draw(7, 1, 0, 1));
+        note_pipeline_work(&draw(90, 1, 0, 1));
+
+        let census = pipeline_census();
+        assert_eq!(census.observed, 2, "{census:?}");
+        assert_eq!(census.omitted, 0);
+        assert_eq!(census.entries.len(), 2);
+        assert_eq!(census.entries[0].pipeline_id, 7);
+        assert_eq!(census.entries[1].pipeline_id, 90);
+        let ninety = &census.entries[1];
+        assert_eq!(ninety.draws, 2);
+        assert_eq!(ninety.draw_indexed, 4);
+        assert_eq!(ninety.dispatches, 0);
+        assert_eq!(ninety.bound_tables, 3);
+        assert_eq!(ninety.inert_tables, 0);
+        assert_eq!(ninety.declared_tables, Some(3));
+        assert_eq!(ninety.declared_constants, Some(2));
+        let seven = &census.entries[0];
+        assert_eq!((seven.draws, seven.draw_indexed), (0, 1));
+        assert_eq!(seven.bound_tables, 1);
+        assert_eq!(seven.declared_tables, None);
+
+        let json = census.json_value();
+        assert!(json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES, "{json}");
+        for expected in [
+            "\"observed\": 2",
+            "\"omitted\": 0",
+            "\"pipeline_id\": 7",
+            "\"pipeline_id\": 90",
+            "\"draws\": 2",
+            "\"draw_indexed\": 4",
+            "\"bound_tables\": 3",
+            "\"declared_tables\": 3",
+            "\"declared_constants\": 2",
+            "\"rt_sampled\": false",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        assert_eq!(
+            census.json_fields(),
+            format!("\"pipeline_census\": {json}")
+        );
+        reset_pipeline_census();
+        reset_root_argument_census();
+    }
+
+    /// Inert tables and constants are attributed per pipeline from the
+    /// always-on device censuses, with the existing fixed reason words.
+    #[test]
+    fn the_census_attributes_inert_tables_and_constants_per_pipeline() {
+        reset_pipeline_census();
+        reset_root_argument_census();
+        reset_descriptor_table_refusal_census();
+        note_pipeline_work(&draw(5, 2, 0, 4));
+        // A zero-table signature: the plan-less set is the `no-declared-table`
+        // inert class.
+        note_descriptor_table_refusal(DescriptorTableRefusalKey {
+            pipeline_id: 5,
+            wire_set: 1,
+            declared_tables: 0,
+            reflected_tables: 0,
+            stage_mask: 0b11,
+            map_tables: 0,
+            had_plan: false,
+            plan_kind: PLAN_KIND_NONE,
+            outcome: OUTCOME_INERT,
+        });
+        note_descriptor_table_mix(DescriptorTableMixKey {
+            pipeline_id: 5,
+            wire_set: 2,
+            mix_class: "all",
+            outcome: OUTCOME_INERT,
+        });
+        note_descriptor_table_binding_drop(DescriptorTableBindingDropKey {
+            pipeline_id: 5,
+            wire_set: 2,
+            declared_kind: "Texture",
+            declared_tables: 1,
+            declared_slots: 1,
+            mix_class: "all",
+            reason: DROP_NO_DECLARED_SLOT,
+        });
+        note_root_argument(RootArgumentKey::new(
+            5,
+            ROOT_DOMAIN_GRAPHICS,
+            3,
+            PLAN_KIND_ROOT_CONSTANTS,
+            OUTCOME_INERT,
+            ROOT_REASON_NO_DECLARED_PARAMETER,
+            [0, 0, 0],
+        ));
+
+        let census = pipeline_census();
+        let entry = census.entries.iter().find(|entry| entry.pipeline_id == 5).expect("pipeline 5");
+        assert_eq!(entry.draw_indexed, 2);
+        assert_eq!(entry.inert_tables, 2, "{entry:?}");
+        assert_eq!(entry.bound_tables, 2);
+        assert_eq!(entry.inert_constants, 1);
+        let reasons: Vec<(&'static str, u64)> = entry.inert_table_reasons.clone();
+        assert!(reasons.contains(&(DROP_NO_DECLARED_TABLE, 1)), "{reasons:?}");
+        assert!(reasons.contains(&(DROP_NO_DECLARED_SLOT, 1)), "{reasons:?}");
+        let json = census.json_value();
+        assert!(
+            json.contains(&format!("\"inert_table_reasons\": {{\"{DROP_NO_DECLARED_SLOT}\": 1, \"{DROP_NO_DECLARED_TABLE}\": 1}}")),
+            "reasons are sorted by word: {json}"
+        );
+        reset_pipeline_census();
+        reset_root_argument_census();
+        reset_descriptor_table_refusal_census();
+    }
+
+    /// A refused submission is moved back out, so `draws`/`draw_indexed` keep
+    /// the same meaning as the encoded counters.
+    #[test]
+    fn refused_work_is_subtracted() {
+        reset_pipeline_census();
+        note_pipeline_work(&draw(11, 4, 3, 1));
+        note_refused_pipeline_work(&draw(11, 1, 2, 1));
+        let census = pipeline_census();
+        let entry = &census.entries[0];
+        assert_eq!(entry.pipeline_id, 11);
+        assert_eq!(entry.draw_indexed, 3);
+        assert_eq!(entry.draws, 1);
+        reset_pipeline_census();
+    }
+
+    /// Forty observed pipelines keep 32 rows and count eight as `omitted`; an
+    /// oversized hand-built object trims to the byte cap and counts the loss.
+    #[test]
+    fn the_census_is_bounded_and_counts_omitted() {
+        reset_pipeline_census();
+        for pipeline_id in 1..=40 {
+            note_pipeline_work(&draw(pipeline_id, 1, 0, 0));
+        }
+        let census = pipeline_census();
+        assert_eq!(census.observed, 40);
+        assert_eq!(census.omitted, 8);
+        assert_eq!(census.entries.len(), MAX_PIPELINE_CENSUS);
+        assert_eq!(census.entries[0].pipeline_id, 1);
+        assert_eq!(
+            census.entries[MAX_PIPELINE_CENSUS - 1].pipeline_id,
+            MAX_PIPELINE_CENSUS as u64
+        );
+        let json = census.json_value();
+        assert!(json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES, "{} bytes", json.len());
+        assert!(json.contains("\"omitted\": 8"), "{json}");
+
+        let entries: Vec<PipelineCensusEntry> = (0..100)
+            .map(|index| PipelineCensusEntry {
+                pipeline_id: u64::MAX - index as u64,
+                draws: u64::MAX,
+                draw_indexed: u64::MAX,
+                dispatches: u64::MAX,
+                bound_tables: u64::MAX,
+                inert_tables: u64::MAX,
+                inert_table_reasons: vec![(DROP_NO_DECLARED_TABLE, u64::MAX)],
+                inert_constants: u64::MAX,
+                declared_tables: Some(u16::MAX),
+                declared_constants: Some(u16::MAX),
+                rt_nonzero_bytes_max: u64::MAX,
+                distinct_pixels_max: u32::MAX,
+                rt_sampled: true,
+            })
+            .collect();
+        let oversized = PipelineCensus {
+            observed: 100,
+            omitted: 0,
+            entries,
+        };
+        let json = oversized.json_value();
+        assert!(json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES, "{} bytes", json.len());
+        let retained = json.matches("\"pipeline_id\"").count();
+        assert!(retained < 100, "{retained} retained");
+        assert!(
+            json.contains(&format!("\"omitted\": {}", 100 - retained)),
+            "every trimmed row is counted: {json}"
+        );
+        reset_pipeline_census();
+    }
+
+    /// The same observation sequence produces the same object byte for byte.
+    #[test]
+    fn the_census_is_deterministic() {
+        reset_pipeline_census();
+        for pipeline_id in [19u64, 4, 27, 4, 19] {
+            note_pipeline_work(&draw(pipeline_id, 2, 1, 1));
+        }
+        let first = pipeline_census();
+        let second = pipeline_census();
+        assert_eq!(first, second);
+        assert_eq!(first.json_value(), second.json_value());
+        let ids: Vec<u64> = first.entries.iter().map(|entry| entry.pipeline_id).collect();
+        assert_eq!(ids, vec![4, 19, 27]);
+        reset_pipeline_census();
     }
 }

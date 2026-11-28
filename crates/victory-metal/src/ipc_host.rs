@@ -3492,12 +3492,17 @@ impl<E: BatchExecutor> IpcHost<E> {
         // carried without any unbounded cost. Cycle 24 adds the bounded
         // nonzero-byte probe over the session mappings, so a uniform frame can
         // name `zero_vertices`/`zero_indices` without a device readback.
-        crate::macos::trace::note_submission_work_with_probe_and_plan(
+        // Cycle 26 adds the always-on per-pipeline census and lets the probe
+        // name the pass RT as a swapchain surface from the registered surface
+        // table.
+        crate::macos::trace::note_pipeline_work(&submission.commands);
+        crate::macos::trace::note_submission_work_with_probe_plan_and_surfaces(
             &submission.commands,
             plan,
             &mut |allocation_id, generation, offset, length| {
                 self.probe_bound_buffer(allocation_id, generation, offset, length)
             },
+            &|texture_id| self.is_surface_texture(texture_id),
         );
 
         if !self.v3_references_valid(submission) {
@@ -3929,6 +3934,14 @@ impl<E: BatchExecutor> IpcHost<E> {
         }
         let allocation = self.allocations.get(&allocation_id)?;
         allocation.mapping.probe_nonzero_bytes(offset, length)
+    }
+
+    /// Whether `texture_id` is a registered present surface's texture.
+    ///
+    /// The indexed probe publishes `rt_is_swapchain` from this so the flag comes
+    /// from the kind 9 surface table the guest registered, never from a guess.
+    fn is_surface_texture(&self, texture_id: u64) -> bool {
+        self.surfaces.values().any(|texture| *texture == texture_id)
     }
 
     /// Executes one submission, enforcing exactly-once for list-bound batches.
