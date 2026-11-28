@@ -389,6 +389,20 @@ pub(crate) unsafe fn msg_send_void_usize(target: Id, s: Sel, value: usize) {
     }
 }
 
+/// Sends a selector taking two `NSUInteger` arguments and returning `void`.
+///
+/// `-[MTLRenderCommandEncoder setVisibilityResultMode:offset:]` takes
+/// `MTLVisibilityResultMode` (an `NSUInteger` enum) and an `NSUInteger` byte
+/// offset, so both arguments travel in integer registers exactly as here.
+pub(crate) unsafe fn msg_send_void_usize_usize(target: Id, s: Sel, a0: usize, a1: usize) {
+    type Fn = unsafe extern "C" fn(Id, Sel, usize, usize);
+    // SAFETY: Caller supplies a valid receiver/selector and two `NSUInteger`s.
+    unsafe {
+        let f: Fn = mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s, a0, a1)
+    }
+}
+
 /// Whether `target` implements `selector` (`-[NSObject respondsToSelector:]`).
 pub(crate) unsafe fn msg_send_responds_to(target: Id, selector: Sel) -> bool {
     type Fn = unsafe extern "C" fn(Id, Sel, Sel) -> u8;

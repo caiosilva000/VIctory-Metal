@@ -2085,6 +2085,31 @@ impl<'a> RenderEncoder<'a> {
         self.set_inline_bytes(bytes, index, stage)
     }
 
+    /// Sets the encoder's visibility-result mode for the next draws.
+    ///
+    /// `mode` is an `MTLVisibilityResultMode`: `0` disables counting and `1`
+    /// (`Counting`) adds the samples that pass the depth/stencil/cull/clip
+    /// tests to the 8-byte slot at `offset` of the pass descriptor's
+    /// `visibilityResultBuffer`. The caller arms one slot per traced draw and
+    /// disables counting immediately after it, so every slot belongs to exactly
+    /// one draw. Requires no command-buffer work of its own.
+    pub(crate) fn set_visibility_result_mode(&mut self, mode: usize, offset: usize) {
+        if self.enc.is_null() {
+            return;
+        }
+        // SAFETY: `self.enc` is a live render encoder; both arguments are the
+        // documented `NSUInteger` forms (`MTLVisibilityResultMode` and a byte
+        // offset into the bound visibility buffer).
+        unsafe {
+            objc::msg_send_void_usize_usize(
+                self.enc,
+                objc::sel(c"setVisibilityResultMode:offset:"),
+                mode,
+                offset,
+            );
+        }
+    }
+
     fn bind_buffer(
         &mut self,
         buffer: *mut c_void,
