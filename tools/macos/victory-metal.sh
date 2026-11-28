@@ -8,7 +8,10 @@
 #   * resolves VICTORY_BACKEND (metal by default, d3d12 for the D3D12 host
 #     reference) and never forces a D3DMetal DLL override of its own,
 #   * bounds the delegated run with GUEST_TIMEOUT and a hard outer guard,
-#   * prints its own summary with backend, endpoint, share dir and fence page,
+#   * prints its own summary with backend, endpoint, share dir and fence page;
+#     `status` follows the delegate's exit code (0 PASS, 124 TIMEOUT, else
+#     FAIL), and `boot_class`/`delegate_status` carry the delegate's honest
+#     boot verdict (a clean windowed presenting timeout is PASS, not TIMEOUT),
 #   * removes the diagnostics directory it created itself unless the caller
 #     passes --keep-session (a caller-supplied --out is never removed).
 #
@@ -60,7 +63,8 @@
 # its outer guard and the exit code; the override cannot make it skip those.
 #
 # Exit codes:
-#   0    the delegated run PASSed
+#   0    the delegated run PASSed (including a clean windowed boot that was
+#        stopped at the guest timeout after reaching its frame count)
 #   2    usage error
 #   3    a required binary is missing and did not build
 #   124  the outer guard stopped the delegated run (timeout(1) or watchdog)
@@ -749,11 +753,17 @@ read_resolved() {
     ENDPOINT=""
     SHARE_DIR_RESOLVED=""
     FENCE_PAGE_RESOLVED=""
+    DELEGATE_STATUS=""
+    DELEGATE_BOOT_CLASS=""
     log="$OUT/launcher.log"
     if [ -f "$log" ]; then
         ENDPOINT="$(sed -n 's/^LAUNCH_ENV endpoint=//p' "$log" | tail -n 1)"
         SHARE_DIR_RESOLVED="$(sed -n 's/^LAUNCH_ENV share_dir=//p' "$log" | tail -n 1)"
         FENCE_PAGE_RESOLVED="$(sed -n 's/^LAUNCH_ENV fence_page=//p' "$log" | tail -n 1)"
+    fi
+    if [ -f "$OUT/summary.txt" ]; then
+        DELEGATE_STATUS="$(sed -n 's/^status=//p' "$OUT/summary.txt" | tail -n 1)"
+        DELEGATE_BOOT_CLASS="$(sed -n 's/^boot_class=//p' "$OUT/summary.txt" | tail -n 1)"
     fi
     if [ -z "$ENDPOINT" ] && [ -f "$OUT/summary.txt" ]; then
         port="$(sed -n 's/.*ready port=\([0-9][0-9]*\).*/\1/p' "$OUT/summary.txt" | tail -n 1)"
@@ -765,11 +775,14 @@ read_resolved() {
 
 print_summary() {
     rc=$1
+    # The exit code is authoritative: a bounded windowed boot that presented its
+    # frames exits 0, so it is PASS even though an internal timer stopped it.
+    # Only the outer guard's own 124 is TIMEOUT.
     status=FAIL
-    if [ "$TIMED_OUT" = 1 ]; then
-        status=TIMEOUT
-    elif [ "$rc" -eq 0 ]; then
+    if [ "$rc" -eq 0 ]; then
         status=PASS
+    elif [ "$TIMED_OUT" = 1 ] || [ "$rc" -eq 124 ]; then
+        status=TIMEOUT
     fi
     echo "victory-metal.sh: summary"
     echo "  launcher=victory-metal"
@@ -777,6 +790,9 @@ print_summary() {
     echo "  runner=$RUNNER"
     echo "  status=$status"
     echo "  exit_code=$rc"
+    echo "  timed_out=$TIMED_OUT"
+    echo "  delegate_status=${DELEGATE_STATUS:-none}"
+    echo "  boot_class=${DELEGATE_BOOT_CLASS:-none}"
     echo "  endpoint=${ENDPOINT:-none}"
     echo "  share_dir=${SHARE_DIR_RESOLVED:-none}"
     echo "  fence_page=${FENCE_PAGE_RESOLVED:-none}"
@@ -786,7 +802,6 @@ print_summary() {
     echo "  frames=$FRAMES"
     echo "  timeout=${TIMEOUT:-none}"
     echo "  outer_guard=${GUARD_SECONDS:-none}"
-    echo "  timed_out=$TIMED_OUT"
     echo "  out=$OUT"
     if [ -f "$OUT/summary.txt" ]; then
         echo "  delegate_summary=$OUT/summary.txt"
