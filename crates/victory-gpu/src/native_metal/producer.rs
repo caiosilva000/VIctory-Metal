@@ -125,7 +125,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::native_metal::bindings::{
-    RootArgument, RootArgumentError, RootArgumentKind, MAX_ROOT_ARGUMENTS,
+    ConstantsSlot, RootArgument, RootArgumentError, RootArgumentKind, MAX_ROOT_ARGUMENTS,
 };
 use victory_metal::wire::{
     BufferBinding, Dispatch3d, DispatchMesh, ListIdentity, Reply, ReplyStatus, ResourceBarrier,
@@ -155,6 +155,53 @@ use victory_metal::wire_v3::{
     OP_SET_SCISSOR, OP_SET_VIEWPORT, OP_SET_VERTEX_BUFFERS,
 };
 pub use victory_metal::wire_v3::SubmissionV3;
+use victory_shader::emit::USER_DATA_SPACE;
+
+/// One stage's packed root-constant block, in user-data dword order.
+#[derive(Debug, Default)]
+struct ConstantsBlock {
+    /// The block's dwords, zero where no title write covers them.
+    words: Vec<u32>,
+    /// Title slot -> (first dword, dwords).
+    entries: BTreeMap<u16, (u32, u32)>,
+}
+
+impl ConstantsBlock {
+    /// Places `dwords` zeroed dwords for `slot` at `base`, growing the block
+    /// as needed. An already placed slot keeps its first placement.
+    fn place(&mut self, slot: u16, base: u32, dwords: u32) {
+        if self.entries.contains_key(&slot) {
+            return;
+        }
+        let Some(end) = base.checked_add(dwords) else {
+            return;
+        };
+        let end = usize::try_from(end).unwrap_or(usize::MAX).min(MAX_CONSTANTS_DWORDS);
+        let base = usize::try_from(base).unwrap_or(usize::MAX).min(end);
+        if self.words.len() < end {
+            self.words.resize(end, 0);
+        }
+        self.entries
+            .insert(slot, (u32::try_from(base).unwrap_or(u32::MAX), dwords));
+    }
+
+    /// The block as little-endian bytes.
+    fn bytes(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// Whether the block fits one `SetRootConstants` command.
+    fn fits_wire(&self) -> bool {
+        self.words.len() * 4 <= MAX_ROOT_CONSTANT_BYTES_V3
+    }
+}
+
+/// The largest packed block this producer will build.
+///
+/// D3D12's user-data window is far smaller (a console program's first
+/// user-data dword is an 8-bit index); the bound only stops a malformed layout
+/// from asking for an unbounded allocation.
+const MAX_CONSTANTS_DWORDS: usize = 1 << 14;
 
 /// Input-assembler vertex-buffer slots a D3D12 list tracks.
 pub const MAX_VERTEX_SLOTS: usize = 32;
@@ -954,6 +1001,9 @@ struct GraphicsState {
     /// Last `OMSetStencilRef` value, emitted inside the pass at the next draw.
     stencil_ref: Option<u32>,
     constants: BTreeMap<u16, Vec<u8>>,
+    /// Where each title root-constant parameter's words live in the stage's
+    /// single `USER_DATA_SPACE` block (see [`ConstantsSlot`]).
+    constants_layout: BTreeMap<u16, ConstantsSlot>,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
     /// Last `SetPixelShaderDepthOrder` value, kept for a consistent read.
@@ -980,6 +1030,9 @@ struct ComputeState {
     /// pipeline (as opposed to set explicitly by a caller).
     local_size_auto: bool,
     constants: BTreeMap<u16, Vec<u8>>,
+    /// Where each title root-constant parameter's words live in the stage's
+    /// single `USER_DATA_SPACE` block (see [`ConstantsSlot`]).
+    constants_layout: BTreeMap<u16, ConstantsSlot>,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
 }
@@ -1161,23 +1214,55 @@ impl MetalProducer {
             })
         }
 
-        let mut plan = self.root_arguments.clone();
-        for (&(_, root_parameter, space), &dwords) in &self.root_constant_blocks {
-            if contains(
-                &plan,
-                root_parameter,
-                space,
-                RootArgumentKind::Constants,
-            ) {
+        // A `Set*Root32BitConstant(s)` call records its raw words, but the
+        // submission does not carry them per slot: the wire carries the
+        // stage's single packed `USER_DATA_SPACE` block. Replace every
+        // recorded user-data constants entry by the block's own entry, so the
+        // plan describes exactly the bytes the submission carries and still
+        // keys each title slot.
+        let mut plan: Vec<RootArgument> = self
+            .root_arguments
+            .iter()
+            .filter(|argument| {
+                !(argument.kind == RootArgumentKind::Constants
+                    && argument.space == USER_DATA_SPACE as u16)
+            })
+            .copied()
+            .collect();
+        for stage in [RootSignatureStage::Graphics, RootSignatureStage::Compute] {
+            let block = self.constants_block(stage);
+            if block.words.is_empty() {
                 continue;
             }
-            if let Ok(argument) = RootArgument::constants(
-                root_parameter,
-                space,
-                0,
-                usize::try_from(dwords).unwrap_or(usize::MAX),
-            ) {
-                plan.push(argument);
+            let whole = block.fits_wire();
+            for (&root_parameter, &(base, _dwords)) in &block.entries {
+                if contains(
+                    &plan,
+                    root_parameter,
+                    USER_DATA_SPACE as u16,
+                    RootArgumentKind::Constants,
+                ) {
+                    continue;
+                }
+                let (offset, words) = if whole {
+                    (0, block.words.len())
+                } else {
+                    // A chunked block carries each slot's words at its own
+                    // base; a declared slot with no write carries nothing.
+                    let written = self.written_constants(stage, root_parameter);
+                    if written == 0 {
+                        continue;
+                    }
+                    (base, written)
+                };
+                if let Ok(argument) = RootArgument::constants(
+                    root_parameter,
+                    USER_DATA_SPACE as u16,
+                    offset,
+                    words,
+                ) {
+                    plan.push(argument);
+                }
             }
         }
         for table in self
@@ -1228,6 +1313,166 @@ impl MetalProducer {
             (stage == RootSignatureStage::Graphics, root_parameter, space),
             dwords,
         );
+    }
+
+    /// Declares where each title root-constant parameter's words live in the
+    /// stage's single packed `USER_DATA_SPACE` block.
+    ///
+    /// [`ConstantsSlot`] comes from the console program's own root layout
+    /// ([`crate::native_metal::bindings::constants_layout`]): a title slot's
+    /// first word is the program's first user-data dword for that parameter.
+    /// Every declared entry also becomes the block size a write is checked
+    /// against, so a write past the parameter's own dwords is still refused by
+    /// name. Entries at another register space are ignored: only the
+    /// translated `USER_DATA_SPACE` block is packed.
+    pub fn declare_root_constant_layout(
+        &mut self,
+        stage: RootSignatureStage,
+        layout: &[ConstantsSlot],
+    ) {
+        let graphics = stage == RootSignatureStage::Graphics;
+        // A new bound pipeline replaces the previous one's layout wholesale:
+        // a stale slot range from another signature would otherwise extend
+        // the block with words no shader reads.
+        self.root_constant_blocks.retain(|(is_graphics, _, space), _| {
+            *is_graphics != graphics || *space != USER_DATA_SPACE as u16
+        });
+        if graphics {
+            self.graphics.constants_layout.clear();
+        } else {
+            self.compute.constants_layout.clear();
+        }
+        for entry in layout {
+            // D3D12 caps a root-constant parameter at 64 dwords; a declared
+            // range past the wire's inline limit cannot be carried at the
+            // parameter's own offset, so it keeps the ascending fallback.
+            let wire_dwords = u32::try_from(MAX_ROOT_CONSTANT_BYTES_V3 / 4).unwrap_or(64);
+            if entry.dwords == 0 || entry.dwords > wire_dwords || entry.end().is_none() {
+                continue;
+            }
+            self.root_constant_blocks.insert(
+                (graphics, entry.slot, USER_DATA_SPACE as u16),
+                entry.dwords,
+            );
+            let map = if graphics {
+                &mut self.graphics.constants_layout
+            } else {
+                &mut self.compute.constants_layout
+            };
+            map.insert(entry.slot, *entry);
+        }
+    }
+
+    fn constants_state(
+        &self,
+        stage: RootSignatureStage,
+    ) -> (&BTreeMap<u16, Vec<u8>>, &BTreeMap<u16, ConstantsSlot>) {
+        if stage == RootSignatureStage::Graphics {
+            (&self.graphics.constants, &self.graphics.constants_layout)
+        } else {
+            (&self.compute.constants, &self.compute.constants_layout)
+        }
+    }
+
+    fn written_constants(&self, stage: RootSignatureStage, slot: u16) -> usize {
+        self.constants_state(stage)
+            .0
+            .get(&slot)
+            .map_or(0, |bytes| bytes.len() / 4)
+    }
+
+    /// The stage's packed `USER_DATA_SPACE` block.
+    ///
+    /// Every title slot's words sit at the dword the translated program reads
+    /// them from (a declared [`ConstantsSlot`]); a slot the bound pipeline did
+    /// not declare gets the next free dword range in ascending slot order, so
+    /// its words are carried (never suppressed) even though its exact dword
+    /// could not be proven. Dwords no title write covers stay zero.
+    fn constants_block(&self, stage: RootSignatureStage) -> ConstantsBlock {
+        let graphics = stage == RootSignatureStage::Graphics;
+        let (constants, layout) = self.constants_state(stage);
+        let mut block = ConstantsBlock::default();
+        for entry in layout.values() {
+            block.place(entry.slot, entry.base, entry.dwords);
+        }
+        // Slots with a write or a declared block but no translated base: place
+        // them after everything already placed, in ascending slot order.
+        let mut others: BTreeSet<u16> = constants.keys().copied().collect();
+        for &(is_graphics, slot, space) in self.root_constant_blocks.keys() {
+            if is_graphics == graphics && space == USER_DATA_SPACE as u16 {
+                others.insert(slot);
+            }
+        }
+        for slot in others {
+            if block.entries.contains_key(&slot) {
+                continue;
+            }
+            let declared = self
+                .root_constant_blocks
+                .get(&(graphics, slot, USER_DATA_SPACE as u16))
+                .copied()
+                .unwrap_or(0);
+            let written = u32::try_from(self.written_constants(stage, slot)).unwrap_or(u32::MAX);
+            let dwords = declared.max(written);
+            if dwords == 0 {
+                continue;
+            }
+            let base = u32::try_from(block.words.len()).unwrap_or(u32::MAX);
+            block.place(slot, base, dwords);
+        }
+        for (&slot, bytes) in constants {
+            let Some(&(base, _)) = block.entries.get(&slot) else {
+                continue;
+            };
+            for (index, word) in bytes.chunks_exact(4).enumerate() {
+                let at = base as usize + index;
+                if at >= block.words.len() {
+                    block.words.resize(at + 1, 0);
+                }
+                block.words[at] = u32::from_le_bytes(word.try_into().expect("four bytes"));
+            }
+        }
+        block
+    }
+
+    /// The wire commands that carry the stage's packed block.
+    ///
+    /// A block that fits one `SetRootConstants` (256 bytes) is carried whole,
+    /// keyed by its lowest title slot, so the host writes the bound parameter
+    /// once. A larger block is carried as one command per title slot, each at
+    /// its own dword range; the host merges those at the plan entry's offset
+    /// and can never be clobbered by a later slot.
+    fn constants_commands(&self, stage: RootSignatureStage) -> Vec<RootConstantsV3> {
+        let block = self.constants_block(stage);
+        if block.words.is_empty() {
+            return Vec::new();
+        }
+        if block.fits_wire() {
+            let slot = *block
+                .entries
+                .keys()
+                .next()
+                .expect("a non-empty block has an entry");
+            return vec![RootConstantsV3 {
+                slot,
+                bytes: block.bytes(),
+            }];
+        }
+        let mut commands = Vec::new();
+        for (&slot, &(base, dwords)) in &block.entries {
+            let start = base as usize;
+            let end = start.saturating_add(dwords as usize).min(block.words.len());
+            if start >= end {
+                continue;
+            }
+            let bytes: Vec<u8> = block.words[start..end]
+                .iter()
+                .copied()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            commands.push(RootConstantsV3 { slot, bytes });
+        }
+        commands
     }
 
     fn record_root_argument(&mut self, argument: RootArgument) -> Result<(), ProducerError> {
@@ -3213,7 +3458,7 @@ impl MetalProducer {
         if self.pass.colors.is_empty() {
             return Err(ProducerError::NoRenderTargets { operation });
         }
-        self.ensure_room(1 + graphics_state_count(&self.graphics))?;
+        self.ensure_room(1 + graphics_state_count(&self.graphics, &self.root_constant_blocks))?;
         // A clear that no attachment consumed must execute before this pass's
         // work, never after it.
         self.flush_pending_clears()?;
@@ -3254,7 +3499,7 @@ impl MetalProducer {
             return Ok(());
         }
         let dirty = std::mem::take(&mut self.dirty);
-        self.ensure_room(graphics_state_count(&self.graphics))?;
+        self.ensure_room(graphics_state_count(&self.graphics, &self.root_constant_blocks))?;
         if dirty.viewport
             && let Some(viewport) = self.graphics.viewport
         {
@@ -3305,13 +3550,14 @@ impl MetalProducer {
                 value: (reference & 0xff) as u8,
             }));
         }
-        for slot in dirty.constants {
-            if let Some(bytes) = self.graphics.constants.get(&slot) {
-                self.commands
-                    .push(CommandV3::SetRootConstants(RootConstantsV3 {
-                        slot,
-                        bytes: bytes.clone(),
-                    }));
+        if !dirty.constants.is_empty() {
+            // The translated signature has one constants parameter per stage.
+            // The wire carries its whole packed block once, never one command
+            // per title slot (a later slot's command would replace the block
+            // the host built for an earlier one).
+            let commands = self.constants_commands(RootSignatureStage::Graphics);
+            for command in commands {
+                self.commands.push(CommandV3::SetRootConstants(command));
             }
         }
         for slot in dirty.views {
@@ -3345,14 +3591,11 @@ impl MetalProducer {
                 OP_DISPATCH_3D,
             ));
         }
-        let constants: Vec<(u16, Vec<u8>)> = self
-            .compute
-            .constants
-            .iter()
-            .map(|(slot, bytes)| (*slot, bytes.clone()))
-            .collect();
-        for (slot, bytes) in constants {
-            self.push(CommandV3::SetRootConstants(RootConstantsV3 { slot, bytes }))?;
+        // Every compute segment is its own encoder, so the dispatch carries
+        // the whole packed block again, in one command where it fits.
+        let constants = self.constants_commands(RootSignatureStage::Compute);
+        for command in constants {
+            self.push(CommandV3::SetRootConstants(command))?;
         }
         let views: Vec<RootBufferView> = self.compute.views.values().copied().collect();
         for view in views {
@@ -3401,7 +3644,10 @@ impl MetalProducer {
     }
 }
 
-fn graphics_state_count(state: &GraphicsState) -> usize {
+fn graphics_state_count(
+    state: &GraphicsState,
+    blocks: &BTreeMap<(bool, u16, u16), u32>,
+) -> usize {
     let mut count = 0;
     if state.viewport.is_some() {
         count += 1;
@@ -3425,7 +3671,25 @@ fn graphics_state_count(state: &GraphicsState) -> usize {
     if state.stencil_ref.is_some() {
         count += 1;
     }
-    count + state.constants.len() + state.views.len() + state.tables.len()
+    // The packed block is one command when it fits the wire and one command
+    // per placed slot otherwise; count both written and declared-only slots
+    // as an upper bound.
+    let mut constant_commands = 0;
+    if !state.constants.is_empty() {
+        constant_commands = 1;
+        if state.constants.len() * 4 > MAX_ROOT_CONSTANT_BYTES_V3
+            || blocks
+                .keys()
+                .any(|(graphics, _, space)| *graphics && *space == USER_DATA_SPACE as u16)
+        {
+            constant_commands = state
+                .constants
+                .len()
+                .saturating_add(state.constants_layout.len())
+                .max(1);
+        }
+    }
+    count + constant_commands + state.views.len() + state.tables.len()
 }
 
 /// Splits bound vertex slots into wire-sized contiguous runs.
@@ -6582,8 +6846,21 @@ mod tests {
         producer.submit(&mut sink).expect("submit");
         let plan = sink.root_arguments(0).expect("the sink kept the plan");
         assert_eq!(plan.len(), 2);
-        assert_eq!((plan[0].root_parameter, plan[0].space), (4, 0));
-        assert_eq!((plan[1].root_parameter, plan[1].space), (4, 1));
+        // The user-data-space entry describes the packed block the wire
+        // carries; the explicit non-user-data-space entry keeps its raw
+        // shape. Their relative order is not part of the contract.
+        let packed = plan
+            .iter()
+            .find(|argument| argument.space == USER_DATA_SPACE as u16)
+            .expect("the packed block is in the plan");
+        assert_eq!(packed.root_parameter, 4);
+        assert_eq!(packed.offset, 0);
+        assert_eq!(packed.size, 4, "one dword");
+        let legacy = plan
+            .iter()
+            .find(|argument| argument.space == 1)
+            .expect("the non-user-data-space entry is still named");
+        assert_eq!((legacy.root_parameter, legacy.space), (4, 1));
         assert_eq!(
             sink.submissions().len(),
             1,

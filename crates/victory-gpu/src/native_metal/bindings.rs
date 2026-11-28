@@ -36,6 +36,7 @@ use victory_metal::wire_v3::{
     MAX_ROOT_CONSTANT_BYTES_V3, RootBufferView, RootConstantsV3, VertexBuffer,
 };
 use victory_metal::wire::MAX_RESOURCE_LEN;
+use victory_shader::native::{NativeProgram, RootType};
 
 /// The share provider's page: descriptor windows are rounded to it.
 pub const PAGE: u64 = 64 * 1024;
@@ -1645,6 +1646,100 @@ pub fn root_constants_words(slot: u16, words: &[u32]) -> Result<RootConstantsV3,
     root_constants(slot, &bytes)
 }
 
+/// One title root-constant parameter's place in a translated stage's single
+/// `USER_DATA_SPACE` block.
+///
+/// The translated root signature declares one constants parameter per stage
+/// (`ParameterKind::Constants`, register 0, [`USER_DATA_SPACE`]); a title's
+/// root-constant parameter does not occupy a parameter of its own there. Its
+/// words live at a dword range of that block instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstantsSlot {
+    /// Title root-parameter index (`Set*Root32BitConstant(s)` names it).
+    pub slot: u16,
+    /// First user-data dword of the translated block the parameter fills.
+    pub base: u32,
+    /// Dwords the parameter spans.
+    pub dwords: u32,
+}
+
+impl ConstantsSlot {
+    /// A `(slot, base, dwords)` table entry.
+    pub const fn new(slot: u16, base: u32, dwords: u32) -> Self {
+        Self { slot, base, dwords }
+    }
+
+    /// The dword one past the parameter's last word, or `None` on overflow.
+    pub fn end(self) -> Option<u32> {
+        self.base.checked_add(self.dwords)
+    }
+}
+
+/// The `(title slot -> base user-data dword, dword count)` table of a
+/// translated program, from the console program's own root layout.
+///
+/// A [`NativeProgram`]'s `RootParam` records, for each title root parameter,
+/// the first user-data dword it fills (`user_data`, "First user-data dword
+/// ([`HwStage::user_sgpr`])") and how many dwords it spans (`sgprs`). A
+/// [`RootType::Constants`] parameter's range is therefore exactly the dword
+/// range of the translated `USER_DATA_SPACE` block the shader reads
+/// (`victory_shader::emit::UserData::index` is that same user-data index).
+///
+/// Parameters that are not constants are not part of the table: the host fills
+/// their user-data dwords from the bound root views/tables, not from
+/// `Set*Root32BitConstant(s)`.
+///
+/// Stages can disagree about a title slot's range. The first definition in
+/// `programs` order wins and later ones are ignored, so the table is
+/// deterministic; [`constants_layout_conflicts`] reports the disagreement so a
+/// caller can keep it visible instead of guessing between them.
+pub fn constants_layout(programs: &[NativeProgram]) -> Vec<ConstantsSlot> {
+    let mut table: Vec<ConstantsSlot> = Vec::new();
+    for program in programs {
+        for param in &program.layout {
+            if param.root != RootType::Constants || param.sgprs == 0 {
+                continue;
+            }
+            let slot = u16::from(param.slot);
+            let entry = ConstantsSlot::new(slot, u32::from(param.user_data), param.sgprs);
+            if !table.iter().any(|known| known.slot == slot) {
+                table.push(entry);
+            }
+        }
+    }
+    table.sort_by_key(|entry| entry.slot);
+    table
+}
+
+/// The title slots whose `(base, dwords)` range two stages define differently.
+///
+/// A caller that must build one packed block for every stage cannot honour both
+/// ranges; this names them instead of silently applying one.
+pub fn constants_layout_conflicts(programs: &[NativeProgram]) -> Vec<u16> {
+    let mut conflicts: Vec<u16> = Vec::new();
+    let mut table: Vec<ConstantsSlot> = Vec::new();
+    for program in programs {
+        for param in &program.layout {
+            if param.root != RootType::Constants || param.sgprs == 0 {
+                continue;
+            }
+            let slot = u16::from(param.slot);
+            let entry = ConstantsSlot::new(slot, u32::from(param.user_data), param.sgprs);
+            match table.iter().find(|known| known.slot == slot) {
+                Some(known) if *known != entry => {
+                    if !conflicts.contains(&slot) {
+                        conflicts.push(slot);
+                    }
+                }
+                Some(_) => {}
+                None => table.push(entry),
+            }
+        }
+    }
+    conflicts.sort_unstable();
+    conflicts
+}
+
 // --------------------------------------------------------------- root arguments
 //
 // A title sets a root argument by *root parameter index*, which names a
@@ -2399,6 +2494,45 @@ mod tests {
         assert_eq!(constants.slot, 4);
         assert_eq!(constants.bytes, [0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0]);
         assert_eq!(resolver.live(), 0);
+    }
+
+    /// The packed-block table is read from the console program's own root
+    /// layout: a constants parameter's first user-data dword and its `sgprs`.
+    #[test]
+    fn a_constants_layout_names_each_slots_user_data_range() {
+        use victory_shader::native::{
+            ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo,
+        };
+
+        let param = |root, user_data, sgprs, slot| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let program = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                param(RootType::Constants, 0, 4, 0),
+                param(RootType::Table, 4, 1, 1),
+                param(RootType::Constants, 5, 2, 2),
+            ],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: Vec::new(),
+        };
+        assert_eq!(
+            constants_layout(&[program]),
+            vec![ConstantsSlot::new(0, 0, 4), ConstantsSlot::new(2, 5, 2)],
+            "the table range consumes user data but is not a constants slot"
+        );
     }
 
     #[test]
