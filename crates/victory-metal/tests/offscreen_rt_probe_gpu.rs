@@ -138,6 +138,7 @@ fn draw_commands(pipeline_id: u64) -> Vec<CommandV3> {
     vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: TARGET,
                 generation: 1,
                 mip_level: 0,

@@ -192,6 +192,7 @@ fn register_buffer(transport: &DirectMetalTransport, buffer: &PageBuffer) -> VmB
 
 fn color_target(allocation_id: u64) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: GENERATION,
         mip_level: 0,
@@ -610,6 +611,7 @@ fn resolve_subresource_matches_a_direct_clear() {
     let allocations = with_textures(allocations, &[multisample_id, resolved_id, reference_id]);
 
     let clear = |allocation_id: u64| ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: GENERATION,
         mip_level: 0,

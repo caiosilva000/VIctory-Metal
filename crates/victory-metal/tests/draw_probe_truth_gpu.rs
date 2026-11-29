@@ -396,6 +396,7 @@ fn indexed_pass_with(handle: u64, scissor: u32, starts: &[u32]) -> Vec<CommandV3
     let mut commands = vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_COLOUR,
                 generation: 1,
                 mip_level: 0,
@@ -462,6 +463,7 @@ fn draw_only_commands(handle: u64) -> Vec<CommandV3> {
     vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_COLOUR,
                 generation: 1,
                 mip_level: 0,
@@ -505,6 +507,7 @@ fn no_draw_commands(handle: u64) -> Vec<CommandV3> {
     vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_COLOUR,
                 generation: 1,
                 mip_level: 0,

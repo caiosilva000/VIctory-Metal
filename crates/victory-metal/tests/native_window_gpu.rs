@@ -314,6 +314,7 @@ impl Client {
             vec![
                 CommandV3::BeginRenderPass(BeginRenderPass {
                     colors: vec![ColorAttachment {
+                        view_format: 0,
                         allocation_id: TEXTURE_ID,
                         generation: GENERATION,
                         mip_level: 0,
@@ -462,6 +463,7 @@ fn drawn_frame_into(
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![
                 ColorAttachment {
+                    view_format: 0,
                     allocation_id: target,
                     generation: GENERATION,
                     mip_level: 0,
@@ -471,6 +473,7 @@ fn drawn_frame_into(
                     clear_color: [0.0, 0.0, 0.0, 1.0],
                 },
                 ColorAttachment {
+                    view_format: 0,
                     allocation_id: COLOR1_ID,
                     generation: GENERATION,
                     mip_level: 0,

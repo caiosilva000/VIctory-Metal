@@ -5732,6 +5732,12 @@ fn note_indexed_draw_probe(
             .collect(),
     );
     if let Some(point) = trace::audit_point() {
+        let position_format = report.attributes.iter()
+            .find(|extent| Some(extent.attribute_index) == report.position_index)
+            .map(|extent| extent.format);
+        eprintln!(
+            "frame_audit_index {point} pipeline={pipeline_id} index_type={index_type:?} index_offset={index_offset} index_count={index_count} base_vertex={base_vertex} position_format={position_format:?}"
+        );
         let colour = report.attributes.iter().find(|extent| {
             extent.format == "uchar_norm4" && Some(extent.attribute_index) != report.position_index
         });
@@ -5892,6 +5898,11 @@ fn note_draw_arguments(
     use crate::wire_v3::{CullMode as WireCull, FillMode, FrontFaceWinding};
     if pipeline_id == 0 || !trace::enabled() {
         return;
+    }
+    if let Some(point) = trace::audit_point() {
+        eprintln!(
+            "frame_audit_draw_state {point} pipeline={pipeline_id} topology={topology_word} first={first_vertex} viewport={viewport:?} scissor={scissor:?}"
+        );
     }
     draw_probe::note_draw_args(
         pipeline_id,
@@ -11753,9 +11764,12 @@ fn fragment_texture_info(texture: usize) -> crate::macos::trace::TextureBindingI
     let format =
         PixelFormat::from_mtl_pixel_format(pixel_format).map_or("unknown", |format| match format {
             PixelFormat::Bgra8Unorm => "bgra8unorm",
+            PixelFormat::Bgra8Srgb => "bgra8srgb",
             PixelFormat::Rgba8Unorm => "rgba8unorm",
             PixelFormat::Rgba8Srgb => "rgba8srgb",
             PixelFormat::R8Unorm => "r8unorm",
+            PixelFormat::A8Unorm => "a8unorm",
+            PixelFormat::Rgba32Float => "rgba32float",
             PixelFormat::Depth32Float => "depth32float",
             PixelFormat::Depth32FloatStencil8 => "depth32float-stencil8",
             PixelFormat::Depth16Unorm => "depth16unorm",
@@ -12683,6 +12697,34 @@ fn texture_sample_count(texture: objc::Id) -> u32 {
     u32::try_from(count).unwrap_or(0)
 }
 
+fn color_attachment_view_format(base: PixelFormat, dxgi: u32) -> Result<PixelFormat, MetalError> {
+    if dxgi == 0 {
+        return Ok(base);
+    }
+    use crate::macos::registry::TextureFormat;
+    let requested = TextureFormat::from_dxgi(dxgi)
+        .ok()
+        .filter(|format| !format.is_typeless())
+        .and_then(|format| PixelFormat::from_mtl_pixel_format(format.mtl_pixel_format()))
+        .ok_or(MetalError::InvalidArg("unsupported RTV view format"))?;
+    use PixelFormat::*;
+    if requested == base
+        || matches!(
+            (base, requested),
+            (Rgba8Unorm, Rgba8Srgb)
+                | (Rgba8Srgb, Rgba8Unorm)
+                | (Bgra8Unorm, Bgra8Srgb)
+                | (Bgra8Srgb, Bgra8Unorm)
+        )
+    {
+        return Ok(requested);
+    }
+    Err(MetalError::InvalidArg(
+        "incompatible RTV storage/view format",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_render_segment(
     state: &mut DeviceState,
     transport: &DirectMetalTransport,
@@ -12691,6 +12733,7 @@ fn prepare_render_segment(
     carried: &[usize],
     body: Range<usize>,
     pass: &BeginRenderPass,
+    color_views: &mut HashMap<(usize, usize), ObjcObject>,
     root_plan: Option<&RootParameterPlan>,
 ) -> Result<(Vec<PreparedRenderPass>, u32, u32), PrepareAbort> {
     let device = transport.device_raw();
@@ -12734,17 +12777,48 @@ fn prepare_render_segment(
             Some(_) => {}
             None => extent = Some((info.width, info.height)),
         }
-        color_formats.push(info.format);
-        if pass_sample_count == 0 {
-            pass_sample_count = texture_sample_count(texture);
+        let format = color_attachment_view_format(info.format, color.view_format)?;
+        color_formats.push(format);
+        let base_texture = texture;
+        let texture = if format == info.format {
+            texture
+        } else {
+            let mtl_format = format.mtl_pixel_format();
+            let key = (texture as usize, mtl_format);
+            match color_views.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().as_raw(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    // SAFETY: this is a live texture, and the requested format is
+                    // in its linear/sRGB pair. The selector returns a retained view.
+                    let raw = unsafe {
+                        objc::msg_send_id_usize(
+                            texture,
+                            objc::sel(c"newTextureViewWithPixelFormat:"),
+                            mtl_format,
+                        )
+                    };
+                    let view = ObjcObject::from_retained(raw).ok_or(MetalError::InvalidArg(
+                        "Metal could not create the RTV view",
+                    ))?;
+                    entry.insert(view).as_raw()
+                }
+            }
+        };
+        let samples = texture_sample_count(texture);
+        if pass_sample_count != 0 && samples != pass_sample_count {
+            return Err(
+                MetalError::InvalidArg("render pass attachment sample-count mismatch").into(),
+            );
         }
+        pass_sample_count = samples;
         if trace_target.is_none() {
             trace_target = Some(crate::macos::trace::TraceTarget {
-                texture: texture as usize,
+                texture: base_texture as usize,
                 width: info.width,
                 height: info.height,
                 format: match info.format {
                     PixelFormat::Bgra8Unorm => "bgra8unorm",
+                    PixelFormat::Bgra8Srgb => "bgra8srgb",
                     PixelFormat::Rgba8Unorm => "rgba8unorm",
                     PixelFormat::Rgba8Srgb => "rgba8srgb",
                     PixelFormat::R8Unorm => "r8unorm",
@@ -12779,6 +12853,11 @@ fn prepare_render_segment(
                             .store(depth.allocation_id, std::sync::atomic::Ordering::Relaxed);
                         PrepareAbort::UnknownHandle
                     })?;
+            if texture_sample_count(texture) != pass_sample_count {
+                return Err(
+                    MetalError::InvalidArg("render pass depth sample-count mismatch").into(),
+                );
+            }
             if !info.format.is_depth() {
                 return Err(
                     MetalError::InvalidArg("depth attachment must be a depth format").into(),
@@ -15395,6 +15474,7 @@ fn prepare_v3(
         }
     }
     let mut prepared = Vec::with_capacity(plan.len());
+    let mut color_views = HashMap::new();
     for segment in plan {
         match &segment.kind {
             SegmentKind::Compute(indexes) => {
@@ -15423,6 +15503,7 @@ fn prepare_v3(
                     carried,
                     body.clone(),
                     pass,
+                    &mut color_views,
                     root_plan,
                 )?;
                 prepared.push(PreparedSegment::Render {
@@ -21157,6 +21238,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
 
     fn v3_color_attachment(allocation_id: u64, load: LoadOp) -> ColorAttachment {
         ColorAttachment {
+            view_format: 0,
             allocation_id,
             generation: 1,
             mip_level: 0,
@@ -21731,6 +21813,118 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
                 let pixels = transport.read_render_target_rgba8(&target).unwrap();
                 assert_eq!(pixels, vec![[255, 0, 0, 255]; 64 * 4]);
             }
+        }
+    }
+
+    #[test]
+    fn v3_copy_texture_recognizes_a8_and_rgba32f_storage() {
+        let transport = DirectMetalTransport::new().unwrap();
+        for (sequence, format, bytes_per_texel) in [
+            (1, PixelFormat::A8Unorm, 1),
+            (2, PixelFormat::Rgba32Float, 16),
+        ] {
+            let source = transport.create_render_target_2d(64, 4, format).unwrap();
+            let dest = transport.create_render_target_2d(64, 4, format).unwrap();
+            assert_eq!(super::texture_info(source.as_raw()).unwrap().format, format);
+            assert_eq!(format.bytes_per_texel(), bytes_per_texel);
+            let source = transport.register_render_target(&source).unwrap();
+            let dest = transport.register_render_target(&dest).unwrap();
+            let submission = SubmissionV3 {
+                sequence,
+                list: None,
+                commands: vec![CommandV3::CopyTexture(CopyTexture {
+                    src_allocation_id: 1,
+                    src_generation: 1,
+                    src_mip: 0,
+                    src_slice: 0,
+                    dst_allocation_id: 2,
+                    dst_generation: 1,
+                    dst_mip: 0,
+                    dst_slice: 0,
+                    width: 64,
+                    height: 4,
+                    depth: 1,
+                })],
+            };
+            let allocations = HashMap::from([
+                ((1, 1), VmBufferId(source.0)),
+                ((2, 1), VmBufferId(dest.0)),
+            ]);
+            let (reply, stats) = transport.submit_v3_with_stats(&submission, &allocations).unwrap();
+            assert_eq!(reply.status, ReplyStatus::Ok, "{format:?}");
+            assert_eq!(stats.blit_encoders, 1);
+        }
+    }
+
+    #[test]
+    fn v3_rtv_view_formats_require_the_same_color_family() {
+        use super::color_attachment_view_format as resolve;
+        use PixelFormat::*;
+        for (base, dxgi, expected) in [
+            (Rgba8Srgb, 28, Rgba8Unorm),
+            (Rgba8Unorm, 29, Rgba8Srgb),
+            (Bgra8Srgb, 87, Bgra8Unorm),
+            (Bgra8Unorm, 91, Bgra8Srgb),
+            (R8Unorm, 0, R8Unorm),
+        ] {
+            assert_eq!(resolve(base, dxgi).unwrap(), expected);
+        }
+        for dxgi in [27, 41, 45, 61, 87, 91, u32::MAX] {
+            assert!(resolve(Rgba8Unorm, dxgi).is_err(), "DXGI {dxgi}");
+        }
+    }
+
+    #[test]
+    fn v3_rtv_view_gpu_draws_linear_and_srgb_into_opposite_storage_formats() {
+        const SHADER: &str = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs(uint id [[vertex_id]]) {
+                const float2 p[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(p[id], 0, 1);
+            }
+            fragment float4 ps() { return float4(0.25, 0.5, 1, 1); }
+        "#;
+        let transport = DirectMetalTransport::new().unwrap();
+        for (sequence, base, view, view_format, expected) in [
+            (1, PixelFormat::Rgba8Srgb, PixelFormat::Rgba8Unorm, 28, [64, 128, 255, 255]),
+            (2, PixelFormat::Rgba8Unorm, PixelFormat::Rgba8Srgb, 29, [137, 188, 255, 255]),
+        ] {
+            let target = transport.create_render_target_2d(64, 4, base).unwrap();
+            let id = transport.register_render_target(&target).unwrap();
+            let pipeline = GraphicsPipeline::compile_mrt(
+                &transport, SHADER, "vs", "ps", &[view], None,
+            )
+            .unwrap();
+            let pipeline = transport.register_graphics_pipeline_state(pipeline).unwrap();
+            let submission = SubmissionV3 {
+                sequence,
+                list: None,
+                commands: vec![
+                    CommandV3::BeginRenderPass(BeginRenderPass {
+                        colors: vec![ColorAttachment {
+                            view_format,
+                            ..v3_color_attachment(1, LoadOp::Clear)
+                        }],
+                        depth_stencil: None,
+                    }),
+                    CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: pipeline.0 }),
+                    CommandV3::Draw(DrawState {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        start_vertex: 0,
+                        start_instance: 0,
+                    }),
+                    CommandV3::EndRenderPass,
+                ],
+            };
+            let bytes = crate::wire_v3::encode_submission_v3(&submission).unwrap();
+            let decoded = crate::wire_v3::decode_submission_v3(&bytes).unwrap();
+            let reply = transport
+                .submit_v3(&decoded, &HashMap::from([((1, 1), VmBufferId(id.0))]))
+                .unwrap();
+            assert_eq!(reply.status, ReplyStatus::Ok, "{base:?} via {view:?}");
+            assert_eq!(transport.read_render_target_rgba8(&target).unwrap(), vec![expected; 256]);
         }
     }
 

@@ -603,6 +603,7 @@ fn a_mixed_compute_graphics_list_executes_without_a_refusal() {
         dispatch(COMPUTE_UAV_PIPELINE, 0),
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_TARGET,
                 generation: 1,
                 mip_level: 0,
@@ -952,6 +953,7 @@ fn root_arguments_are_applied_only_by_their_own_domain() {
         // (3) Graphics pass: the draw reads the constant and the table.
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_TARGET,
                 generation: 1,
                 mip_level: 0,
@@ -993,6 +995,7 @@ fn root_arguments_are_applied_only_by_their_own_domain() {
         // applied here and never reach the dispatch.
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_TARGET,
                 generation: 1,
                 mip_level: 0,

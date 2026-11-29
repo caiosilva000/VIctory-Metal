@@ -431,6 +431,7 @@ fn draw_indexed_over(
     vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: TARGET,
                 generation: 1,
                 mip_level: 0,

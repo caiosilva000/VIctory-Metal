@@ -190,6 +190,7 @@ fn quad_commands(allocation_id: u64, store: StoreOp, pipeline_id: u64) -> Vec<Co
     vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id,
                 generation: GENERATION,
                 mip_level: 0,

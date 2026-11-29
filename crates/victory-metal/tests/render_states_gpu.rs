@@ -395,6 +395,7 @@ fn scissor(x: u32, y: u32, width: u32, height: u32) -> ScissorRect {
 
 fn colour_attachment(allocation_id: u64, load: LoadOp, clear: [f64; 4]) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: 1,
         mip_level: 0,
@@ -1660,6 +1661,7 @@ fn fullscreen_4k_commands(handle: u64, depth: bool, depth_clear: f32) -> Vec<Com
     vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_4K_COLOUR,
                 generation: 1,
                 mip_level: 0,

@@ -258,6 +258,7 @@ fn object_mesh_pixel_pipeline_draws_only_emitted_payloads() {
         commands: vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,
@@ -595,6 +596,7 @@ fn amplification_computed_grid_drives_the_mesh_dispatch() {
         commands: vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,

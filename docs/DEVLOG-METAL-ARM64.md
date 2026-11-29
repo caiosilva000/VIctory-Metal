@@ -4169,3 +4169,69 @@ expected red pixels, with zero red pixels in the control. The input tests
 covered the shared page and fallback A mapping. The scripted boot exercised
 progression with injected guest keys. Physical AppKit key delivery remains
 unverified because the automated session lacked event posting access.
+
+## Cycle 35 — RTV view formats and scripted progression
+
+**ADR-138.** The PSO stream preserves DXGI 28 and 29 as distinct formats.
+Pipeline 7 declared linear RGBA8 (Metal 70) and its resource stored sRGB
+RGBA8 (Metal 71). The native guest now carries the effective RTV format
+from the descriptor into each Wire v3 color attachment, including clear
+passes. The 56-byte record uses its former reserved word. A zero word
+preserves the storage-format behavior for older guest recordings. Updated
+guests and hosts should be deployed together.
+
+The host uses the base texture for equal formats and creates a
+submission-cached view for the RGBA8 and BGRA8 linear/sRGB pairs. Registered
+textures already request pixel-format-view usage. Standalone color targets
+and IOSurface-backed textures now also request it. The bound view supplies
+the pass format used by the pipeline check. Incompatible formats and
+mismatched attachment sample counts still fail before encoding. With Metal
+API validation enabled on M4 Max, the two RGBA8 view directions produced 256
+expected pixels each. Raw storage readback was `[64,128,255,255]` for the
+linear view and `[137,188,255,255]` for the sRGB view.
+
+**ADR-139.** Boot #75 logged two `UnknownHandle` refusals after it advanced.
+The host had registered both textures. Its geometry reader rejected Metal
+formats 125 (RGBA32Float) and 1 (A8Unorm), preventing their copies. The host
+now uses the actual formats and texel sizes. Boot #76 logged zero host
+submission refusals.
+
+| Live window, 95-second scripted key schedule | Boot #75 | Boot #76 |
+| --- | ---: | ---: |
+| Presents | 2,512 | 2,523 |
+| Window p50/p95/p99 (ms) | 33.338 / 33.617 / 35.404 | 33.334 / 33.706 / 35.752 |
+| Successful pipeline translations | 13 | 13 |
+| Pipeline 7 draws / refused selections | 451 / 0 | 451 / 0 |
+| Total host submission refusals | 2 | 0 |
+| Guest null write at `+0x23cf683` | Absent | Absent |
+| Peak guest registration failures | 29 | 29 |
+
+The 29 registration failures correlate with 17 noncontiguous shared backing
+ranges and 12 committed ranges with no host-visible backing. A separate
+one-byte address probe is logged outside that total. DXGI 115 generated two
+separate texture refusal events for one resource, at creation and eager RTV
+registration. The shared-memory cases need backing and lifetime attribution
+before enabling the affected registrations.
+
+Both boots retained the exact startup frame 180 CRC
+`16236237352620583503`, 49,100 differing pixels and 326 distinct RGBA values.
+Frame 60 was black. Boot #75 frame 600 was uniform. Boot #76 frame 600 had
+199,310 differing pixels, 3,383 distinct RGBA values and bounds
+`[1416,1000,3839,1151]`. Both ran to the configured timeout. Boot #76 additionally enabled the
+encoder-state trace. These are presentation measurements and do not establish correct world rendering.
+
+The three startup bars remain open. Boot #76 recorded pipeline 6 work
+19/20 as uint16 triangle lists with base vertex zero, first indices
+59,256/61,744 and a shared effective index-buffer base. The viewport and
+scissor covered 3840 × 2160. Position attribute 13 was stored as float2
+with signed-range coordinate values. This rules out strip restart for
+those draws and supplies the next shader/coverage investigation with the
+actual vertex format. Cycle 34's region samples after work 19/20 had CRCs
+`b716151646e98389` / `aa273c7824dd791a`. Cycle 35 reproduced the full
+startup CRC and did not emit fresh per-work region CRCs. Post-transform
+coverage and fragment output remain to be isolated.
+
+Cycle 35 regression passed 73 of 73 steps, including both preboot runs and
+the all-target checks, with zero failed steps and zero PARTIAL skips.
+Top-level test harnesses reported 1,943 passes and 21 baseline ignores.
+The A8 and RGBA32Float GPU copy proof also passed with Metal API validation.

@@ -114,6 +114,7 @@ fn pipeline(transport: &DirectMetalTransport) -> u64 {
 
 fn colour_attachment(load: LoadOp, clear: [f64; 4]) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id: TARGET,
         generation: 1,
         mip_level: 0,
@@ -525,6 +526,7 @@ fn state_trace_names_the_encoder_state_of_a_4k_draw() {
     let commands = vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: ALLOC_4K,
                 generation: 1,
                 mip_level: 0,
@@ -923,6 +925,7 @@ fn a_nonzero_bound_texture_is_classified_nonzero_with_exact_counts() {
             sampled_texture_copy(SAMPLE_ALLOC_TEXTURE),
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: SAMPLE_ALLOC_TARGET,
                     generation: 1,
                     mip_level: 0,

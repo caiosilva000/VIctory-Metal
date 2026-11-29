@@ -5411,6 +5411,8 @@ mod tests {
     /// default an unmapped format would silently take.
     #[test]
     fn r32_integer_targets_map_to_the_r32_host_codes() {
+        assert_eq!(color_format_code(28), Some(7), "R8G8B8A8_UNORM");
+        assert_eq!(color_format_code(29), Some(8), "R8G8B8A8_UNORM_SRGB");
         assert_eq!(color_format_code(42), Some(18));
         assert_eq!(color_format_code(43), Some(19));
         assert_eq!(color_format_code(11), Some(24), "R16G16B16A16_UNORM");

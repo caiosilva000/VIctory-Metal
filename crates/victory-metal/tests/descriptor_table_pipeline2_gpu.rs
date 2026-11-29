@@ -193,6 +193,7 @@ fn zero_table_abi() -> PipelineAbi {
 
 fn color_attachment(allocation_id: u64, clear: [f64; 4]) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: 1,
         mip_level: 0,

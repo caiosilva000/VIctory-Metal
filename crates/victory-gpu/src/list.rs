@@ -4684,17 +4684,18 @@ extern "system" fn clear_rtv(
         let resolved: Result<_, ProducerError> = (|| {
             let record = crate::descriptor::rtv_record(handle)
                 .ok_or(ProducerError::unsupported("ClearRenderTargetView: no recorded view"))?;
-            attachment_resource(
+            let resource = attachment_resource(
                 record.resource,
                 crate::resource::ATTACHMENT_USAGE_COLOR,
                 "ClearRenderTargetView: render target is not registered with the host",
                 crate::native_metal::queue::texture_registered,
                 register_attachment_host,
-            )
+            )?;
+            Ok((resource, record.color_view_format()))
         })();
         let result = match resolved {
-            Ok(resource) => with_metal(this, |producer| {
-                producer.clear_render_target(resource, color)
+            Ok((resource, view_format)) => with_metal(this, |producer| {
+                producer.clear_render_target_view(resource, view_format, color)
             }),
             Err(error) => with_metal(this, |_| Err(error)),
         };
@@ -5894,21 +5895,24 @@ mod state {
             let mut colors = Vec::with_capacity(handles.len());
             for &handle in &handles {
                 let resolved: Result<_, ProducerError> = (|| {
-                    let record = crate::descriptor::rtv_record(handle).ok_or(
-                        ProducerError::unsupported(
+                    let record =
+                        crate::descriptor::rtv_record(handle).ok_or(ProducerError::unsupported(
                             "OMSetRenderTargets: render target with no recorded view",
-                        ),
-                    )?;
-                    super::attachment_resource(
+                        ))?;
+                    let resource = super::attachment_resource(
                         record.resource,
                         crate::resource::ATTACHMENT_USAGE_COLOR,
                         "OMSetRenderTargets: render target is not registered with the host",
                         crate::native_metal::queue::texture_registered,
                         super::register_attachment_host,
-                    )
+                    )?;
+                    Ok(RenderTarget {
+                        view_format: record.color_view_format(),
+                        ..RenderTarget::new(resource)
+                    })
                 })();
                 match resolved {
-                    Ok(resource) => colors.push(RenderTarget::new(resource)),
+                    Ok(target) => colors.push(target),
                     Err(error) => {
                         with_metal(this, |_| Err(error));
                         return;

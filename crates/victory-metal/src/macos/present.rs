@@ -58,6 +58,7 @@ const MTL_STORAGE_MODE_SHARED: usize = 0;
 const MTL_TEXTURE_USAGE_SHADER_READ: usize = 1;
 /// `MTLTextureUsageRenderTarget`.
 const MTL_TEXTURE_USAGE_RENDER_TARGET: usize = 4;
+const MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW: usize = 0x10;
 /// `MTLLoadActionClear`.
 const MTL_LOAD_ACTION_CLEAR: usize = 2;
 /// `MTLStoreActionStore`.
@@ -4591,7 +4592,9 @@ fn create_iosurface_texture(
         msg_send_void_usize(
             descriptor,
             objc::sel(c"setUsage:"),
-            MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_RENDER_TARGET,
+            MTL_TEXTURE_USAGE_SHADER_READ
+                | MTL_TEXTURE_USAGE_RENDER_TARGET
+                | MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
         );
         msg_send_void_usize(
             descriptor,

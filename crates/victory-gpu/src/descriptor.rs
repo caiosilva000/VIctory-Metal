@@ -617,6 +617,14 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    pub(crate) fn color_view_format(&self) -> u32 {
+        if self.described != 0 && self.desc[0] != 0 {
+            crate::resource::pc_format(self.desc[0])
+        } else {
+            crate::resource::title_format(self.resource).map_or(0, crate::resource::pc_format)
+        }
+    }
+
     /// All the view it records is made from: records with equal keys have
     /// equal views (of the same host texture).
     #[cfg(windows)]

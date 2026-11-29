@@ -279,6 +279,7 @@ fn float4_bytes(values: [f32; 4]) -> Vec<u8> {
 
 fn color_attachment(allocation_id: u64, clear: [f64; 4]) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: 1,
         mip_level: 0,

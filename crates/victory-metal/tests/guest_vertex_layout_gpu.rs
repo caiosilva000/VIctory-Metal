@@ -320,6 +320,7 @@ fn rgba8_desc() -> TextureDesc {
 
 fn color_attachment(allocation_id: u64) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: 1,
         mip_level: 0,

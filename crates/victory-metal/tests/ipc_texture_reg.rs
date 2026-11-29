@@ -295,6 +295,7 @@ fn render_pass_submission(sequence: u32, allocation_id: u64) -> SubmissionV3 {
         commands: vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id,
                     generation: 1,
                     mip_level: 0,

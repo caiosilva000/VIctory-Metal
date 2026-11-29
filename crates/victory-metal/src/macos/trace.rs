@@ -9434,6 +9434,7 @@ mod tests {
         let commands = vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,
@@ -9476,6 +9477,7 @@ mod tests {
         let mut commands = vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,
@@ -9652,6 +9654,7 @@ mod tests {
         let commands = vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,
@@ -11360,6 +11363,7 @@ mod indexed_probe_tests {
         let commands = vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,
@@ -11463,6 +11467,7 @@ mod indexed_probe_tests {
         let mut commands = vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 7,
                     generation: 1,
                     mip_level: 0,

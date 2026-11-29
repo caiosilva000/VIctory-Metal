@@ -586,6 +586,7 @@ fn refused_submissions_never_publish() {
             dispatch(pipeline.0, 1, 1, vec![binding(STAGING_ALLOCATION, 4)]),
             CommandV3::BeginRenderPass(victory_metal::wire_v3::BeginRenderPass {
                 colors: vec![victory_metal::wire_v3::ColorAttachment {
+                    view_format: 0,
                     allocation_id: COUNTER_ALLOCATION,
                     generation: GENERATION,
                     mip_level: 0,

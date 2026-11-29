@@ -703,6 +703,7 @@ fn graphics_commands(
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![
                 ColorAttachment {
+                    view_format: 0,
                     allocation_id: color0,
                     generation: GENERATION,
                     mip_level: 0,
@@ -712,6 +713,7 @@ fn graphics_commands(
                     clear_color: [0.0, 0.0, 0.0, 1.0],
                 },
                 ColorAttachment {
+                    view_format: 0,
                     allocation_id: color1,
                     generation: GENERATION,
                     mip_level: 0,

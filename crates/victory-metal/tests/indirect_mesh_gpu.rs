@@ -170,6 +170,7 @@ fn register_buffer(transport: &DirectMetalTransport, buffer: &PageBuffer) -> VmB
 
 fn color_target(allocation_id: u64) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: GENERATION,
         mip_level: 0,

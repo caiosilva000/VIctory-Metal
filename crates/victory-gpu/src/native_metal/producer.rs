@@ -1012,6 +1012,8 @@ pub(crate) fn index_format(format: u32) -> Result<IndexFormat, ProducerError> {
 /// A render target requested by `OMSetRenderTargets`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderTarget {
+    /// Effective RTV DXGI format, or zero for storage format.
+    pub view_format: u32,
     /// Texture identity.
     pub resource: ResourceId,
     /// Mip level the view renders into.
@@ -1030,6 +1032,7 @@ impl RenderTarget {
     /// A target that preserves and stores its contents.
     pub fn new(resource: ResourceId) -> Self {
         Self {
+            view_format: 0,
             resource,
             mip_level: 0,
             slice: 0,
@@ -1050,6 +1053,7 @@ impl RenderTarget {
 
     fn attachment(&self) -> ColorAttachment {
         ColorAttachment {
+            view_format: self.view_format,
             allocation_id: self.resource.allocation_id,
             generation: self.resource.generation,
             mip_level: self.mip_level,
@@ -1444,6 +1448,7 @@ struct PassState {
 enum PendingClear {
     Color {
         resource: ResourceId,
+        view_format: u32,
         clear_color: [f64; 4],
     },
     Depth {
@@ -2765,18 +2770,31 @@ impl MetalProducer {
         target: ResourceId,
         clear_color: [f32; 4],
     ) -> Result<(), ProducerError> {
+        self.clear_render_target_view(target, 0, clear_color)
+    }
+
+    /// Clears a target through the effective DXGI format of its RTV descriptor.
+    pub fn clear_render_target_view(
+        &mut self,
+        target: ResourceId,
+        view_format: u32,
+        clear_color: [f32; 4],
+    ) -> Result<(), ProducerError> {
         ResourceId::new(target.allocation_id, target.generation)?;
         let clear_color = clear_color.map(f64::from);
         let bound = self.pass.colors.iter().position(|color| {
-            color.allocation_id == target.allocation_id && color.generation == target.generation
+            color.allocation_id == target.allocation_id
+                && color.generation == target.generation
+                && (view_format == 0 || view_format == color.view_format)
         });
         match bound {
-            Some(_) if self.pass_open => {
+            Some(index) if self.pass_open => {
                 // The target is an attachment of the pass that is already
                 // recording: close it, encode the clear, and let the next draw
                 // reopen the same attachments with `LoadOp::Load`.
+                let format = self.pass.colors[index].view_format;
                 self.close_pass()?;
-                self.push_color_clear_pass(target, clear_color)
+                self.push_color_clear_pass(target, format, clear_color)
             }
             Some(index) => {
                 let color = &mut self.pass.colors[index];
@@ -2789,7 +2807,8 @@ impl MetalProducer {
                 if self.pass_open {
                     self.close_pass()?;
                 }
-                self.record_pending_color(target, clear_color);
+                self.materialize_latent_clear()?;
+                self.record_pending_color(target, view_format, clear_color);
                 Ok(())
             }
         }
@@ -4334,9 +4353,10 @@ impl MetalProducer {
             let Some(index) = self.pending_clears.iter().position(|clear| {
                 matches!(
                     clear,
-                    PendingClear::Color { resource, .. }
+                    PendingClear::Color { resource, view_format, .. }
                         if resource.allocation_id == color.allocation_id
                             && resource.generation == color.generation
+                            && (*view_format == 0 || *view_format == color.view_format)
                 )
             }) else {
                 continue;
@@ -4382,12 +4402,18 @@ impl MetalProducer {
     }
 
     /// Remembers a colour clear until a bind consumes it; the last one wins.
-    fn record_pending_color(&mut self, resource: ResourceId, clear_color: [f64; 4]) {
+    fn record_pending_color(
+        &mut self,
+        resource: ResourceId,
+        view_format: u32,
+        clear_color: [f64; 4],
+    ) {
         self.pending_clears.retain(|clear| {
             !matches!(clear, PendingClear::Color { resource: pending, .. } if *pending == resource)
         });
         self.pending_clears.push(PendingClear::Color {
             resource,
+            view_format,
             clear_color,
         });
     }
@@ -4448,10 +4474,12 @@ impl MetalProducer {
     fn push_color_clear_pass(
         &mut self,
         resource: ResourceId,
+        view_format: u32,
         clear_color: [f64; 4],
     ) -> Result<(), ProducerError> {
         let (mip_level, slice) = self.recorded_subresource(resource);
         let attachment = ColorAttachment {
+            view_format,
             allocation_id: resource.allocation_id,
             generation: resource.generation,
             mip_level,
@@ -4546,8 +4574,9 @@ impl MetalProducer {
             match clear {
                 PendingClear::Color {
                     resource,
+                    view_format,
                     clear_color,
-                } => self.push_color_clear_pass(resource, clear_color)?,
+                } => self.push_color_clear_pass(resource, view_format, clear_color)?,
                 PendingClear::Depth {
                     resource,
                     clear_depth,
@@ -4891,6 +4920,7 @@ fn same_attachments(
                 && a.generation == b.generation
                 && a.mip_level == b.mip_level
                 && a.slice == b.slice
+                && a.view_format == b.view_format
         });
     let same_depth = match (depth, next_depth) {
         (None, None) => true,
@@ -5881,6 +5911,28 @@ mod tests {
         assert_eq!(begins.len(), 2);
         assert_eq!(begins[0].colors[0].allocation_id, 0x1000);
         assert_eq!(begins[1].colors[0].allocation_id, 0x6000);
+    }
+
+    #[test]
+    fn rtv_format_change_splits_pass_and_preserves_clear_view() {
+        let mut producer = MetalProducer::new(9, 1).unwrap();
+        producer.set_pipeline(0x900).unwrap();
+        let resource = ResourceId::new(0x1000, 1).unwrap();
+        let linear = RenderTarget { view_format: 28, ..RenderTarget::new(resource) };
+        let srgb = RenderTarget { view_format: 29, ..linear };
+        producer.set_render_targets(&[linear], None).unwrap();
+        record_draw(&mut producer);
+        producer.set_render_targets(&[srgb], None).unwrap();
+        producer.clear_render_target_view(resource, 28, [0.25, 0.5, 1.0, 1.0]).unwrap();
+        record_draw(&mut producer);
+        let submission = producer.flush().unwrap();
+        let passes = passes(&submission.commands);
+        assert_eq!(passes.len(), 3);
+        assert_eq!(passes[0].colors[0].view_format, 28);
+        assert_eq!(passes[1].colors[0].view_format, 28);
+        assert_eq!(passes[1].colors[0].load, LoadOp::Clear);
+        assert_eq!(passes[2].colors[0].view_format, 29);
+        assert_eq!(passes[2].colors[0].load, LoadOp::Load);
     }
 
     /// The colour attachments of the passes in `commands`, by load action.
@@ -8840,6 +8892,7 @@ mod tests {
         use victory_metal::wire_v3::{LoadOp, PrimitiveTopology, StoreOp};
 
         let target = RenderTarget {
+            view_format: 0,
             resource: ResourceId::new(0x1000, 1).expect("target identity"),
             mip_level: 0,
             slice: 0,

@@ -847,6 +847,7 @@ fn rgba8_target_desc(width: u32, height: u32) -> TextureDesc {
 
 fn color_attachment(allocation_id: u64, clear: [f64; 4]) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: 1,
         mip_level: 0,

@@ -300,6 +300,7 @@ fn draw_triangle(
     let mut commands = Vec::with_capacity(10);
     commands.push(CommandV3::BeginRenderPass(BeginRenderPass {
         colors: vec![ColorAttachment {
+            view_format: 0,
             allocation_id: ALLOC_COLOUR,
             generation: 1,
             mip_level: 0,

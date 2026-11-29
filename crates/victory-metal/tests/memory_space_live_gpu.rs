@@ -659,6 +659,7 @@ fn translated_vs_draws_a_constant_pixel() {
         commands: vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: ALLOC_TARGET,
                     generation: 1,
                     mip_level: 0,
@@ -905,6 +906,7 @@ fn translated_vs_ps_reads_guest_memory_through_the_live_page_table() {
         commands: vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: ALLOC_TARGET,
                     generation: 1,
                     mip_level: 0,

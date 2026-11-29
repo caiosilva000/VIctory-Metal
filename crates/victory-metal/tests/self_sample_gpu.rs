@@ -250,6 +250,7 @@ fn texture_table_abi() -> PipelineAbi {
 
 fn color_attachment(load: LoadOp) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id: ALLOC_TARGET,
         generation: 1,
         mip_level: 0,

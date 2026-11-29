@@ -425,6 +425,7 @@ fn depth_vertices(vertices: &[([f32; 2], f32, [f32; 4])]) -> Vec<u8> {
 
 fn colour_attachment(allocation_id: u64, load: LoadOp, clear: [f64; 4]) -> ColorAttachment {
     ColorAttachment {
+        view_format: 0,
         allocation_id,
         generation: 1,
         mip_level: 0,

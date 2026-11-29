@@ -282,6 +282,7 @@ fn an_offscreen_draw_copied_to_the_present_surface_is_non_black() {
     let commands = vec![
         wire_v3::CommandV3::BeginRenderPass(wire_v3::BeginRenderPass {
             colors: vec![wire_v3::ColorAttachment {
+                view_format: 0,
                 allocation_id: offscreen_id.0,
                 generation: GENERATION,
                 mip_level: 0,
@@ -549,6 +550,7 @@ fn a_surface_that_is_the_pass_target_presents_identity_pixels() {
     let commands = vec![
         wire_v3::CommandV3::BeginRenderPass(wire_v3::BeginRenderPass {
             colors: vec![wire_v3::ColorAttachment {
+                view_format: 0,
                 allocation_id: identity_id.0,
                 generation: GENERATION,
                 mip_level: 0,
@@ -776,6 +778,7 @@ fn identity_pixels_for_order(order: RegistrationOrder, edge: u32) {
     let commands = vec![
         wire_v3::CommandV3::BeginRenderPass(wire_v3::BeginRenderPass {
             colors: vec![wire_v3::ColorAttachment {
+                view_format: 0,
                 allocation_id: host_id.0,
                 generation: GENERATION,
                 mip_level: 0,
@@ -1009,6 +1012,7 @@ fn an_unrelated_allocation_is_a_counted_composition_conflict() {
     let commands = vec![
         wire_v3::CommandV3::BeginRenderPass(wire_v3::BeginRenderPass {
             colors: vec![wire_v3::ColorAttachment {
+                view_format: 0,
                 allocation_id: drawn_id.0,
                 generation: GENERATION,
                 mip_level: 0,

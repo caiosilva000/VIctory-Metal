@@ -478,6 +478,7 @@ fn translated_graphics_reads_user_data_and_root_cbv() {
         commands: vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: vec![ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,

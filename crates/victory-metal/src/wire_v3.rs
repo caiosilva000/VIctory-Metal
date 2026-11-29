@@ -206,7 +206,7 @@
 //! | 14 | 2 | array slice |
 //! | 16 | 2 | load op (0 = load, 1 = clear, 2 = don't care) |
 //! | 18 | 2 | store op (0 = store, 1 = don't care) |
-//! | 20 | 4 | reserved, must be zero |
+//! | 20 | 4 | RTV DXGI format (0 = use storage format) |
 //! | 24 | 32 | clear color `[f64; 4]` |
 //!
 //! Each 36-byte depth/stencil attachment:
@@ -616,6 +616,8 @@ pub enum CommandV3 {
 /// One color attachment of a render pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorAttachment {
+    /// Effective RTV DXGI format, or zero for the texture storage format.
+    pub view_format: u32,
     /// Texture allocation ID; never zero.
     pub allocation_id: u64,
     /// Allocation generation; never zero.
@@ -2729,9 +2731,10 @@ fn read_color_attachment(reader: &mut ReaderV3<'_>) -> Result<ColorAttachment, W
     let slice = reader.u16()?;
     let load = load_op_from_code(reader.u16()?)?;
     let store = store_op_from_code(reader.u16()?)?;
-    reader.reserved_u32()?;
+    let view_format = reader.u32()?;
     let clear_color = [reader.f64()?, reader.f64()?, reader.f64()?, reader.f64()?];
     Ok(ColorAttachment {
+        view_format,
         allocation_id,
         generation,
         mip_level,
@@ -4189,7 +4192,7 @@ fn write_command(out: &mut Vec<u8>, command: &CommandV3) {
                 write_u16(out, color.slice);
                 write_u16(out, load_op_code(color.load));
                 write_u16(out, store_op_code(color.store));
-                write_u32(out, 0);
+                write_u32(out, color.view_format);
                 for component in color.clear_color {
                     write_f64(out, component);
                 }
@@ -4851,6 +4854,7 @@ mod tests {
 
     fn color(index: u64) -> ColorAttachment {
         ColorAttachment {
+            view_format: 0,
             allocation_id: 100 + index,
             generation: 2,
             mip_level: 0,
@@ -5305,6 +5309,30 @@ mod tests {
         ] {
             assert!(opcodes.contains(&opcode), "opcode {opcode} missing");
         }
+    }
+
+    #[test]
+    fn wire_v3_preserves_rtv_dxgi_format_per_attachment() {
+        let formats = [0, 28, 29, 87, 91];
+        let attachments = formats
+            .iter()
+            .enumerate()
+            .map(|(index, &view_format)| ColorAttachment {
+                view_format,
+                ..color(index as u64)
+            })
+            .collect();
+        assert_roundtrip(&SubmissionV3 {
+            sequence: 1,
+            list: None,
+            commands: vec![
+                CommandV3::BeginRenderPass(BeginRenderPass {
+                    colors: attachments,
+                    depth_stencil: None,
+                }),
+                CommandV3::EndRenderPass,
+            ],
+        });
     }
 
     #[test]

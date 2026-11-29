@@ -137,6 +137,7 @@ fn convert(
 fn attachment(handle: u64, clear_color: [f64; 4]) -> BeginRenderPass {
     BeginRenderPass {
         colors: vec![ColorAttachment {
+            view_format: 0,
             allocation_id: handle,
             generation: 1,
             mip_level: 0,

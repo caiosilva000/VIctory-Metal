@@ -151,6 +151,7 @@ fn a_graphics_root_constant_reaches_the_encoded_draw() {
 
     let mut producer = MetalProducer::new(21, 1).expect("a list generation");
     let target = RenderTarget {
+        view_format: 0,
         resource: ResourceId::new(0x1000, 1).expect("target identity"),
         mip_level: 0,
         slice: 0,
@@ -222,6 +223,7 @@ fn multi_slot_constants_pack_at_the_declared_user_data_dwords() {
 
     let mut producer = MetalProducer::new(31, 1).expect("a list generation");
     let target = RenderTarget {
+        view_format: 0,
         resource: ResourceId::new(0x1001, 1).expect("target identity"),
         mip_level: 0,
         slice: 0,

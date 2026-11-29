@@ -60,6 +60,7 @@ const MTL_STORAGE_MODE_PRIVATE: usize = 2;
 const MTL_TEXTURE_USAGE_SHADER_READ: usize = 1;
 /// `MTLTextureUsageRenderTarget`.
 const MTL_TEXTURE_USAGE_RENDER_TARGET: usize = 4;
+const MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW: usize = 0x10;
 /// `MTLCommandBufferStatusCompleted`.
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 /// `MTLLoadActionLoad`.
@@ -163,12 +164,18 @@ struct MTLOrigin {
 pub enum PixelFormat {
     /// `MTLPixelFormatBGRA8Unorm`, the common swapchain/camera format.
     Bgra8Unorm,
+    /// `MTLPixelFormatBGRA8Unorm_sRGB`.
+    Bgra8Srgb,
     /// `MTLPixelFormatRGBA8Unorm`.
     Rgba8Unorm,
     /// `MTLPixelFormatRGBA8Unorm_sRGB`, with sRGB color conversion.
     Rgba8Srgb,
     /// `MTLPixelFormatR8Unorm`, a one-channel colour attachment.
     R8Unorm,
+    /// `MTLPixelFormatA8Unorm`.
+    A8Unorm,
+    /// `MTLPixelFormatRGBA32Float`.
+    Rgba32Float,
     /// `MTLPixelFormatDepth32Float`, valid only for depth attachments.
     Depth32Float,
     /// `MTLPixelFormatDepth32Float_Stencil8`, a depth/stencil attachment.
@@ -183,12 +190,21 @@ impl PixelFormat {
     pub const fn is_color(self) -> bool {
         matches!(
             self,
-            Self::Bgra8Unorm | Self::Rgba8Unorm | Self::Rgba8Srgb | Self::R8Unorm
+            Self::Bgra8Unorm
+                | Self::Bgra8Srgb
+                | Self::Rgba8Unorm
+                | Self::Rgba8Srgb
+                | Self::R8Unorm
+                | Self::A8Unorm
+                | Self::Rgba32Float
         )
     }
 
     pub(crate) const fn is_rgba8(self) -> bool {
-        matches!(self, Self::Bgra8Unorm | Self::Rgba8Unorm | Self::Rgba8Srgb)
+        matches!(
+            self,
+            Self::Bgra8Unorm | Self::Bgra8Srgb | Self::Rgba8Unorm | Self::Rgba8Srgb
+        )
     }
 
     /// Whether this format can back a depth attachment.
@@ -207,8 +223,9 @@ impl PixelFormat {
     /// Bytes per texel for the supported uncompressed formats.
     pub const fn bytes_per_texel(self) -> u32 {
         match self {
-            Self::Bgra8Unorm | Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
-            Self::R8Unorm => 1,
+            Self::Bgra8Unorm | Self::Bgra8Srgb | Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
+            Self::R8Unorm | Self::A8Unorm => 1,
+            Self::Rgba32Float => 16,
             Self::Depth32Float => 4,
             Self::Depth32FloatStencil8 => 8,
             Self::Depth16Unorm => 2,
@@ -218,9 +235,12 @@ impl PixelFormat {
     pub(crate) const fn mtl_pixel_format(self) -> usize {
         match self {
             Self::Bgra8Unorm => MTL_PIXEL_FORMAT_BGRA8_UNORM,
+            Self::Bgra8Srgb => 81,
             Self::Rgba8Unorm => MTL_PIXEL_FORMAT_RGBA8_UNORM,
             Self::Rgba8Srgb => MTL_PIXEL_FORMAT_RGBA8_SRGB,
             Self::R8Unorm => MTL_PIXEL_FORMAT_R8_UNORM,
+            Self::A8Unorm => 1,
+            Self::Rgba32Float => 125,
             Self::Depth32Float => MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
             Self::Depth32FloatStencil8 => MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8,
             Self::Depth16Unorm => 250,
@@ -230,9 +250,12 @@ impl PixelFormat {
     pub(crate) fn from_mtl_pixel_format(value: usize) -> Option<Self> {
         match value {
             MTL_PIXEL_FORMAT_BGRA8_UNORM => Some(Self::Bgra8Unorm),
+            81 => Some(Self::Bgra8Srgb),
             MTL_PIXEL_FORMAT_RGBA8_UNORM => Some(Self::Rgba8Unorm),
             MTL_PIXEL_FORMAT_RGBA8_SRGB => Some(Self::Rgba8Srgb),
             MTL_PIXEL_FORMAT_R8_UNORM => Some(Self::R8Unorm),
+            1 => Some(Self::A8Unorm),
+            125 => Some(Self::Rgba32Float),
             MTL_PIXEL_FORMAT_DEPTH32_FLOAT => Some(Self::Depth32Float),
             MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 => Some(Self::Depth32FloatStencil8),
             250 => Some(Self::Depth16Unorm),
@@ -991,7 +1014,9 @@ impl DirectMetalTransport {
             ));
         }
         let usage = if format.is_color() {
-            MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_RENDER_TARGET
+            MTL_TEXTURE_USAGE_SHADER_READ
+                | MTL_TEXTURE_USAGE_RENDER_TARGET
+                | MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW
         } else {
             MTL_TEXTURE_USAGE_RENDER_TARGET
         };
@@ -5263,7 +5288,7 @@ fn release_scratch(handle: usize) {
 fn pixel_order(pixel_format: usize) -> Option<crate::macos::present::PixelOrder> {
     use crate::macos::present::PixelOrder;
     match PixelFormat::from_mtl_pixel_format(pixel_format) {
-        Some(PixelFormat::Bgra8Unorm) => Some(PixelOrder::Bgra),
+        Some(PixelFormat::Bgra8Unorm | PixelFormat::Bgra8Srgb) => Some(PixelOrder::Bgra),
         Some(PixelFormat::Rgba8Unorm | PixelFormat::Rgba8Srgb) => Some(PixelOrder::Rgba),
         _ => None,
     }
@@ -9460,6 +9485,7 @@ mod tests {
     fn segment_begin() -> CommandV3 {
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
+                view_format: 0,
                 allocation_id: 1,
                 generation: 1,
                 mip_level: 0,
@@ -9476,6 +9502,7 @@ mod tests {
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: (0..count)
                 .map(|_| ColorAttachment {
+                    view_format: 0,
                     allocation_id: 1,
                     generation: 1,
                     mip_level: 0,
