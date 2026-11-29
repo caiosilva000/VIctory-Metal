@@ -757,6 +757,10 @@ fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
                 reads_sgpr_mask,
                 clip_eval,
                 clip_eval_blocker,
+                // The cache predates the class breakdown: a row read back
+                // says `zclass=unknown` rather than a fabricated zero.
+                zero_stub_classes: victory_shader::emit::ZeroStubCounts::default(),
+                zero_stub_reasons: Vec::new(),
             })
         }
         _ => return None,
