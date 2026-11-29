@@ -3945,3 +3945,110 @@ runs, 0 temp leftovers, 0 surviving processes, SSD 110 GB free.
 Boots used the existing human-authorized local launcher configuration. No
 external asset was added, nothing was pushed, and this record names no
 proprietary binary, package, path or asset.
+
+## 32. Cycle 32 — the constants are declared, the descriptor identity is not
+
+Cycle 32 attacked the last named cause of the geometry zeros: 966
+accepted-inert 32-bit root-constant writes. It ended with the declaration
+measured, the read side measured, the zero measured over the whole target — and
+the delivery still blocked, now by a single identified mechanism rather than an
+absence.
+
+### 32.1 The declaration was empty on the guest
+
+The native layout was decoded from the **translated** module, which carries no
+hardware root table, so it was always empty and every write fell back to
+ascending placement. The layout is now decoded at stage selection from the
+**console container's own root table**, each declared slot is carried at its
+exact user-data dword base, and the submission plan describes exactly the
+command shape the encoder emits: one whole-block write only when the declared
+slots tile dword 0 upward with no gap, otherwise one entry per written slot at
+its base (ADR-129). A write against a stated layout that lacks its slot is a
+named, counted, non-wire drop; the title call still succeeds.
+
+### 32.2 The vertex stage became measurable
+
+Translation statistics are now computed inside `victory-shader`'s emit path,
+where the decoded program is still in memory, and published with their seam
+(`src=emit`). All five live pipelines report real vertex counts and a *named*
+clip blocker instead of `not_a_container`, and a new bounded
+`pipeline_bind_facts` member states each stage's `user_data_dwords` and root
+CBV/SRV/UAV slots from the same artifact (ADR-128). Boot #64 reads
+`user_data_dwords=12` on the vertex stages of `p1`, `p3` and `p5` — the direct
+answer to "did the transform input exist at all".
+
+A zero-stub read is now attributed to a class before the address test
+(`user_data` / `descriptor` / `title_memory` / `constant_table`), which removed
+a false-positive class that had been counting tracked descriptor loads as lost
+data.
+
+### 32.3 The zero is measured over the frame
+
+The offscreen pass probe read two 4×4 blocks (128 bytes) of a 4K target. It now
+reads a bounded 32×32 grid of 2×2 blocks — 4,096 pixels, 16 KiB per pass —
+spanning corners, edges and centre, and publishes sample pixels, non-zero
+pixels, luma buckets and min/max/mean RGBA per pipeline. A byte-only row states
+its pixel verdict unknown rather than zero (ADR-127). `measured_zero` now means
+"the target was sampled across the frame and was black", not "the corner was".
+
+A per-pass colour-landing ledger was added beside it: bound colour attachment
+(format, extent, load/store), the pipeline's export target and mask, the blend
+and whether the export can reach attachment 0, for indexed and non-indexed
+shapes.
+
+### 32.4 Boots
+
+| | #63 `58e31d66` | #64 `b88673e1` | #65 `a274ea73` (witness) | #65R `3aab315c` (witness off) |
+|---|---|---|---|---|
+| frames / presenting | 2,717 / 570 | 2,720 / 569 | 2,256 / 589 | 2,970 / 621 |
+| draws / indexed | — | 1,705 / 8,652 | **0 / 0** | 1,861 / 9,499 |
+| `p1` armed → passed | 569 → 0 | 569 → 0 | no draw | 621 → 0 |
+| `p2` armed → passed | 568 → 4.711e9 | 568 → 4.711e9 | no draw | 620 → 5.143e9 |
+| `p3` armed → passed | 568 → 0 | 568 → 0 | no draw | 620 → 0 |
+| `p5` / `p6` armed → passed | 2 / 8,614 → 0 | 2 / 8,650 → 0 | no draw | 2 / 9,497 → 0 |
+| `root_constants` applied / dropped | 0 / 966 | 0 / 485 | 0 / 0 | 0 / 533 |
+| declared constants per pipeline | 0 | 0 | **2,2,4,1,2,2** | 0 |
+| `rt_sample_pixels` | 32 (128 B) | **4,096** | — | 4,096 |
+| `rt_nonzero_pixels` / luma | 0 / 1 | 0 / 1 | — | 0 / 1 |
+| `non_black_pixels`, `frame_crc` | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+| `vs_translation_stats` | unavailable ×5 | **`src=emit` ×5** | `src=emit` ×5 | `src=emit` ×5 |
+
+Boot #64 also named each vertex clip blocker: `control_flow` for `p1`,
+`undefined_vgpr` for `p2` and `p6`, `memory` for `p3` and `p5` — the shapes
+whose position comes from a vertex buffer rather than an immediate.
+
+### 32.5 The witness that declared the block and removed the views
+
+The converter reads a stage's root signature only from the DXIL container, and
+the emitter's containers carry no `RTS0` part. Embedding the translated
+signature as `RTS0` made the declaration real — `wire_constants=1 / 12 dwords`
+against `reflected_constants=2 / 24 dwords`, and a per-pipeline declaration
+count above zero for the first time. It also made our signature the container's
+**only** signature: the converter then reflected no root views at all, every
+root-view argument was refused (`plan-identity-undeclared` 38×,
+`plan-kind-mismatch` 550×), no graphics pipeline was created and the guest
+submitted **zero draws** (ADR-130). The witness therefore stays behind
+`VICTORY_METAL_EMBED_RTS0=1` (default off) until the descriptor identity is
+reconciled inside the same witness; Boot #65R restores 1,861 draws at the same
+head.
+
+So Cycle 32 answers the question it was given and stops at the next one: the
+block can be **declared** through our witness, or the views can be **bound**
+without it, but not both yet. The constants census now says which of the two a
+boot is in, so the next cycle starts from an identity question, not a zero.
+
+### 32.6 Regression and hygiene
+
+Every build, cross-target check, CPU suite and hardware suite — including the
+new `root_constants_transform_gpu` (cases A/B: `applied=1`, 4096/4096 and
+2048/4096 samples, exact RGBA, zero-sample control) and
+`swapchain_colour_landing_gpu` (5 × `verdict=landed`, 2 × `store-dont-care`) —
+`git diff --check` and the two-run pre-boot gate, serialized on the M4 Max with
+a hard 60 s process-group guard on every GPU binary, no outer lock on the
+self-locking suite and zero `PARTIAL` lock skips: **68/68 steps exit 0**, gate
+PASS both runs (1,347.89 fps, p99 0.851 ms), 0 temp leftovers, 0 surviving
+processes, SSD 109 GB free.
+
+Boots used the existing human-authorized local launcher configuration. No
+external asset was added, nothing was pushed, and this record names no
+proprietary binary, package, path or asset.
