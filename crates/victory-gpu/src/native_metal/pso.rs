@@ -650,27 +650,42 @@ const MAX_VS_TRANSLATION_STATS: usize = 16;
 /// `pipeline_vs_translation_stats_omitted`.
 const MAX_VS_TRANSLATION_STATS_JSON_BYTES: usize = 2048;
 
-/// Most selected containers whose vertex summary is remembered between
-/// stage selection (where the console container is in hand) and registration
-/// (where the pipeline id is known).
-const MAX_VS_TRANSLATION_MEMO: usize = 64;
+/// Most per-pipeline pixel-translation rows the census retains.
+const MAX_PS_TRANSLATION_STATS: usize = 16;
+
+/// Byte budget of the rendered `pipeline_ps_translation_stats` member. Whole
+/// rows are kept while they fit; the rest are counted in
+/// `pipeline_ps_translation_stats_omitted`.
+const MAX_PS_TRANSLATION_STATS_JSON_BYTES: usize = 2048;
+
+/// Most selected containers whose stage facts are remembered between stage
+/// selection (where the console payload is in hand) and registration (where the
+/// pipeline id is known).
+#[cfg(any(windows, test))]
+const MAX_STAGE_TRANSLATION_MEMO: usize = 64;
 
 /// One graphics pipeline's vertex translation summary, in the per-pipeline
 /// shape the census already uses for clip-position provenance: the host
 /// pipeline id first, then the translated program's own numbers.
 ///
-/// The summary is [`victory_shader::emit::vertex_translation_summary`] — the
-/// producer's `inst=`, `unimpl=`, `zero=`, `exp0=`, `compr=`, `mask=`, `vid=`,
-/// `iid=`, `sgpr=` and `clip=` counts and public ISA mnemonic classes only,
-/// prefixed with `src=container` or `src=program` to say which path produced
-/// them. No byte, path, asset or title identifier can appear in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The summary is [`victory_shader::emit::stage_translation_summary`] over the
+/// vertex stage — the producer's `inst=`, `unimpl=`, `zero=`, `exp0=`,
+/// `compr=`, `mask=`, `vid=`, `iid=`, `sgpr=` and `clip=` counts and public ISA
+/// mnemonic classes only, prefixed with `src=container` or `src=program` to say
+/// which path produced them. [`Self::clip`] is the evaluated clip-space
+/// `(x, y, z, w)` for `vid = 0, 1, 2` when the program is a pure
+/// `SV_VertexID` one. No byte, path, asset or title identifier can appear in
+/// the row.
+#[derive(Debug, Clone, PartialEq)]
 pub struct VsTranslationStatsRow {
     /// Host pipeline handle the row belongs to.
     pub pipeline_id: u64,
     /// The translated vertex program's bounded summary, or `None` when the
     /// diagnostics could not state one.
     pub summary: Option<String>,
+    /// The evaluated clip-space `(x, y, z, w)` for `vid = 0, 1, 2` of a pure
+    /// `SV_VertexID` program, from the same intake that stated the summary.
+    pub clip: Option<[[f32; 4]; 3]>,
     /// Why `summary` is `None`: the producer's
     /// [`victory_shader::emit::StatsUnavailable`] class name
     /// (`not_a_container`, `not_a_vertex_program`, `no_program`,
@@ -678,15 +693,72 @@ pub struct VsTranslationStatsRow {
     pub unavailable: Option<&'static str>,
 }
 
+/// One clip-space channel as a JSON number: a finite value is printed, a
+/// non-finite one is `null` (never `NaN`, never `inf`).
+fn clip_number(value: f32) -> String {
+    if value.is_finite() {
+        value.to_string()
+    } else {
+        "null".to_string()
+    }
+}
+
+/// `(-1,-1,0,1),(3,-1,0,1),(-1,3,0,1)` for the evaluator's three vertices,
+/// bounded to the twelve channels.
+fn clip_triples(eval: &[[f32; 4]; 3]) -> String {
+    let mut out = String::new();
+    for (vertex, position) in eval.iter().enumerate() {
+        if vertex > 0 {
+            out.push(',');
+        }
+        out.push('(');
+        for (channel, value) in position.iter().enumerate() {
+            if channel > 0 {
+                out.push(',');
+            }
+            out.push_str(&clip_number(*value));
+        }
+        out.push(')');
+    }
+    out
+}
+
+/// The same three vertices as a JSON array of arrays.
+fn clip_json(eval: &[[f32; 4]; 3]) -> String {
+    let mut out = String::from("[");
+    for (vertex, position) in eval.iter().enumerate() {
+        if vertex > 0 {
+            out.push_str(", ");
+        }
+        out.push('[');
+        for (channel, value) in position.iter().enumerate() {
+            if channel > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&clip_number(*value));
+        }
+        out.push(']');
+    }
+    out.push(']');
+    out
+}
+
 impl VsTranslationStatsRow {
-    /// The row's fixed JSON shape: `pipeline_id` then `summary`, and — when the
+    /// The row's fixed JSON shape: `pipeline_id` then `summary`, the clip-space
+    /// corners when the program is a pure `SV_VertexID` one, and — when the
     /// summary could not be stated — the named refusal class beside the `null`.
     fn json(&self) -> String {
         match (&self.summary, self.unavailable) {
-            (Some(summary), _) => format!(
-                "{{\"pipeline_id\": {}, \"summary\": \"{summary}\"}}",
-                self.pipeline_id
-            ),
+            (Some(summary), _) => {
+                let clip = match &self.clip {
+                    Some(eval) => format!(", \"clip\": {}", clip_json(eval)),
+                    None => String::new(),
+                };
+                format!(
+                    "{{\"pipeline_id\": {}, \"summary\": \"{summary}\"{clip}}}",
+                    self.pipeline_id
+                )
+            }
             (None, Some(reason)) => format!(
                 "{{\"pipeline_id\": {}, \"summary\": null, \"unavailable\": \"{reason}\"}}",
                 self.pipeline_id
@@ -696,6 +768,82 @@ impl VsTranslationStatsRow {
             (None, None) => format!(
                 "{{\"pipeline_id\": {}, \"summary\": null, \"unavailable\": \"not_stated\"}}",
                 self.pipeline_id
+            ),
+        }
+    }
+}
+
+/// One pixel program's translation facts: the counts that explain a fragment
+/// program's colour — an export that never happens (no `exp mrt0`), a
+/// compressed one, or a read of a resource the guest never bound.
+///
+/// Counts and flags only; no byte, path, asset or title identifier can appear
+/// in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsTranslationStats {
+    /// `container` | `program`: which intake produced the counts
+    /// ([`victory_shader::emit::StatsSource`]'s name).
+    pub source: &'static str,
+    /// Decoded instructions (all classes).
+    pub instruction_count: usize,
+    /// Instructions lowered to a constant stub.
+    pub unimplemented_op_count: usize,
+    /// Loads the translation gives the constant 0 instead of data.
+    pub zero_stub_reads: usize,
+    /// Any `exp mrt0` with `compr = 1` (fp16-packed colour).
+    pub exp_mrt0_compr: bool,
+    /// OR of the `en` field across every `exp mrt0`.
+    pub exp_mrt0_mask: u8,
+    /// `image_*` (stores excluded) and `tbuffer_load_*` reads.
+    pub reads_texture_count: usize,
+    /// `v_interp_*` reads.
+    pub reads_interp_count: usize,
+    /// `s_load_*`/`s_buffer_load_*` reads.
+    pub reads_smem_count: usize,
+}
+
+/// One graphics pipeline's pixel translation row: the host pipeline id, then
+/// either its counts or the named class of the seam that refused them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsTranslationStatsRow {
+    /// Host pipeline handle the row belongs to.
+    pub pipeline_id: u64,
+    /// The fragment program's counts, or `None` when the diagnostics could not
+    /// state them.
+    pub stats: Option<PsTranslationStats>,
+    /// Why `stats` is `None`: the producer's
+    /// [`victory_shader::emit::StatsUnavailable`] class name. `None` exactly
+    /// when `stats` is `Some`.
+    pub unavailable: Option<&'static str>,
+}
+
+impl PsTranslationStatsRow {
+    /// The row's fixed JSON shape: `pipeline_id`, the `ps_` counters of a
+    /// fragment program, and — when they could not be stated — the named
+    /// refusal class beside the `null`.
+    fn json(&self) -> String {
+        match (&self.stats, self.unavailable) {
+            (Some(stats), _) => format!(
+                "{{\"pipeline_id\": {}, \"src\": \"{}\", \"ps_inst_count\": {}, \
+                 \"ps_unimplemented_op_count\": {}, \"ps_zero_stub_reads\": {}, \
+                 \"ps_exp_mrt0_compr\": {}, \"ps_exp_mrt0_mask\": {}, \
+                 \"ps_reads_texture_count\": {}, \"ps_reads_interp_count\": {}, \
+                 \"ps_reads_smem_count\": {}}}",
+                self.pipeline_id,
+                stats.source,
+                stats.instruction_count,
+                stats.unimplemented_op_count,
+                stats.zero_stub_reads,
+                u8::from(stats.exp_mrt0_compr),
+                stats.exp_mrt0_mask,
+                stats.reads_texture_count,
+                stats.reads_interp_count,
+                stats.reads_smem_count,
+            ),
+            (None, reason) => format!(
+                "{{\"pipeline_id\": {}, \"ps\": null, \"unavailable\": \"{}\"}}",
+                self.pipeline_id,
+                reason.unwrap_or("not_stated")
             ),
         }
     }
@@ -717,27 +865,85 @@ static VS_TRANSLATION_STATS: Mutex<VsTranslationStatsLog> = Mutex::new(VsTransla
     unavailable: 0,
 });
 
-/// The vertex summary stage selection computed for one console container, or
-/// the named class of the seam that refused it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The bounded per-pipeline pixel-translation ledger.
+#[derive(Default)]
+struct PsTranslationStatsLog {
+    rows: Vec<PsTranslationStatsRow>,
+    /// Rows past [`MAX_PS_TRANSLATION_STATS`], counted not retained.
+    omitted: u64,
+    /// Publications that could not state the counts (a named refusal).
+    unavailable: u64,
+}
+
+static PS_TRANSLATION_STATS: Mutex<PsTranslationStatsLog> = Mutex::new(PsTranslationStatsLog {
+    rows: Vec::new(),
+    omitted: 0,
+    unavailable: 0,
+});
+
+/// The vertex summary stage selection computed for one console payload, or the
+/// named class of the seam that refused it.
+#[derive(Debug, Clone, Default, PartialEq)]
 struct VsTranslationOutcome {
     /// The producer's bounded line, prefixed `src=container` or `src=program`.
     summary: Option<String>,
+    /// The evaluated clip-space `(x, y, z, w)` for `vid = 0, 1, 2`, when the
+    /// intake stated one.
+    clip: Option<[[f32; 4]; 3]>,
     /// [`victory_shader::emit::StatsUnavailable`]'s name when `summary` is
     /// `None`.
     unavailable: Option<&'static str>,
 }
 
 impl VsTranslationOutcome {
-    /// The outcome of one container: the producer classifies both paths.
-    fn of(container: &[u8]) -> Self {
-        match victory_shader::emit::vertex_translation_summary(container) {
-            Ok(summary) => VsTranslationOutcome {
-                summary: Some(summary),
+    /// The outcome of one payload: the producer reads it as a container when it
+    /// is one, and otherwise as the little-endian program words the guest's
+    /// stage envelope is.
+    fn of(payload: &[u8]) -> Self {
+        match victory_shader::emit::stage_translation_summary(payload, "vs") {
+            Ok((stats, source)) => VsTranslationOutcome {
+                summary: Some(format!("src={} {}", source.name(), stats.summary_line())),
+                clip: stats.clip_eval,
                 unavailable: None,
             },
             Err(reason) => VsTranslationOutcome {
                 summary: None,
+                clip: None,
+                unavailable: Some(reason.name()),
+            },
+        }
+    }
+}
+
+/// The pixel counts stage selection computed for one console payload, or the
+/// named class of the seam that refused them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PsTranslationOutcome {
+    stats: Option<PsTranslationStats>,
+    unavailable: Option<&'static str>,
+}
+
+impl PsTranslationOutcome {
+    /// The outcome of one payload, over the same two intakes as
+    /// [`VsTranslationOutcome::of`].
+    fn of(payload: &[u8]) -> Self {
+        match victory_shader::emit::stage_translation_summary(payload, "ps") {
+            Ok((stats, source)) => PsTranslationOutcome {
+                stats: Some(PsTranslationStats {
+                    source: source.name(),
+                    instruction_count: stats.instruction_count,
+                    unimplemented_op_count: stats.unimplemented_op_count,
+                    zero_stub_reads: stats.zero_stub_reads,
+                    exp_mrt0_compr: stats.exp_mrt0_compr,
+                    exp_mrt0_mask: stats.exp_mrt0_en_mask,
+                    reads_texture_count: stats.reads_texture_count,
+                    reads_interp_count: stats.reads_interp_count,
+                    reads_smem_count: stats.reads_smem_count,
+                }),
+                unavailable: None,
+            },
+            Err(reason) => PsTranslationOutcome {
+                stats: None,
                 unavailable: Some(reason.name()),
             },
         }
@@ -747,10 +953,10 @@ impl VsTranslationOutcome {
 /// Publishes one vertex translation summary under `pipeline_id`.
 ///
 /// Replaces an earlier row for the same pipeline, so a retried registration
-/// (or a second translation of the same container) never duplicates output.
-/// A row without a summary is the counted `vs_translation_stats=unavailable`
-/// refusal, and its log line names the reason class. At most one bounded log
-/// line is written per changed row, so this is never a per-draw line.
+/// (or a second translation of the same payload) never duplicates output. A row
+/// without a summary is the counted `vs_translation_stats=unavailable` refusal,
+/// and its log line names the reason class. At most one bounded log line is
+/// written per changed row, so this is never a per-draw line.
 fn publish_vs_translation_stats(pipeline_id: u64, outcome: VsTranslationOutcome) {
     if pipeline_id == 0 {
         return;
@@ -762,6 +968,7 @@ fn publish_vs_translation_stats(pipeline_id: u64, outcome: VsTranslationOutcome)
     let row = VsTranslationStatsRow {
         pipeline_id,
         summary: summary.clone(),
+        clip: outcome.clip,
         unavailable: outcome.unavailable,
     };
     {
@@ -783,10 +990,19 @@ fn publish_vs_translation_stats(pipeline_id: u64, outcome: VsTranslationOutcome)
         }
     }
     match (&summary, outcome.unavailable) {
-        (Some(line), _) => tracing::info!(
-            target: "victory_pso_census",
-            "vs_translation_stats pipeline={pipeline_id} {line}"
-        ),
+        (Some(line), _) => match &outcome.clip {
+            // The evaluated corners beside the summary: the live clip position
+            // of a pure `SV_VertexID` program, never only the word `eval`.
+            Some(eval) => tracing::info!(
+                target: "victory_pso_census",
+                "vs_translation_stats pipeline={pipeline_id} {line} {}",
+                clip_triples(eval)
+            ),
+            None => tracing::info!(
+                target: "victory_pso_census",
+                "vs_translation_stats pipeline={pipeline_id} {line}"
+            ),
+        },
         (None, reason) => tracing::info!(
             target: "victory_pso_census",
             "vs_translation_stats=unavailable pipeline={pipeline_id} reason={}",
@@ -795,76 +1011,174 @@ fn publish_vs_translation_stats(pipeline_id: u64, outcome: VsTranslationOutcome)
     }
 }
 
-/// Publishes one graphics pipeline's vertex translation summary from the
-/// console container it was selected from.
+/// Publishes one pixel translation row under `pipeline_id`.
 ///
-/// This is the public seam: one call per compiled pipeline, from a container
-/// kept at translation time (never from a draw path). A container neither path
-/// can summarise is published as the named, counted refusal rather than
-/// silence.
-pub fn note_vs_translation_stats(pipeline_id: u64, container: &[u8]) {
-    publish_vs_translation_stats(pipeline_id, VsTranslationOutcome::of(container));
+/// The same one-row-per-pipeline policy and bounded logging as
+/// [`publish_vs_translation_stats`]. A row without counts is the counted
+/// `ps_translation_stats=unavailable` refusal.
+fn publish_ps_translation_stats(pipeline_id: u64, outcome: PsTranslationOutcome) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let stats = outcome.stats;
+    let row = PsTranslationStatsRow {
+        pipeline_id,
+        stats,
+        unavailable: outcome.unavailable,
+    };
+    {
+        let mut log = PS_TRANSLATION_STATS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = log.rows.iter_mut().find(|row| row.pipeline_id == pipeline_id) {
+            if *existing == row {
+                return;
+            }
+            *existing = row;
+        } else if log.rows.len() < MAX_PS_TRANSLATION_STATS {
+            log.rows.push(row);
+        } else {
+            log.omitted = log.omitted.saturating_add(1);
+        }
+        if stats.is_none() {
+            log.unavailable = log.unavailable.saturating_add(1);
+        }
+    }
+    match (stats, outcome.unavailable) {
+        (Some(stats), _) => tracing::info!(
+            target: "victory_pso_census",
+            "ps_translation_stats pipeline={pipeline_id} src={} ps_inst_count={} \
+             ps_unimplemented_op_count={} ps_zero_stub_reads={} ps_exp_mrt0_compr={} \
+             ps_exp_mrt0_mask={} ps_reads_texture_count={} ps_reads_interp_count={} \
+             ps_reads_smem_count={}",
+            stats.source,
+            stats.instruction_count,
+            stats.unimplemented_op_count,
+            stats.zero_stub_reads,
+            u8::from(stats.exp_mrt0_compr),
+            stats.exp_mrt0_mask,
+            stats.reads_texture_count,
+            stats.reads_interp_count,
+            stats.reads_smem_count,
+        ),
+        (None, reason) => tracing::info!(
+            target: "victory_pso_census",
+            "ps_translation_stats=unavailable pipeline={pipeline_id} reason={}",
+            reason.unwrap_or("not_stated")
+        ),
+    }
 }
 
-/// The vertex summary a stage selection saw, keyed by the container handed to
-/// the converter: the raw console container is only in hand before the stage
-/// program is selected, and the pipeline id only exists after registration.
-static VS_TRANSLATION_MEMO: Mutex<Vec<([u8; 32], VsTranslationOutcome)>> = Mutex::new(Vec::new());
+/// Publishes one graphics pipeline's vertex translation summary from the
+/// console payload it was selected from.
+///
+/// This is the public seam: one call per compiled pipeline, from a payload kept
+/// at translation time (never from a draw path). A payload neither intake can
+/// summarise is published as the named, counted refusal rather than silence.
+pub fn note_vs_translation_stats(pipeline_id: u64, payload: &[u8]) {
+    publish_vs_translation_stats(pipeline_id, VsTranslationOutcome::of(payload));
+}
 
-/// Records the summary of the console container `selected` was chosen from.
+/// Publishes one graphics pipeline's pixel translation row from the console
+/// payload it was selected from: the symmetric seam to
+/// [`note_vs_translation_stats`].
+pub fn note_ps_translation_stats(pipeline_id: u64, payload: &[u8]) {
+    publish_ps_translation_stats(pipeline_id, PsTranslationOutcome::of(payload));
+}
+
+/// What stage selection saw for one graphics stage's console payload.
 #[cfg(any(windows, test))]
-fn remember_vs_translation(selected: &[u8], console: &[u8]) {
+#[derive(Debug, Clone, PartialEq)]
+enum StageTranslation {
+    Vertex(VsTranslationOutcome),
+    Pixel(PsTranslationOutcome),
+}
+
+/// The stage facts a stage selection saw, keyed by the container handed to the
+/// converter: the raw console payload is only in hand before the stage program
+/// is selected, and the pipeline id only exists after registration.
+#[cfg(any(windows, test))]
+static STAGE_TRANSLATION_MEMO: Mutex<Vec<([u8; 32], StageTranslation)>> = Mutex::new(Vec::new());
+
+/// Records the facts of the console payload `selected` was chosen from.
+#[cfg(any(windows, test))]
+fn remember_translation(selected: &[u8], console: &[u8], stage: PipelineStage) {
+    let translation = match stage {
+        PipelineStage::Vertex => StageTranslation::Vertex(VsTranslationOutcome::of(console)),
+        PipelineStage::Pixel => StageTranslation::Pixel(PsTranslationOutcome::of(console)),
+        _ => return,
+    };
     let key = *blake3::hash(selected).as_bytes();
-    let outcome = VsTranslationOutcome::of(console);
-    let mut memo = VS_TRANSLATION_MEMO
+    let mut memo = STAGE_TRANSLATION_MEMO
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if let Some(entry) = memo.iter_mut().find(|(known, _)| *known == key) {
-        entry.1 = outcome;
+        entry.1 = translation;
         return;
     }
-    if memo.len() >= MAX_VS_TRANSLATION_MEMO {
+    if memo.len() >= MAX_STAGE_TRANSLATION_MEMO {
         memo.remove(0);
     }
-    memo.push((key, outcome));
+    memo.push((key, translation));
 }
 
 /// The no-op form for builds that never register a native pipeline.
 #[cfg(not(any(windows, test)))]
-fn remember_vs_translation(_selected: &[u8], _console: &[u8]) {}
+fn remember_translation(_selected: &[u8], _console: &[u8], _stage: PipelineStage) {}
 
-/// The remembered summary for `selected`, if stage selection saw it.
+/// The remembered facts for `selected`, when stage selection saw them.
 #[cfg(any(windows, test))]
-fn remembered_vs_translation(selected: &[u8]) -> Option<VsTranslationOutcome> {
+fn remembered_translation(selected: &[u8], stage: PipelineStage) -> Option<StageTranslation> {
     let key = *blake3::hash(selected).as_bytes();
-    VS_TRANSLATION_MEMO
+    STAGE_TRANSLATION_MEMO
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
         .find(|(known, _)| *known == key)
-        .map(|(_, outcome)| outcome.clone())
+        .map(|(_, translation)| translation.clone())
+        .filter(|translation| {
+            matches!(
+                (translation, stage),
+                (StageTranslation::Vertex(_), PipelineStage::Vertex)
+                    | (StageTranslation::Pixel(_), PipelineStage::Pixel)
+            )
+        })
 }
 
-/// Publishes the vertex stage's summary once a graphics registration has an
-/// id. A vertex program whose console container was not seen by stage
-/// selection falls back to the selected container itself, which is the raw
-/// console container on the pass-through path and the translated one
-/// otherwise.
+/// Publishes the vertex and pixel stages' rows once a graphics registration has
+/// an id.
+///
+/// A program whose console payload was not seen by stage selection falls back
+/// to the selected container itself, which is the raw console container on the
+/// pass-through path and the translated one otherwise.
 #[cfg(any(windows, test))]
-fn record_vs_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
-    let Some(vertex) = programs
-        .iter()
-        .find(|program| program.stage == PipelineStage::Vertex)
-    else {
-        return;
-    };
-    let outcome = remembered_vs_translation(&vertex.dxil)
-        .unwrap_or_else(|| VsTranslationOutcome::of(&vertex.dxil));
-    publish_vs_translation_stats(pipeline_id, outcome);
+fn record_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
+    for program in programs {
+        match program.stage {
+            PipelineStage::Vertex => {
+                let outcome = match remembered_translation(&program.dxil, program.stage) {
+                    Some(StageTranslation::Vertex(outcome)) => outcome,
+                    _ => VsTranslationOutcome::of(&program.dxil),
+                };
+                publish_vs_translation_stats(pipeline_id, outcome);
+            }
+            PipelineStage::Pixel => {
+                let outcome = match remembered_translation(&program.dxil, program.stage) {
+                    Some(StageTranslation::Pixel(outcome)) => outcome,
+                    _ => PsTranslationOutcome::of(&program.dxil),
+                };
+                publish_ps_translation_stats(pipeline_id, outcome);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// One point-in-time view of the pipeline-attempt census.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `Eq` is not derived: a vertex row carries the evaluated clip-space channels,
+/// which are `f32`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PipelineCensusSnapshot {
     /// Every pipeline attempt counted since the process started.
     pub attempts: u64,
@@ -892,12 +1206,20 @@ pub struct PipelineCensusSnapshot {
     pub first_refusal: Option<FirstRefusal>,
     /// Per-pipeline vertex translation summaries, sorted by pipeline id:
     /// `pipeline_id` plus the producer's bounded summary line (or `null` and
-    /// the named refusal class).
+    /// the named refusal class), and the evaluated clip-space corners of a pure
+    /// `SV_VertexID` program.
     pub vs_translation_stats: Vec<VsTranslationStatsRow>,
     /// Publications that could not state a vertex translation summary.
     pub vs_translation_stats_unavailable: u64,
     /// Rows past [`MAX_VS_TRANSLATION_STATS`] or trimmed to fit the member.
     pub vs_translation_stats_omitted: u64,
+    /// Per-pipeline pixel translation rows, sorted by pipeline id: the
+    /// fragment program's `ps_` counts (or `null` and the named refusal class).
+    pub ps_translation_stats: Vec<PsTranslationStatsRow>,
+    /// Publications that could not state a pixel translation row.
+    pub ps_translation_stats_unavailable: u64,
+    /// Rows past [`MAX_PS_TRANSLATION_STATS`] or trimmed to fit the member.
+    pub ps_translation_stats_omitted: u64,
 }
 
 impl PipelineCensusSnapshot {
@@ -914,6 +1236,27 @@ impl PipelineCensusSnapshot {
             let piece = row.json();
             let separator = if rendered > 0 { 2 } else { 0 };
             if out.len() + separator + piece.len() + 1 > MAX_VS_TRANSLATION_STATS_JSON_BYTES {
+                break;
+            }
+            if rendered > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&piece);
+            rendered += 1;
+        }
+        out.push(']');
+        (out, rendered)
+    }
+
+    /// The bounded per-pipeline pixel-translation member, and how many of
+    /// [`PipelineCensusSnapshot::ps_translation_stats`] it rendered.
+    fn ps_translation_stats_json(&self) -> (String, usize) {
+        let mut out = String::from("[");
+        let mut rendered = 0;
+        for row in &self.ps_translation_stats {
+            let piece = row.json();
+            let separator = if rendered > 0 { 2 } else { 0 };
+            if out.len() + separator + piece.len() + 1 > MAX_PS_TRANSLATION_STATS_JSON_BYTES {
                 break;
             }
             if rendered > 0 {
@@ -1009,6 +1352,19 @@ impl PipelineCensusSnapshot {
             self.vs_translation_stats_unavailable,
             self.vs_translation_stats_omitted.saturating_add(
                 u64::try_from(self.vs_translation_stats.len().saturating_sub(rendered))
+                    .unwrap_or(u64::MAX)
+            ),
+        ));
+        // Per-pipeline pixel translation: the same shape for the fragment
+        // program, so a colour that never appears names its export and reads.
+        let (ps, ps_rendered) = self.ps_translation_stats_json();
+        text.push_str(&format!(
+            " pipeline_ps_translation_stats={ps} \
+             pipeline_ps_translation_stats_unavailable={} \
+             pipeline_ps_translation_stats_omitted={}",
+            self.ps_translation_stats_unavailable,
+            self.ps_translation_stats_omitted.saturating_add(
+                u64::try_from(self.ps_translation_stats.len().saturating_sub(ps_rendered))
                     .unwrap_or(u64::MAX)
             ),
         ));
@@ -1231,6 +1587,13 @@ pub fn census() -> PipelineCensusSnapshot {
     snapshot.vs_translation_stats.sort_by_key(|row| row.pipeline_id);
     snapshot.vs_translation_stats_unavailable = log.unavailable;
     snapshot.vs_translation_stats_omitted = log.omitted;
+    let ps = PS_TRANSLATION_STATS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    snapshot.ps_translation_stats = ps.rows.clone();
+    snapshot.ps_translation_stats.sort_by_key(|row| row.pipeline_id);
+    snapshot.ps_translation_stats_unavailable = ps.unavailable;
+    snapshot.ps_translation_stats_omitted = ps.omitted;
     snapshot
 }
 
@@ -1241,7 +1604,10 @@ pub(crate) fn reset_census() {
     *VS_TRANSLATION_STATS
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = VsTranslationStatsLog::default();
-    VS_TRANSLATION_MEMO
+    *PS_TRANSLATION_STATS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = PsTranslationStatsLog::default();
+    STAGE_TRANSLATION_MEMO
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
@@ -3034,9 +3400,9 @@ pub fn select_stage_program(
 ) -> Result<StageProgram, PipelineError> {
     if carries_real_dxil(raw) {
         let program = stage_program(stage, raw)?;
-        if stage == PipelineStage::Vertex {
-            remember_vs_translation(&program.dxil, raw);
-        }
+        // The vertex and pixel facts of the console payload are only in hand
+        // here: both are read once, from the bytes the guest handed over.
+        remember_translation(&program.dxil, raw, stage);
         note_stage_passed_through();
         return Ok(program);
     }
@@ -3054,12 +3420,10 @@ pub fn select_stage_program(
         )));
     }
     let program = stage_program(stage, translated)?;
-    if stage == PipelineStage::Vertex {
-        // The raw console container is only in hand here: the converter gets
-        // the translated one, so the translation summary must be computed from
-        // `raw` now and published once registration names the pipeline id.
-        remember_vs_translation(&program.dxil, raw);
-    }
+    // The raw console payload is only in hand here: the converter gets the
+    // translated container, so the translation facts must be computed from
+    // `raw` now and published once registration names the pipeline id.
+    remember_translation(&program.dxil, raw, stage);
     note_stage_translated_locally();
     Ok(program)
 }
@@ -3220,11 +3584,11 @@ pub fn register_with_details(
     details: &PipelineDetails<'_>,
 ) -> Result<(u64, PoolServing), PipelineError> {
     let result = register_with_details_inner(programs, details);
-    // The vertex stage's translation summary is published once, now that the
-    // pipeline has an id, from the container stage selection already saw. A
-    // compute or mesh pipeline has no vertex stage and publishes no row.
+    // The vertex and pixel stages' translation facts are published once, now
+    // that the pipeline has an id, from the payload stage selection already
+    // saw. A compute or mesh pipeline publishes no graphics row.
     if let Ok((id, _, _)) = &result {
-        record_vs_translation_stats(*id, programs);
+        record_translation_stats(*id, programs);
     }
     record_outcome(
         attempt_kind_of_programs(programs),
@@ -5432,46 +5796,44 @@ mod tests {
         out
     }
 
-    /// A synthetic console vertex container: a `DXIL` part whose header names
-    /// a vertex program (kind 1) and whose `XDAT` index carries one packed
-    /// native GFX10 program. Counts and public ISA words only (a single
-    /// `s_endpgm`), never an asset.
+    /// A synthetic console container: a `DXIL` part whose header names a
+    /// program of `kind` (`1` vertex, `0` pixel) in `slot` (`0x28`, `0x30`)
+    /// and whose `XDAT` index carries one packed native GFX10 program made of
+    /// `code`. Counts and public ISA words only, never an asset.
     ///
     /// The container is structurally what `select_stage_program` sees before
     /// translation: no real DXIL bitcode, so the console program is the one the
     /// translation summary reads.
-    fn native_vertex_container() -> Vec<u8> {
+    fn native_stage_container(kind: u16, slot: usize, code: &[u32]) -> Vec<u8> {
         const SLOT_COUNT: u64 = 6;
         const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
-        const VS_SLOT: usize = 0x28;
         const RECORD_SIZE: u64 = 0x54;
         const RECORD_REGS: usize = 0x50;
-        // VS stage data: the PS export patch table plus the VS semantic rows,
-        // all zero (no declared input or output).
-        const VS_STAGE_DATA: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
+        // Stage data: the PS export patch table plus the semantic rows, all
+        // zero (no declared input or output).
+        const STAGE_DATA: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
         const XDAT_OFFSET: usize = 0x18;
         const NATIVE_KIND: u32 = 0x0d;
         const FSSM_VERSION: u32 = 0x101;
         const XBCH_VERSION: u32 = 3;
-        const S_ENDPGM: u32 = 0xBF81_0000;
 
-        // FSSM: one vertex record carrying `s_endpgm`.
-        let code = S_ENDPGM.to_le_bytes();
+        // FSSM: one record carrying `code`.
+        let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
         let mut payload = SLOT_COUNT.to_le_bytes().to_vec();
         payload.resize(0x68, 0);
         for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
             payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
         }
         let record = payload.len() as u64;
-        payload[VS_SLOT..VS_SLOT + 8].copy_from_slice(&record.to_le_bytes());
-        let code_at = record + RECORD_SIZE + VS_STAGE_DATA as u64;
+        payload[slot..slot + 8].copy_from_slice(&record.to_le_bytes());
+        let code_at = record + RECORD_SIZE + STAGE_DATA as u64;
         payload.extend_from_slice(&code_at.to_le_bytes());
         payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
         payload.extend_from_slice(&[0; 4]);
         payload.extend_from_slice(&0u32.to_le_bytes()); // wave64
         payload.resize(record as usize + RECORD_REGS, 0);
         payload.extend_from_slice(&(8u32 | 31 << 20).to_le_bytes());
-        payload.extend_from_slice(&[0; VS_STAGE_DATA]);
+        payload.extend_from_slice(&[0; STAGE_DATA]);
         payload.extend_from_slice(&code);
         let mut fssm = b"FSSM".to_vec();
         fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
@@ -5490,7 +5852,7 @@ mod tests {
         // four-byte bitcode tail so the part is a usable (locally translated)
         // container.
         let mut part = vec![0u8; XDAT_OFFSET];
-        let version = (1u32 << 16) | (6 << 4); // vertex, SM 6.0
+        let version = (u32::from(kind) << 16) | (6 << 4); // `kind`, SM 6.0
         part[..4].copy_from_slice(&version.to_le_bytes());
         part[8..12].copy_from_slice(b"DXIL");
         part.extend_from_slice(b"XDAT");
@@ -5511,6 +5873,16 @@ mod tests {
         let dwords = (part.len() / 4) as u32;
         part[4..8].copy_from_slice(&dwords.to_le_bytes());
         dxbc_container(&[(victory_shader::FourCC::DXIL, &part)])
+    }
+
+    /// The synthetic console vertex container: `s_endpgm` only.
+    fn native_vertex_container() -> Vec<u8> {
+        native_stage_container(1, 0x28, &[0xBF81_0000])
+    }
+
+    /// The synthetic console pixel container: `s_endpgm` only.
+    fn native_pixel_container() -> Vec<u8> {
+        native_stage_container(0, 0x30, &[0xBF81_0000])
     }
 
     /// A `PSV0` part in the DXC runtime-info shape: a 52-byte size (itself and
@@ -6561,7 +6933,7 @@ mod tests {
         let container = native_vertex_container();
         let program = select_stage_program(PipelineStage::Vertex, &container, Some(&container))
             .expect("the synthetic console vertex container selects");
-        record_vs_translation_stats(7, std::slice::from_ref(&program));
+        record_translation_stats(7, std::slice::from_ref(&program));
 
         let first = census();
         assert_eq!(first.vs_translation_stats.len(), 1, "one row per pipeline");
@@ -6595,7 +6967,7 @@ mod tests {
 
         // A second translation of the same container is the same row: bounded
         // output, no repeated per-draw-style line.
-        record_vs_translation_stats(7, std::slice::from_ref(&program));
+        record_translation_stats(7, std::slice::from_ref(&program));
         let again = census();
         assert_eq!(again.vs_translation_stats.len(), 1);
         assert_eq!(again.vs_translation_stats[0], *row);
@@ -6642,7 +7014,7 @@ mod tests {
 
     /// The live fallback shape: a registered container that is a PC DXIL
     /// module (no console program) is a named `no_program` row, not a bare
-    /// `null`. This is the path `record_vs_translation_stats` takes when stage
+    /// `null`. This is the path `record_translation_stats` takes when stage
     /// selection's memo missed and the translated container is all it has.
     #[test]
     fn a_pc_container_row_names_the_no_program_seam() {
@@ -6657,7 +7029,7 @@ mod tests {
             dxil: pc,
             entry: "main".to_string(),
         };
-        record_vs_translation_stats(11, std::slice::from_ref(&program));
+        record_translation_stats(11, std::slice::from_ref(&program));
         let census = census();
         let row = &census.vs_translation_stats[0];
         assert_eq!(row.pipeline_id, 11);
@@ -6667,6 +7039,267 @@ mod tests {
         assert!(
             fields.contains("\"summary\": null, \"unavailable\": \"no_program\""),
             "{fields}"
+        );
+    }
+
+    /// A VOP1 word: `op vdst, src0`.
+    fn vop1(op: u16, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | u32::from(op) << 9 | vdst << 17 | src0
+    }
+
+    /// A VOP2 word: `op vdst, src0, v<vsrc1>`.
+    fn vop2(op: u16, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        u32::from(op) << 25 | vdst << 17 | vsrc1 << 9 | src0
+    }
+
+    /// `exp target, v<src0>-v<src3>` with the given `en` bits, `compr` and
+    /// `done`.
+    fn exp(target: u8, en: u32, compr: bool, done: bool, src: [u32; 4]) -> [u32; 2] {
+        let w0 = 0xF800_0000
+            | u32::from(target) << 4
+            | en
+            | u32::from(compr) << 10
+            | u32::from(done) << 11
+            | 1 << 12;
+        [w0, src[0] | src[1] << 8 | src[2] << 16 | src[3] << 24]
+    }
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    /// The operand code of `v0`; add the VGPR index.
+    const V: u32 = 256;
+    /// Inline constants 1 and 2, and the float 1.0.
+    const K1: u32 = 129;
+    const K2: u32 = 130;
+    const F1: u32 = 242;
+
+    /// The stage envelope of a pure `SV_VertexID` vertex program, exactly as
+    /// the guest hands it over on the live path: little-endian program words,
+    /// no container header. It exports a three-channel `pos0`, so the
+    /// clip-space corners for `vid = 0, 1, 2` are (-1,-1,0,1), (3,-1,0,1) and
+    /// (-1,3,0,1). Synthetic words only.
+    fn vertex_id_payload() -> Vec<u8> {
+        let mut w = vec![
+            vop2(0x01b, 1, K1, 0), // v_and_b32 v1, 1, v0
+            vop2(0x01a, 1, K2, 1), // v_lshlrev_b32 v1, 2, v1
+            vop1(0x005, 1, V + 1), // v_cvt_f32_i32 v1, v1
+            vop2(0x005, 1, F1, 1), // v_subrev_f32 v1, 1.0, v1
+            vop2(0x016, 2, K1, 0), // v_lshrrev_b32 v2, 1, v0
+            vop2(0x01a, 2, K2, 2), // v_lshlrev_b32 v2, 2, v2
+            vop1(0x005, 2, V + 2), // v_cvt_f32_i32 v2, v2
+            vop2(0x005, 2, F1, 2), // v_subrev_f32 v2, 1.0, v2
+            vop1(0x001, 3, 128),   // v_mov_b32 v3, 0
+        ];
+        w.extend(exp(12, 0b0111, false, true, [1, 2, 3, 4]));
+        w.push(S_ENDPGM);
+        w.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// A fragment program's stage envelope: one interpolated attribute, one
+    /// image read, one formatted buffer read, one scalar dword, then a
+    /// compressed four-channel `exp mrt0`.
+    fn fragment_payload() -> Vec<u8> {
+        let mut w = vec![
+            0xC800_0000, // v_interp_p1_f32 v0, v0, attr0.x
+            0xF080_0000, // image_sample v0, v0, s0, s4
+            0x0000_0000,
+            0xE800_0000, // tbuffer_load_format_x v0, v0, s0, 0
+            0x0000_0000,
+            0xF400_0000, // s_load_dword s0, s[0:1], 0
+            0xFA00_0000,
+        ];
+        w.extend(exp(0, 0b1111, true, true, [0, 0, 0, 0]));
+        w.push(S_ENDPGM);
+        w.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// The intake this cycle fixes: the guest hands the translator a stage
+    /// envelope that is not a container, and the same bytes are its program
+    /// words. Both as a raw payload and as a `DXBC` container, a summary is
+    /// stated; a payload that is neither stays the named `not_a_container`
+    /// refusal. For the pure `SV_VertexID` program the evaluated clip-space
+    /// corners are published, not just the word `eval`.
+    #[test]
+    fn the_intake_reads_raw_program_words_as_well_as_a_container() {
+        reset_census();
+
+        // (a) The live shape: the envelope is the program's own words.
+        let payload = vertex_id_payload();
+        let container = native_vertex_container();
+        assert_ne!(payload, container, "the envelope is not the container");
+        note_vs_translation_stats(1, &payload);
+        let row = census().vs_translation_stats[0].clone();
+        assert_eq!(row.pipeline_id, 1);
+        assert_eq!(row.unavailable, None, "the program path stated a summary");
+        assert!(
+            row.summary.as_deref().unwrap_or_default().starts_with("src=program "),
+            "{:?}",
+            row.summary
+        );
+        assert_eq!(
+            row.clip,
+            Some([
+                [-1.0, -1.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0]
+            ]),
+            "the live program words evaluate the clip-space corners"
+        );
+
+        // (b) A `DXBC` container still answers from the container path.
+        note_vs_translation_stats(2, &container);
+        let container_row = census()
+            .vs_translation_stats
+            .iter()
+            .find(|row| row.pipeline_id == 2)
+            .cloned()
+            .expect("the container pipeline has a row");
+        assert_eq!(container_row.unavailable, None);
+        assert!(
+            container_row
+                .summary
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("src=container "),
+            "{:?}",
+            container_row.summary
+        );
+
+        // (c) Neither a container nor whole words: a named refusal, no row is
+        // fabricated.
+        note_vs_translation_stats(3, b"not a shader container");
+        let refused = census()
+            .vs_translation_stats
+            .iter()
+            .find(|row| row.pipeline_id == 3)
+            .cloned()
+            .expect("the refused pipeline has a row");
+        assert_eq!(refused.summary, None);
+        assert_eq!(refused.clip, None, "no position is invented");
+        assert_eq!(refused.unavailable, Some("not_a_container"));
+        assert_eq!(census().vs_translation_stats_unavailable, 1);
+    }
+
+    /// The pixel row: one per pipeline, with the fragment program's own `ps_`
+    /// counts, or the named refusal when neither intake can state them.
+    #[test]
+    fn the_pixel_row_publishes_the_fragment_facts() {
+        reset_census();
+        note_ps_translation_stats(4, &fragment_payload());
+        let first = census();
+        assert_eq!(first.ps_translation_stats.len(), 1, "one row per pipeline");
+        let row = &first.ps_translation_stats[0];
+        assert_eq!(row.pipeline_id, 4);
+        assert_eq!(row.unavailable, None);
+        let stats = row.stats.expect("the fragment program states counts");
+        assert_eq!(stats.source, "program");
+        assert_eq!(stats.instruction_count, 6, "six instructions, the exp counted once");
+        assert_eq!(stats.unimplemented_op_count, 0);
+        assert_eq!(
+            stats.zero_stub_reads, 2,
+            "the word path binds nothing: the scalar dword and the formatted buffer read are both stubs"
+        );
+        assert!(stats.exp_mrt0_compr, "compr=1 is a packed colour export");
+        assert_eq!(stats.exp_mrt0_mask, 0b1111, "four channels enabled");
+        assert_eq!(stats.reads_texture_count, 2, "one image, one formatted buffer");
+        assert_eq!(stats.reads_interp_count, 1);
+        assert_eq!(stats.reads_smem_count, 1);
+
+        let fields = first.fields();
+        for member in [
+            "\"ps_inst_count\": 6",
+            "\"ps_unimplemented_op_count\": 0",
+            "\"ps_zero_stub_reads\": 2",
+            "\"ps_exp_mrt0_compr\": 1",
+            "\"ps_exp_mrt0_mask\": 15",
+            "\"ps_reads_texture_count\": 2",
+            "\"ps_reads_interp_count\": 1",
+            "\"ps_reads_smem_count\": 1",
+            "\"src\": \"program\"",
+        ] {
+            assert!(fields.contains(member), "{member} missing from {fields}");
+        }
+        assert!(
+            fields.contains("\"pipeline_id\": 4"),
+            "the ps row names its pipeline: {fields}"
+        );
+        assert!(fields.contains("pipeline_ps_translation_stats_unavailable=0"), "{fields}");
+
+        // A payload neither intake reads is the named, counted refusal.
+        note_ps_translation_stats(5, b"not a shader container");
+        let after = census();
+        let row = after
+            .ps_translation_stats
+            .iter()
+            .find(|row| row.pipeline_id == 5)
+            .expect("the refused pipeline has a row");
+        assert_eq!(row.stats, None);
+        assert_eq!(row.unavailable, Some("not_a_container"));
+        assert_eq!(after.ps_translation_stats_unavailable, 1);
+        assert!(
+            after
+                .fields()
+                .contains("\"ps\": null, \"unavailable\": \"not_a_container\""),
+            "{}",
+            after.fields()
+        );
+    }
+
+    /// A graphics pipeline selected through stage selection publishes its pixel
+    /// row from the console container selection saw, so the memo carries both
+    /// stages.
+    #[test]
+    fn a_selected_pixel_program_publishes_its_row_from_the_container() {
+        reset_census();
+        let vertex = native_vertex_container();
+        let pixel = native_pixel_container();
+        let programs = vec![
+            select_stage_program(PipelineStage::Vertex, &vertex, Some(&vertex))
+                .expect("the synthetic console vertex container selects"),
+            select_stage_program(PipelineStage::Pixel, &pixel, Some(&pixel))
+                .expect("the synthetic console pixel container selects"),
+        ];
+        record_translation_stats(8, &programs);
+        let census = census();
+        assert_eq!(census.vs_translation_stats.len(), 1);
+        assert_eq!(census.ps_translation_stats.len(), 1);
+        let ps = &census.ps_translation_stats[0];
+        assert_eq!(ps.pipeline_id, 8);
+        let stats = ps.stats.expect("the console pixel program states counts");
+        assert_eq!(stats.source, "container", "the container path produced them");
+        assert_eq!(stats.instruction_count, 1, "the single terminator");
+        assert_eq!(stats.exp_mrt0_mask, 0, "this program exports nothing");
+        assert_eq!(stats.reads_texture_count, 0);
+        assert!(
+            census
+                .fields()
+                .contains("pipeline_ps_translation_stats=[{\"pipeline_id\": 8"),
+            "{}",
+            census.fields()
+        );
+    }
+
+    /// One graphics pipeline publishes at most two bounded rows — one vertex,
+    /// one pixel — and a retried registration replaces them.
+    #[test]
+    fn one_pipeline_publishes_one_vertex_and_one_pixel_row() {
+        reset_census();
+        note_vs_translation_stats(6, &vertex_id_payload());
+        note_ps_translation_stats(6, &fragment_payload());
+        note_vs_translation_stats(6, &vertex_id_payload());
+        note_ps_translation_stats(6, &fragment_payload());
+        let census = census();
+        assert_eq!(census.vs_translation_stats.len(), 1);
+        assert_eq!(census.ps_translation_stats.len(), 1);
+        let fields = census.fields();
+        assert_eq!(
+            fields.matches("pipeline_vs_translation_stats=[").count(),
+            1,
+            "the vertex member is published once"
+        );
+        assert_eq!(
+            fields.matches("pipeline_ps_translation_stats=[").count(),
+            1,
+            "the pixel member is published once"
         );
     }
 }
