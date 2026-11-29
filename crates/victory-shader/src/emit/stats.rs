@@ -22,6 +22,14 @@
 //! (both word paths count every load unbound, so their `zero=` is
 //! over-counted).
 //!
+//! A word payload may carry a bounded prefix before the code (a length, a stage
+//! tag, a hash). When the decode at offset 0 states no instruction,
+//! [`stage_translation_summary`] probes offsets 1..=`MAX_PROGRAM_WORD_OFFSET`
+//! and accepts the first one that decodes to a non-zero instruction count; the
+//! tag names the offset that won (`src=program` at 0, `src=program+3` after
+//! three skipped words). No offset that decodes still refuses by name rather
+//! than fabricating a census.
+//!
 //! # Where the numbers come from
 //!
 //! The instruction census is the decoder's (`gfx10::decode`: what the program
@@ -90,6 +98,24 @@ const MAX_MNEMONICS: usize = 8;
 
 /// The longest [`TranslationStats::summary_line`] may be.
 const MAX_SUMMARY: usize = 240;
+
+/// The most leading words the word intake will skip when offset 0 states no
+/// instruction: the guest's stage envelope may carry a length, a stage tag or a
+/// hash before the code. The probe is bounded to this many words either way.
+const MAX_PROGRAM_WORD_OFFSET: usize = 8;
+
+/// The `src=` tag of a word path that skipped `n` leading words, for
+/// `n` in `1..=MAX_PROGRAM_WORD_OFFSET` (offset 0 is the plain `program` tag).
+const PROGRAM_OFFSET_TAGS: [&str; MAX_PROGRAM_WORD_OFFSET] = [
+    "program+1",
+    "program+2",
+    "program+3",
+    "program+4",
+    "program+5",
+    "program+6",
+    "program+7",
+    "program+8",
+];
 
 /// Numeric, asset-free summary of what the translator did to one shader
 /// container. Counts and public ISA mnemonic classes only — never bytes.
@@ -301,17 +327,29 @@ pub enum StatsSource {
     /// stage answered: the root signature, resource tracker and stage data
     /// were available.
     Container,
-    /// The payload's own little-endian program words answered
+    /// The payload's own little-endian program words answered at offset 0
     /// ([`program_translation_stats`]): nothing the program loads is bound.
     Program,
+    /// The same words answered after `skipped` leading envelope words (a
+    /// length, a stage tag, a hash) were skipped, `1..=MAX_PROGRAM_WORD_OFFSET`.
+    ProgramAt(usize),
 }
 
 impl StatsSource {
     /// The stable, bounded tag a publication prefixes its line with.
+    ///
+    /// `container`, `program`, then `program+<n>` for the words the bounded
+    /// probe skipped; at most `program+8`, so the tag stays at most nine bytes.
     pub fn name(self) -> &'static str {
         match self {
             Self::Container => "container",
             Self::Program => "program",
+            Self::ProgramAt(skipped) if (1..=MAX_PROGRAM_WORD_OFFSET).contains(&skipped) => {
+                PROGRAM_OFFSET_TAGS[skipped - 1]
+            }
+            // Unreachable through the probe; the stable base tag still names
+            // the intake rather than inventing an offset.
+            Self::ProgramAt(_) => "program",
         }
     }
 }
@@ -325,8 +363,13 @@ impl StatsSource {
 /// crate parses — the same bytes are read as little-endian `u32` program words
 /// and [`program_translation_stats`] summarises them.
 ///
+/// The word path is probed for a bounded leading prefix: when offset 0 states
+/// no instruction, offsets 1..=`MAX_PROGRAM_WORD_OFFSET` are tried and the
+/// first one that decodes is used, with [`StatsSource::ProgramAt`] naming the
+/// words skipped.
+///
 /// `Err` is the class that refused both intakes. A summary is never fabricated
-/// for a payload with no decoded instruction.
+/// for a payload with no decoded instruction at any probed offset.
 pub fn stage_translation_summary(
     payload: &[u8],
     stage: &'static str,
@@ -345,12 +388,40 @@ pub fn stage_translation_summary(
     let Some(words) = stage_program_words(payload, wanted) else {
         return Err(reason);
     };
-    let stats = program_translation_stats(&words, stage);
-    if stats.instruction_count == 0 {
-        // Nothing decoded: a zero census is not a summary.
+    // A zero census at offset 0 is not a summary: probe a bounded prefix of
+    // envelope words for the first offset that decodes. Nothing that decodes
+    // anywhere is fabricated; nothing that decodes nowhere is reported.
+    let Some((stats, source)) = probe_program(&words, stage) else {
         return Err(reason);
+    };
+    Ok((stats, source))
+}
+
+/// The summary of the first offset in `0..=MAX_PROGRAM_WORD_OFFSET` whose
+/// decode states an instruction, with the intake that answered.
+///
+/// Offset 0 is the plain word path; a payload whose first words decode to
+/// nothing (the stage envelope's length, stage tag or hash before the code) is
+/// retried at 1, 2, ... up to the hard cap. The search is bounded to nine
+/// decodes and runs only when the caller already reached the word path (the
+/// container path never gets here), so it runs at most once per distinct
+/// payload through the stage-selection memo.
+///
+/// `None` when no probed offset decodes to a non-zero instruction count.
+fn probe_program(words: &[u32], stage: &'static str) -> Option<(TranslationStats, StatsSource)> {
+    for skipped in 0..=MAX_PROGRAM_WORD_OFFSET {
+        // A word offset past the end has no program: no later offset can.
+        let tail = words.get(skipped..)?;
+        let stats = program_translation_stats(tail, stage);
+        if stats.instruction_count != 0 {
+            let source = match skipped {
+                0 => StatsSource::Program,
+                skipped => StatsSource::ProgramAt(skipped),
+            };
+            return Some((stats, source));
+        }
     }
-    Ok((stats, StatsSource::Program))
+    None
 }
 
 /// The class a container that parses but carries no program of `stage`
@@ -395,9 +466,10 @@ fn words_of(code: &[u8]) -> Vec<u32> {
 /// vertex line: [`stage_translation_summary`] over `"vs"`.
 ///
 /// The returned line is the producer's [`TranslationStats::summary_line`]
-/// prefixed with `src=container` or `src=program`, so a reader knows the word
-/// paths counted every scalar and buffer read unbound (their `zero=` is
-/// over-counted). `Err` is the class that refused both intakes; a summary is
+/// prefixed with `src=container`, `src=program`, or `src=program+<n>` when the
+/// bounded probe skipped `n` envelope words before the code, so a reader knows
+/// the word paths counted every scalar and buffer read unbound (their `zero=`
+/// is over-counted). `Err` is the class that refused both intakes; a summary is
 /// never fabricated for a program with no decoded instructions.
 pub fn vertex_translation_summary(container: &[u8]) -> Result<String, StatsUnavailable> {
     let (stats, source) = stage_translation_summary(container, "vs")?;
@@ -1302,6 +1374,19 @@ mod tests {
         w
     }
 
+    /// A word no encoding accepts: a payload beginning with it decodes to no
+    /// instruction, the shape a stage envelope's leading length/tag/hash has
+    /// when it is not code.
+    const FILLER_WORD: u32 = 0xFFFF_FFFF;
+
+    /// [`fullscreen_vs`] behind `leading` envelope words, little-endian, as the
+    /// guest hands it over on the live path.
+    fn envelope(leading: usize) -> Vec<u8> {
+        let mut words = vec![FILLER_WORD; leading];
+        words.extend(fullscreen_vs());
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
     /// A `DXBC` container whose `DXIL` part is a console native blob (an
     /// `XBCH`-packed `FSSM`) carrying one program in `slot` (`0x28` vertex,
     /// `0x30` pixel) with `code`. Structurally what a title's console
@@ -1625,6 +1710,11 @@ mod tests {
         let summary = vertex_translation_summary(&container).expect("a summary");
         assert!(summary.starts_with("src=container "), "{summary}");
         assert!(summary.contains("clip=eval"), "{summary}");
+        // A container is never read as words, so the offset probe never runs on
+        // it: the intake is the container path, tag and all.
+        let (_, source) = stage_translation_summary(&container, "vs").expect("a summary");
+        assert_eq!(source, StatsSource::Container);
+        assert_eq!(source.name(), "container");
         // The same code through the word-only path: no layout, no stage data.
         assert_eq!(program_words(&container).unwrap(), fullscreen_vs());
     }
@@ -1659,6 +1749,74 @@ mod tests {
         let summary = vertex_translation_summary(&payload).expect("a summary");
         assert!(summary.starts_with("src=program "), "{summary}");
         assert!(summary.contains("clip=eval"), "{summary}");
+    }
+
+    /// Boot #62's live shape: the stage envelope carries leading words before
+    /// the code, so the decode at offset 0 states no instruction. The bounded
+    /// probe finds the program at 1, 3 and 8 words (and leaves offset 0 alone),
+    /// publishes the offset in the source tag, and evaluates the same live
+    /// clip-space corners from the words it found.
+    #[test]
+    fn a_stage_envelope_with_a_leading_prefix_decodes_at_the_first_program_word() {
+        let corners = Some([
+            [-1.0, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ]);
+        for skipped in [0usize, 1, 3, 8] {
+            let payload = envelope(skipped);
+            assert_eq!(
+                translation_stats_or_reason(&payload),
+                Err(StatsUnavailable::NotAContainer),
+                "{skipped}: the envelope really is not a container"
+            );
+            let (stats, source) = stage_translation_summary(&payload, "vs")
+                .unwrap_or_else(|why| panic!("{skipped} leading words: {why}"));
+            let expected_source = match skipped {
+                0 => StatsSource::Program,
+                skipped => StatsSource::ProgramAt(skipped),
+            };
+            assert_eq!(source, expected_source, "{skipped} leading words");
+            let expected_tag = match skipped {
+                0 => "program".to_string(),
+                skipped => format!("program+{skipped}"),
+            };
+            assert_eq!(source.name(), expected_tag, "{skipped} leading words");
+            assert_eq!(
+                stats.instruction_count,
+                fullscreen_vs().len() - 1,
+                "{skipped}: the program is found whole, nothing is counted twice"
+            );
+            assert_eq!(
+                stats.clip_eval, corners,
+                "{skipped}: the live words evaluate"
+            );
+            let summary = vertex_translation_summary(&payload).expect("a summary");
+            assert!(
+                summary.starts_with(&format!("src={expected_tag} ")),
+                "{skipped}: {summary}"
+            );
+            assert!(summary.contains("clip=eval"), "{skipped}: {summary}");
+        }
+    }
+
+    /// The probe is capped at eight words: nine leading words decode nowhere in
+    /// `0..=8`, so the class stays `not_a_container` and no row is invented.
+    #[test]
+    fn nine_leading_words_stay_not_a_container() {
+        let payload = envelope(MAX_PROGRAM_WORD_OFFSET + 1);
+        assert_eq!(
+            translation_stats_or_reason(&payload),
+            Err(StatsUnavailable::NotAContainer)
+        );
+        assert_eq!(
+            stage_translation_summary(&payload, "vs").unwrap_err(),
+            StatsUnavailable::NotAContainer
+        );
+        assert_eq!(
+            vertex_translation_summary(&payload).unwrap_err(),
+            StatsUnavailable::NotAContainer
+        );
     }
 
     /// A payload that is neither a container nor a whole number of program
@@ -1696,11 +1854,16 @@ mod tests {
         assert_eq!(stats.reads_smem_count, 1);
         assert_eq!(stats.unimplemented_op_count, 0);
 
-        // The same facts through the payload intake, with the source tag.
+        // The same facts through the payload intake, with the source tag. The
+        // pixel row is byte-identical to the offset-0 decode: the probe only
+        // runs when offset 0 states no instruction, and a fragment payload's
+        // row is unchanged by it.
         let payload: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let (stats, source) =
             stage_translation_summary(&payload, "ps").expect("the words are a pixel program");
         assert_eq!(source, StatsSource::Program);
+        assert_eq!(source.name(), "program");
+        assert_eq!(stats, program_translation_stats(&words, "ps"));
         assert_eq!(stats.exp_mrt0_en_mask, 0b1111);
         assert_eq!(stats.reads_texture_count, 2);
     }
