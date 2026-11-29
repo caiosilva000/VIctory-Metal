@@ -303,7 +303,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use lower::{POSITION_CHANNEL_UNSOURCED, POSITION_CHANNEL_UNSTORED, PositionRow, PositionSource};
 pub use sampler::StaticSampler;
-pub use stats::{TranslationStats, program_translation_stats, translation_stats};
+pub use stats::{
+    StatsUnavailable, TranslationStats, program_translation_stats, program_words, translation_stats,
+    translation_stats_or_reason, vertex_translation_summary,
+};
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,

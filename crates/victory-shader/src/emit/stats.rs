@@ -8,6 +8,16 @@
 //! never a path. [`translation_stats`] summarises a container; a caller that
 //! only holds the decoded program uses [`program_translation_stats`].
 //!
+//! A container the translation passes refuse is not silence: a boot has to
+//! know which seam refused it. [`StatsUnavailable`] is that class — not a
+//! container, not a vertex program, no program, or a refused translation — and
+//! [`translation_stats_or_reason`] carries it beside the summary.
+//! [`vertex_translation_summary`] is the whole report a pipeline publishes:
+//! the container path when it can state one, otherwise the container's decoded
+//! [`program_words`] through [`program_translation_stats`], with the line's
+//! `src=` tag saying which path produced it (the program path counts every
+//! load unbound, so its `zero=` is over-counted).
+//!
 //! # Where the numbers come from
 //!
 //! The instruction census is the decoder's (`gfx10::decode`: what the program
@@ -68,7 +78,7 @@ use crate::dxbc::{self, FourCC};
 use crate::gfx10::{self, Fields, Instruction, Operand};
 use crate::io;
 use crate::ir::{Inst, Program, Reg};
-use crate::native::{HwStage, RootParam, RootType};
+use crate::native::{HwStage, NativeProgram, RootParam, RootType};
 use crate::resource::{self, Resources};
 
 /// The most mnemonics [`TranslationStats::unimplemented_mnemonics`] keeps.
@@ -148,35 +158,101 @@ impl TranslationStats {
     }
 }
 
+/// Why no summary could be stated for a container: a small, bounded,
+/// asset-free class naming the seam that refused, so a caller publishes a
+/// reason instead of a bare `null`.
+///
+/// The names are stable (`[a-z_]` only) and bounded, so a census can carry one
+/// per pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsUnavailable {
+    /// The bytes are not a `DXBC` container this crate parses, or the container
+    /// carries no `DXIL`/`ACCC` part to read. Nothing in it is a console
+    /// program this crate can reach.
+    NotAContainer,
+    /// The container's first program of a stage the emitter lowers is a pixel,
+    /// compute, mesh or amplification program, not a vertex one.
+    NotAVertexProgram,
+    /// The container parses and carries a `DXIL`/`ACCC` part, but that part
+    /// holds no program of a stage the emitter lowers (a PC container: a real
+    /// DXIL module with no console program beside it), or the program carries
+    /// no code words.
+    NoProgram,
+    /// A program part was found, but a translation pass refused it: the IR or
+    /// range build, the resource tracker, I/O raising, or the decode.
+    TranslationFailed,
+}
+
+impl StatsUnavailable {
+    /// The stable, bounded class name a consumer publishes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NotAContainer => "not_a_container",
+            Self::NotAVertexProgram => "not_a_vertex_program",
+            Self::NoProgram => "no_program",
+            Self::TranslationFailed => "translation_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for StatsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// `None` when the container is not a shader this crate translates, or is not a
 /// vertex program. Mirrors [`super::position_sources`] in shape and cost model.
 pub fn translation_stats(container: &[u8]) -> Result<Option<TranslationStats>, ShaderError> {
-    let c = dxbc::Container::parse(container)?;
+    translation_stats_classified(container).map_err(|(_, error)| error)
+}
+
+/// [`translation_stats`] with the refusal classified, so a caller that reports
+/// what it could not read names the seam ([`StatsUnavailable`]) instead of a
+/// bare `null`.
+///
+/// `Ok(None)` is a container that parses and carries a program, but not a
+/// vertex one ([`StatsUnavailable::NotAVertexProgram`]'s reason).
+pub fn translation_stats_or_reason(
+    container: &[u8],
+) -> Result<Option<TranslationStats>, StatsUnavailable> {
+    translation_stats_classified(container).map_err(|(reason, _)| reason)
+}
+
+/// The classified summary: `Err` carries both the class a consumer publishes
+/// and the exact [`ShaderError`] [`translation_stats`] returns for it.
+fn translation_stats_classified(
+    container: &[u8],
+) -> Result<Option<TranslationStats>, (StatsUnavailable, ShaderError)> {
+    let c = dxbc::Container::parse(container).map_err(|e| (StatsUnavailable::NotAContainer, e))?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+        .ok_or((
+            StatsUnavailable::NotAContainer,
+            ShaderError::Malformed("no DXIL part"),
+        ))?;
+    let native = crate::native_programs(dxil.data)
+        .map_err(|e| (StatsUnavailable::TranslationFailed, e))?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
-            )
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute, mesh or amplification program",
-        })?;
+        .find(|p| lowered_stage(p.stage))
+        .ok_or((
+            StatsUnavailable::NoProgram,
+            ShaderError::Unsupported {
+                offset: 0,
+                what: "a container without a vertex, pixel, compute, mesh or amplification program",
+            },
+        ))?;
     if native.stage != HwStage::Vs {
         return Ok(None);
     }
+    let failed = |e| (StatsUnavailable::TranslationFailed, e);
     // The same three passes `emit::prepare` runs, in the same order.
     let code = native.patched_code();
-    let (p, st) = crate::range::build(&code, native.wave64, native.vgprs)?;
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
-    let decoded = gfx10::decode(&code)?;
+    let (p, st) = crate::range::build(&code, native.wave64, native.vgprs).map_err(failed)?;
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok()).map_err(failed)?;
+    let io = io::raise(&p, &native).map_err(failed)?;
+    let decoded = gfx10::decode(&code).map_err(failed)?;
     let ctx = Ctx {
         layout: &native.layout,
         res: Some(&res),
@@ -185,6 +261,94 @@ pub fn translation_stats(container: &[u8]) -> Result<Option<TranslationStats>, S
         wave64: native.wave64,
     };
     Ok(Some(collect(&decoded, &p, &ctx)))
+}
+
+/// The whole summary for a vertex container: the container path first
+/// ([`translation_stats_or_reason`]), and — when that path cannot state one —
+/// the decoded console program's own words ([`program_words`] through
+/// [`program_translation_stats`]), which need no root signature, resolver or
+/// stage data.
+///
+/// The returned line is the producer's [`TranslationStats::summary_line`]
+/// prefixed with `src=container` or `src=program`, so a reader knows the
+/// second path counted every scalar and buffer read unbound (its `zero=` is
+/// over-counted). `Err` is the class that refused both paths; a summary is
+/// never fabricated for a program with no decoded instructions.
+pub fn vertex_translation_summary(container: &[u8]) -> Result<String, StatsUnavailable> {
+    let source = |stats: &TranslationStats, source: &str| {
+        format!("src={source} {}", stats.summary_line())
+    };
+    // `Ok(None)`: the container's first lowered program is not a vertex one.
+    // A container that also carries a vertex program is still reachable
+    // through its words, so the program path is tried for that case too.
+    let reason = match translation_stats_or_reason(container) {
+        Ok(Some(stats)) => return Ok(source(&stats, "container")),
+        Ok(None) => StatsUnavailable::NotAVertexProgram,
+        Err(reason) => reason,
+    };
+    let Ok(words) = program_words(container) else {
+        return Err(reason);
+    };
+    let stats = program_translation_stats(&words, "vs");
+    if stats.instruction_count == 0 {
+        // Nothing decoded: a zero census is not a summary.
+        return Err(reason);
+    }
+    Ok(source(&stats, "program"))
+}
+
+/// The code words of the container's vertex console program: the same machine
+/// code [`translation_stats`] decodes, without the root signature, resource
+/// tracking or stage data a later pass can refuse.
+///
+/// This is the reach fallback for a vertex container the container path cannot
+/// summarise. The container's vertex program is selected by name, not by
+/// position, so a container carrying several still answers for its vertex
+/// stage. The words are all this path knows, so every load is unbound and
+/// [`program_translation_stats`] over-counts `zero=`.
+pub fn program_words(container: &[u8]) -> Result<Vec<u32>, StatsUnavailable> {
+    let programs = container_programs(container)?;
+    let native = programs
+        .iter()
+        .find(|p| p.stage == HwStage::Vs)
+        .ok_or(StatsUnavailable::NotAVertexProgram)?;
+    let code = native.patched_code();
+    let words: Vec<u32> = code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    if words.is_empty() {
+        return Err(StatsUnavailable::NoProgram);
+    }
+    Ok(words)
+}
+
+/// The container's programs of the stages the emitter lowers.
+fn container_programs(container: &[u8]) -> Result<Vec<NativeProgram>, StatsUnavailable> {
+    let c = dxbc::Container::parse(container).map_err(|_| StatsUnavailable::NotAContainer)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(StatsUnavailable::NotAContainer)?;
+    let programs = crate::native_programs(dxil.data)
+        .map_err(|_| StatsUnavailable::TranslationFailed)?
+        .into_iter()
+        .filter(|p| lowered_stage(p.stage))
+        .collect::<Vec<_>>();
+    if programs.is_empty() {
+        return Err(StatsUnavailable::NoProgram);
+    }
+    Ok(programs)
+}
+
+/// Whether the emitter lowers a program of this stage.
+fn lowered_stage(stage: HwStage) -> bool {
+    matches!(
+        stage,
+        HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
+    )
 }
 
 /// The same summary for a console program that has not been packed into a
@@ -992,6 +1156,119 @@ mod tests {
         w
     }
 
+    /// A `DXBC` container whose `DXIL` part is a console native blob (an
+    /// `XBCH`-packed `FSSM`) carrying one program in `slot` (`0x28` vertex,
+    /// `0x30` pixel) with `code`. Structurally what a title's console
+    /// container is before translation; synthetic words only.
+    fn console_container(kind: u16, slot: usize, code: &[u32]) -> Vec<u8> {
+        const SLOT_COUNT: u64 = 6;
+        const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+        const RECORD_SIZE: u64 = 0x54;
+        const RECORD_REGS: usize = 0x50;
+        // The pixel stage data is the larger one (its export patch table ends
+        // at 0x14c + 8 * 404); a vertex program reads only its first 0x18c.
+        const STAGE_DATA: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
+        const XDAT_OFFSET: usize = 0x18;
+        const NATIVE_KIND: u32 = 0x0d;
+        const FSSM_VERSION: u32 = 0x101;
+        const XBCH_VERSION: u32 = 3;
+
+        let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut payload = SLOT_COUNT.to_le_bytes().to_vec();
+        payload.resize(0x68, 0);
+        for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        }
+        let record = payload.len() as u64;
+        payload[slot..slot + 8].copy_from_slice(&record.to_le_bytes());
+        let code_at = record + RECORD_SIZE + STAGE_DATA as u64;
+        payload.extend_from_slice(&code_at.to_le_bytes());
+        payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&[0; 4]);
+        payload.extend_from_slice(&0u32.to_le_bytes()); // wave64
+        payload.resize(record as usize + RECORD_REGS, 0);
+        payload.extend_from_slice(&(8u32 | 31 << 20).to_le_bytes());
+        payload.extend_from_slice(&[0; STAGE_DATA]);
+        payload.extend_from_slice(&code);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+        let stream = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
+        let mut blob = b"XBCH".to_vec();
+        blob.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+        blob.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&stream);
+        container_with_native_blob(kind, &blob)
+    }
+
+    /// A `DXBC` container whose `DXIL` part carries a real DXIL module (a PC
+    /// container: the `DXIL` part holds no console program).
+    fn pc_container() -> Vec<u8> {
+        const XDAT_OFFSET: usize = 0x18;
+        let mut part = vec![0u8; XDAT_OFFSET];
+        let version = (1u32 << 16) | (6 << 4);
+        part[..4].copy_from_slice(&version.to_le_bytes());
+        part[8..12].copy_from_slice(b"DXIL");
+        let bitcode_at = part.len();
+        part.extend_from_slice(&[0x42; 1024]);
+        part[16..20].copy_from_slice(&((bitcode_at - 8) as u32).to_le_bytes());
+        part[20..24].copy_from_slice(&1024u32.to_le_bytes());
+        while part.len() % 4 != 0 {
+            part.push(0);
+        }
+        let dwords = (part.len() / 4) as u32;
+        part[4..8].copy_from_slice(&dwords.to_le_bytes());
+        dxbc::build(&[(FourCC::DXIL, &part)])
+    }
+
+    /// The `DXIL` part of a console container: a program header, an `XDAT`
+    /// index naming one packed native blob, and a four-byte bitcode tail.
+    fn container_with_native_blob(kind: u16, blob: &[u8]) -> Vec<u8> {
+        const XDAT_OFFSET: usize = 0x18;
+        const NATIVE_KIND: u32 = 0x0d;
+        let mut part = vec![0u8; XDAT_OFFSET];
+        let version = (u32::from(kind) << 16) | (6 << 4);
+        part[..4].copy_from_slice(&version.to_le_bytes());
+        part[8..12].copy_from_slice(b"DXIL");
+        part.extend_from_slice(b"XDAT");
+        part.extend_from_slice(&1u32.to_le_bytes());
+        part.extend_from_slice(&0x24u32.to_le_bytes());
+        let blob_at = part.len() + 12;
+        for value in [NATIVE_KIND, blob_at as u32, blob.len() as u32] {
+            part.extend_from_slice(&value.to_le_bytes());
+        }
+        part.extend_from_slice(blob);
+        let bitcode_at = part.len();
+        part.extend_from_slice(&[0; 4]);
+        part[16..20].copy_from_slice(&((bitcode_at - 8) as u32).to_le_bytes());
+        part[20..24].copy_from_slice(&4u32.to_le_bytes());
+        while part.len() % 4 != 0 {
+            part.push(0);
+        }
+        let dwords = (part.len() / 4) as u32;
+        part[4..8].copy_from_slice(&dwords.to_le_bytes());
+        dxbc::build(&[(FourCC::DXIL, &part)])
+    }
+
+    /// `s_branch` with a dword offset far past the end of the code: the
+    /// decode reads it and the IR build refuses it.
+    fn far_branch() -> u32 {
+        0xBF82_0000 | 0x7FFF
+    }
+
+    /// A vertex program whose `exp` names target 21: an export `io::raise`
+    /// refuses for a vertex stage, so the container path cannot summarise it
+    /// while its words still decode and count.
+    fn export_io_raise_refuses() -> Vec<u32> {
+        let mut words = vec![vop1(0x001, 1, 128)]; // v_mov_b32 v1, 0
+        words.extend(exp(21, 0b0001, false, true, [1, 2, 3, 4]));
+        words.push(S_ENDPGM);
+        words
+    }
+
     #[test]
     fn a_compressed_three_channel_pos0_export_reports_compr_and_en() {
         let mut words = vec![vop1(0x001, 1, 128), vop1(0x001, 2, 128)];
@@ -1099,5 +1376,110 @@ mod tests {
             translation_stats(b"not a container").unwrap_err(),
             ShaderError::NotDxbc
         );
+    }
+
+    /// The four seams are named, so a census never publishes a bare `null`.
+    #[test]
+    fn a_container_that_is_not_a_shader_is_the_not_a_container_class() {
+        assert_eq!(
+            translation_stats_or_reason(b"not a container"),
+            Err(StatsUnavailable::NotAContainer)
+        );
+        assert_eq!(
+            program_words(b"not a container"),
+            Err(StatsUnavailable::NotAContainer)
+        );
+        assert_eq!(StatsUnavailable::NotAContainer.name(), "not_a_container");
+    }
+
+    #[test]
+    fn a_pixel_container_is_the_not_a_vertex_program_class() {
+        let pixel = console_container(2, 0x30, &[S_ENDPGM]);
+        assert_eq!(
+            translation_stats_or_reason(&pixel),
+            Ok(None),
+            "a pixel container is parsed, just not a vertex program"
+        );
+        assert_eq!(
+            program_words(&pixel),
+            Err(StatsUnavailable::NotAVertexProgram)
+        );
+        assert_eq!(
+            vertex_translation_summary(&pixel).unwrap_err().name(),
+            "not_a_vertex_program"
+        );
+    }
+
+    #[test]
+    fn a_pc_container_with_no_console_program_is_the_no_program_class() {
+        let pc = pc_container();
+        assert_eq!(
+            translation_stats_or_reason(&pc),
+            Err(StatsUnavailable::NoProgram)
+        );
+        assert_eq!(program_words(&pc), Err(StatsUnavailable::NoProgram));
+        assert_eq!(
+            vertex_translation_summary(&pc).unwrap_err().name(),
+            "no_program"
+        );
+    }
+
+    #[test]
+    fn a_refused_translation_is_the_translation_failed_class() {
+        // The words decode, but the export names a target the vertex stage's
+        // I/O raising refuses.
+        let container = console_container(1, 0x28, &export_io_raise_refuses());
+        assert_eq!(
+            translation_stats_or_reason(&container),
+            Err(StatsUnavailable::TranslationFailed)
+        );
+        assert!(translation_stats(&container).is_err());
+        // A branch outside the code is the same class from the IR build.
+        let branched = console_container(1, 0x28, &[far_branch(), S_ENDPGM]);
+        assert_eq!(
+            translation_stats_or_reason(&branched),
+            Err(StatsUnavailable::TranslationFailed)
+        );
+    }
+
+    /// The reach fallback: the container path refuses the program, the decoded
+    /// words still count it, and the line says which path produced it.
+    #[test]
+    fn a_refused_container_still_summarises_from_its_program_words() {
+        let container = console_container(1, 0x28, &export_io_raise_refuses());
+        let words = program_words(&container).expect("the program's words are readable");
+        assert_eq!(words, export_io_raise_refuses());
+        let summary = vertex_translation_summary(&container)
+            .expect("the program path states the census the container path could not");
+        assert!(summary.starts_with("src=program "), "{summary}");
+        assert!(summary.contains("inst=3"), "{summary}");
+        assert!(summary.contains("clip=none"), "{summary}");
+        // Without the container's stage data the vertex id is not a named
+        // input here: the source tag is what tells a reader which path it was.
+        assert!(summary.contains("vid=-"), "{summary}");
+    }
+
+    #[test]
+    fn a_real_vertex_container_summarises_from_the_container_path() {
+        let container = console_container(1, 0x28, &fullscreen_vs());
+        let stats = translation_stats_or_reason(&container)
+            .expect("the container parses")
+            .expect("it is a vertex program");
+        // The two-word `exp` is one instruction; the terminator is the last.
+        assert_eq!(stats.instruction_count, fullscreen_vs().len() - 1);
+        assert_eq!(
+            stats.clip_eval,
+            Some([
+                [-1.0, -1.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0]
+            ]),
+            "the container's own layout and stage data evaluate the position"
+        );
+        let summary = vertex_translation_summary(&container).expect("a summary");
+        assert!(summary.starts_with("src=container "), "{summary}");
+        assert!(summary.contains("clip=eval"), "{summary}");
+        // The same code through the word-only path: no layout, no stage data.
+        assert_eq!(program_words(&container).unwrap(), fullscreen_vs());
     }
 }
