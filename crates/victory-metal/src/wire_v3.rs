@@ -798,6 +798,13 @@ pub struct VertexBuffer {
     pub length: u64,
 }
 
+/// Set on a wire vertex-buffer start slot to reserve Metal buffers 0–2
+/// for the converter's resource heap, sampler heap and argument buffer.
+pub const TRANSLATED_VERTEX_SLOTS: u16 = 0x8000;
+
+/// Offset from a translated pipeline's logical vertex slot to its Metal index.
+pub const TRANSLATED_VERTEX_SLOT_BASE: u8 = 3;
+
 /// A contiguous run of vertex-buffer bindings starting at `start_slot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexBufferSet {
@@ -829,6 +836,37 @@ pub struct IndexBufferBinding {
     pub length: u64,
     /// Element width.
     pub format: IndexFormat,
+}
+
+/// Stage of a complete translated USER_DATA block. These slots are outside
+/// the D3D12 root-parameter range and leave the Wire v3 payload unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum UserDataStage {
+    Vertex = 0xff00,
+    Fragment,
+    Mesh,
+    Object,
+    Compute,
+}
+
+impl UserDataStage {
+    /// Stage mask carried by a translated descriptor heap slice.
+    pub const fn mask(self) -> u16 {
+        1 << (self as u16 - Self::Vertex as u16)
+    }
+
+    /// Decodes a stage-specific root constants slot.
+    pub const fn from_slot(slot: u16) -> Option<Self> {
+        match slot {
+            0xff00 => Some(Self::Vertex),
+            0xff01 => Some(Self::Fragment),
+            0xff02 => Some(Self::Mesh),
+            0xff03 => Some(Self::Object),
+            0xff04 => Some(Self::Compute),
+            _ => None,
+        }
+    }
 }
 
 /// Inline root constants for one slot.
@@ -890,12 +928,38 @@ impl DescriptorTableEntryV3 {
     }
 }
 
+/// Wire V3 table sets at or above this value publish a translated heap slice.
+pub const TRANSLATED_HEAP_SET: u16 = 0xff00;
+
+/// Clears earlier slices for the same root slot before writing the first run.
+pub const TRANSLATED_HEAP_RESET: u16 = 0x8000;
+
+/// Encodes the stages and first descriptor index within a translated heap slice.
+pub const fn translated_heap_register(stages: u16, first_entry: u16) -> u16 {
+    (first_entry << 5) | stages
+}
+
+/// Decodes the stages and first descriptor index within a translated heap slice.
+pub(crate) const fn translated_heap_placement(register: u16) -> (u16, u16) {
+    (register & 0x1f, (register & !TRANSLATED_HEAP_RESET) >> 5)
+}
+
+/// First resource or sampler heap index assigned to a title root slot.
+/// Resource heap indices below this slice stay available to the title-memory map.
+pub const fn translated_heap_index(slot: u8, title_memory: bool) -> u32 {
+    // The page table can reference one pair per range with a two-entry null
+    // prefix. Keep these indices intact if a stage uses both mechanisms.
+    let reserved = if title_memory { 2 + 2 * (1 << 16) } else { 0 };
+    reserved + (slot as u32 + 1) * MAX_DESCRIPTOR_BINDINGS_V3 as u32
+}
+
 /// A descriptor table binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptorTableV3 {
-    /// Descriptor set index.
+    /// Descriptor set index. The translated heap namespace uses
+    /// `TRANSLATED_HEAP_SET + title root slot`.
     pub set: u16,
-    /// Base register of the table.
+    /// Base register of a declared table, or [`translated_heap_register`] for a heap slice.
     pub base_register: u16,
     /// Register kind.
     pub kind: DescriptorKind,

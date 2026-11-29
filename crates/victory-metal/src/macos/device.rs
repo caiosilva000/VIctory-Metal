@@ -42,7 +42,7 @@ use crate::transport::{MetalError, MetalTransport};
 use crate::wire::{self, Command, Reply, ReplyStatus, Submission};
 use crate::wire_v3::{
     BeginRenderPass, CommandV3, DescriptorKind, IndexFormat, LoadOp, PrimitiveTopology,
-    RasterizerState, StoreOp, SubmissionV3,
+    RasterizerState, StoreOp, SubmissionV3, UserDataStage,
 };
 
 /// How many executed list identities the v3 entry point remembers.
@@ -293,6 +293,7 @@ pub(crate) struct DeviceState {
     content_pipelines: HashMap<u64, crate::macos::registry::PipelineId>,
     /// Root-signature ABI registered for a content-hashed pipeline handle.
     abis: HashMap<u64, PipelineAbi>,
+    static_sampler_tables: HashMap<Vec<[u32; 10]>, StaticSamplerTable>,
     /// Lazily created host registries and the persistent residency set.
     texture_registry: Option<TextureRegistry>,
     pipeline_registry: Option<PipelineRegistry>,
@@ -1405,6 +1406,7 @@ impl DirectMetalTransport {
                 samplers: HashMap::new(),
                 content_pipelines: HashMap::new(),
                 abis: HashMap::new(),
+                static_sampler_tables: HashMap::new(),
                 texture_registry: None,
                 pipeline_registry: None,
                 residency: None,
@@ -3583,7 +3585,29 @@ pub enum ShaderStage {
     Compute,
 }
 
+impl From<UserDataStage> for ShaderStage {
+    fn from(stage: UserDataStage) -> Self {
+        match stage {
+            UserDataStage::Vertex => Self::Vertex,
+            UserDataStage::Fragment => Self::Fragment,
+            UserDataStage::Mesh => Self::Mesh,
+            UserDataStage::Object => Self::Object,
+            UserDataStage::Compute => Self::Compute,
+        }
+    }
+}
+
 impl ShaderStage {
+    const fn user_data_mask(self) -> u16 {
+        match self {
+            Self::Vertex => UserDataStage::Vertex.mask(),
+            Self::Fragment => UserDataStage::Fragment.mask(),
+            Self::Mesh => UserDataStage::Mesh.mask(),
+            Self::Object => UserDataStage::Object.mask(),
+            Self::Compute => UserDataStage::Compute.mask(),
+        }
+    }
+
     /// Whether the stage is part of a render encoder.
     pub const fn is_render(self) -> bool {
         !matches!(self, Self::Compute)
@@ -3673,6 +3697,33 @@ pub enum DescriptorTableSet {
 }
 
 impl PipelineAbi {
+    fn heap_stage_mask(&self) -> u16 {
+        [
+            ShaderStage::Vertex,
+            ShaderStage::Fragment,
+            ShaderStage::Mesh,
+            ShaderStage::Object,
+            ShaderStage::Compute,
+        ]
+        .into_iter()
+        .filter(|&stage| {
+            self.layout(stage)
+                .and_then(RootSignatureLayout::user_data_parameter)
+                .is_some()
+        })
+        .fold(0, |mask, stage| mask | stage.user_data_mask())
+    }
+
+    fn layout(&self, stage: ShaderStage) -> Option<&RootSignatureLayout> {
+        match stage {
+            ShaderStage::Vertex => self.vertex.as_ref(),
+            ShaderStage::Fragment => self.fragment.as_ref(),
+            ShaderStage::Mesh => self.mesh.as_ref(),
+            ShaderStage::Object => self.object.as_ref(),
+            ShaderStage::Compute => self.compute.as_ref(),
+        }
+    }
+
     /// ABI of a vertex/fragment graphics pipeline.
     pub fn graphics(
         vertex: Option<RootSignatureLayout>,
@@ -4247,6 +4298,75 @@ impl SamplerDesc {
     }
 }
 
+struct StaticSamplerTable {
+    buffer: ObjcObject,
+    _samplers: Vec<ObjcObject>,
+}
+
+impl StaticSamplerTable {
+    fn new(device: objc::Id, samplers: &[[u32; 10]]) -> Result<Self, MetalError> {
+        let _pool = AutoreleasePool::new();
+        let mut builder = DescriptorTableBuilder::new(DescriptorTableKind::Sampler);
+        let mut objects = Vec::with_capacity(samplers.len());
+        for &[filter, u, v, w, bias, anisotropy, comparison, border, min_lod, max_lod] in samplers {
+            let address_modes = [2, 3, 0, 5, 1];
+            let address_mode = |mode: u32| address_modes.get(mode.wrapping_sub(1) as usize).copied()
+                .ok_or(MetalError::InvalidArg("static sampler address mode is invalid"));
+            let [u, v, w] = [address_mode(u)?, address_mode(v)?, address_mode(w)?];
+            let min_lod = f32::from_bits(min_lod);
+            let max_lod = f32::from_bits(max_lod);
+            let reduction = filter & 0x180;
+            if min_lod.is_nan() || max_lod.is_nan() || min_lod > max_lod
+                || !f32::from_bits(bias).is_finite() || border > 2 || comparison > 8 || anisotropy > 16
+            {
+                return Err(MetalError::InvalidArg("static sampler fields are invalid"));
+            }
+            let class = objc::class(c"MTLSamplerDescriptor");
+            if class.is_null() {
+                return Err(MetalError::NotSupported("MTLSamplerDescriptor class is unavailable"));
+            }
+            // SAFETY: MTLSamplerDescriptor's new selector returns a retained descriptor.
+            let desc = ObjcObject::from_retained(unsafe { objc::msg_send_id_0(class, objc::sel(c"new")) })
+                .ok_or_else(|| MetalError::InternalError("failed to create a static sampler descriptor".into()))?;
+            let raw = desc.as_raw();
+            // SAFETY: All selectors target a live MTLSamplerDescriptor using the
+            // documented NSUInteger, BOOL or float argument type.
+            unsafe {
+                objc::msg_send_void_usize(raw, objc::sel(c"setMinFilter:"), ((filter >> 4) & 1) as usize);
+                objc::msg_send_void_usize(raw, objc::sel(c"setMagFilter:"), ((filter >> 2) & 1) as usize);
+                objc::msg_send_void_usize(raw, objc::sel(c"setMipFilter:"), 1 + (filter & 1) as usize);
+                objc::msg_send_void_usize(raw, objc::sel(c"setSAddressMode:"), u);
+                objc::msg_send_void_usize(raw, objc::sel(c"setTAddressMode:"), v);
+                objc::msg_send_void_usize(raw, objc::sel(c"setRAddressMode:"), w);
+                objc::msg_send_void_usize(raw, objc::sel(c"setBorderColor:"), border as usize);
+                objc::msg_send_void_u8(raw, objc::sel(c"setSupportArgumentBuffers:"), 1);
+                objc::msg_send_void_f32(raw, objc::sel(c"setLodMinClamp:"), min_lod.max(0.0));
+                objc::msg_send_void_f32(raw, objc::sel(c"setLodMaxClamp:"), max_lod.max(0.0));
+                if filter & 0x40 != 0 {
+                    objc::msg_send_void_usize(raw, objc::sel(c"setMaxAnisotropy:"), anisotropy.max(1) as usize);
+                }
+                if reduction == 0x80 && comparison > 0 {
+                    objc::msg_send_void_usize(raw, objc::sel(c"setCompareFunction:"), (comparison - 1) as usize);
+                }
+                if reduction >= 0x100 {
+                    let selector = objc::sel(c"setReductionMode:");
+                    if !objc::msg_send_responds_to(raw, selector) {
+                        return Err(MetalError::NotSupported("static sampler reduction mode is unavailable"));
+                    }
+                    objc::msg_send_void_usize(raw, selector, ((reduction >> 7) - 1) as usize);
+                }
+            }
+            // SAFETY: device and sampler descriptor are live. The returned state is retained.
+            let sampler = ObjcObject::from_retained(unsafe {
+                objc::msg_send_id_1(device, objc::sel(c"newSamplerStateWithDescriptor:"), raw)
+            }).ok_or_else(|| MetalError::InternalError("failed to create a static sampler state".into()))?;
+            builder.push_sampler_with_bias(resource_gpu_id(sampler.as_raw()), bias)?;
+            objects.push(sampler);
+        }
+        Ok(Self { buffer: new_argument_buffer(device, builder.bytes())?, _samplers: objects })
+    }
+}
+
 /// Why preparing a v3 submission stopped before any command buffer existed.
 enum PrepareAbort {
     /// A referenced pipeline, allocation, generation or surface is unknown.
@@ -4290,11 +4410,8 @@ struct PreparedArgumentBuffer {
     stage: ShaderStage,
     index: usize,
     buffer: ObjcObject,
-    /// The converter's implicit resource descriptor heap argument buffer.
-    ///
-    /// Bound at [`crate::macos::bindings::RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX`]
-    /// when a title-memory page table names heap indices.
-    heap: Option<ObjcObject>,
+    /// The converter's implicit resource and sampler heap buffers (0 and 1).
+    heaps: [Option<ObjcObject>; 2],
     /// Converted descriptor tables this argument buffer points at.
     ///
     /// Each table is its own `MTLBuffer`, and `AbiPending` is cleared as soon as
@@ -5660,7 +5777,9 @@ fn note_bound_root_views(pending: &AbiPending, pipeline_id: u64, abi: Option<&Pi
         }
         let vertex_declares = abi
             .and_then(|abi| abi.vertex.as_ref())
-            .is_some_and(|layout| abi_parameter_index(layout, binding).is_some());
+            .is_some_and(|layout| {
+                abi_parameter_index(ShaderStage::Vertex, layout, binding).is_some()
+            });
         if vertex_declares && !vertex_sampled {
             trace::note_root_view_words(pipeline_id, Some(&bytes), true);
             vertex_sampled = true;
@@ -6153,8 +6272,8 @@ fn push_draw_ops(
     ops: &mut Vec<PreparedRenderOp>,
     topology: PrimitiveType,
     rect_list: bool,
-    position: Option<(objc::Id, usize, u32)>,
-    corner_dynamic: bool,
+    position: Option<BoundVertex>,
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
     guest_topology: &'static str,
     vertex_start: usize,
     vertex_count: usize,
@@ -6175,12 +6294,12 @@ fn push_draw_ops(
         return Ok(());
     }
     match position {
-        Some((vertex_buffer, offset, stride)) if instance_count == 1 && base_instance == 0 => {
+        Some(position) if instance_count == 1 && base_instance == 0 => {
             ops.push(PreparedRenderOp::DrawRectList {
-                vertex_buffer,
-                offset,
-                stride,
-                slot: 0,
+                vertex_buffer: position.buffer,
+                offset: position.offset,
+                stride: position.stride,
+                slot: position.slot,
                 vertex_start,
                 vertex_count,
                 pipeline_id,
@@ -6189,6 +6308,8 @@ fn push_draw_ops(
             // The expansion's own bind asks the encoder whether the corner slot
             // is dynamic; this row records the same predicate so a boot can
             // compare the prediction with the encoded bind.
+            let corner_dynamic = u8::try_from(position.slot)
+                .is_ok_and(|slot| layout.is_some_and(|layout| layout.is_dynamic_slot(slot)));
             pipeline_pass_census::note_rect_list(pipeline_id, true, corner_dynamic);
             Ok(())
         }
@@ -6203,18 +6324,6 @@ fn push_draw_ops(
             Err(MetalError::InvalidArg(rect_list_census::REFUSAL_UNBOUND_POSITION))
         }
     }
-}
-
-/// Whether the guest's corner stream lives on a slot the pipeline installed as
-/// dynamic.
-///
-/// The rect-list expansion no longer needs this to encode correctly — it offers
-/// the wire pitch to the encoder's own
-/// [`crate::macos::vertex_layout::vertex_binding_selector`] decision — but the
-/// per-pipeline census still publishes whether the corner slot needed a
-/// draw-time stride, and both answers come from this one predicate.
-fn rect_corner_is_dynamic(layout: Option<&crate::macos::vertex_layout::VertexLayout>) -> bool {
-    layout.is_some_and(|layout| layout.is_dynamic_slot(0))
 }
 
 fn to_usize(value: u64) -> Result<usize, MetalError> {
@@ -6645,6 +6754,125 @@ enum PendingAbiBinding {
     },
 }
 
+struct PendingHeapSlice {
+    slot: u8,
+    first_entry: u16,
+    reset: bool,
+    stages: u16,
+    sampler: bool,
+    bytes: Vec<u8>,
+    resources: Vec<(objc::Id, usize)>,
+    sampled_textures: Vec<usize>,
+}
+
+impl PendingHeapSlice {
+    fn prepare(
+        state: &DeviceState,
+        allocations: &HashMap<(u64, u32), VmBufferId>,
+        table: &crate::wire_v3::DescriptorTableV3,
+        active_stages: u16,
+    ) -> Result<Self, PrepareAbort> {
+        let (stages, first_entry) = crate::wire_v3::translated_heap_placement(table.base_register);
+        if usize::from(first_entry) + table.bindings.len()
+            > crate::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3
+        {
+            return Err(
+                MetalError::InvalidArg("translated heap slice exceeds its reserved range").into(),
+            );
+        }
+        if stages == 0 || stages & !active_stages != 0 {
+            return Err(
+                MetalError::InvalidArg("translated heap slice has an invalid stage mask").into(),
+            );
+        }
+        let sampler = table.kind == DescriptorKind::Sampler;
+        let mut slice = Self {
+            slot: (table.set - crate::wire_v3::TRANSLATED_HEAP_SET) as u8,
+            first_entry,
+            reset: table.base_register & crate::wire_v3::TRANSLATED_HEAP_RESET != 0,
+            stages,
+            sampler,
+            bytes: Vec::with_capacity(table.bindings.len() * TEXTURE_DESCRIPTOR_BYTES),
+            resources: Vec::new(),
+            sampled_textures: Vec::new(),
+        };
+        let usage = if table.kind == DescriptorKind::Uav {
+            MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE
+        } else {
+            MTL_RESOURCE_USAGE_READ
+        };
+        for entry in &table.bindings {
+            use crate::wire_v3::DescriptorTableEntryV3;
+            let shape = match (entry, sampler) {
+                (DescriptorTableEntryV3::Sampler(_), true) => DescriptorTableKind::Sampler,
+                (DescriptorTableEntryV3::Texture(_), false) => DescriptorTableKind::Texture,
+                (DescriptorTableEntryV3::Buffer(_), false) => DescriptorTableKind::Unspecified,
+                _ => {
+                    return Err(MetalError::InvalidArg(
+                        "translated heap entry has the wrong heap kind",
+                    )
+                    .into());
+                }
+            };
+            let mut builder = DescriptorTableBuilder::new(shape);
+            encode_table_entry(
+                state,
+                allocations,
+                entry,
+                shape,
+                usage,
+                &mut builder,
+                &mut slice.resources,
+                &mut slice.sampled_textures,
+            )?;
+            slice.bytes.extend_from_slice(builder.bytes());
+        }
+        if table.kind != DescriptorKind::Srv {
+            slice.sampled_textures.clear();
+        }
+        Ok(slice)
+    }
+}
+
+fn translated_heap_buffer(
+    device: objc::Id,
+    slices: &[&PendingHeapSlice],
+    title_memory: bool,
+    title: Option<&crate::macos::title_memory::Binding>,
+) -> Result<Option<ObjcObject>, MetalError> {
+    if slices.is_empty() {
+        return Ok(title.and_then(|binding| retain_object(binding.heap)));
+    }
+    let offset = |slice: &PendingHeapSlice| {
+        (crate::wire_v3::translated_heap_index(slice.slot, title_memory) as usize
+            + usize::from(slice.first_entry))
+            * TEXTURE_DESCRIPTOR_BYTES
+    };
+    let end = slices
+        .iter()
+        .map(|slice| offset(slice) + slice.bytes.len())
+        .max()
+        .unwrap_or(0);
+    let mut bytes = vec![0; end];
+    if let Some(title) = title {
+        let len = title.heap_bytes as usize;
+        if len > offset(slices[0]) {
+            return Err(MetalError::InvalidArg(
+                "title-memory heap overlaps translated heap slices",
+            ));
+        }
+        let prefix = copy_readable_bytes(title.heap, 0, len).ok_or(MetalError::InvalidArg(
+            "title-memory heap is not CPU-readable",
+        ))?;
+        bytes[..len].copy_from_slice(&prefix);
+    }
+    for slice in slices {
+        let start = offset(slice);
+        bytes[start..start + slice.bytes.len()].copy_from_slice(&slice.bytes);
+    }
+    new_argument_buffer(device, &bytes).map(Some)
+}
+
 /// Root-signature bindings collected for the active pipeline, in wire order.
 ///
 /// The state is D3D12 root state: a write replaces the binding for its slot and
@@ -6654,6 +6882,7 @@ enum PendingAbiBinding {
 /// changes; every entry that survives is re-emitted at the next draw.
 #[derive(Default)]
 struct AbiPending {
+    heap_slices: Vec<PendingHeapSlice>,
     bindings: Vec<PendingAbiBinding>,
     /// Wire tables accepted inertly for the bound pipeline. D3D12 root state
     /// persists until overwritten, so an inert set stays visible on every
@@ -6685,10 +6914,14 @@ struct InertTableRecord {
 
 impl AbiPending {
     fn is_empty(&self) -> bool {
-        self.bindings.is_empty() && self.inert.is_empty() && self.source_drops.is_empty()
+        self.bindings.is_empty()
+            && self.heap_slices.is_empty()
+            && self.inert.is_empty()
+            && self.source_drops.is_empty()
     }
 
     fn clear(&mut self) {
+        self.heap_slices.clear();
         self.bindings.clear();
         self.inert.clear();
         self.source_drops.clear();
@@ -6776,6 +7009,13 @@ impl AbiPending {
         (unreachable, declared - bound, reason)
     }
 
+    fn set_heap_slice(&mut self, slice: PendingHeapSlice) {
+        self.heap_slices.retain(|old| {
+            old.slot != slice.slot || (!slice.reset && old.first_entry != slice.first_entry)
+        });
+        self.heap_slices.push(slice);
+    }
+
     /// Records one title write, replacing the previous value of its slot.
     fn set(&mut self, binding: PendingAbiBinding) {
         let key = binding.key();
@@ -6798,13 +7038,14 @@ impl AbiPending {
         // new layout may declare the parameter, but the wire table itself is
         // not retained. Drop the record so a stale miss cannot be reported as
         // this pipeline's inert table.
+        self.heap_slices.clear();
         self.inert.clear();
         self.source_drops.clear();
         let before = self.bindings.len();
         self.bindings.retain(|binding| {
             stages
                 .iter()
-                .any(|(_, layout)| abi_parameter_index(layout, binding).is_some())
+                .any(|(stage, layout)| abi_parameter_index(*stage, layout, binding).is_some())
         });
         before - self.bindings.len()
     }
@@ -7288,7 +7529,7 @@ fn encode_table_entry(
                     | DescriptorTableKind::Unspecified
             ) =>
         {
-            let (buffer, offset, _length) = resolve_buffer_range(
+            let (buffer, offset, length) = resolve_buffer_range(
                 state,
                 allocations,
                 binding.allocation_id,
@@ -7302,7 +7543,9 @@ fn encode_table_entry(
                 .ok_or(MetalError::InvalidArg(
                     "descriptor table address overflows u64",
                 ))?;
-            builder.push_address(address)?;
+            let length = u32::try_from(length)
+                .map_err(|_| MetalError::InvalidArg("descriptor buffer length exceeds 32 bits"))?;
+            builder.push_buffer_range(address, length)?;
             resources.push((buffer, usage));
         }
         _ => {
@@ -8123,8 +8366,14 @@ impl PendingAbiBinding {
                 partition,
                 ..
             } => (PendingAbiKind::Table, *wire_slot, *partition),
-            Self::Constants { slot, .. } => {
-                (PendingAbiKind::Constants, constants_block_key(slot), 0)
+            Self::Constants {
+                slot, wire_slot, ..
+            } => {
+                if user_data_stage(*wire_slot).is_some() {
+                    (PendingAbiKind::StageConstants, *wire_slot, 0)
+                } else {
+                    (PendingAbiKind::Constants, constants_block_key(slot), 0)
+                }
             }
             _ => (self.kind(), self.wire_slot(), 0),
         }
@@ -8148,6 +8397,7 @@ fn constants_block_key(slot: &RootParameterSlot) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PendingAbiKind {
     Constants,
+    StageConstants,
     RootView,
     Table,
 }
@@ -8178,7 +8428,19 @@ const MEMORY_SPACE_DEFAULT_BUDGET: usize = 1 << 20;
 /// reflection has no versioned signature map). When the triple is not declared
 /// — or a table's reflected triple is `u32::MAX` — the wire index is the
 /// deterministic identity, never a silent drop.
-fn abi_parameter_index(layout: &RootSignatureLayout, binding: &PendingAbiBinding) -> Option<usize> {
+fn abi_parameter_index(
+    stage: ShaderStage,
+    layout: &RootSignatureLayout,
+    binding: &PendingAbiBinding,
+) -> Option<usize> {
+    if let PendingAbiBinding::Constants { wire_slot, .. } = binding
+        && let Some(owner) = user_data_stage(*wire_slot)
+    {
+        return (stage == owner)
+            .then(|| layout.user_data_parameter())
+            .flatten()
+            .map(|(index, _)| index);
+    }
     let slot = binding.slot();
     // A split mixed table names its flattened parameter index explicitly: the
     // partition sits at the declared table parameter consecutive to the
@@ -8277,7 +8539,8 @@ fn root_slot_declares_argument(
 /// root view has no declared parameter of its own. Such an entry falls back to
 /// [`fallback_root_argument`] (the deterministic ladder) and is counted in
 /// [`DirectMetalTransport::plan_fallback_count`]. Only a signature that cannot
-/// express the argument at all is refused by name.
+/// express the argument at all is refused by name. Root views require an exact
+/// reflected identity once the active signature declares any root view.
 fn planned_root_parameter(
     transport: &DirectMetalTransport,
     abi: &PipelineAbi,
@@ -8294,7 +8557,10 @@ fn planned_root_parameter(
     // count the reroute; only a signature that cannot express the command's
     // kind still refuses (with the mismatched-plan reason).
     if entry.kind != site.kind {
-        return match fallback_root_argument(abi, wire_slot, site.kind) {
+        return match (site.kind != PlanArgumentKind::RootView)
+            .then(|| fallback_root_argument(abi, wire_slot, site.kind))
+            .flatten()
+        {
             Some(slot) => {
                 transport.count_plan_fallback();
                 note_plan_fallback(abi, pipeline_id, site.domain, wire_slot, entry, slot);
@@ -8378,6 +8644,16 @@ fn resolve_planned_argument(
     wire_slot: u16,
     kind: PlanArgumentKind,
 ) -> PlannedArgument {
+    if kind == PlanArgumentKind::RootView {
+        return abi
+            .layouts()
+            .find_map(|layout| {
+                layout.parameters().iter().map(parameter_slot).find(|slot| {
+                    root_slot_declares_argument(slot, entry.space, entry.register, kind)
+                })
+            })
+            .map_or(PlannedArgument::Unresolved, PlannedArgument::Declared);
+    }
     if let Some(slot) = declared_root_argument(abi, entry.space, entry.register, kind) {
         return PlannedArgument::Declared(slot);
     }
@@ -8614,6 +8890,45 @@ fn planned_constants_offset(plan: Option<&RootParameterPlan>, wire_slot: u16) ->
 /// truncated or dropped into a neighbouring value. It is a **declared**-write
 /// refusal, never the undeclared counter.
 const ROOT_CONSTANTS_NOT_WHOLE_DWORDS: &str = "root constants are not whole dwords";
+
+fn user_data_stage(slot: usize) -> Option<ShaderStage> {
+    UserDataStage::from_slot(u16::try_from(slot).ok()?).map(Into::into)
+}
+
+/// A stage-addressed write is a complete snapshot of its reflected block.
+fn stage_user_data_slot(
+    abi: &PipelineAbi,
+    wire_slot: u16,
+    bytes: &[u8],
+    domain: RootDomain,
+    mesh_family: bool,
+) -> Result<Option<RootParameterSlot>, MetalError> {
+    let Some(stage) = user_data_stage(usize::from(wire_slot)) else {
+        return Ok(None);
+    };
+    let valid_domain = match domain {
+        RootDomain::Compute => stage == ShaderStage::Compute,
+        RootDomain::Graphics if mesh_family => matches!(
+            stage,
+            ShaderStage::Mesh | ShaderStage::Object | ShaderStage::Fragment
+        ),
+        RootDomain::Graphics => matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment),
+    };
+    let parameter = valid_domain
+        .then(|| abi.layout(stage))
+        .flatten()
+        .and_then(RootSignatureLayout::user_data_parameter)
+        .map(|(_, parameter)| parameter)
+        .ok_or(MetalError::InvalidArg(
+            "stage USER_DATA has no unique reflected parameter",
+        ))?;
+    if bytes.len() != parameter.size() {
+        return Err(MetalError::InvalidArg(
+            "stage USER_DATA size disagrees with reflection",
+        ));
+    }
+    Ok(Some(parameter_slot(parameter)))
+}
 
 /// Writes one wire root-constants command into its declared parameter's block.
 ///
@@ -9574,7 +9889,9 @@ fn resolve_wire_root_argument(
     // that declare the same `(space, register)` identity are one declaration;
     // the widest declared size is kept, so the resolved block is never narrower
     // than a stage's own declaration.
-    if let Some(slot) = unique_declared_root_kind(abi, site.kind) {
+    if site.kind != PlanArgumentKind::RootView
+        && let Some(slot) = unique_declared_root_kind(abi, site.kind)
+    {
         return Ok(slot);
     }
     transport.count_legacy_root_binding();
@@ -9959,6 +10276,30 @@ fn accept_inert_undeclared_constants(
         trace::ROOT_REASON_NO_DECLARED_PARAMETER,
     );
     note_inert_root_argument(pipeline_id, domain, wire_slot, PlanArgumentKind::Constants);
+    true
+}
+
+/// An extra root view is inert only when the active layout has no view field.
+fn accept_inert_undeclared_root_view(
+    abi: &PipelineAbi,
+    pipeline_id: u64,
+    wire_slot: u16,
+    domain: RootDomain,
+) -> bool {
+    let kind = PlanArgumentKind::RootView;
+    if bindable_root_kind_count(abi, kind) != 0 {
+        return false;
+    }
+    note_root_argument_census(
+        abi,
+        pipeline_id,
+        domain,
+        wire_slot,
+        kind,
+        trace::OUTCOME_INERT,
+        trace::ROOT_REASON_NO_DECLARED_PARAMETER,
+    );
+    note_inert_root_argument(pipeline_id, domain, wire_slot, kind);
     true
 }
 
@@ -10620,6 +10961,7 @@ fn flush_abi(
     transport: &DirectMetalTransport,
     state: &mut DeviceState,
     stages: &[(ShaderStage, RootSignatureLayout)],
+    signature: Option<&RootParameterMap>,
     pending: &mut AbiPending,
 ) -> Result<
     (
@@ -10714,8 +11056,8 @@ fn flush_abi(
     // silently dropped.
     for binding in &pending.bindings {
         let mut declared = false;
-        for (_stage, layout) in stages {
-            if abi_parameter_index(layout, binding).is_some() {
+        for (stage, layout) in stages {
+            if abi_parameter_index(*stage, layout, binding).is_some() {
                 declared = true;
                 break;
             }
@@ -10731,10 +11073,10 @@ fn flush_abi(
 
     // Flattened indices each stage received a title binding for.
     let mut bound_per_stage: Vec<Vec<bool>> = Vec::with_capacity(stages.len());
-    for (_stage, layout) in stages {
+    for (stage, layout) in stages {
         let mut bound = vec![false; layout.parameters().len()];
         for binding in &pending.bindings {
-            if let Some(index) = abi_parameter_index(layout, binding) {
+            if let Some(index) = abi_parameter_index(*stage, layout, binding) {
                 bound[index] = true;
             }
         }
@@ -10772,13 +11114,37 @@ fn flush_abi(
         let mut resources: Vec<(objc::Id, usize)> = Vec::new();
         let mut tables: Vec<ObjcObject> = Vec::new();
         let mut sampled_textures: Vec<usize> = Vec::new();
+        let (sampler_slices, resource_slices): (Vec<_>, Vec<_>) = pending
+            .heap_slices
+            .iter()
+            .filter(|slice| slice.stages & stage.user_data_mask() != 0)
+            .partition(|slice| slice.sampler);
+        for slice in &resource_slices {
+            resources.extend(slice.resources.iter().copied());
+            for &texture in &slice.sampled_textures {
+                if !sampled_textures.contains(&texture) {
+                    sampled_textures.push(texture);
+                }
+            }
+        }
+        if *stage == ShaderStage::Fragment && !sampled_textures.is_empty() {
+            summary.fragment_texture_sources_bound = summary
+                .fragment_texture_sources_bound
+                .saturating_add(sampled_textures.len() as u32);
+            for &texture in &sampled_textures {
+                summary
+                    .fragment_textures
+                    .push(fragment_texture_info(texture));
+            }
+        }
+
         let mut stage_bytes: Option<(usize, Vec<u8>)> = None;
         // Cycle 30: the device addresses this stage's root buffer views name, so
         // the argument-buffer census can say whether a non-zero 8-byte word is a
         // pointer the stage itself declares. Addresses only; no payload.
         let mut view_addresses: Vec<u64> = Vec::new();
         for binding in &pending.bindings {
-            let Some(index) = abi_parameter_index(layout, binding) else {
+            let Some(index) = abi_parameter_index(*stage, layout, binding) else {
                 // The parameter belongs to another stage (root signatures are
                 // per-stage visible); it is not this stage's argument buffer.
                 continue;
@@ -10874,6 +11240,41 @@ fn flush_abi(
                             "descriptor table buffer retain returned null".to_string(),
                         )
                     })?);
+                }
+            }
+        }
+
+        let stage_visibility = match stage {
+            ShaderStage::Vertex => 1,
+            ShaderStage::Fragment => 5,
+            ShaderStage::Object => 6,
+            ShaderStage::Mesh => 7,
+            ShaderStage::Compute => 0,
+        };
+        if let Some(signature) = signature
+            && let Some((index, parameter)) = layout.parameters().iter().enumerate().next_back()
+            && parameter.kind() == RootParameterKind::DescriptorTable(DescriptorTableKind::Sampler)
+        {
+            let samplers: Vec<_> = signature.static_samplers(stage_visibility).collect();
+            if !samplers.is_empty() {
+                use std::collections::hash_map::Entry;
+                let table = match state.static_sampler_tables.entry(samplers) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let table = StaticSamplerTable::new(device, entry.key())?;
+                        entry.insert(table)
+                    }
+                };
+                let raw = table.buffer.as_raw();
+                builder.set_table_address(index, buffer_gpu_address(raw))?;
+                bound_per_stage[stage_index][index] = true;
+                resources.push((raw, MTL_RESOURCE_USAGE_READ));
+                tables.push(retain_object(raw).ok_or_else(|| {
+                    MetalError::InternalError("static sampler table retain returned null".into())
+                })?);
+                if *stage == ShaderStage::Fragment {
+                    summary.fragment_texture_sources_bound =
+                        summary.fragment_texture_sources_bound.saturating_add(1);
                 }
             }
         }
@@ -10991,7 +11392,7 @@ fn flush_abi(
                 if let Some(binding) = pending
                     .bindings
                     .iter()
-                    .find(|binding| abi_parameter_index(layout, binding) == Some(index))
+                    .find(|binding| abi_parameter_index(*stage, layout, binding) == Some(index))
                 {
                     match binding {
                         PendingAbiBinding::Constants { bytes, .. } => {
@@ -11155,8 +11556,11 @@ fn flush_abi(
                 u32::try_from(read).unwrap_or(u32::MAX),
                 u32::try_from(write).unwrap_or(u32::MAX),
             );
-            let mut textures = 0u32;
-            let mut samplers = 0u32;
+            let mut textures = resource_slices
+                .iter()
+                .map(|slice| slice.sampled_textures.len() as u32)
+                .sum::<u32>();
+            let mut samplers = sampler_slices.len() as u32;
             for parameter in layout.parameters() {
                 if let RootParameterKind::DescriptorTable(kind) = parameter.kind() {
                     match kind {
@@ -11190,7 +11594,6 @@ fn flush_abi(
                 },
             ));
         }
-        let mut heap = None;
         let mut title_owned = Vec::new();
         if title_parameters > 0 {
             let binding = title.as_ref().expect("counted title parameters");
@@ -11200,8 +11603,19 @@ fn flush_abi(
                     title_owned.push(object);
                 }
             }
-            heap = retain_object(binding.heap);
         }
+        let uses_title_memory = layout.parameters().iter().any(|parameter| {
+            parameter.space() == victory_shader::emit::MEMORY_SPACE && parameter.register() == 0
+        });
+        let title_heap = if title_parameters > 0 {
+            title.as_ref()
+        } else {
+            None
+        };
+        let heaps = [
+            translated_heap_buffer(device, &resource_slices, uses_title_memory, title_heap)?,
+            translated_heap_buffer(device, &sampler_slices, false, None)?,
+        ];
         // A stage with a declared parameter always receives its argument
         // buffer, even when nothing was title-written: the builder is
         // zero-filled, so the zero default is bound and counted as unbound. A
@@ -11215,7 +11629,7 @@ fn flush_abi(
             stage: *stage,
             index: layout.argument_buffer_index(),
             buffer,
-            heap,
+            heaps,
             tables,
             title: title_owned,
             resources: resources
@@ -11435,7 +11849,7 @@ fn flush_render_abi(
     // `flush_abi` keeps the ADR-058/ADR-060 empty-pending shortcut, but now
     // also fills the per-stage declared/inert counts before it takes it.
     let (buffers, bytes_ops, summary, argbuf, fragment_stage) =
-        flush_abi(transport, state, &stages, pending)?;
+        flush_abi(transport, state, &stages, abi.root_parameters.as_ref(), pending)?;
     for buffer in buffers {
         ops.push(PreparedRenderOp::ArgumentBuffer(buffer));
     }
@@ -11480,7 +11894,7 @@ fn flush_compute_abi(
         .into_iter()
         .map(|(stage, layout)| (stage, layout.clone()))
         .collect();
-    let (buffers, bytes_ops, summary, _, _) = flush_abi(transport, state, &stages, pending)?;
+    let (buffers, bytes_ops, summary, _, _) = flush_abi(transport, state, &stages, abi.root_parameters.as_ref(), pending)?;
     for buffer in buffers {
         ops.push(PreparedComputeOp::ArgumentBuffer(buffer));
     }
@@ -11863,14 +12277,25 @@ fn prepare_compute_segment(
                     ) {
                         continue;
                     }
-                    let slot = resolve_wire_root_argument(
-                        transport,
+                    let staged = stage_user_data_slot(
                         active,
-                        root_plan,
-                        current_pipeline_id,
                         constants.slot,
-                        RootArgumentSite::constants(RootDomain::Compute),
-                    )?;
+                        &constants.bytes,
+                        RootDomain::Compute,
+                        false,
+                    )
+                    .inspect_err(|_| transport.count_abi_refusal())?;
+                    let slot = match staged {
+                        Some(slot) => slot,
+                        None => resolve_wire_root_argument(
+                            transport,
+                            active,
+                            root_plan,
+                            current_pipeline_id,
+                            constants.slot,
+                            RootArgumentSite::constants(RootDomain::Compute),
+                        )?,
+                    };
                     if slot.kind() != RootParameterKind::Constants {
                         transport.count_abi_refusal();
                         let reason = non_constant_root_refusal(RootDomain::Compute);
@@ -11884,7 +12309,11 @@ fn prepare_compute_segment(
                         );
                         return Err(MetalError::InvalidArg(reason).into());
                     }
-                    let offset = planned_constants_offset(root_plan, constants.slot);
+                    let offset = if staged.is_some() {
+                        0
+                    } else {
+                        planned_constants_offset(root_plan, constants.slot)
+                    };
                     let overrun = root_constants_overrun_refusal(RootDomain::Compute);
                     if let Err(abort) = set_root_constants_block(
                         &mut pending,
@@ -11921,6 +12350,20 @@ fn prepare_compute_segment(
                     return Err(
                         MetalError::InvalidArg("descriptor table needs 1..=32 bindings").into(),
                     );
+                }
+                if table.set >= crate::wire_v3::TRANSLATED_HEAP_SET {
+                    let active = abi.as_ref().ok_or(MetalError::InvalidArg(
+                        "translated heap slice has no active ABI",
+                    ))?;
+                    if active.heap_stage_mask() != 0 {
+                        pending.set_heap_slice(PendingHeapSlice::prepare(
+                            state,
+                            allocations,
+                            table,
+                            active.heap_stage_mask(),
+                        )?);
+                    }
+                    continue;
                 }
                 if let Some(active) = abi.as_ref() {
                     // The plan entry wins; without one the deterministic
@@ -11978,6 +12421,16 @@ fn prepare_compute_segment(
                 }
             }
             CommandV3::SetRootBufferView(view) => {
+                if let Some(active) = abi.as_ref()
+                    && accept_inert_undeclared_root_view(
+                        active,
+                        current_pipeline_id,
+                        view.slot,
+                        RootDomain::Compute,
+                    )
+                {
+                    continue;
+                }
                 let (buffer, offset, _length) = resolve_buffer_range(
                     state,
                     allocations,
@@ -12703,7 +13156,7 @@ fn build_render_ops(
     // drawn as triangles. `rect_position` is the binding a rect-list draw
     // samples its three corners from: buffer, byte offset and stride.
     let mut rect_list = false;
-    let mut rect_position: Option<(objc::Id, usize, u32)> = None;
+    let mut rect_position: Option<BoundVertex> = None;
     // ADR-053: the viewport/scissor a traced draw ran with.
     let mut viewport_rect: Option<[u32; 4]> = None;
     let mut scissor_rect: Option<[u32; 4]> = None;
@@ -13272,6 +13725,20 @@ fn build_render_ops(
                         );
                     }
                 }
+                let translated = set.start_slot & crate::wire_v3::TRANSLATED_VERTEX_SLOTS != 0;
+                let logical_start = set.start_slot & !crate::wire_v3::TRANSLATED_VERTEX_SLOTS;
+                let physical_start = usize::from(logical_start)
+                    + if translated {
+                        usize::from(crate::wire_v3::TRANSLATED_VERTEX_SLOT_BASE)
+                    } else {
+                        0
+                    };
+                if translated && physical_start + set.buffers.len() > 31 {
+                    return Err(MetalError::InvalidArg(
+                        "translated vertex slot exceeds Metal's limit",
+                    )
+                    .into());
+                }
                 let bindings = set
                     .buffers
                     .iter()
@@ -13286,7 +13753,7 @@ fn build_render_ops(
                             buffer.length,
                         )
                         .ok_or(PrepareAbort::UnknownHandle)?;
-                        let slot = usize::from(set.start_slot)
+                        let slot = physical_start
                             .checked_add(offset)
                             .ok_or(MetalError::InvalidArg("vertex buffer slot overflows usize"))?;
                         Ok(BoundVertex {
@@ -13301,10 +13768,8 @@ fn build_render_ops(
                     })
                     .collect::<Result<Vec<_>, PrepareAbort>>()?;
                 // ADR-065: a rect-list draw reads its corners from slot 0.
-                if set.start_slot == 0 {
-                    rect_position = bindings
-                        .first()
-                        .map(|binding| (binding.buffer, binding.offset, set.buffers[0].stride));
+                if logical_start == 0 {
+                    rect_position = bindings.first().copied();
                 }
                 probe_vertex_buffers = bindings
                     .iter()
@@ -13371,14 +13836,25 @@ fn build_render_ops(
                     // identity when the guest sent one), then write the bytes
                     // at the reflected constant slot (inline in the top-level
                     // argument buffer, or a dedicated setBytes index).
-                    let slot = resolve_wire_root_argument(
-                        transport,
+                    let staged = stage_user_data_slot(
                         active,
-                        root_plan,
-                        current_pipeline_id,
                         constants.slot,
-                        RootArgumentSite::constants(RootDomain::Graphics),
-                    )?;
+                        &constants.bytes,
+                        RootDomain::Graphics,
+                        mesh_pipeline.is_some(),
+                    )
+                    .inspect_err(|_| transport.count_abi_refusal())?;
+                    let slot = match staged {
+                        Some(slot) => slot,
+                        None => resolve_wire_root_argument(
+                            transport,
+                            active,
+                            root_plan,
+                            current_pipeline_id,
+                            constants.slot,
+                            RootArgumentSite::constants(RootDomain::Graphics),
+                        )?,
+                    };
                     if slot.kind() != RootParameterKind::Constants {
                         transport.count_abi_refusal();
                         let reason = non_constant_root_refusal(RootDomain::Graphics);
@@ -13392,7 +13868,11 @@ fn build_render_ops(
                         );
                         return Err(MetalError::InvalidArg(reason).into());
                     }
-                    let offset = planned_constants_offset(root_plan, constants.slot);
+                    let offset = if staged.is_some() {
+                        0
+                    } else {
+                        planned_constants_offset(root_plan, constants.slot)
+                    };
                     let overrun = root_constants_overrun_refusal(RootDomain::Graphics);
                     if let Err(abort) = set_root_constants_block(
                         &mut pending,
@@ -13429,6 +13909,20 @@ fn build_render_ops(
                     return Err(
                         MetalError::InvalidArg("descriptor table needs 1..=32 bindings").into(),
                     );
+                }
+                if table.set >= crate::wire_v3::TRANSLATED_HEAP_SET {
+                    let active = abi.as_ref().ok_or(MetalError::InvalidArg(
+                        "translated heap slice has no active ABI",
+                    ))?;
+                    if active.heap_stage_mask() != 0 {
+                        pending.set_heap_slice(PendingHeapSlice::prepare(
+                            state,
+                            allocations,
+                            table,
+                            active.heap_stage_mask(),
+                        )?);
+                    }
+                    continue;
                 }
                 if let Some(active) = abi.as_ref() {
                     // The plan entry wins; without one the deterministic
@@ -13508,6 +14002,16 @@ fn build_render_ops(
                 }
             }
             CommandV3::SetRootBufferView(view) => {
+                if let Some(active) = abi.as_ref()
+                    && accept_inert_undeclared_root_view(
+                        active,
+                        current_pipeline_id,
+                        view.slot,
+                        RootDomain::Graphics,
+                    )
+                {
+                    continue;
+                }
                 let (buffer, offset, _length) = resolve_buffer_range(
                     state,
                     allocations,
@@ -13738,7 +14242,7 @@ fn build_render_ops(
                     topology,
                     rect_list,
                     rect_position,
-                    rect_corner_is_dynamic(active_layout.as_ref()),
+                    active_layout.as_ref(),
                     probe_topology_word,
                     draw.start_vertex as usize,
                     draw.vertex_count as usize,
@@ -13837,7 +14341,7 @@ fn build_render_ops(
                     topology,
                     rect_list,
                     rect_position,
-                    rect_corner_is_dynamic(active_layout.as_ref()),
+                    active_layout.as_ref(),
                     probe_topology_word,
                     draw.start_vertex as usize,
                     draw.vertex_count_per_instance as usize,
@@ -15733,13 +16237,10 @@ impl DirectMetalTransport {
                                         0,
                                         argument_buffer.index,
                                     );
-                                    if let Some(heap) = &argument_buffer.heap {
-                                        objc::msg_send_set_buffer(
-                                            enc,
-                                            heap.as_raw(),
-                                            0,
-                                            crate::macos::bindings::RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
-                                        );
+                                    for (index, heap) in argument_buffer.heaps.iter().enumerate() {
+                                        if let Some(heap) = heap {
+                                            objc::msg_send_set_buffer(enc, heap.as_raw(), 0, index);
+                                        }
                                     }
                                     for resource in &argument_buffer.resources {
                                         objc::msg_send_use_resource(
@@ -15834,7 +16335,7 @@ impl DirectMetalTransport {
                         if let PreparedComputeOp::ArgumentBuffer(argument_buffer) = op {
                             staged.extend(argument_buffer.title);
                             staged.push(argument_buffer.buffer);
-                            staged.extend(argument_buffer.heap);
+                            staged.extend(argument_buffer.heaps.into_iter().flatten());
                             staged.extend(argument_buffer.tables);
                         }
                     }
@@ -15889,7 +16390,7 @@ impl DirectMetalTransport {
                                 if let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op {
                                     staged.extend(argument_buffer.title);
                                     staged.push(argument_buffer.buffer);
-                                    staged.extend(argument_buffer.heap);
+                                    staged.extend(argument_buffer.heaps.into_iter().flatten());
                                     staged.extend(argument_buffer.tables);
                                 }
                             }
@@ -16027,12 +16528,14 @@ impl DirectMetalTransport {
                                         argument_buffer.buffer.as_raw(),
                                         argument_buffer.index,
                                     )?;
-                                    if let Some(heap) = &argument_buffer.heap {
-                                        encoder.bind_argument_buffer(
-                                        argument_buffer.stage,
-                                        heap.as_raw(),
-                                        crate::macos::bindings::RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
-                                    )?;
+                                    for (index, heap) in argument_buffer.heaps.iter().enumerate() {
+                                        if let Some(heap) = heap {
+                                            encoder.bind_argument_buffer(
+                                                argument_buffer.stage,
+                                                heap.as_raw(),
+                                                index,
+                                            )?;
+                                        }
                                     }
                                     for resource in &argument_buffer.resources {
                                         // SAFETY: the resource is a live Metal
@@ -16309,7 +16812,7 @@ impl DirectMetalTransport {
                             if let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op {
                                 staged.extend(argument_buffer.title);
                                 staged.push(argument_buffer.buffer);
-                                staged.extend(argument_buffer.heap);
+                                staged.extend(argument_buffer.heaps.into_iter().flatten());
                                 staged.extend(argument_buffer.tables);
                             }
                         }
@@ -17108,7 +17611,11 @@ fn substitute_table_texture(
     to: u64,
 ) -> usize {
     let mut replaced = 0usize;
-    for table in &argument_buffer.tables {
+    for table in argument_buffer
+        .tables
+        .iter()
+        .chain(argument_buffer.heaps[0].iter())
+    {
         // SAFETY: `table` is a live shared-storage `MTLBuffer`.
         let length = unsafe { objc::msg_send_usize_0(table.as_raw(), objc::sel(c"length")) };
         // SAFETY: a shared-storage buffer exposes `contents` for `length` bytes.
@@ -17580,6 +18087,17 @@ fn encode_indirect_render_segment(
                         0,
                         argument_buffer.index,
                     );
+                    for (index, heap) in argument_buffer.heaps.iter().enumerate() {
+                        if let Some(heap) = heap {
+                            msg_send_set_stage_buffer(
+                                enc,
+                                argument_buffer.stage,
+                                heap.as_raw(),
+                                0,
+                                index,
+                            );
+                        }
+                    }
                     for resource in &argument_buffer.resources {
                         msg_send_use_resource_stages(
                             enc,
@@ -18763,8 +19281,8 @@ mod tests {
     fn a_declared_user_data_block_is_applied_at_its_reflected_offset() {
         use super::{
             AbiPending, PendingAbiBinding, PipelineAbi, ROOT_CONSTANTS_NOT_WHOLE_DWORDS,
-            RootDomain, abi_parameter_index, bindable_root_kind_count, planned_constants_offset,
-            root_constants_overrun_refusal, set_root_constants_block,
+            RootDomain, ShaderStage, abi_parameter_index, bindable_root_kind_count,
+            planned_constants_offset, root_constants_overrun_refusal, set_root_constants_block,
         };
         use crate::macos::bindings::{
             ArgumentBufferBuilder, ReflectedStage, RootParameterKind, RootParameterSlot,
@@ -18795,7 +19313,7 @@ mod tests {
             bytes: words.clone(),
         };
         assert_eq!(
-            abi_parameter_index(&layout, &binding),
+            abi_parameter_index(ShaderStage::Fragment, &layout, &binding),
             Some(0),
             "the wire write resolves to the declared constants parameter"
         );
@@ -22135,12 +22653,8 @@ mod plan_fallback_tests {
         }
     }
 
-    /// A planned root view whose translated identity the bound signature does
-    /// not declare falls back to the unique declared view of that kind.
     #[test]
-    fn an_undeclared_planned_view_falls_back_to_the_unique_declared_view() {
-        // The render signature of Boot #44b: one constants block plus a lowered
-        // view at an identity the plan did not name.
+    fn an_undeclared_planned_view_is_refused_even_with_one_declared_view() {
         let abi = PipelineAbi::graphics(
             Some(layout(ReflectedStage::Vertex, &[constants(48, 0, 0)])),
             Some(layout(
@@ -22151,23 +22665,15 @@ mod plan_fallback_tests {
                 ],
             )),
         );
-        // Title slot 7 names a view in space 1 register 0; the signature has no
-        // such parameter, but exactly one view exists.
         let plan = entry(7, 1, PlanArgumentKind::RootView, 0);
-        match resolve_planned_argument(&abi, &plan, 7, PlanArgumentKind::RootView) {
-            PlannedArgument::Fallback(slot) => {
-                assert_eq!(slot.kind(), RootParameterKind::ShaderResourceView);
-                assert_eq!((slot.space(), slot.register()), (3, 5));
-            }
-            other => panic!("the view must be rerouted onto the declared view: {other:?}"),
-        }
+        assert_eq!(
+            resolve_planned_argument(&abi, &plan, 7, PlanArgumentKind::RootView),
+            PlannedArgument::Unresolved,
+        );
     }
 
-    /// The register step of the ladder comes first: a declared view whose
-    /// register is the wire slot is the reroute target even when another view of
-    /// the same kind exists.
     #[test]
-    fn the_register_step_wins_over_the_unique_view() {
+    fn a_planned_view_cannot_fall_back_to_the_wire_slot_register() {
         let abi = PipelineAbi::graphics(
             None,
             Some(layout(
@@ -22179,13 +22685,10 @@ mod plan_fallback_tests {
             )),
         );
         let plan = entry(0, 1, PlanArgumentKind::RootView, 9);
-        match resolve_planned_argument(&abi, &plan, 0, PlanArgumentKind::RootView) {
-            PlannedArgument::Fallback(slot) => {
-                assert_eq!(slot.kind(), RootParameterKind::UnorderedAccessView);
-                assert_eq!((slot.space(), slot.register()), (4, 0));
-            }
-            other => panic!("the register step must bind the wire slot's view: {other:?}"),
-        }
+        assert_eq!(
+            resolve_planned_argument(&abi, &plan, 0, PlanArgumentKind::RootView),
+            PlannedArgument::Unresolved,
+        );
     }
 
     /// A signature with no parameter of the command's kind cannot express the

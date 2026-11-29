@@ -12,11 +12,6 @@
 
 use std::mem::offset_of;
 
-#[cfg(windows)]
-use std::collections::HashMap;
-#[cfg(windows)]
-use std::sync::{LazyLock, Mutex};
-
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -1640,6 +1635,13 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64) {
             view,
             victory_shader::emit::ROOT_CBV_SPACE as u16,
         );
+        if result.is_ok() {
+            producer.record_user_data_view(
+                crate::native_metal::producer::RootSignatureStage::Compute,
+                slot,
+                address,
+            );
+        }
         recorded = Some(result.is_ok());
         result
     });
@@ -1702,6 +1704,13 @@ fn bind_graphics_root_view(this: This, slot: u32, address: u64) {
             view,
             victory_shader::emit::ROOT_CBV_SPACE as u16,
         );
+        if result.is_ok() {
+            producer.record_user_data_view(
+                crate::native_metal::producer::RootSignatureStage::Graphics,
+                slot,
+                address,
+            );
+        }
         recorded = Some(result.is_ok());
         result
     });
@@ -2617,6 +2626,115 @@ fn buffer_entry(
     ))
 }
 
+/// Publishes the live descriptors a stage reads beyond a table's first typed run.
+#[cfg(windows)]
+fn publish_translated_table_entries(
+    this: This,
+    domain: crate::native_metal::producer::RootSignatureStage,
+) {
+    use crate::native_metal::bindings::{self, DescriptorEntry, DescriptorSlot};
+    use crate::native_metal::queue;
+    use victory_metal::wire_v3::DescriptorKind;
+
+    let mut requests = Vec::new();
+    with_metal(this, |producer| {
+        requests = producer.translated_table_requests(domain);
+        Ok(())
+    });
+    if requests.is_empty() {
+        return;
+    }
+    let Some(resolver) = bindings::resolver() else {
+        return;
+    };
+    let upload_slot = metal_uploads(this);
+    let heaps = active_descriptor_heaps(this);
+    for (root, index, handle) in requests {
+        let bound = heaps.as_ref()
+            .and_then(|heaps| bindings::heap_for_handle(heaps, handle))
+            .map(|(heap, samplers)| (samplers, heap.stride));
+        let slot = if heaps.is_none() || bound.is_some() {
+            read_descriptor_slot(bound, handle).slot
+        } else {
+            DescriptorSlot::Empty
+        };
+        let (kind, entry) = match slot {
+            DescriptorSlot::Live(kind, view) => (kind, DescriptorEntry::Buffer(view)),
+            DescriptorSlot::Texture(kind, texture) => (kind, DescriptorEntry::Texture(texture)),
+            DescriptorSlot::Sampler(sampler) => {
+                (DescriptorKind::Sampler, DescriptorEntry::Sampler(sampler))
+            }
+            DescriptorSlot::Empty
+            | DescriptorSlot::Unresolvable("a raw RDNA 2 buffer descriptor is empty") => {
+                with_metal(this, |producer| {
+                    producer.record_translated_table_entry(domain, root, index, None);
+                    Ok(())
+                });
+                continue;
+            }
+            DescriptorSlot::Unresolvable(why) => {
+                refuse_unresolved(this, "a translated table entry could not be resolved", why);
+                return;
+            }
+        };
+        let resolved = match bindings::descriptor_table_typed(
+            &*resolver,
+            handle,
+            root,
+            root,
+            kind,
+            &[entry],
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                refuse_unresolved(
+                    this,
+                    "a translated table entry could not be resolved",
+                    error,
+                );
+                return;
+            }
+        };
+        let (table, tokens) = resolved.into_parts();
+        if let Err(error) = bindings::require_registered_handles(
+            &table,
+            queue::texture_registered,
+            queue::sampler_registered,
+        ) {
+            bindings::retire_all(&*resolver, &tokens);
+            refuse_unregistered(
+                this,
+                "a translated table names an unregistered resource",
+                error,
+            );
+            return;
+        }
+        if let Some(buffer) = table.bindings[0].as_buffer()
+            && let Err(error) = queue::register_allocation_entry(buffer.allocation_id)
+        {
+            bindings::retire_all(&*resolver, &tokens);
+            refuse_unregistered(
+                this,
+                "a translated table names an unregistered allocation",
+                error,
+            );
+            return;
+        }
+
+        let texture_handles = table_texture_handles(&table);
+        let result = with_metal(this, |producer| {
+            flush_dirty_texture_uploads(producer, &texture_handles, upload_slot);
+            producer.record_translated_table_entry(domain, root, index, Some(table));
+            Ok(())
+        });
+        if matches!(result, MetalRun::Forwarded) {
+            retain_on_list(this, &tokens);
+        } else {
+            bindings::retire_all(&*resolver, &tokens);
+        }
+    }
+}
+
 /// Resolves and records a graphics descriptor table, pinning every referenced
 /// buffer's guest backing until the queue retires the list.
 ///
@@ -2726,6 +2844,14 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
             flush_dirty_texture_uploads(producer, &texture_handles, slot);
         }
         let result = producer.set_graphics_descriptor_table_at(table, space);
+        if result.is_ok() {
+            producer.record_user_data_table(
+                crate::native_metal::producer::RootSignatureStage::Graphics,
+                slot,
+                handle,
+                run.outcome.null_leading(),
+            );
+        }
         recorded = Some(result.is_ok());
         result
     });
@@ -2851,11 +2977,21 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
             flush_dirty_texture_uploads(producer, &texture_handles, slot);
         }
         let result = producer.set_compute_descriptor_table_at(table, space);
+        if result.is_ok() {
+            producer.record_user_data_table(
+                crate::native_metal::producer::RootSignatureStage::Compute,
+                slot,
+                handle,
+                run.outcome.null_leading(),
+            );
+        }
         recorded = Some(result.is_ok());
         result
     });
     match recorded {
-        Some(true) => retain_on_list(this, &tokens),
+        Some(true) => {
+            retain_on_list(this, &tokens);
+        }
         _ => bindings::retire_all(&*resolver, &tokens),
     }
 }
@@ -4942,29 +5078,15 @@ fn set_native_pipeline(list: This, pipeline: This) {
         return;
     }
     let stages = crate::pipeline::stage_names(pipeline);
-    // The translated signature has one constants parameter per stage; where
-    // each title slot's words belong inside it comes from the pipeline's
-    // console root layout, so declare it with the pipeline selection.
-    let constants = native_constants_layout(pipeline);
     if stages.iter().all(|stage| *stage == "compute") {
         match crate::pipeline::native_pipeline(pipeline) {
-            Ok(id) => {
+            Ok(pipeline) => {
                 with_metal(list, |producer| {
-                    let merged = NativeConstantsLayout::merged(&constants.compute);
-                    producer.declare_root_constant_layout(
+                    producer.bind_stage_user_data(
                         crate::native_metal::producer::RootSignatureStage::Compute,
-                        &merged,
+                        pipeline.user_data,
                     );
-                    producer.declare_root_constant_block_size(
-                        crate::native_metal::producer::RootSignatureStage::Compute,
-                        constants.compute_user_data_dwords,
-                    );
-                    crate::native_metal::pso::note_declared_constants(
-                        id,
-                        "compute",
-                        &constants.compute,
-                    );
-                    producer.set_compute_pipeline(id)
+                    producer.set_compute_pipeline(pipeline.id)
                 });
             }
             Err(error) => {
@@ -4985,22 +5107,13 @@ fn set_native_pipeline(list: This, pipeline: This) {
         ("graphics", OP_SET_GRAPHICS_PIPELINE)
     };
     match crate::pipeline::native_pipeline(pipeline) {
-        Ok(id) => {
+        Ok(registered) => {
+            let id = registered.id;
             tracing::info!(?pipeline, stage, id, "native pipeline registered");
             with_metal(list, |producer| {
-                let merged = NativeConstantsLayout::merged(&constants.graphics);
-                producer.declare_root_constant_layout(
+                producer.bind_stage_user_data(
                     crate::native_metal::producer::RootSignatureStage::Graphics,
-                    &merged,
-                );
-                producer.declare_root_constant_block_size(
-                    crate::native_metal::producer::RootSignatureStage::Graphics,
-                    constants.graphics_user_data_dwords,
-                );
-                crate::native_metal::pso::note_declared_constants(
-                    id,
-                    "graphics",
-                    &constants.graphics,
+                    registered.user_data,
                 );
                 if stage == "mesh" {
                     producer.set_mesh_pipeline(id)
@@ -5033,122 +5146,6 @@ fn set_native_pipeline(list: This, pipeline: This) {
             with_metal(list, |producer| producer.refuse(operation, Some(opcode)));
         }
     }
-}
-
-/// The root-constant layout of a title pipeline's stages, per domain.
-///
-/// Each entry is one stage's translated root-constant parameters: the title
-/// slot, the first dword of the stage's packed user-data block, and how many
-/// dwords the parameter spans. A stage that declares none contributes nothing,
-/// which is different from a stage whose layout was never read.
-#[cfg(windows)]
-#[derive(Debug, Default, Clone)]
-struct NativeConstantsLayout {
-    graphics: Vec<Vec<crate::native_metal::bindings::ConstantsSlot>>,
-    compute: Vec<Vec<crate::native_metal::bindings::ConstantsSlot>>,
-    /// Widest user-data dword count the emitted graphics stages declared.
-    graphics_user_data_dwords: u32,
-    /// Widest user-data dword count the emitted compute stages declared.
-    compute_user_data_dwords: u32,
-}
-
-#[cfg(windows)]
-impl NativeConstantsLayout {
-    /// One merged `(title slot -> base, dwords)` table for the producer.
-    ///
-    /// The first stage to declare a title slot wins; a later stage's
-    /// disagreement is logged by the caller, because one packed block cannot
-    /// honour two ranges for one slot.
-    fn merged(
-        stages: &[Vec<crate::native_metal::bindings::ConstantsSlot>],
-    ) -> Vec<crate::native_metal::bindings::ConstantsSlot> {
-        let mut merged: Vec<crate::native_metal::bindings::ConstantsSlot> = Vec::new();
-        for stage in stages {
-            for entry in stage {
-                if !merged.iter().any(|known| known.slot == entry.slot) {
-                    merged.push(*entry);
-                }
-            }
-        }
-        merged.sort_by_key(|entry| entry.slot);
-        merged
-    }
-}
-
-/// Layouts already read from a title pipeline, keyed by its object address.
-///
-/// A title binds the same pipeline thousands of times; the containers do not
-/// change, so the table is read once per pipeline object.
-#[cfg(windows)]
-static NATIVE_CONSTANTS_LAYOUTS: LazyLock<Mutex<HashMap<usize, NativeConstantsLayout>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The `(title slot -> base user-data dword, dword count)` table of every
-/// constant root parameter a title pipeline's stages read.
-///
-/// It comes from the console program's own root layout, which
-/// [`crate::native_metal::pso::select_stage_program`] reads from the raw
-/// stage payload before the converter sees the translated module. The
-/// translated module carries no hardware root table, so re-parsing it (as an
-/// earlier cycle did) always declared nothing. The first stage to define a
-/// slot wins; stages that disagree are logged, because one packed block cannot
-/// honour two ranges.
-#[cfg(windows)]
-fn native_constants_layout(pipeline: This) -> NativeConstantsLayout {
-    let key = pipeline as usize;
-    if let Some(known) = NATIVE_CONSTANTS_LAYOUTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&key)
-    {
-        return known.clone();
-    }
-    let mut layout = NativeConstantsLayout::default();
-    if let Ok(programs) = crate::pipeline::native_stages(pipeline) {
-        for program in programs {
-            let slots = crate::native_metal::pso::stage_constants_layout(&program);
-            let compute = program.stage == crate::native_metal::pso::PipelineStage::Compute;
-            let dwords = crate::native_metal::pso::stage_user_data_dwords(&program);
-            if compute {
-                layout.compute_user_data_dwords = layout.compute_user_data_dwords.max(dwords);
-            } else {
-                layout.graphics_user_data_dwords = layout.graphics_user_data_dwords.max(dwords);
-            }
-            let target = if compute {
-                &mut layout.compute
-            } else {
-                &mut layout.graphics
-            };
-            let conflicts: Vec<u16> = slots
-                .iter()
-                .filter(|entry| {
-                    target
-                        .iter()
-                        .flatten()
-                        .any(|known| known.slot == entry.slot && known != *entry)
-                })
-                .map(|entry| entry.slot)
-                .collect();
-            if !conflicts.is_empty() {
-                tracing::warn!(
-                    ?conflicts,
-                    "native root constants: stages disagree on a title slot's user-data range; \
-                     the first range is packed"
-                );
-            }
-            if !slots.is_empty() {
-                target.push(slots);
-            }
-        }
-    }
-    let mut cached = NATIVE_CONSTANTS_LAYOUTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if cached.len() >= 4096 {
-        cached.clear();
-    }
-    cached.insert(key, layout.clone());
-    layout
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
@@ -5966,6 +5963,10 @@ mod state {
                     u64::from(first_instance),
                 ],
             );
+            super::publish_translated_table_entries(
+                this,
+                crate::native_metal::producer::RootSignatureStage::Graphics,
+            );
             match with_metal(this, |p| p.draw(vertices, instances, first, first_instance)) {
                 MetalRun::Forwarded => entry.forwarded(),
                 MetalRun::Refused => entry.refused(),
@@ -5983,6 +5984,10 @@ mod state {
             let entry = super::census::enter(
                 super::census::Method::Dispatch,
                 [u64::from(x), u64::from(y), u64::from(z), 0],
+            );
+            super::publish_translated_table_entries(
+                this,
+                crate::native_metal::producer::RootSignatureStage::Compute,
             );
             match with_metal(this, |p| p.dispatch(x, y, z)) {
                 MetalRun::Forwarded => entry.forwarded(),
@@ -6005,6 +6010,10 @@ mod state {
             let entry = super::census::enter(
                 super::census::Method::DispatchMesh,
                 [u64::from(x), u64::from(y), u64::from(z), 0],
+            );
+            super::publish_translated_table_entries(
+                this,
+                crate::native_metal::producer::RootSignatureStage::Graphics,
             );
             match with_metal(this, |p| p.dispatch_mesh(x, y, z)) {
                 MetalRun::Forwarded => entry.forwarded(),
@@ -6031,6 +6040,12 @@ mod state {
                 super::census::Method::DispatchMesh,
                 [u64::from(x), u64::from(indirect != 0), 0, 0],
             );
+            if indirect == 0 {
+                super::publish_translated_table_entries(
+                    this,
+                    crate::native_metal::producer::RootSignatureStage::Graphics,
+                );
+            }
             match with_metal(this, |p| {
                 if indirect != 0 {
                     p.refuse(
@@ -6072,6 +6087,10 @@ mod state {
                     u64::from(first),
                     u64::from(first_instance),
                 ],
+            );
+            super::publish_translated_table_entries(
+                this,
+                crate::native_metal::producer::RootSignatureStage::Graphics,
             );
             match with_metal(this, |p| {
                 p.draw_indexed(indices, instances, first, base, first_instance)
@@ -6186,6 +6205,14 @@ extern "system" fn execute_indirect(
                 u64::from(!count.is_null()),
             ],
         );
+        if let Some((_, [[kind, ..]])) = crate::signature::layout(signature) {
+            let domain = if matches!(*kind, 2 | 105) {
+                crate::native_metal::producer::RootSignatureStage::Compute
+            } else {
+                crate::native_metal::producer::RootSignatureStage::Graphics
+            };
+            publish_translated_table_entries(this, domain);
+        }
         match with_metal(this, |producer| {
             if max == 0 {
                 // D3D12 executes nothing; no wire command is needed.

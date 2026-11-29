@@ -844,6 +844,17 @@ impl RootSignatureLayout {
         &self.parameters
     }
 
+    /// Finds the stage-local translated USER_DATA block and its physical slot.
+    pub(crate) fn user_data_parameter(&self) -> Option<(usize, &RootParameter)> {
+        let mut matching = self.parameters.iter().enumerate().filter(|(_, parameter)| {
+            parameter.kind() == RootParameterKind::Constants
+                && parameter.space() == victory_shader::emit::USER_DATA_SPACE
+                && parameter.register() == 0
+        });
+        let parameter = matching.next()?;
+        matching.next().is_none().then_some(parameter)
+    }
+
     /// One parameter by flattened index.
     pub fn parameter(&self, index: usize) -> Result<&RootParameter, MetalError> {
         self.parameters.get(index).ok_or(MetalError::InvalidArg(
@@ -990,12 +1001,19 @@ const ROOT_SIGNATURE_RANGE_BYTES: usize = 24;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RootParameterMap {
     slots: Vec<RootParameterSlot>,
+    static_samplers: Vec<([u32; 10], u32)>,
 }
 
 impl RootParameterMap {
     /// Builds a map from declarations in root-parameter slot order.
     pub fn from_slots(slots: Vec<RootParameterSlot>) -> Self {
-        Self { slots }
+        Self { slots, static_samplers: Vec::new() }
+    }
+
+    pub(crate) fn static_samplers(&self, visibility: u32) -> impl Iterator<Item = [u32; 10]> + '_ {
+        self.static_samplers.iter().filter_map(move |&(fields, stage)| {
+            (stage == 0 || stage == visibility).then_some(fields)
+        })
     }
 
     /// The declaration at root-parameter `slot`.
@@ -1023,8 +1041,7 @@ impl RootParameterMap {
     ///
     /// Accepts the documented version 1.0/1.1 layout: a 24-byte header, a
     /// 12-byte parameter array, then each parameter's 12-byte record and, for a
-    /// descriptor table, its 24-byte ranges. Static samplers follow and are not
-    /// needed here. A truncated, misaligned or unknown declaration is
+    /// descriptor table, its 24-byte ranges. A truncated, misaligned or unknown declaration is
     /// `InvalidArg` with a fixed reason; no bytes of the signature are
     /// reproduced.
     pub fn from_versioned_blob(blob: &[u8]) -> Result<Self, MetalError> {
@@ -1146,7 +1163,29 @@ impl RootParameterMap {
             let space = word(record + 4)?;
             slots.push(RootParameterSlot::new(space, register, kind, size));
         }
-        Ok(Self { slots })
+        let sampler_count = word(12)? as usize;
+        let sampler_offset = word(16)? as usize;
+        const SAMPLER_BYTES: usize = 52;
+        if sampler_count > 2032
+            || (sampler_count > 0 && (sampler_offset < ROOT_SIGNATURE_HEADER_BYTES
+                || sampler_offset + sampler_count * SAMPLER_BYTES > blob.len()))
+        {
+            return Err(MetalError::InvalidArg("translated root signature static samplers are out of bounds"));
+        }
+        let mut static_samplers = Vec::with_capacity(sampler_count);
+        for index in 0..sampler_count {
+            let at = sampler_offset + index * SAMPLER_BYTES;
+            let mut fields = [0; 10];
+            for (i, field) in fields.iter_mut().enumerate() {
+                *field = word(at + 4 * i)?;
+            }
+            let visibility = word(at + 48)?;
+            if visibility > 7 {
+                return Err(MetalError::InvalidArg("translated static sampler visibility is invalid"));
+            }
+            static_samplers.push((fields, visibility));
+        }
+        Ok(Self { slots, static_samplers })
     }
 }
 
@@ -1485,6 +1524,15 @@ impl DescriptorTableBuilder {
     /// and indexes entry `i` at byte offset `i * 24`; the address goes in the
     /// first pointer slot and both other fields are zero.
     pub fn push_address(&mut self, address: u64) -> Result<(), MetalError> {
+        self.push_buffer_range(address, 0)
+    }
+
+    /// Writes an untyped buffer descriptor with its valid byte length in metadata.
+    pub(crate) fn push_buffer_range(
+        &mut self,
+        address: u64,
+        length: u32,
+    ) -> Result<(), MetalError> {
         if !self.kind.is_address_table() {
             return Err(MetalError::InvalidArg(
                 "descriptor table kind does not hold device addresses",
@@ -1497,7 +1545,8 @@ impl DescriptorTableBuilder {
         }
         self.bytes.extend_from_slice(&address.to_le_bytes());
         self.bytes.extend_from_slice(&0u64.to_le_bytes());
-        self.bytes.extend_from_slice(&0u64.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&u64::from(length).to_le_bytes());
         self.count = self.count.saturating_add(1);
         Ok(())
     }
@@ -1530,6 +1579,11 @@ impl DescriptorTableBuilder {
     ///
     /// `sampler` is an opaque 64-bit `gpuResourceID`; only zero is invalid.
     pub fn push_sampler(&mut self, sampler: u64) -> Result<(), MetalError> {
+        self.push_sampler_with_bias(sampler, 0)
+    }
+
+    /// Writes a sampler and its descriptor LOD bias.
+    pub(crate) fn push_sampler_with_bias(&mut self, sampler: u64, lod_bias: u32) -> Result<(), MetalError> {
         if self.kind != DescriptorTableKind::Sampler {
             return Err(MetalError::InvalidArg(
                 "descriptor table kind is not a sampler table",
@@ -1542,7 +1596,7 @@ impl DescriptorTableBuilder {
         }
         self.bytes.extend_from_slice(&sampler.to_le_bytes());
         self.bytes.extend_from_slice(&0u64.to_le_bytes());
-        self.bytes.extend_from_slice(&0u64.to_le_bytes());
+        self.bytes.extend_from_slice(&u64::from(lod_bias).to_le_bytes());
         self.count = self.count.saturating_add(1);
         Ok(())
     }

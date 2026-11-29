@@ -122,6 +122,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::native_metal::bindings::{
@@ -142,7 +143,7 @@ use victory_metal::wire_v3::{
     ExecuteIndirectDraw, ExecuteIndirectDrawIndexed, IndirectArguments,
     IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, Present, PrimitiveTopology,
     ResolveSubresource as WireResolveSubresource, RootBufferView, RootConstantsV3, ScissorRect,
-    StencilRef, StoreOp, TextureSubresource, VertexBuffer, VertexBufferSet, Viewport,
+    StencilRef, StoreOp, UserDataStage, TextureSubresource, VertexBuffer, VertexBufferSet, Viewport,
     MAX_BARRIERS_V3, MAX_COLOR_ATTACHMENTS, MAX_COMMANDS_V3, MAX_INDIRECT_COMMANDS_V3,
     MAX_ROOT_CONSTANT_BYTES_V3, MAX_VERTEX_BUFFERS, OP_BEGIN_RENDER_PASS, OP_COPY_BUFFER,
     OP_COPY_BUFFER_TO_TEXTURE,
@@ -157,6 +158,24 @@ use victory_metal::wire_v3::{
 pub use victory_metal::wire_v3::SubmissionV3;
 use victory_shader::emit::USER_DATA_SPACE;
 use victory_shader::native::{NativeProgram, ResourceType, RootType};
+
+/// One translated shader's exact packed user-data reads.
+#[derive(Debug)]
+pub(crate) struct StageUserData {
+    pub stage: UserDataStage,
+    pub dwords: u32,
+    pub entries: Vec<victory_shader::emit::UserData>,
+    pub title_memory: bool,
+    pub tables: Vec<(u8, u32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UserDataRoot {
+    View(u64),
+    Table { handle: u64, first_entry: u16 },
+}
+
+type TranslatedTableEntries = BTreeMap<(u16, u16), Option<DescriptorTableV3>>;
 
 /// One stage's packed root-constant block, in user-data dword order.
 #[derive(Debug, Default)]
@@ -1452,6 +1471,9 @@ struct GraphicsState {
     /// Last `OMSetStencilRef` value, emitted inside the pass at the next draw.
     stencil_ref: Option<u32>,
     constants: BTreeMap<u16, Vec<u8>>,
+    stage_user_data: Option<Arc<[StageUserData]>>,
+    user_data_roots: BTreeMap<u16, UserDataRoot>,
+    translated_table_entries: TranslatedTableEntries,
     /// Where each title root-constant parameter's words live in the stage's
     /// single `USER_DATA_SPACE` block (see [`ConstantsSlot`]).
     constants_layout: BTreeMap<u16, ConstantsSlot>,
@@ -1492,6 +1514,9 @@ struct ComputeState {
     /// pipeline (as opposed to set explicitly by a caller).
     local_size_auto: bool,
     constants: BTreeMap<u16, Vec<u8>>,
+    stage_user_data: Option<Arc<[StageUserData]>>,
+    user_data_roots: BTreeMap<u16, UserDataRoot>,
+    translated_table_entries: TranslatedTableEntries,
     /// Where each title root-constant parameter's words live in the stage's
     /// single `USER_DATA_SPACE` block (see [`ConstantsSlot`]).
     constants_layout: BTreeMap<u16, ConstantsSlot>,
@@ -1507,6 +1532,7 @@ struct ComputeState {
 /// Which parts of [`GraphicsState`] still need a command in the current pass.
 #[derive(Debug, Default)]
 struct GraphicsDirty {
+    user_data: bool,
     viewport: bool,
     scissor: bool,
     topology: bool,
@@ -1523,6 +1549,10 @@ struct GraphicsDirty {
 impl GraphicsDirty {
     fn all(state: &GraphicsState) -> Self {
         Self {
+            user_data: state
+                .stage_user_data
+                .as_ref()
+                .is_some_and(|stages| !stages.is_empty()),
             viewport: state.viewport.is_some(),
             scissor: state.scissor.is_some(),
             topology: state.topology.is_some(),
@@ -1538,7 +1568,8 @@ impl GraphicsDirty {
     }
 
     fn any(&self) -> bool {
-        self.viewport
+        self.user_data
+            || self.viewport
             || self.scissor
             || self.topology
             || self.pipeline
@@ -1711,6 +1742,13 @@ impl MetalProducer {
             .copied()
             .collect();
         for stage in [RootSignatureStage::Graphics, RootSignatureStage::Compute] {
+            let stages = match stage {
+                RootSignatureStage::Graphics => &self.graphics.stage_user_data,
+                RootSignatureStage::Compute => &self.compute.stage_user_data,
+            };
+            if stages.is_some() {
+                continue;
+            }
             let block = self.constants_block(stage);
             if block.words.is_empty() {
                 continue;
@@ -2076,6 +2114,341 @@ impl MetalProducer {
             }
         }
         block
+    }
+
+    /// Selects the exact emitted layouts independently of title root state.
+    pub(crate) fn bind_stage_user_data(
+        &mut self,
+        domain: RootSignatureStage,
+        stages: Arc<[StageUserData]>,
+    ) {
+        match domain {
+            RootSignatureStage::Graphics => {
+                self.dirty.user_data |= self
+                    .graphics
+                    .stage_user_data
+                    .as_ref()
+                    .is_none_or(|active| !Arc::ptr_eq(active, &stages));
+                self.graphics.stage_user_data = Some(stages);
+            }
+            RootSignatureStage::Compute => self.compute.stage_user_data = Some(stages),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn record_user_data_view(
+        &mut self,
+        domain: RootSignatureStage,
+        slot: u16,
+        address: u64,
+    ) {
+        self.record_user_data_root(domain, slot, UserDataRoot::View(address));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn record_user_data_table(
+        &mut self,
+        domain: RootSignatureStage,
+        slot: u16,
+        handle: u64,
+        first_entry: usize,
+    ) {
+        self.record_user_data_root(
+            domain,
+            slot,
+            UserDataRoot::Table {
+                handle,
+                first_entry: first_entry as u16,
+            },
+        );
+        self.translated_table_entries_mut(domain)
+            .retain(|(root, _), _| *root != slot);
+    }
+
+    #[cfg(windows)]
+    fn translated_table_entries_mut(
+        &mut self,
+        domain: RootSignatureStage,
+    ) -> &mut TranslatedTableEntries {
+        match domain {
+            RootSignatureStage::Graphics => &mut self.graphics.translated_table_entries,
+            RootSignatureStage::Compute => &mut self.compute.translated_table_entries,
+        }
+    }
+
+    /// Live descriptors beyond the first typed run, at offsets read by the active stages.
+    #[cfg(windows)]
+    pub(crate) fn translated_table_requests(
+        &self,
+        domain: RootSignatureStage,
+    ) -> Vec<(u16, u16, u64)> {
+        let (stages, roots, tables, extra) = match domain {
+            RootSignatureStage::Graphics => (
+                &self.graphics.stage_user_data,
+                &self.graphics.user_data_roots,
+                &self.graphics.tables,
+                &self.graphics.translated_table_entries,
+            ),
+            RootSignatureStage::Compute => (
+                &self.compute.stage_user_data,
+                &self.compute.user_data_roots,
+                &self.compute.tables,
+                &self.compute.translated_table_entries,
+            ),
+        };
+        let Some(stages) = stages else {
+            return Vec::new();
+        };
+        let mut requests = BTreeMap::new();
+        for stage in stages.iter() {
+            for &(slot, dwords) in &stage.tables {
+                let root = u16::from(slot);
+                let Some(UserDataRoot::Table {
+                    handle,
+                    first_entry,
+                }) = roots.get(&root)
+                else {
+                    continue;
+                };
+                let Some(table) = tables.get(&(root, root)) else {
+                    continue;
+                };
+                let byte_offset = u64::from(dwords) * 4;
+                let stride = crate::native_metal::bindings::descriptor_increment(table.kind);
+                let index = byte_offset / stride;
+                if !byte_offset.is_multiple_of(stride)
+                    || index >= victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u64
+                {
+                    continue;
+                }
+                let index = index as u16;
+                if index < *first_entry + table.bindings.len() as u16
+                    || extra.contains_key(&(root, index))
+                {
+                    continue;
+                }
+                if let Some(address) = handle.checked_add(byte_offset) {
+                    requests.insert((root, index), address);
+                }
+            }
+        }
+        requests
+            .into_iter()
+            .map(|((root, index), address)| (root, index, address))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn record_translated_table_entry(
+        &mut self,
+        domain: RootSignatureStage,
+        root: u16,
+        index: u16,
+        table: Option<DescriptorTableV3>,
+    ) {
+        self.translated_table_entries_mut(domain)
+            .insert((root, index), table);
+        self.dirty.user_data |= domain == RootSignatureStage::Graphics;
+    }
+
+    #[cfg(windows)]
+    fn record_user_data_root(&mut self, domain: RootSignatureStage, slot: u16, root: UserDataRoot) {
+        match domain {
+            RootSignatureStage::Graphics => {
+                self.graphics.constants.remove(&slot);
+                self.graphics.user_data_roots.insert(slot, root);
+                self.dirty.user_data = true;
+            }
+            RootSignatureStage::Compute => {
+                self.compute.constants.remove(&slot);
+                self.compute.user_data_roots.insert(slot, root);
+            }
+        }
+    }
+
+    fn staged_tables(&self, domain: RootSignatureStage) -> Vec<DescriptorTableV3> {
+        use victory_metal::wire_v3::{
+            TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_SET, translated_heap_register,
+        };
+        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW};
+        let (stages, roots, views, tables, extra) = match domain {
+            RootSignatureStage::Graphics => (
+                &self.graphics.stage_user_data,
+                &self.graphics.user_data_roots,
+                &self.graphics.views,
+                &self.graphics.tables,
+                &self.graphics.translated_table_entries,
+            ),
+            RootSignatureStage::Compute => (
+                &self.compute.stage_user_data,
+                &self.compute.user_data_roots,
+                &self.compute.views,
+                &self.compute.tables,
+                &self.compute.translated_table_entries,
+            ),
+        };
+        let Some(stages) = stages else {
+            return Vec::new();
+        };
+        let mut slices: BTreeMap<u8, (u16, bool)> = BTreeMap::new();
+        for stage in stages.iter() {
+            for entry in &stage.entries {
+                let root = roots.get(&u16::from(entry.slot));
+                let reads_table = matches!(
+                    (entry.root, root),
+                    (RootType::Table, Some(UserDataRoot::Table { .. }))
+                );
+                let reads_view = matches!(
+                    (entry.root, root),
+                    (RootType::Descriptor, Some(UserDataRoot::View(_)))
+                ) && matches!(entry.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW);
+                if reads_table || reads_view {
+                    let (mask, write) = slices.entry(entry.slot).or_default();
+                    *mask |= stage.stage.mask();
+                    *write |= reads_view && entry.dword == ROOT_UAV_VIEW;
+                }
+            }
+        }
+        let mut commands = Vec::new();
+        for (slot, (mask, write)) in slices {
+            let root = u16::from(slot);
+            let set = TRANSLATED_HEAP_SET + root;
+            match roots[&root] {
+                UserDataRoot::Table { first_entry, .. } => {
+                    if let Some(table) = tables.get(&(root, root)) {
+                        let mut table = table.clone();
+                        table.set = set;
+                        table.base_register =
+                            translated_heap_register(mask, first_entry) | TRANSLATED_HEAP_RESET;
+                        commands.push(table);
+                    }
+                    for (&(_, index), table) in extra.range((root, 0)..=(root, u16::MAX)) {
+                        if let Some(table) = table {
+                            let mut table = table.clone();
+                            table.set = set;
+                            table.base_register = translated_heap_register(mask, index);
+                            commands.push(table);
+                        }
+                    }
+                }
+                UserDataRoot::View(_) => {
+                    let Some(view) = views.get(&root) else {
+                        continue;
+                    };
+                    let Some(length) = view.offset.checked_add(view.length) else {
+                        continue;
+                    };
+                    commands.push(DescriptorTableV3 {
+                        set,
+                        base_register: translated_heap_register(mask, 0) | TRANSLATED_HEAP_RESET,
+                        kind: if write {
+                            DescriptorKind::Uav
+                        } else {
+                            DescriptorKind::Srv
+                        },
+                        bindings: vec![DescriptorTableEntryV3::Buffer(BufferBinding {
+                            allocation_id: view.allocation_id,
+                            generation: view.generation,
+                            offset: 0,
+                            length,
+                        })],
+                    });
+                }
+            }
+        }
+        commands
+    }
+
+    fn staged_constants_commands(
+        &self,
+        domain: RootSignatureStage,
+    ) -> Result<Option<Vec<RootConstantsV3>>, ProducerError> {
+        use victory_metal::wire_v3::translated_heap_index;
+        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        let (stages, roots, constants, views, tables) = match domain {
+            RootSignatureStage::Graphics => (
+                &self.graphics.stage_user_data,
+                &self.graphics.user_data_roots,
+                &self.graphics.constants,
+                &self.graphics.views,
+                &self.graphics.tables,
+            ),
+            RootSignatureStage::Compute => (
+                &self.compute.stage_user_data,
+                &self.compute.user_data_roots,
+                &self.compute.constants,
+                &self.compute.views,
+                &self.compute.tables,
+            ),
+        };
+        let Some(stages) = stages else {
+            return Ok(None);
+        };
+        let mut commands = Vec::with_capacity(stages.len());
+        for stage in stages.iter() {
+            let len = stage.dwords as usize * 4;
+            if len == 0 || len > MAX_ROOT_CONSTANT_BYTES_V3 {
+                return Err(ProducerError::unsupported_opcode(
+                    "translated USER_DATA block exceeds the wire limit",
+                    OP_ROOT_CONSTANTS,
+                ));
+            }
+            let mut bytes = vec![0u8; len];
+            for entry in &stage.entries {
+                let slot = u16::from(entry.slot);
+                let value = match (entry.root, roots.get(&slot)) {
+                    (RootType::Constants, None) => {
+                        let start = entry.dword as usize * 4;
+                        constants
+                            .get(&slot)
+                            .and_then(|block| block.get(start..start + 4))
+                            .map_or(0, |word| {
+                                u32::from_le_bytes(word.try_into().expect("four bytes"))
+                            })
+                    }
+                    (RootType::Descriptor, Some(UserDataRoot::View(address)))
+                        if entry.dword < 2 =>
+                    {
+                        (address >> (32 * entry.dword)) as u32
+                    }
+                    (RootType::Descriptor, Some(UserDataRoot::View(_)))
+                        if entry.dword == ROOT_VIEW_OFFSET =>
+                    {
+                        views
+                            .get(&slot)
+                            .and_then(|view| u32::try_from(view.offset).ok())
+                            .unwrap_or(0)
+                    }
+                    (RootType::Descriptor, Some(UserDataRoot::View(_)))
+                        if matches!(entry.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW) =>
+                    {
+                        translated_heap_index(entry.slot, stage.title_memory)
+                    }
+                    (RootType::Table, Some(UserDataRoot::Table { .. })) => {
+                        tables.get(&(slot, slot)).map_or(0, |table| {
+                            let sampler = table.kind == DescriptorKind::Sampler;
+                            translated_heap_index(entry.slot, stage.title_memory && !sampler)
+                                * if sampler { 16 } else { 32 }
+                        })
+                    }
+                    _ => 0,
+                };
+                let start = entry.index as usize * 4;
+                let word =
+                    bytes
+                        .get_mut(start..start + 4)
+                        .ok_or(ProducerError::unsupported_opcode(
+                            "USER_DATA index exceeds its declaration",
+                            OP_ROOT_CONSTANTS,
+                        ))?;
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            commands.push(RootConstantsV3 {
+                slot: stage.stage as u16,
+                bytes,
+            });
+        }
+        Ok(Some(commands))
     }
 
     /// The wire commands that carry the stage's packed block.
@@ -2866,11 +3239,9 @@ impl MetalProducer {
                 OP_ROOT_CONSTANTS,
             )
         })?;
-        if self.drop_undeclared_constants(
-            RootSignatureStage::Graphics,
-            slot_u16,
-            space,
-        ) {
+        if self.graphics.stage_user_data.is_none()
+            && self.drop_undeclared_constants(RootSignatureStage::Graphics, slot_u16, space)
+        {
             return Ok(());
         }
         self.check_declared_block(
@@ -2882,10 +3253,14 @@ impl MetalProducer {
         )?;
         let merge = merge_constants(&self.graphics.constants, slot, values, offset)?;
         self.graphics.constants.insert(slot_u16, merge);
+        self.graphics.user_data_roots.remove(&slot_u16);
+        self.dirty.user_data = true;
         self.dirty.constants.insert(slot_u16);
-        let argument = RootArgument::constants(slot_u16, space, offset, values.len())
-            .map_err(refuse_root_argument)?;
-        self.record_root_argument(argument)?;
+        if self.graphics.stage_user_data.is_none() {
+            let argument = RootArgument::constants(slot_u16, space, offset, values.len())
+                .map_err(refuse_root_argument)?;
+            self.record_root_argument(argument)?;
+        }
         if space == USER_DATA_SPACE as u16 {
             root_constants_census::note(root_constants_census::APPLIED);
             note_constant_words(values);
@@ -2937,9 +3312,12 @@ impl MetalProducer {
         )?;
         let merge = merge_constants(&self.compute.constants, slot, values, offset)?;
         self.compute.constants.insert(slot_u16, merge);
-        let argument = RootArgument::constants(slot_u16, space, offset, values.len())
-            .map_err(refuse_root_argument)?;
-        self.record_root_argument(argument)?;
+        self.compute.user_data_roots.remove(&slot_u16);
+        if self.compute.stage_user_data.is_none() {
+            let argument = RootArgument::constants(slot_u16, space, offset, values.len())
+                .map_err(refuse_root_argument)?;
+            self.record_root_argument(argument)?;
+        }
         if space == USER_DATA_SPACE as u16 {
             root_constants_census::note(root_constants_census::APPLIED);
             note_constant_words(values);
@@ -3529,6 +3907,14 @@ impl MetalProducer {
         if self.emitted_mesh_pipeline != Some(pipeline_id) {
             self.push(CommandV3::SetMeshPipeline(PipelineRef { pipeline_id }))?;
             self.emitted_mesh_pipeline = Some(pipeline_id);
+        }
+        if let Some(commands) = self.staged_constants_commands(RootSignatureStage::Graphics)? {
+            for command in commands {
+                self.push(CommandV3::SetRootConstants(command))?;
+            }
+        }
+        for table in self.staged_tables(RootSignatureStage::Graphics) {
+            self.push(CommandV3::SetDescriptorTable(table))?;
         }
         // The host drops its graphics pipeline selection at `SetMeshPipeline`:
         // a following draw must re-emit `SetGraphicsPipeline`.
@@ -4245,7 +4631,14 @@ impl MetalProducer {
             return Ok(());
         }
         let dirty = std::mem::take(&mut self.dirty);
-        self.ensure_room(graphics_state_count(&self.graphics, &self.root_constant_blocks))?;
+        let heap_tables = if dirty.pipeline || dirty.user_data {
+            self.staged_tables(RootSignatureStage::Graphics)
+        } else {
+            Vec::new()
+        };
+        self.ensure_room(
+            graphics_state_count(&self.graphics, &self.root_constant_blocks) + heap_tables.len(),
+        )?;
         if dirty.viewport
             && let Some(viewport) = self.graphics.viewport
         {
@@ -4272,7 +4665,10 @@ impl MetalProducer {
             self.emitted_mesh_pipeline = None;
         }
         if dirty.vertex_buffers {
-            for set in vertex_buffer_sets(&self.graphics.vertex_buffers) {
+            for mut set in vertex_buffer_sets(&self.graphics.vertex_buffers) {
+                if self.graphics.stage_user_data.is_some() {
+                    set.start_slot |= victory_metal::wire_v3::TRANSLATED_VERTEX_SLOTS;
+                }
                 self.commands.push(CommandV3::SetVertexBuffers(set));
             }
         }
@@ -4296,15 +4692,13 @@ impl MetalProducer {
                 value: (reference & 0xff) as u8,
             }));
         }
-        if !dirty.constants.is_empty() {
-            // The translated signature has one constants parameter per stage.
-            // The wire carries its whole packed block once, never one command
-            // per title slot (a later slot's command would replace the block
-            // the host built for an earlier one).
-            let commands = self.constants_commands(RootSignatureStage::Graphics);
-            for command in commands {
-                self.commands.push(CommandV3::SetRootConstants(command));
-            }
+        if dirty.user_data || dirty.pipeline || !dirty.constants.is_empty() {
+            let commands = match self.staged_constants_commands(RootSignatureStage::Graphics)? {
+                Some(commands) => commands,
+                None => self.constants_commands(RootSignatureStage::Graphics),
+            };
+            self.commands
+                .extend(commands.into_iter().map(CommandV3::SetRootConstants));
         }
         for slot in dirty.views {
             if let Some(view) = self.graphics.views.get(&slot) {
@@ -4312,11 +4706,17 @@ impl MetalProducer {
             }
         }
         for register in dirty.tables {
-            if let Some(table) = self.graphics.tables.get(&register) {
+            if !heap_tables
+                .iter()
+                .any(|slice| slice.set - victory_metal::wire_v3::TRANSLATED_HEAP_SET == register.0)
+                && let Some(table) = self.graphics.tables.get(&register)
+            {
                 self.commands
                     .push(CommandV3::SetDescriptorTable(table.clone()));
             }
         }
+        self.commands
+            .extend(heap_tables.into_iter().map(CommandV3::SetDescriptorTable));
         Ok(())
     }
 
@@ -4339,7 +4739,10 @@ impl MetalProducer {
         }
         // Every compute segment is its own encoder, so the dispatch carries
         // the whole packed block again, in one command where it fits.
-        let constants = self.constants_commands(RootSignatureStage::Compute);
+        let constants = match self.staged_constants_commands(RootSignatureStage::Compute)? {
+            Some(commands) => commands,
+            None => self.constants_commands(RootSignatureStage::Compute),
+        };
         for command in constants {
             self.push(CommandV3::SetRootConstants(command))?;
         }
@@ -4347,7 +4750,15 @@ impl MetalProducer {
         for view in views {
             self.push(CommandV3::SetRootBufferView(view))?;
         }
-        let tables: Vec<DescriptorTableV3> = self.compute.tables.values().cloned().collect();
+        let mut tables = self.staged_tables(RootSignatureStage::Compute);
+        for table in self.compute.tables.values() {
+            if !tables.iter().any(|slice| {
+                slice.set >= victory_metal::wire_v3::TRANSLATED_HEAP_SET
+                    && slice.set - victory_metal::wire_v3::TRANSLATED_HEAP_SET == table.set
+            }) {
+                tables.push(table.clone());
+            }
+        }
         for table in tables {
             self.push(CommandV3::SetDescriptorTable(table))?;
         }
@@ -4435,6 +4846,10 @@ fn graphics_state_count(
                 .max(1);
         }
     }
+    let constant_commands = state
+        .stage_user_data
+        .as_ref()
+        .map_or(constant_commands, |stages| stages.len());
     count + constant_commands + state.views.len() + state.tables.len()
 }
 

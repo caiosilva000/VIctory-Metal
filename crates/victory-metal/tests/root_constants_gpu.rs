@@ -923,22 +923,12 @@ fn two_title_root_constant_slots_feed_one_block_and_draw_exact_pixels() {
         .expect("unregister the test page");
 }
 
-/// Cycle 23B hardware proof: a plan entry whose translated identity the bound
-/// signature does not declare is rerouted through the deterministic ladder and
-/// counted, instead of refusing the whole submission.
-///
-/// Boot #44b refused 633 submissions at `graphics root argument names a
-/// parameter the render signature does not declare`: the plan named a root view
-/// at `(space 1, register 0)`, but the translated render signature lowers title
-/// root views to heap access and declares no parameter of that identity. Here
-/// the render signature declares one root `SRV` at `(space 3, register 7)`; the
-/// plan names an undeclared identity, so the unique-declared-view arm must bind
-/// the declared SRV, count exactly one `plan_fallbacks`, leave `abi_refusals`
-/// at zero, and let the draw encode with the constants block still exact.
+/// With one declared root view, an unknown plan identity is refused even
+/// when the declaration would be unique. The exact identity still draws.
 #[test]
-fn an_undeclared_planned_root_view_is_rerouted_and_counted() {
+fn an_undeclared_planned_root_view_is_refused_when_any_view_is_declared() {
     let watchdog = Watchdog::start();
-    let dir = TempDir::new("plan-fallback");
+    let dir = TempDir::new("strict-view-plan");
     let Some(metallib) = compile_metallib(dir.path()) else {
         eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
         return;
@@ -1002,7 +992,7 @@ fn an_undeclared_planned_root_view_is_rerouted_and_counted() {
     // The two constants entries resolve by their declared identity; title slot
     // 3 names a root view at `(space 1, register 0)`, which no parameter of the
     // signature declares.
-    let plan = RootParameterPlan::from_entries(vec![
+    let entries = vec![
         RootPlanEntry {
             root_parameter: 0,
             space: 0,
@@ -1027,8 +1017,8 @@ fn an_undeclared_planned_root_view_is_rerouted_and_counted() {
             offset: 0,
             size: 8,
         },
-    ])
-    .expect("the fallback plan is valid");
+    ];
+    let plan = RootParameterPlan::from_entries(entries.clone()).expect("the plan is valid");
 
     let commands = with_root_constants(
         draw_commands(),
@@ -1055,31 +1045,37 @@ fn an_undeclared_planned_root_view_is_rerouted_and_counted() {
     let fallbacks_before = transport.plan_fallback_count();
     let counters_before = transport.encode_counters();
     watchdog.stage(STAGE_SUBMIT);
+    let mut submission = SubmissionV3 {
+        sequence: 1,
+        list: None,
+        commands,
+    };
+    let result = transport.submit_v3_with_stats_and_plan(&submission, &allocations, Some(&plan));
+    assert!(matches!(
+        result,
+        Err(victory_metal::MetalError::InvalidArg(_))
+    ));
+    assert_eq!(transport.abi_refusal_count() - refusals_before, 1);
+    assert_eq!(transport.plan_fallback_count(), fallbacks_before);
+    assert_eq!(
+        transport.encode_counters().draws_indexed,
+        counters_before.draws_indexed
+    );
+
+    let mut entries = entries;
+    entries[2].space = 3;
+    entries[2].register = 7;
+    let plan = RootParameterPlan::from_entries(entries).expect("the exact plan is valid");
+    submission.sequence = 2;
     let (reply, _stats) = transport
-        .submit_v3_with_stats_and_plan(
-            &SubmissionV3 {
-                sequence: 1,
-                list: None,
-                commands,
-            },
-            &allocations,
-            Some(&plan),
-        )
-        .expect("a rerouted plan entry must not refuse the submission");
+        .submit_v3_with_stats_and_plan(&submission, &allocations, Some(&plan))
+        .expect("the declared identity binds");
     transport.wait_for_gpu().expect("the GPU drains");
 
     watchdog.stage(STAGE_ASSERT);
-    assert_eq!(reply.status, ReplyStatus::Ok, "the list is not refused");
-    assert_eq!(
-        transport.abi_refusal_count(),
-        refusals_before,
-        "a reroute is never an ABI refusal"
-    );
-    assert_eq!(
-        transport.plan_fallback_count() - fallbacks_before,
-        1,
-        "the undeclared view entry was rerouted and counted exactly once"
-    );
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    assert_eq!(transport.abi_refusal_count() - refusals_before, 1);
+    assert_eq!(transport.plan_fallback_count(), fallbacks_before);
     let counters = transport.encode_counters();
     assert_eq!(
         counters.draws_indexed - counters_before.draws_indexed,
@@ -1092,14 +1088,10 @@ fn an_undeclared_planned_root_view_is_rerouted_and_counted() {
         .read_registered_texture_rgba8(HANDLE_TARGET)
         .expect("the colour target reads back");
     assert_eq!(pixels.len(), PIXELS, "readback size");
-    // The constants still land exactly: the rerouted view did not displace the
-    // packed block.
+    // The exact view shares the argument buffer with the packed constants.
     assert_pixel(&pixels, 12, 28, EXACT_PIXEL, "shifted quad, first triangle");
     assert_pixel(&pixels, 32, 32, CLEAR, "centre is outside the shifted quad");
-    eprintln!(
-        "root_constants_gpu: plan-fallback view slot=3 plan=(1,0) bound=(3,7) \
-         fallbacks=1 refusals=0"
-    );
+    eprintln!("root_constants_gpu: declared view accepted, undeclared view refused, fallbacks=0");
 
     watchdog.stage(STAGE_TEARDOWN);
     transport

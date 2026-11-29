@@ -468,7 +468,12 @@ impl GraphicsState {
             .elements()
             .iter()
             .map(|input| GuestInputSpec {
-                slot: u8::try_from(input.slot).unwrap_or(u8::MAX),
+                slot: u8::try_from(input.slot)
+                    .ok()
+                    .and_then(|slot| {
+                        slot.checked_add(victory_metal::wire_v3::TRANSLATED_VERTEX_SLOT_BASE)
+                    })
+                    .unwrap_or(u8::MAX),
                 format: input.format,
                 offset: input.offset,
                 per_instance: input.per_instance,

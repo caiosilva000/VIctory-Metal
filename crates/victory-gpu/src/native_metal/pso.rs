@@ -101,6 +101,18 @@ pub enum PipelineStage {
 }
 
 impl PipelineStage {
+    #[cfg(windows)]
+    pub(crate) const fn user_data_stage(self) -> victory_metal::wire_v3::UserDataStage {
+        use victory_metal::wire_v3::UserDataStage;
+        match self {
+            Self::Vertex => UserDataStage::Vertex,
+            Self::Pixel => UserDataStage::Fragment,
+            Self::Mesh => UserDataStage::Mesh,
+            Self::Object => UserDataStage::Object,
+            Self::Compute => UserDataStage::Compute,
+        }
+    }
+
     /// The converter's stage code for this stage.
     ///
     /// These are the values `IRObjectGetMetalIRShaderStage` reports: vertex 1,
@@ -4163,7 +4175,16 @@ pub fn register_with_details(
     programs: &[StageProgram],
     details: &PipelineDetails<'_>,
 ) -> Result<(u64, PoolServing), PipelineError> {
-    let result = register_with_details_inner(programs, details);
+    register_with_stage_signatures(programs, details, &[])
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn register_with_stage_signatures(
+    programs: &[StageProgram],
+    details: &PipelineDetails<'_>,
+    stage_signatures: &[Vec<u8>],
+) -> Result<(u64, PoolServing), PipelineError> {
+    let result = register_with_details_inner(programs, details, stage_signatures);
     // The vertex and pixel stages' translation facts are published once, now
     // that the pipeline has an id, from the payload stage selection already
     // saw. A compute or mesh pipeline publishes no graphics row.
@@ -4344,21 +4365,11 @@ fn build_dxbc_container(parts: &[(victory_shader::FourCC, Vec<u8>)]) -> Vec<u8> 
     out
 }
 
-/// Whether an uploaded stage carries the translated root signature as its
-/// `RTS0` part.
-///
-/// Off by default. Boot #65 (Cycle 32) measured that a container whose only
-/// signature witness is our `RTS0` makes the converter reflect the constants
-/// block but **no root views**, so every root-view argument was refused
-/// (`plan-identity-undeclared`) and the guest submitted no draw at all. The
-/// declaration census still reports wire versus reflected counts with the
-/// witness off, so the reconciliation can continue on a boot that renders.
-/// Set `VICTORY_METAL_EMBED_RTS0=1` to reproduce the experiment.
+/// Embeds each translated stage's signature unless explicitly disabled for debugging.
 #[cfg(any(windows, test))]
-fn embed_signature_witness() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("VICTORY_METAL_EMBED_RTS0").is_ok_and(|value| value == "1")
-    });
+pub(crate) fn embed_signature_witness() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_METAL_EMBED_RTS0").as_deref() != Ok("0"));
     *ON
 }
 
@@ -4502,6 +4513,7 @@ fn host_pipeline_state(    programs: &[StageProgram],
 fn register_with_host_translation(
     programs: &[StageProgram],
     details: &PipelineDetails<'_>,
+    stage_signatures: &[Vec<u8>],
 ) -> Result<(u64, PoolServing, AttemptOutcome), PipelineError> {
     let share = share_dir().ok_or(PipelineError::NoShareDir)?;
     let stage_codes: Vec<PipelineStage> = programs.iter().map(|program| program.stage).collect();
@@ -4520,7 +4532,13 @@ fn register_with_host_translation(
     let stage_bytes: Vec<Vec<u8>> = if embed_signature_witness() {
         programs
             .iter()
-            .map(|program| embed_translated_root_signature(&program.dxil, details.root_signature))
+            .enumerate()
+            .map(|(i, program)| {
+                let signature = stage_signatures
+                    .get(i)
+                    .map_or(details.root_signature, Vec::as_slice);
+                embed_translated_root_signature(&program.dxil, signature)
+            })
             .collect::<Result<_, _>>()?
     } else {
         programs.iter().map(|program| program.dxil.clone()).collect()
@@ -4539,14 +4557,15 @@ fn register_with_host_translation(
     // The content key is every input the host hashes into a pipeline; it is
     // computed before the host call so a refused registration can be cached and
     // a repeat of the same content refused locally.
-    let libraries: Vec<(PipelineStage, &[u8], &str)> = programs
+    let libraries: Vec<_> = programs
         .iter()
-        .map(|program| (program.stage, program.dxil.as_slice(), program.entry.as_str()))
+        .zip(&stage_bytes)
+        .map(|(program, bytes)| (program.stage, bytes.as_slice(), program.entry.as_str()))
         .collect();
     let details_key = PipelineDetails {
         state: &state,
         abi: &[],
-        root_signature: &[],
+        root_signature: details.root_signature,
     };
     let key = registration_key(&stage_codes, &libraries, Some(&details_key));
     if let Some(reason) = poisoned_pipeline(&key) {
@@ -4615,21 +4634,25 @@ fn register_with_host_translation(
 fn register_with_details_inner(
     programs: &[StageProgram],
     details: &PipelineDetails<'_>,
+    stage_signatures: &[Vec<u8>],
 ) -> Result<(u64, PoolServing, AttemptOutcome), PipelineError> {
     let mut warm = true;
     let mut translated: Vec<(PipelineStage, CompiledShader, &str)> =
         Vec::with_capacity(programs.len());
-    for program in programs {
+    for (i, program) in programs.iter().enumerate() {
+        let signature = stage_signatures
+            .get(i)
+            .map_or(details.root_signature, Vec::as_slice);
         // A caller-supplied witness must reach this converter too: it reads the
         // root signature from the container, and an embedded one is the only
         // form a per-job conversion accepts.
         let embedded;
-        let compile_program = if details.root_signature.is_empty() || !embed_signature_witness() {
+        let compile_program = if signature.is_empty() || !embed_signature_witness() {
             program
         } else {
             embedded = StageProgram {
                 stage: program.stage,
-                dxil: embed_translated_root_signature(&program.dxil, details.root_signature)?,
+                dxil: embed_translated_root_signature(&program.dxil, signature)?,
                 entry: program.entry.clone(),
             };
             &embedded
@@ -4641,7 +4664,7 @@ fn register_with_details_inner(
             // instead of refusing the PSO (ADR-038). A guest with no share
             // directory keeps the explicit refusal below.
             Err(PipelineError::ConverterUnavailable(_)) if share_dir().is_some() => {
-                return register_with_host_translation(programs, details);
+                return register_with_host_translation(programs, details, stage_signatures);
             }
             Err(error) => return Err(error),
         };

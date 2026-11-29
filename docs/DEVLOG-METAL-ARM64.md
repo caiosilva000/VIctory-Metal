@@ -4052,3 +4052,52 @@ processes, SSD 109 GB free.
 Boots used the existing human-authorized local launcher configuration. No
 external asset was added, nothing was pushed, and this record names no
 proprietary binary, package, path or asset.
+
+## Cycle 33 — Stage-local root arguments and the first non-black guest present
+
+The translated Metal path embeds each shader stage's own `RTS0` by default
+(`VICTORY_METAL_EMBED_RTS0=0` disables it for debugging). The PSO retains the
+translated user-data reads. The guest packs each stage's constants, descriptor
+references and table bases in the emitter's dword order. The host forwards each
+complete block to that stage's reflected `USER_DATA_SPACE b0` parameter in
+Metal `buffer(2)`. The full signature still describes the pipeline's root
+identities. An undeclared root view is inert only if no reflected view exists.
+Wire v3 keeps its framing and uses reserved slot values for stage-local writes.
+
+The converter's resource and sampler heaps use buffers 0 and 1. The guest
+preserves descriptor indices across texture and buffer runs, including p3's
+vertex CBV at index 2 and its fragment SRV at index 1. The host encodes typed
+24-byte descriptors and binds the static sampler table where the converter
+reflects it. Translated input-assembler streams start at buffer 3 and rect-list
+expansion uses the resolved physical stream slot. [Metal Shader Converter binding model](https://github.com/apple/game-porting-toolkit/blob/main/game-porting-skills/skills/integrating-metal-shaderconverter-shaders/references/binding-model.md)
+
+On M4 Max, the converted shader pair produced exactly 1,024 pixels with RGBA
+`[255, 255, 128, 255]`, two applied constant writes at reflected offsets 0 and 8
+and zero positive-case refusals. The proof combines a vertex transform, a
+fragment tint, a root CBV, a sparse mixed resource heap and a statically
+sampled texture. A zero-transform control produced zero pixels. A draw with
+the wrong declared root-view identity was refused.
+
+Boot #66 applied 11,117 constant writes with zero drops or submission refusals.
+Boot #67 exposed a collision between the converter heap and vertex stream 0.
+The remap restored refusal-free rendering and 4,096/4,096 nonzero offscreen
+samples in #67M. With the mixed table and sampler bindings in place, #68R and
+#69 each presented 622 frames and sampled 4,096/4,096 non-black swapchain
+pixels. p3 passed 5,150,822,400 visibility samples across 621 draws in each
+run. Both boots had zero host refusals, crashes or D3DMetal loads.
+
+The repeated 30 s boots at 3840×2160 presented one luma bucket, RGBA
+`[32, 32, 44, 255]`, with fixed CRC `dc236f479e14dab4`. The window probe
+sampled every 60 presents and confirmed it read the presented surface.
+The 60 s verification boot #70 reached 1,533 window presents with 33,517
+applied constant writes and zero drops, refusals, crashes or D3DMetal loads.
+All 26 swapchain probes returned the same non-black swatch and CRC.
+The non-uniform guest frame and world gates remain open. Across 560
+guest present-to-present intervals after discarding the first 61 present
+records, #69 measured p50/p95/p99 of 33.338/33.637/35.580 ms. The timestamps
+come from the diagnostic present call. Host submission p50/p95/p99 was
+0.005/6.163/6.359 ms.
+
+Cycle 33 regression passed 70/70 steps with zero `PARTIAL` skips. The two
+pre-boot gate runs passed at 120 frames each, with matching checksums and
+p99 of 0.921 and 0.916 ms for the synthetic gate workload.

@@ -389,6 +389,16 @@ pub(crate) unsafe fn msg_send_void_usize(target: Id, s: Sel, value: usize) {
     }
 }
 
+/// Sends a void selector whose argument is a 32-bit float.
+pub(crate) unsafe fn msg_send_void_f32(target: Id, s: Sel, value: f32) {
+    type Fn = unsafe extern "C" fn(Id, Sel, f32);
+    // SAFETY: Caller supplies a valid receiver and selector with a float argument.
+    unsafe {
+        let f: Fn = mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s, value)
+    }
+}
+
 /// Sends a selector taking two `NSUInteger` arguments and returning `void`.
 ///
 /// `-[MTLRenderCommandEncoder setVisibilityResultMode:offset:]` takes

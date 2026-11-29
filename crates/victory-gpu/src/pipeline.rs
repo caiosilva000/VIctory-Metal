@@ -749,7 +749,7 @@ struct Pipeline {
     /// `Some(Err(why))`: the explicit reason registration failed (the list
     /// refuses the bind rather than naming a pointer the host cannot resolve).
     #[cfg(windows)]
-    native: std::sync::Mutex<Option<Result<u64, String>>>,
+    native: std::sync::Mutex<Option<Result<NativePipeline, String>>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -813,12 +813,18 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// linked refusal falls back to the standalone translations (the link helper
 /// logs it once and remembers the refusal).
 #[cfg(windows)]
-pub(crate) fn native_stages(
+fn native_stages(
     this: This,
-) -> Result<Vec<crate::native_metal::pso::StageProgram>, crate::native_metal::pso::PipelineError> {
+) -> Result<
+    (
+        Vec<crate::native_metal::pso::StageProgram>,
+        Vec<Option<Arc<Shader>>>,
+    ),
+    crate::native_metal::pso::PipelineError,
+> {
     use crate::native_metal::pso::{self, PipelineStage};
     if this.is_null() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let shaders: Vec<&Arc<Shader>> = pipeline(this)
         .shaders
@@ -847,6 +853,7 @@ pub(crate) fn native_stages(
     }
 
     let mut programs = Vec::with_capacity(shaders.len());
+    let mut translations = Vec::with_capacity(shaders.len());
     for shader in shaders {
         let stage = PipelineStage::from_name(shader.stage).expect("the stages were filtered by name");
         let raw = container_of(shader);
@@ -861,13 +868,15 @@ pub(crate) fn native_stages(
                 "pixel" => linked[1].as_ref(),
                 _ => None,
             };
-            linked
-                .and_then(|linked| linked.translated().map(|t| t.host.dxil.clone()))
-                .or_else(|| shader.translated().map(|t| t.host.dxil.clone()))
+            Some(linked.unwrap_or(shader))
         };
-        programs.push(pso::select_stage_program(stage, &raw, translated.as_deref())?);
+        let dxil = translated
+            .and_then(|shader| shader.translated())
+            .map(|t| t.host.dxil.as_slice());
+        programs.push(pso::select_stage_program(stage, &raw, dxil)?);
+        translations.push(translated.cloned());
     }
-    Ok(programs)
+    Ok((programs, translations))
 }
 
 /// The container of `shader`: its bytes in memory, or the copy kept on disk
@@ -883,51 +892,12 @@ fn container_of(shader: &Shader) -> Vec<u8> {
     bytes
 }
 
-/// The versioned root-signature witness for `programs` (ADR-048), when every
-/// program is exactly its stage's standalone `victory_shader` translation.
-///
-/// The native Metal path has no D3D12 device, so the signature the converter is
-/// told about is built by `victory_shader::emit`'s single description and
-/// serialized purely (`to_versioned_blob`); the D3DMetal reference path builds
-/// the same description and hands it to `D3D12SerializeVersionedRootSignature`.
-/// A stage whose program came from `translate_linked` (pruned outputs, different
-/// signature) or whose translation is unavailable yields no witness: a missing
-/// signature is honest, a stale one is not.
+/// Registration and the user-data layout of the exact translations it used.
 #[cfg(windows)]
-fn native_root_signature(
-    this: This,
-    programs: &[crate::native_metal::pso::StageProgram],
-) -> Option<Vec<u8>> {
-    use crate::native_metal::pso::PipelineStage;
-    use victory_shader::emit::{
-        SignatureFlags, translated_pipeline_root_signature,
-    };
-    let p = pipeline(this);
-    let compute = programs
-        .iter()
-        .all(|program| program.stage == PipelineStage::Compute);
-    let mut hosts = Vec::with_capacity(programs.len());
-    for program in programs {
-        let shader = p
-            .shaders
-            .iter()
-            .find(|shader| PipelineStage::from_name(shader.stage) == Some(program.stage))?;
-        let translated = shader.translated()?;
-        if translated.host.dxil.as_slice() != program.dxil.as_slice() {
-            return None;
-        }
-        hosts.push(&translated.host);
-    }
-    let signature = translated_pipeline_root_signature(
-        &hosts,
-        SignatureFlags {
-            allow_input_assembler_input_layout: !compute,
-            cbv_srv_uav_heap_directly_indexed: true,
-            sampler_heap_directly_indexed: true,
-        },
-    )
-    .ok()?;
-    signature.to_versioned_blob().ok()
+#[derive(Clone)]
+pub(crate) struct NativePipeline {
+    pub id: u64,
+    pub user_data: Arc<[crate::native_metal::producer::StageUserData]>,
 }
 
 /// Every stage name `this` carries, including the ones the native path cannot
@@ -951,7 +921,7 @@ pub(crate) fn stage_names(this: This) -> Vec<&'static str> {
 /// The MSL `shader_cache` path is untouched: it keeps serving the draw path it
 /// always served, and is never a native pipeline registration.
 #[cfg(windows)]
-pub(crate) fn native_pipeline(this: This) -> Result<u64, String> {
+pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
     if this.is_null() {
         return Err("no pipeline to register".to_string());
     }
@@ -987,8 +957,8 @@ pub(crate) fn native_pipeline(this: This) -> Result<u64, String> {
     // Each program carries a complete DXBC container: the raw one when it
     // already holds a real DXIL module, otherwise the locally translated one
     // (never a console container whose DXIL is a 4-byte placeholder).
-    let programs = match native_stages(this) {
-        Ok(programs) => programs,
+    let (programs, translations) = match native_stages(this) {
+        Ok(stages) => stages,
         Err(error) => {
             crate::native_metal::pso::note_refused(
                 crate::native_metal::pso::attempt_kind_of_names(&all),
@@ -1074,38 +1044,78 @@ pub(crate) fn native_pipeline(this: This) -> Result<u64, String> {
         },
         None => None,
     };
-    // ADR-048: the translated root signature travels with the registration so
-    // the ARM64 host's converter sees the same parameter layout the translated
-    // shaders were emitted for. It is only sent when every stage program is the
-    // stage's own standalone translation: a linked mesh/pixel pair has pruned
-    // outputs and a different signature, so no witness is better than a stale
-    // one.
-    let witness = native_root_signature(this, &programs);
-    let details = crate::native_metal::pso::PipelineDetails {
-        state: state_blob.as_deref().unwrap_or(&[]),
-        root_signature: witness.as_deref().unwrap_or(&[]),
-        ..crate::native_metal::pso::PipelineDetails::default()
+    use crate::native_metal::producer::StageUserData;
+    use victory_shader::emit::{SignatureFlags, translated_pipeline_root_signature};
+
+    let flags = SignatureFlags {
+        allow_input_assembler_input_layout: programs
+            .iter()
+            .any(|p| p.stage == PipelineStage::Vertex),
+        cbv_srv_uav_heap_directly_indexed: true,
+        sampler_heap_directly_indexed: true,
     };
-    let registered = match crate::native_metal::pso::register_with_details(&programs, &details) {
-        // A witness the converter refuses is dropped once and the registration
-        // retried without it, so a signature the converter cannot parse never
-        // costs the boot its pipelines.
-        Err(crate::native_metal::pso::PipelineError::HostTranslation(reason))
-            if witness.is_some() && reason.to_ascii_lowercase().contains("root signature") =>
-        {
-            tracing::warn!(
-                pipeline = ?this,
-                reason = %reason,
-                "the host refused the translated root signature; registering without it"
-            );
-            let plain = crate::native_metal::pso::PipelineDetails {
-                state: details.state,
-                ..crate::native_metal::pso::PipelineDetails::default()
-            };
-            crate::native_metal::pso::register_with_details(&programs, &plain)
+    let hosts: Vec<_> = translations
+        .iter()
+        .map(|shader| {
+            shader
+                .as_ref()
+                .and_then(|shader| shader.translated())
+                .map(|t| &t.host)
+        })
+        .collect();
+    let signatures = (|| -> Result<_, victory_shader::ShaderError> {
+        let stages = hosts
+            .iter()
+            .map(|host| {
+                host.map_or(Ok(Vec::new()), |host| {
+                    translated_pipeline_root_signature(&[host], flags)?.to_versioned_blob()
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let witness = match hosts.iter().copied().collect::<Option<Vec<_>>>() {
+            Some(hosts) => {
+                translated_pipeline_root_signature(&hosts, flags)?.to_versioned_blob()?
+            }
+            None => Vec::new(),
+        };
+        Ok((stages, witness))
+    })();
+    let (signatures, witness) = match signatures {
+        Ok(signatures) => signatures,
+        Err(error) => {
+            let error = error.to_string();
+            *cell = Some(Err(error.clone()));
+            return Err(error);
         }
-        other => other,
     };
+    let user_data: Arc<[StageUserData]> = programs
+        .iter()
+        .zip(&translations)
+        .filter_map(|(program, shader)| {
+            let translated = shader.as_ref()?.translated()?;
+            let host = &translated.host;
+            (host.user_data_dwords() > 0).then(|| StageUserData {
+                stage: program.stage.user_data_stage(),
+                dwords: host.user_data_dwords(),
+                entries: host.user_data.clone(),
+                title_memory: host.memory,
+                tables: translated
+                    .used
+                    .iter()
+                    .filter_map(|resource| {
+                        (resource.root == victory_shader::RootType::Table)
+                            .then_some((resource.slot, resource.table_offset_dwords))
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+    let details = pso::PipelineDetails {
+        state: state_blob.as_deref().unwrap_or(&[]),
+        root_signature: &witness,
+        ..pso::PipelineDetails::default()
+    };
+    let registered = pso::register_with_stage_signatures(&programs, &details, &signatures);
     match registered {
         Ok((id, serving)) => {
             if serving.warm {
@@ -1120,8 +1130,9 @@ pub(crate) fn native_pipeline(this: This) -> Result<u64, String> {
                 warm = serving.warm,
                 "native pipeline registered"
             );
-            *cell = Some(Ok(id));
-            Ok(id)
+            let pipeline = NativePipeline { id, user_data };
+            *cell = Some(Ok(pipeline.clone()));
+            Ok(pipeline)
         }
         Err(error) => {
             crate::native_metal::telemetry::note_registration_failure();
