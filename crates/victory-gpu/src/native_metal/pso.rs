@@ -936,10 +936,10 @@ impl BindFactsRow {
 }
 
 /// Most bind-metadata rows the census retains (one per stage per pipeline).
-const MAX_BIND_FACTS: usize = 16;
+const MAX_BIND_FACTS: usize = 24;
 
 /// Byte budget of the rendered `pipeline_bind_facts` member.
-const MAX_BIND_FACTS_JSON_BYTES: usize = 1024;
+const MAX_BIND_FACTS_JSON_BYTES: usize = 3072;
 
 /// The bounded per-stage bind-metadata ledger.
 static BIND_FACTS: Mutex<Vec<BindFactsRow>> = Mutex::new(Vec::new());
