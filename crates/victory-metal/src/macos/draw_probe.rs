@@ -182,6 +182,14 @@ pub struct PipelineProbe {
     pub visibility_draws: u64,
     /// Largest single-draw visibility count observed.
     pub visibility_samples_max: u64,
+    /// Sum over traced draws of the submitted vertex count (non-indexed) or
+    /// index count (indexed), saturating.
+    pub draw_vertices_total: u64,
+    /// Sum over traced draws of the submitted instance count, saturating.
+    pub draw_instances_total: u64,
+    /// Traced draws encoded with no vertex buffer bound at the slot their
+    /// layout reads, saturating.
+    pub vertexless_draws: u64,
     /// Vertex descriptor summary, when a pipeline was seen.
     pub vmvd: Option<VmvdSummary>,
     /// Decoded vertex extent, when one was decoded.
@@ -221,6 +229,13 @@ impl PipelineProbe {
             .saturating_add(other.visibility_samples_passed);
         self.visibility_draws = self.visibility_draws.saturating_add(other.visibility_draws);
         self.visibility_samples_max = self.visibility_samples_max.max(other.visibility_samples_max);
+        self.draw_vertices_total = self
+            .draw_vertices_total
+            .saturating_add(other.draw_vertices_total);
+        self.draw_instances_total = self
+            .draw_instances_total
+            .saturating_add(other.draw_instances_total);
+        self.vertexless_draws = self.vertexless_draws.saturating_add(other.vertexless_draws);
         if other.vmvd.is_some() {
             self.vmvd = other.vmvd.clone();
         }
@@ -345,6 +360,13 @@ impl PipelineProbe {
             .collect();
         out.push_str(&extents.join(","));
         out.push(']');
+        // The draw-size members are appended last: `trace::probe_row_members`
+        // (owned by a sibling this wave) mirrors this row as a contiguous
+        // prefix, so a new member may only extend the row from the end.
+        out.push_str(&format!(
+            ",\"draw_vertices_total\":{},\"draw_instances_total\":{},\"vertexless_draws\":{}",
+            self.draw_vertices_total, self.draw_instances_total, self.vertexless_draws
+        ));
         out
     }
 }
@@ -436,6 +458,23 @@ pub fn note_visibility(pipeline_id: u64, samples_passed: u64) {
         row.visibility_samples_passed = row.visibility_samples_passed.saturating_add(samples_passed);
         row.visibility_draws = row.visibility_draws.saturating_add(1);
         row.visibility_samples_max = row.visibility_samples_max.max(samples_passed);
+    });
+}
+
+/// Records the size of one traced draw for a pipeline.
+///
+/// `vertices` is the draw's own submitted vertex count (non-indexed) or index
+/// count (indexed); `instances` is its instance count. `vertexless` marks a
+/// draw encoded with no vertex buffer bound at the slot its layout reads, so a
+/// full-screen `[[vertex_id]]` pass and a draw with a broken stream no longer
+/// look identical. Every sum saturates.
+pub fn note_draw_size(pipeline_id: u64, vertices: u64, instances: u64, vertexless: bool) {
+    with_row(pipeline_id, |row| {
+        row.draw_vertices_total = row.draw_vertices_total.saturating_add(vertices);
+        row.draw_instances_total = row.draw_instances_total.saturating_add(instances);
+        if vertexless {
+            row.vertexless_draws = row.vertexless_draws.saturating_add(1);
+        }
     });
 }
 
@@ -597,6 +636,94 @@ mod tests {
         assert!(
             json.contains("{\"pipeline\":6,\"visibility_samples_passed\":0"),
             "{json}"
+        );
+    }
+
+    #[test]
+    fn draw_sizes_accumulate_and_saturate() {
+        reset();
+        note_draw_size(4, 3, 1, false);
+        note_draw_size(4, 6, 2, false);
+        let row = pipeline(4).expect("row");
+        assert_eq!(row.draw_vertices_total, 9);
+        assert_eq!(row.draw_instances_total, 3);
+        assert_eq!(row.vertexless_draws, 0);
+
+        // Saturation: a long frame cannot wrap the published totals.
+        reset();
+        note_draw_size(4, u64::MAX, u64::MAX, true);
+        note_draw_size(4, u64::MAX, u64::MAX, true);
+        let row = pipeline(4).expect("row");
+        assert_eq!(row.draw_vertices_total, u64::MAX);
+        assert_eq!(row.draw_instances_total, u64::MAX);
+        assert_eq!(row.vertexless_draws, 2);
+        let json = json_fields();
+        assert!(
+            json.contains(&format!(
+                "\"draw_vertices_total\":{},\"draw_instances_total\":{},\"vertexless_draws\":2",
+                u64::MAX,
+                u64::MAX
+            )),
+            "{json}"
+        );
+        assert!(!json.contains("\"draw_vertices_total\":0"), "{json}");
+    }
+
+    #[test]
+    fn a_vertexless_draw_is_counted_and_published() {
+        reset();
+        // A converted full-screen pipeline encodes three vertices, one
+        // instance, and binds no vertex buffer.
+        note_draw_size(1, 3, 1, true);
+        let row = pipeline(1).expect("row");
+        assert_eq!(row.draw_vertices_total, 3);
+        assert_eq!(row.draw_instances_total, 1);
+        assert_eq!(row.vertexless_draws, 1);
+        let json = json_fields();
+        assert!(
+            json.contains(
+                "\"pipeline\":1,\"visibility_samples_passed\":0,\"visibility_draws\":0,\
+                 \"visibility_samples_max\":0"
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                "\"draw_vertices_total\":3,\"draw_instances_total\":1,\"vertexless_draws\":1"
+            ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn an_indexed_draw_counts_its_indices_and_instances() {
+        reset();
+        note_draw_size(2, 8490, 2, false);
+        let row = pipeline(2).expect("row");
+        assert_eq!(row.draw_vertices_total, 8490, "the index count is summed");
+        assert_eq!(row.draw_instances_total, 2);
+        assert_eq!(row.vertexless_draws, 0, "an indexed draw bound its slot");
+        assert!(
+            json_fields().contains("\"draw_vertices_total\":8490,\"draw_instances_total\":2"),
+            "{}",
+            json_fields()
+        );
+    }
+
+    #[test]
+    fn a_probe_row_with_no_draws_publishes_zero_sizes() {
+        reset();
+        note_visibility(5, 0);
+        let row = pipeline(5).expect("row");
+        assert_eq!(row.draw_vertices_total, 0);
+        assert_eq!(row.draw_instances_total, 0);
+        assert_eq!(row.vertexless_draws, 0);
+        assert!(
+            json_fields().contains(
+                "\"draw_vertices_total\":0,\"draw_instances_total\":0,\"vertexless_draws\":0"
+            ),
+            "{}",
+            json_fields()
         );
     }
 
