@@ -3433,3 +3433,162 @@ worktree clean; annotated local tag `cycle-27` on `integrate/metal-arm64`; no
 pushes. Boots used the existing human-authorized local launcher configuration; no
 external asset was added, and this record names no proprietary binary, package or
 path.
+
+# Cycle 28 — the stride is the draw's, the signature is the program's, and every draw is counted
+
+Cycle 27 closed with a single measured contradiction: 8,940 armed indexed draws,
+0 visibility samples, and an installed vertex descriptor declaring stride 24
+while every draw streamed stride 16. Cycle 28 removed the contradiction by
+removing the guess, then measured what was left. The frame is still one uniform
+colour, and the cycle's value is that the *reason* is now bounded to one term
+with hardware proofs on either side of it.
+
+## 28.1 What changed
+
+**The stride belongs to the draw (ADR-106).** `VMVD` version 3 encodes every
+guest-derived slot's stride as `0`, and `0` now means dynamic. The Metal
+descriptor installs `MTLBufferLayoutStrideDynamic`; the draw binds with
+`setVertexBuffer:offset:attributeStride:atIndex:` passing the wire
+`IASetVertexBuffers` stride; and a draw-time guard proves
+`offset + format.byte_size() <= bound stride` for every attribute of a dynamic
+slot, refusing with `attribute-past-bound-stride` instead of fetching through the
+next element. `p5`/`p6`'s contradiction cannot be expressed any more.
+
+**The producer cannot poison a pipeline (ADR-106).** `guest_input_layout()` no
+longer reads the process-global last-bound stride table, so a 24-byte
+`IASetVertexBuffers` call can never be baked into a later 16-byte pipeline. The
+DXGI→VMVD table was also re-keyed to the stock enum values (it had been shifted
+across the small families: nine codes mapped to the wrong width or register
+class) and unrepresentable vertex formats are now a named refusal
+(`vertex-format-unsupported`) instead of a silent wrong mapping.
+
+**The signature is compared, not assumed (ADR-108).** The host parses the vertex
+stage's `ISG1` and compares it with the guest's declaration order per index. A
+disagreement is refused before a handle exists (`stage-in-order-mismatch`,
+`stage-in-format-mismatch`, `stage-in-component-mismatch`,
+`stage-in-count-mismatch`), an exact match installs the guest descriptor, and the
+verdict is published per pipeline.
+
+**Every draw is counted (ADR-109).** Each `Draw`, `DrawIndexed`, instanced form
+and rect-list expansion arms its own 8-byte slot in the submission's results
+buffer, indexed or not. The rotating one-counter-per-submission experiment that
+Cycle 28B used to reach the non-indexed draws lost per-draw truth and was
+replaced by per-draw slots in the same cycle: a two-pass command list now
+publishes two rows, `armed [4, 4]` over four submissions.
+
+**The input assembler's defaults exist (ADR-110).** A vertex format that supplies
+fewer components than the program reads is filled the way D3D does: `x/y/z = 0`,
+`w = 1`. A two-component position now reaches clip space as `(x, y, 0, 1)`, and a
+position channel with no source at all is refused as
+`position-channel-unsourced` instead of storing `0.0`.
+
+## 28.2 Boots
+
+| Boot | armed (p1/p2/p3/p5/p6) | passed | effective stride | rt_nonzero_max | non_black | luma buckets | crc |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| #52 | —/—/—/2/8,938 | 0 | 24 (descriptor) vs 16 (wire) | 0 | 0 | 1 | 0 |
+| #53 | —/—/—/2/8,488 | 0 | **16, dynamic** | 0 | 0 | 1 | 0 |
+| #54 | 291/290/291/1/4,304 | 0 | 16, dynamic | 0 | 0 | 1 | 0 |
+| #57 | 581/580/580/2/8,776 | 0 | 16, dynamic | 0 | 0 | 1 | 0 |
+
+Boot #53 is the first boot whose descriptor stride is the draw's own: the probe
+reports `effective_wire_stride = 16` with `dynamic_stride_active = true` for
+`p5`/`p6`, and the guest's layout record confirms `formats [28, 28, 16]`,
+`offsets [0, 4, 8]`, `packed_bytes 16`. Boot #54 armed the non-indexed pipelines
+for the first time — Cycle 27's 8,940 armed draws were all indexed, and `p1`'s 587
+vertexless and `p2`/`p3`'s 586 each had never been measured — and found them at
+zero as well. Boot #57 arms every draw there is (`p6` 8,776 of 8,776) and still
+reads zero. Ten thousand armed draws with three independent instruments (the
+visibility counter, the per-axis RT readback and the per-pass state sample) agree
+that no fragment exists.
+
+## 28.3 The proofs
+
+Every claim above is a measured line, not an inference; each suite runs alone on
+the M4 Max under the PID-verified GPU lock with a hard 60 s group kill.
+
+- **Dynamic stride**: one pipeline object, four submissions over a 64×64 RGBA8
+  target — `visibility samples ["r0/s24/1024", "r0/s16/1024", "r1/s24/1024",
+  "r1/s16/1024"]`, 1,024 of 4,096 pixels exactly red at both pitches, twice, 87 ms,
+  0 fallbacks, 0 refusals.
+- **Stage-in order**: one vertex function, both descriptors —
+  `declaration_order=0 signature_order=1024 pixels`. Metal does not validate a
+  descriptor's format against `stage_in`; only the coverage differs, which is why
+  the refusal has to be the host's.
+- **Vertexless path**: `covered=4096 of 4096 armed_samples=4096`, and a viewport
+  the triangle cannot reach leaves exactly the clear colour.
+- **Clip-space rehearsal**: `emitted=[28199,-3329,0,1] covered=0 degenerate=0` for
+  the measured `p5`/`p6` attribute bytes under an identity clip mapping: the raw
+  stream, passed through, is far outside NDC.
+- **Input defaults**: `two_component=4096/4096 w_zero=0/4096
+  w_stream=4096/4096`. `w = 0` alone reproduces a zero-coverage frame, and the
+  fill alone restores full coverage.
+- **Per-draw truth**: `per-draw visibility: rows=9 pass_draws=[2,2] nonindexed=1
+  omitted=0`, plus `visibility_draws=2 per_draw=[4096,0]` on the Cycle 27
+  fixture.
+
+## 28.4 What the boots establish
+
+Ruled out by measurement this cycle: a guessed or stale descriptor stride
+(dynamic, 16); a declaration/signature order or format disagreement (4
+registered, 0 refused, 4 `stage-in-match`); an empty or clamped viewport and
+scissor (`[0,0,3840,2160]` both, on a 3,840×2,160 `rgba8unorm` target); an
+arm-only-indexed measurement gap (every draw armed); and a host rasterization
+defect (a converted pipeline covers exactly, vertexless or dynamic-stride).
+
+What remains is one term with two candidate causes, and the boot cannot separate
+them yet. The position element is the third attribute, a two-component
+`R32G32_FLOAT` at offset 8, whose measured values are `±32765`: `0.4999` in 16.16
+fixed point and `2.8e4` in NDC. If the program transforms it through the root
+view it reads (declared views 1, bound at draw time) coverage follows; if it
+passes it through, no scale exists to save it. The `w` fill landed and is
+hardware-proven, but its effect on these programs is unproven: the provenance row
+that would say which channels the program supplies cannot be re-derived from the
+DXIL the host receives (measured: 0 of 4 pipelines), so it publishes nothing
+(ADR-111).
+
+## 28.5 Regression
+
+`victory-metal` **693/0/10**, `victory-shader` **267/0/2** (plus 3/0/1),
+`victory-gpu --lib` **527/0/1** and `root_argument_plan` 11/0, `victory` bin 20/0,
+Wine `victory-hle` **203/0/1**, Win64 `diag` build and Win64 all-target checks for
+`victory-metal`, `victory-gpu` (diag) and `victory-hle`, both converters, ARM64
+host and all-target check, `git diff --check` clean. Hardware, serialized on
+M4 Max, no outer lock on the self-locking suite: the previous proofs plus
+`dynamic_stride_gpu`, `stage_in_signature_gpu`, `vertexless_fullscreen_gpu`,
+`clip_space_rehearsal_gpu`, `input_defaults_gpu`, `draw_probe_truth_gpu` and
+`vertex_stage_gpu`; zero `PARTIAL` lock skips, **56/56 steps exit 0**. Gate PASS
+both runs, checksum `11527919792119713699` unchanged since Cycle 21,
+p50/p95/p99 `0.763 / 0.892 / 0.966` ms and `0.742 / 0.849 / 0.924` ms.
+
+Two suites still asserted Cycle 27 contracts that this cycle replaced on purpose
+(a two-component attribute never published as an extent; a Draw-only pass never
+armed). Both assertions were rewritten to the new measured contract rather than
+deleted, and each was verified to fail if the new behaviour is removed. The
+per-draw arming restoration is itself the record of a Cycle 28B design error: the
+rotating counter reached the non-indexed draws but cost per-draw truth, and the
+Cycle 27 proofs caught it.
+
+## 28.6 Cycle 29 blockers
+
+1. **Position provenance and the transform.** Carry the translated program's
+   per-channel position provenance in the pipeline blob — it is already returned
+   beside the translated shader — and publish it, then measure whether the
+   geometry pipelines' `w` is `program`, `default` or `unsourced`. If `default`,
+   the fill is the fix and the remaining question is the raw `±32765` range; if
+   `program`, the next target is the root-view transform the vertex stage reads.
+2. **The argument-buffer index-2 collision** (unchanged): decide the vertex slot
+   remap and carry it through the wire contract. Cycle 28A narrowed it — `p5`/`p6`
+   declare 0 tables and bind 0, so it is still unexercised.
+3. **The converter stall** (ADR-100) still has no attribution.
+4. **Composition resolution** stays unbuilt and still only matters once fragments
+   exist.
+
+## 28.7 Hygiene
+
+SSD free 110 GB; zero `victory-title.*`, `victory-aaa-*` and rehearsal temp
+entries; zero surviving host, converter, Wine or guest processes; GPU lock free;
+every Wave 28A/28B/28C/28D worker `target/` pruned; worktree clean; annotated
+local tag `cycle-28` on `integrate/metal-arm64`; no pushes. Boots used the
+existing human-authorized local launcher configuration; no external asset was
+added, and this record names no proprietary binary, package or path.
