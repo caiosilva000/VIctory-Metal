@@ -2691,13 +2691,30 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// Cycle 27: the shared numeric draw-probe member for the telemetry writer.
     ///
     /// [`crate::macos::draw_probe`] is the single registry: the producer notes
-    /// hardware visibility counts there and this only reads them back, so a boot
-    /// can separate "no fragment was rasterized" from "fragments were rasterized
-    /// and wrote zero". The member is bounded
-    /// ([`crate::macos::trace::MAX_DRAW_PROBE_JSON_BYTES`]); reading it never
-    /// arms the tracer, allocates on the encode path or waits on a submission.
+    /// hardware visibility counts and (Cycle 28) the vertex-input contract there
+    /// and this only reads them back, so a boot can separate "no fragment was
+    /// rasterized" from "fragments were rasterized and wrote zero". The member
+    /// is embedded verbatim and bounded
+    /// ([`crate::macos::trace::MAX_DRAW_PROBE_JSON_BYTES`]): producer fields
+    /// such as `effective_wire_stride`, `dynamic_stride_active` and
+    /// `attribute_extents` reach the evidence object without an edit here.
+    /// Reading it never arms the tracer, allocates on the encode path or waits
+    /// on a submission.
     pub fn draw_probe_fields(&self) -> String {
         crate::macos::trace::draw_probe_member()
+    }
+
+    /// Cycle 28: the bounded per-pipeline verdict aggregate.
+    ///
+    /// The counterpart of [`Self::draw_probe_fields`] for the one-number
+    /// questions: how many drawing pipelines were retained, how many armed a
+    /// visibility counter, the armed-draw and passed-sample totals, and the
+    /// maximum post-draw non-zero RT bytes. It is derived from the retained
+    /// [`crate::macos::trace::PipelineCensus`] rows, bounded by
+    /// [`crate::macos::trace::MAX_PIPELINE_CENSUS`], and read only when the
+    /// writer serialises telemetry.
+    pub fn pipeline_verdict_fields(&self) -> String {
+        crate::macos::trace::pipeline_verdict_fields()
     }
 
     /// The executor this host serves.

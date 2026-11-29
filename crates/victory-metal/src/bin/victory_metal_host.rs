@@ -1618,16 +1618,31 @@ fn draw_trace_json_for_with_transport(
 /// their names and places; this object only repeats them. A missing probe or a
 /// tracer that was off publishes zeros with the matching flag false rather than
 /// inventing a sample.
+///
+/// Cycle 28 appends the numbers the vertex-stage verdict reads: the presented
+/// `non_black_pixels` (previously only inside `frame_probe`), and the bounded
+/// aggregate [`victory_metal::macos::trace::PipelineVerdict`] members `drawing_pipelines`,
+/// `drawing_pipelines_armed`, `visibility_armed_draws`,
+/// `visibility_samples_passed` and `rt_nonzero_bytes_max`. The producer's
+/// `effective_wire_stride`, `dynamic_stride_active` and `attribute_extents` are
+/// not repeated here: they are published verbatim inside the `draw_probe`
+/// member, per pipeline, and duplicating them would create a second source.
 #[cfg(target_os = "macos")]
 fn render_output_json_for(
     stats: &Stats,
     probe: Option<&victory_metal::macos::present::FrameProbeReport>,
     rt_nonzero_bytes: u64,
     sampled_textures_zero: u64,
+    verdict: &victory_metal::macos::trace::PipelineVerdict,
     trace_enabled: bool,
 ) -> String {
-    let (unique_luma_buckets, frame_crc) =
-        probe.map_or((0, 0), |probe| (probe.unique_luma_buckets, probe.frame_crc));
+    let (non_black_pixels, unique_luma_buckets, frame_crc) = probe.map_or((0, 0, 0), |probe| {
+        (
+            probe.non_black_pixels,
+            probe.unique_luma_buckets,
+            probe.frame_crc,
+        )
+    });
     format!(
         concat!(
             "{{",
@@ -1637,8 +1652,10 @@ fn render_output_json_for(
             "\"sampled_textures_zero\": {}, ",
             "\"unique_luma_buckets\": {}, ",
             "\"frame_crc\": {}, ",
+            "\"non_black_pixels\": {}, ",
             "\"frame_probe_sampled\": {}, ",
-            "\"draw_trace_enabled\": {}",
+            "\"draw_trace_enabled\": {}, ",
+            "{}",
             "}}"
         ),
         stats.draws_encoded,
@@ -1647,8 +1664,10 @@ fn render_output_json_for(
         sampled_textures_zero,
         unique_luma_buckets,
         frame_crc,
+        non_black_pixels,
         probe.is_some(),
         trace_enabled,
+        verdict.json_members(),
     )
 }
 
@@ -1657,11 +1676,13 @@ fn render_output_json_for(
 fn render_output_json(stats: &Stats) -> String {
     let probe = victory_metal::macos::present::frame_probe_report();
     let trace = victory_metal::macos::trace::work_trace_evidence();
+    let verdict = victory_metal::macos::trace::pipeline_census().verdict();
     render_output_json_for(
         stats,
         probe.as_ref(),
         trace.rt_nonzero_bytes,
         trace.sampled_textures_zero,
+        &verdict,
         victory_metal::macos::trace::enabled(),
     )
 }
@@ -2900,6 +2921,10 @@ mod cycle_24_telemetry_tests {
 
     /// The flat `render_output` object repeats the six values with the marker
     /// numbers, so a reader never has to join `draw_trace` and `frame_probe`.
+    ///
+    /// Cycle 28 appends `non_black_pixels` and the five verdict aggregates with
+    /// their own marker numbers: a field wired to the wrong report or census
+    /// member fails here.
     #[test]
     fn render_output_repeats_the_six_values() {
         let stats = Stats {
@@ -2910,11 +2935,19 @@ mod cycle_24_telemetry_tests {
         let report = FrameProbeReport {
             sampled_frames: 1,
             nonzero_bytes: 123,
+            non_black_pixels: 12,
             unique_luma_buckets: 1,
             frame_crc: 0x0123_4567_89AB_CDEF,
             ..Default::default()
         };
-        let json = render_output_json_for(&stats, Some(&report), 28671, 5, true);
+        let verdict = victory_metal::macos::trace::PipelineVerdict {
+            drawing_pipelines: 5,
+            drawing_pipelines_armed: 2,
+            visibility_armed_draws: 8_940,
+            visibility_samples_passed: 0,
+            rt_nonzero_bytes_max: 4_096,
+        };
+        let json = render_output_json_for(&stats, Some(&report), 28671, 5, &verdict, true);
         println!("render_output={json}");
         assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
         assert_eq!(
@@ -2927,10 +2960,16 @@ mod cycle_24_telemetry_tests {
             "\"draw_indexed_encoded\": 9624",
             "\"rt_nonzero_bytes\": 28671",
             "\"sampled_textures_zero\": 5",
+            "\"non_black_pixels\": 12",
             "\"unique_luma_buckets\": 1",
             "\"frame_crc\": 81985529216486895",
             "\"frame_probe_sampled\": true",
             "\"draw_trace_enabled\": true",
+            "\"drawing_pipelines\": 5",
+            "\"drawing_pipelines_armed\": 2",
+            "\"visibility_armed_draws\": 8940",
+            "\"visibility_samples_passed\": 0",
+            "\"rt_nonzero_bytes_max\": 4096",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
@@ -2940,16 +2979,28 @@ mod cycle_24_telemetry_tests {
     /// says so; no sample is invented.
     #[test]
     fn render_output_without_a_probe_publishes_flagged_zeros() {
-        let json = render_output_json_for(&Stats::default(), None, 0, 0, false);
+        let json = render_output_json_for(
+            &Stats::default(),
+            None,
+            0,
+            0,
+            &victory_metal::macos::trace::PipelineVerdict::default(),
+            false,
+        );
         for expected in [
             "\"draws_encoded\": 0",
             "\"draw_indexed_encoded\": 0",
             "\"rt_nonzero_bytes\": 0",
             "\"sampled_textures_zero\": 0",
+            "\"non_black_pixels\": 0",
             "\"unique_luma_buckets\": 0",
             "\"frame_crc\": 0",
             "\"frame_probe_sampled\": false",
             "\"draw_trace_enabled\": false",
+            "\"drawing_pipelines\": 0",
+            "\"visibility_armed_draws\": 0",
+            "\"visibility_samples_passed\": 0",
+            "\"rt_nonzero_bytes_max\": 0",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
