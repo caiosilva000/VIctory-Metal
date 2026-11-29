@@ -4760,24 +4760,6 @@ impl<E: BatchExecutor> IpcHost<E> {
                 comparison.signature_attributes(),
             );
         }
-        // Cycle 28C: publish the clip position's per-channel provenance for a
-        // graphics pipeline, so a boot can read off whether the exported `w` is
-        // the program's own value, D3D's input-assembler fill, or unsourced
-        // without decoding a container by hand. The container is re-translated
-        // here, at registration only, and only while tracing is on.
-        if !compute && crate::macos::trace::enabled() {
-            if let Some(vertex) = request
-                .stages
-                .iter()
-                .position(|stage| stage.stage == PIPELINE_STAGE_VERTEX)
-            {
-                if let Some(bytes) = dxil.get(vertex) {
-                    if let Ok(Some(sources)) = victory_shader::emit::position_sources(bytes) {
-                        crate::macos::trace::note_position_sources(handle, sources);
-                    }
-                }
-            }
-        }
         for stage in &request.stages {
             if let Some(index) = stage_kind_index(stage.stage) {
                 self.host_translated_stages[index] =
