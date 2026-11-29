@@ -3516,7 +3516,43 @@ impl ShaderStage {
     pub const fn is_render(self) -> bool {
         !matches!(self, Self::Compute)
     }
+
+    /// `MTLRenderStages` bit a root view this stage's argument buffer names is
+    /// made resident for.
+    ///
+    /// `MTLRenderStageVertex = 1 << 0`, `…Fragment = 1 << 1`, `…Tile = 1 << 2`,
+    /// `…Object = 1 << 3`, `…Mesh = 1 << 4` (`MTLRenderCommandEncoder.h`). A
+    /// compute stage is never part of a render pass and declares nothing.
+    pub const fn render_stage_mask(self) -> usize {
+        match self {
+            Self::Vertex => MTL_RENDER_STAGE_VERTEX,
+            Self::Fragment => MTL_RENDER_STAGE_FRAGMENT,
+            Self::Mesh => MTL_RENDER_STAGE_MESH,
+            Self::Object => MTL_RENDER_STAGE_OBJECT,
+            Self::Compute => 0,
+        }
+    }
+
+    /// Stages whose work can read the resource a vertex-only pass writes.
+    ///
+    /// The object stage produces work for the mesh stage, so it is declared
+    /// with the mesh bit as well.
+    pub const fn render_stage_mask_with_dependents(self) -> usize {
+        match self {
+            Self::Object => MTL_RENDER_STAGE_OBJECT | MTL_RENDER_STAGE_MESH,
+            other => other.render_stage_mask(),
+        }
+    }
 }
+
+/// `MTLRenderStageVertex` (`MTLRenderCommandEncoder.h`).
+pub const MTL_RENDER_STAGE_VERTEX: usize = 1 << 0;
+/// `MTLRenderStageFragment` (`MTLRenderCommandEncoder.h`).
+pub const MTL_RENDER_STAGE_FRAGMENT: usize = 1 << 1;
+/// `MTLRenderStageObject` (`MTLRenderCommandEncoder.h`).
+pub const MTL_RENDER_STAGE_OBJECT: usize = 1 << 3;
+/// `MTLRenderStageMesh` (`MTLRenderCommandEncoder.h`).
+pub const MTL_RENDER_STAGE_MESH: usize = 1 << 4;
 
 /// Reflected root-signature ABI of one content-hashed pipeline.
 ///
@@ -5002,7 +5038,6 @@ fn decode_attribute_extent(
 /// the published object.
 #[allow(clippy::too_many_arguments)]
 fn note_indexed_draw_probe(
-    pending: &AbiPending,
     pipeline_id: u64,
     layout: Option<&crate::macos::vertex_layout::VertexLayout>,
     vertex_buffers: &[ProbeVertexBuffer],
@@ -5158,45 +5193,6 @@ fn note_indexed_draw_probe(
             .collect(),
     );
     note_vertex_decode(report);
-
-    // Root buffer views this draw binds, and how many hold a non-zero byte in
-    // the range the view itself names. Reading the allocation's first bytes
-    // would measure memory the view does not name: a view suballocated tens of
-    // megabytes in reports zeros that say nothing about it.
-    let mut bound_views = 0u32;
-    let mut nonzero_views = 0u32;
-    for binding in &pending.bindings {
-        if let PendingAbiBinding::RootView {
-            resource, address, ..
-        } = binding
-        {
-            bound_views = bound_views.saturating_add(1);
-            // SAFETY: `resource` is the live buffer the binding names;
-            // `length` and `gpuAddress` are immutable properties and create no
-            // GPU work.
-            let (length, base) = unsafe {
-                (
-                    objc::msg_send_usize_0(*resource, objc::sel(c"length")) as u64,
-                    objc::msg_send_u64_0(*resource, objc::sel(c"gpuAddress")),
-                )
-            };
-            let offset = address.saturating_sub(base);
-            let Some((start, len)) = crate::macos::root_arguments::root_view_probe_window(
-                length, offset, 0,
-            ) else {
-                continue;
-            };
-            if let Some(bytes) = copy_readable_bytes(*resource, start, len) {
-                let prefix = crate::macos::root_arguments::nonzero_prefix(&bytes);
-                if prefix > 0 {
-                    nonzero_views = nonzero_views.saturating_add(1);
-                }
-                draw_probe::note_root_view_prefix(pipeline_id, prefix);
-            }
-        }
-    }
-    draw_probe::note_root_views(pipeline_id, bound_views, nonzero_views);
-
     // Blend/write/cull/winding/viewport the draw was encoded under.
     let attachment = blend.and_then(|blend| blend.attachments.first());
     // The wire carries D3D12's mask order (`R=1,G=2,B=4,A=8`); the probe's
@@ -5228,9 +5224,87 @@ fn note_indexed_draw_probe(
     );
 }
 
+/// Records the numeric evidence of every root view one draw binds.
+///
+/// The counts and the non-zero prefix are per draw. The first
+/// [`crate::macos::trace::ROOT_VIEW_WORD_COUNT`] words are sampled at most
+/// [`crate::macos::trace::ROOT_VIEW_WORD_SAMPLES`] times per pipeline, and only
+/// for a root view a **vertex** layout declares; when no vertex layout declares
+/// any bound view, the first bound view is published with
+/// `vertex_stage: false` rather than omitted. Reading the allocation's first
+/// bytes would measure memory the view does not name, so the window always
+/// starts at the view's own offset.
+fn note_bound_root_views(pending: &AbiPending, pipeline_id: u64, abi: Option<&PipelineAbi>) {
+    use crate::macos::draw_probe;
+    use crate::macos::trace;
+    if !trace::enabled() || pipeline_id == 0 {
+        return;
+    }
+    let wants_words = trace::wants_root_view_words(pipeline_id);
+    let mut bound_views = 0u32;
+    let mut nonzero_views = 0u32;
+    let mut vertex_sampled = false;
+    let mut fallback: Option<Vec<u8>> = None;
+    for binding in &pending.bindings {
+        let PendingAbiBinding::RootView {
+            resource, address, ..
+        } = binding
+        else {
+            continue;
+        };
+        bound_views = bound_views.saturating_add(1);
+        // SAFETY: `resource` is the live buffer the binding names; `length` and
+        // `gpuAddress` are immutable properties and create no GPU work.
+        let (length, base) = unsafe {
+            (
+                objc::msg_send_usize_0(*resource, objc::sel(c"length")) as u64,
+                objc::msg_send_u64_0(*resource, objc::sel(c"gpuAddress")),
+            )
+        };
+        let offset = address.saturating_sub(base);
+        let Some((start, len)) =
+            crate::macos::root_arguments::root_view_probe_window(length, offset, 0)
+        else {
+            continue;
+        };
+        let Some(bytes) = copy_readable_bytes(*resource, start, len) else {
+            continue;
+        };
+        let prefix = crate::macos::root_arguments::nonzero_prefix(&bytes);
+        if prefix > 0 {
+            nonzero_views = nonzero_views.saturating_add(1);
+        }
+        draw_probe::note_root_view_prefix(pipeline_id, prefix);
+        if !wants_words {
+            continue;
+        }
+        let vertex_declares = abi
+            .and_then(|abi| abi.vertex.as_ref())
+            .is_some_and(|layout| abi_parameter_index(layout, binding).is_some());
+        if vertex_declares && !vertex_sampled {
+            trace::note_root_view_words(pipeline_id, Some(&bytes), true);
+            vertex_sampled = true;
+        } else if fallback.is_none() {
+            fallback = Some(bytes);
+        }
+    }
+    if wants_words {
+        if !vertex_sampled {
+            if let Some(bytes) = fallback {
+                trace::note_root_view_words(pipeline_id, Some(&bytes), false);
+            } else if bound_views == 0 {
+                // Nothing was bound at this draw: the vertex stage reads the
+                // converter's zero default. Publishing that as `bound: false`
+                // is the measurement, not an invented matrix.
+                trace::note_root_view_words(pipeline_id, None, false);
+            }
+        }
+    }
+    draw_probe::note_root_views(pipeline_id, bound_views, nonzero_views);
+}
+
 /// Decodes an IEEE-754 binary16 value to `f32`.
-fn half_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+fn half_to_f32(bits: u16) -> f32 {    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exponent = (bits >> 10) & 0x1F;
     let mantissa = f32::from(bits & 0x03FF);
     match exponent {
@@ -11643,6 +11717,7 @@ fn build_render_ops(
                     u64::from(draw.instance_count),
                     draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
                 );
+                note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
                 trace_encoded_work(
                     state,
                     "draw",
@@ -11701,6 +11776,7 @@ fn build_render_ops(
                     u64::from(draw.instance_count),
                     draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
                 );
+                note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
                 trace_encoded_work(
                     state,
                     "draw",
@@ -11776,8 +11852,8 @@ fn build_render_ops(
                     abi_bindings,
                     trace_target,
                 );
+                note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
                 note_indexed_draw_probe(
-                    &pending,
                     current_pipeline_id,
                     probe_layout.as_ref(),
                     &probe_vertex_buffers,
@@ -11855,8 +11931,8 @@ fn build_render_ops(
                     abi_bindings,
                     trace_target,
                 );
+                note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
                 note_indexed_draw_probe(
-                    &pending,
                     current_pipeline_id,
                     probe_layout.as_ref(),
                     &probe_vertex_buffers,
@@ -13846,13 +13922,18 @@ impl DirectMetalTransport {
                                     )?;
                                     }
                                     for resource in &argument_buffer.resources {
-                                        // SAFETY: the resource is a live Metal object
-                                        // named by the argument buffer.
+                                        // SAFETY: the resource is a live Metal
+                                        // object named by the argument buffer,
+                                        // and the mask names exactly the stage
+                                        // whose buffer(2) points at it.
                                         unsafe {
-                                            objc::msg_send_use_resource(
+                                            msg_send_use_resource_stages(
                                                 encoder.raw_encoder(),
                                                 *resource,
                                                 MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
+                                                argument_buffer
+                                                    .stage
+                                                    .render_stage_mask_with_dependents(),
                                             );
                                         }
                                     }
@@ -15285,10 +15366,11 @@ fn encode_indirect_render_segment(
                         argument_buffer.index,
                     );
                     for resource in &argument_buffer.resources {
-                        objc::msg_send_use_resource(
+                        msg_send_use_resource_stages(
                             enc,
                             *resource,
                             MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
+                            argument_buffer.stage.render_stage_mask_with_dependents(),
                         );
                     }
                 }
@@ -15501,9 +15583,30 @@ unsafe fn msg_send_set_vertex_buffer_attribute_stride(
     }
 }
 
-/// `-[MTLRenderCommandEncoder setMeshBuffer:offset:atIndex:]`.
-unsafe fn msg_send_set_mesh_buffer(enc: objc::Id, buffer: objc::Id, offset: usize, index: usize) {
+/// `-[MTLRenderCommandEncoder useResource:usage:stages:]`.
+///
+/// The stage mask is the explicit contract the deprecated
+/// `useResource:usage:` leaves implicit (`MTLRenderCommandEncoder.h`: the
+/// two-argument form is deprecated with "Use useResource:usage:stages:
+/// instead"). A root view a vertex shader reads is declared resident for
+/// [`MTL_RENDER_STAGE_VERTEX`] and never for a stage whose argument buffer does
+/// not name it.
+unsafe fn msg_send_use_resource_stages(
+    enc: objc::Id,
+    resource: objc::Id,
+    usage: usize,
+    stages: usize,
+) {
     type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize);
+    // SAFETY: Caller supplies a live render encoder and a live Metal resource.
+    let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
+    // SAFETY: `send` matches the selector's documented argument layout: the
+    // resource, the `MTLResourceUsage` options and the `MTLRenderStages` mask.
+    unsafe { send(enc, objc::sel(c"useResource:usage:stages:"), resource, usage, stages) }
+}
+
+/// `-[MTLRenderCommandEncoder setMeshBuffer:offset:atIndex:]`.
+unsafe fn msg_send_set_mesh_buffer(enc: objc::Id, buffer: objc::Id, offset: usize, index: usize) {    type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize);
     // SAFETY: Caller supplies a live render encoder and a registry-held buffer.
     let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
     // SAFETY: `send` matches the selector's documented argument layout.
@@ -16046,13 +16149,146 @@ mod tests {
         SetPipeline, Submission,
     };
 
+    /// Cycle 29: the residency stage mask a prepared argument buffer declares.
+    ///
+    /// `MTLRenderStageVertex` must be present for a root view the vertex shader
+    /// reads; the deprecated stage-less `useResource:usage:` left that implicit.
+    #[test]
+    fn a_root_view_is_declared_resident_for_the_stage_that_reads_it() {
+        use super::{
+            MTL_RENDER_STAGE_FRAGMENT, MTL_RENDER_STAGE_MESH, MTL_RENDER_STAGE_OBJECT,
+            MTL_RENDER_STAGE_VERTEX, ShaderStage,
+        };
+
+        // The Metal header's own values.
+        assert_eq!(MTL_RENDER_STAGE_VERTEX, 1);
+        assert_eq!(MTL_RENDER_STAGE_FRAGMENT, 2);
+        assert_eq!(MTL_RENDER_STAGE_OBJECT, 8);
+        assert_eq!(MTL_RENDER_STAGE_MESH, 16);
+
+        assert_eq!(ShaderStage::Vertex.render_stage_mask(), MTL_RENDER_STAGE_VERTEX);
+        assert_eq!(
+            ShaderStage::Fragment.render_stage_mask(),
+            MTL_RENDER_STAGE_FRAGMENT
+        );
+        assert_eq!(ShaderStage::Compute.render_stage_mask(), 0);
+        // The object stage feeds the mesh stage, so its resources are declared
+        // for both stages.
+        assert_eq!(
+            ShaderStage::Object.render_stage_mask_with_dependents(),
+            MTL_RENDER_STAGE_OBJECT | MTL_RENDER_STAGE_MESH
+        );
+        // A vertex-stage root view is not declared for the fragment stage: the
+        // mask names exactly the stage whose buffer(2) points at it.
+        assert_ne!(
+            ShaderStage::Vertex.render_stage_mask_with_dependents() & MTL_RENDER_STAGE_VERTEX,
+            0
+        );
+        assert_eq!(
+            ShaderStage::Fragment.render_stage_mask_with_dependents() & MTL_RENDER_STAGE_VERTEX,
+            0
+        );
+        assert_eq!(
+            ShaderStage::Mesh.render_stage_mask_with_dependents() & MTL_RENDER_STAGE_VERTEX,
+            0
+        );
+    }
+
+    /// Cycle 29: the vertex stage writes its root view at the offset its own
+    /// reflected layout names, not at a shared constant.
+    #[test]
+    fn each_stage_writes_its_root_view_at_its_reflected_offset() {
+        use super::{MTL_RENDER_STAGE_FRAGMENT, ShaderStage};
+        use crate::macos::bindings::{
+            ArgumentBufferBuilder, ReflectedStage, RootParameterKind, RootParameterSpec,
+            RootSignatureLayout, TOP_LEVEL_ARGUMENT_BUFFER_INDEX,
+        };
+
+        // A vertex signature that declares a 16-byte constants block before its
+        // root CBV, and a fragment signature that declares the CBV first.
+        let vertex = RootSignatureLayout::from_parameters(
+            ReflectedStage::Vertex,
+            &[
+                RootParameterSpec {
+                    kind: RootParameterKind::Constants,
+                    size: 16,
+                    register: 0,
+                    space: 0,
+                },
+                RootParameterSpec {
+                    kind: RootParameterKind::ConstantBufferView,
+                    size: 0,
+                    register: 1,
+                    space: 0,
+                },
+            ],
+        )
+        .expect("the vertex layout is well formed");
+        let fragment = RootSignatureLayout::from_parameters(
+            ReflectedStage::Fragment,
+            &[RootParameterSpec {
+                kind: RootParameterKind::ConstantBufferView,
+                size: 0,
+                register: 0,
+                space: 0,
+            }],
+        )
+        .expect("the fragment layout is well formed");
+
+        // Both bind the converter's top-level argument buffer.
+        assert_eq!(
+            vertex.argument_buffer_index(),
+            TOP_LEVEL_ARGUMENT_BUFFER_INDEX
+        );
+        assert_eq!(
+            fragment.argument_buffer_index(),
+            TOP_LEVEL_ARGUMENT_BUFFER_INDEX
+        );
+
+        let vertex_offset = vertex.parameters()[1].argument_offset();
+        let fragment_offset = fragment.parameters()[0].argument_offset();
+        assert_eq!(vertex_offset, 16, "the CBV follows the 16-byte block");
+        assert_eq!(fragment_offset, 0);
+
+        let address = 0x0000_0001_2345_6780u64;
+        for (layout, parameter, expected) in [
+            (vertex, 1usize, vertex_offset),
+            (fragment, 0usize, fragment_offset),
+        ] {
+            let mut builder = ArgumentBufferBuilder::new(&layout);
+            builder
+                .set_buffer_address(parameter, address)
+                .expect("a root CBV takes an 8-byte address");
+            assert_eq!(
+                builder.written_extent(parameter),
+                Some((expected, expected + 8)),
+                "the write covers exactly the reflected 8-byte field"
+            );
+            let bytes = builder.bytes();
+            assert!(bytes.len() >= expected + 8);
+            assert_eq!(
+                &bytes[expected..expected + 8],
+                &address.to_le_bytes(),
+                "the device address lands at the reflected offset"
+            );
+            // Nothing before the reflected field is written.
+            assert!(bytes[..expected].iter().all(|byte| *byte == 0));
+        }
+
+        // A vertex-stage root view is not declared for the fragment stage: the
+        // mask names exactly the stage whose buffer(2) points at it.
+        assert_eq!(
+            ShaderStage::Vertex.render_stage_mask() & MTL_RENDER_STAGE_FRAGMENT,
+            0
+        );
+    }
+
     /// Cycle 23 root-constant placement: a whole-block write replaces the
     /// collected block, an offset write merges into it at that dword, and a
     /// write past the declared size is refused by name instead of widening the
     /// parameter.
     #[test]
-    fn root_constant_placement_is_offset_aware_and_bounded() {
-        use super::{
+    fn root_constant_placement_is_offset_aware_and_bounded() {        use super::{
             AbiPending, PendingAbiBinding, RootDomain, root_constants_overrun_refusal,
             set_root_constants_block,
         };

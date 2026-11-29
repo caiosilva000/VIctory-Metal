@@ -4565,6 +4565,17 @@ impl<E: BatchExecutor> IpcHost<E> {
         // Cycle 28B: the stage-in verdict of this registration, noted in the
         // per-pipeline telemetry once the pipeline exists.
         let mut stage_in_comparison: Option<StageInComparison> = None;
+        // Cycle 29: the blob's clip-position provenance tail. It is decoded
+        // from the guest's bytes before the host appends its own descriptor
+        // chunk, so the publication names what the producer stated and never a
+        // host-derived guess.
+        let position_provenance = if compute {
+            None
+        } else {
+            PipelineState::decode(&request.state)
+                .ok()
+                .and_then(|state| state.position_provenance)
+        };
         if request.kind == PIPELINE_KIND_COMPUTE {
             // The translated compute container's `PSV0` is the authoritative
             // `[numthreads]` source: the guest cannot be trusted to declare it,
@@ -4760,6 +4771,12 @@ impl<E: BatchExecutor> IpcHost<E> {
                 comparison.signature_attributes(),
             );
         }
+        // Cycle 29: publish the guest's clip-position provenance for the
+        // pipeline that may draw. A blob with no tail publishes no row rather
+        // than an invented one.
+        if let Some(provenance) = position_provenance.as_ref() {
+            crate::macos::trace::note_position_provenance(handle, provenance);
+        }
         for stage in &request.stages {
             if let Some(index) = stage_kind_index(stage.stage) {
                 self.host_translated_stages[index] =
@@ -4866,6 +4883,9 @@ fn pipeline_reply_rejected(reason: &str) -> Vec<u8> {
 /// with a plausible header still matches and is refused by the caller's
 /// decode rather than silently replaced.
 fn trailing_vertex_layout_offset(state: &[u8]) -> Option<usize> {
+    use crate::macos::registry::{
+        POSITION_PROVENANCE_LEN, POSITION_PROVENANCE_MAGIC, POSITION_PROVENANCE_VERSION,
+    };
     use crate::macos::vertex_layout::{
         MAX_VERTEX_ATTRIBUTES, VERTEX_ATTRIBUTE_LEN, VERTEX_LAYOUT_HEADER_LEN, VERTEX_LAYOUT_MAGIC,
         VERTEX_LAYOUT_V2_TRAILER_LEN, VERTEX_LAYOUT_VERSION, VERTEX_LAYOUT_VERSION_1,
@@ -4874,12 +4894,32 @@ fn trailing_vertex_layout_offset(state: &[u8]) -> Option<usize> {
     if state.len() < VERTEX_LAYOUT_HEADER_LEN {
         return None;
     }
+    // The guest may append the `VMPP` clip-position provenance chunk after its
+    // descriptor. That chunk is not part of the layout, so the layout must end
+    // where the chunk starts.
+    let end = if state.len() >= POSITION_PROVENANCE_LEN {
+        let tail_at = state.len() - POSITION_PROVENANCE_LEN;
+        let tail = &state[tail_at..];
+        let is_provenance_tail = tail.starts_with(&POSITION_PROVENANCE_MAGIC)
+            && tail[4] == POSITION_PROVENANCE_VERSION
+            && crate::macos::registry::PositionProvenance::decode(tail).is_ok();
+        if is_provenance_tail {
+            tail_at
+        } else {
+            state.len()
+        }
+    } else {
+        state.len()
+    };
+    if end < VERTEX_LAYOUT_HEADER_LEN {
+        return None;
+    }
     let max_chunk = VERTEX_LAYOUT_HEADER_LEN
         + VERTEX_ATTRIBUTE_LEN * MAX_VERTEX_ATTRIBUTES
         + VERTEX_LAYOUT_V2_TRAILER_LEN
         + VERTEX_SLOT_LEN * MAX_VERTEX_ATTRIBUTES;
-    let start = state.len().saturating_sub(max_chunk);
-    for at in (start..=state.len() - VERTEX_LAYOUT_HEADER_LEN).rev() {
+    let start = end.saturating_sub(max_chunk);
+    for at in (start..=end - VERTEX_LAYOUT_HEADER_LEN).rev() {
         if state.get(at..at + 4) != Some(&VERTEX_LAYOUT_MAGIC[..]) {
             continue;
         }
@@ -4907,7 +4947,7 @@ fn trailing_vertex_layout_offset(state: &[u8]) -> Option<usize> {
             }
             _ => continue,
         };
-        if expected == state.len() {
+        if expected == end {
             return Some(at);
         }
     }
@@ -6395,6 +6435,71 @@ mod tests {
         stray.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
         stray.extend_from_slice(&[2, 3, 0, 0]);
         assert_eq!(trailing_vertex_layout_offset(&stray), None);
+    }
+
+    /// Cycle 29: a trailing `VMPP` provenance chunk does not hide the vertex
+    /// descriptor that precedes it, so the host never replaces the guest's
+    /// layout with the signature-derived one.
+    #[test]
+    fn a_provenance_tail_does_not_hide_the_vertex_layout() {
+        use crate::macos::registry::{PositionChannelSource, PositionProvenance};
+        use crate::macos::vertex_layout::{
+            VERTEX_LAYOUT_HEADER_LEN, VertexAttribute, VertexFormat,
+        };
+
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        let layout = VertexLayout::from_attributes(vec![VertexAttribute {
+            index: 11,
+            format: float2,
+            offset: 0,
+            buffer_index: 0,
+            stride: 8,
+        }])
+        .unwrap();
+        let prefix = b"VPS2\x00\x01\x07\x00\x00\x00\x00\x00\x00".to_vec();
+        let provenance = PositionProvenance {
+            pos0_exported: true,
+            reads_root_cbv: true,
+            reads_memory_space: false,
+            reads_stage_in: false,
+            reads_vertex_id: true,
+            channels: [PositionChannelSource::Program; 4],
+            written_mask: 0x0F,
+        };
+
+        let mut state = prefix.clone();
+        layout.append_to(&mut state);
+        let layout_at = prefix.len();
+        state.extend_from_slice(&provenance.encode());
+        assert_eq!(
+            trailing_vertex_layout_offset(&state),
+            Some(layout_at),
+            "the descriptor still ends where the provenance chunk starts"
+        );
+
+        // The host's own decode accepts the same shape from a real body and
+        // publishes the row.
+        use crate::macos::registry::PipelineState;
+        use crate::macos::registry::TextureFormat;
+        let mut real = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            ..PipelineState::default()
+        }
+        .encode(crate::macos::registry::PipelineStage::Graphics);
+        let body_len = real.len();
+        real.extend_from_slice(&state[prefix.len()..]);
+        assert_eq!(trailing_vertex_layout_offset(&real), Some(body_len));
+        let decoded = PipelineState::decode(&real)
+            .expect("a VPS2 body with a descriptor and a provenance tail decodes");
+        assert_eq!(decoded.vertex_layout, Some(layout));
+        assert_eq!(decoded.position_provenance(), Some(&provenance));
+
+        // A provenance-only tail (no descriptor) is not a layout chunk.
+        let mut only_tail = prefix;
+        only_tail.extend_from_slice(&provenance.encode());
+        assert_eq!(trailing_vertex_layout_offset(&only_tail), None);
+        assert!(only_tail.len() >= VERTEX_LAYOUT_HEADER_LEN);
     }
 
     /// A synthetic `ISG1` part: `(float2 position, float4 colour)` in signature
