@@ -15228,6 +15228,26 @@ impl DirectMetalTransport {
                                     encoder.set_vertex_bytes(bytes, *slot)?;
                                 }
                                 PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
+                                    // A reflected argument buffer is bound at a
+                                    // *vertex buffer index*. If that index is
+                                    // also a dynamic vertex slot, the guest's
+                                    // stream and the argument buffer cannot both
+                                    // own it: the argument buffer is bound after
+                                    // the streams and the draw would fetch the
+                                    // argument buffer as vertices. That is the
+                                    // named collision class, refused with a
+                                    // count, never a silent bind.
+                                    if argument_buffer.stage == ShaderStage::Vertex
+                                        && let Ok(slot) = u8::try_from(argument_buffer.index)
+                                        && encoder.dynamic_vertex_slots().contains(&slot)
+                                        && let Err(refusal) =
+                                            crate::macos::vertex_layout::refuse_vertex_slot_collision(
+                                                &[slot],
+                                                &[slot],
+                                            )
+                                    {
+                                        return Err(MetalError::from(refusal));
+                                    }
                                     encoder.bind_argument_buffer(
                                         argument_buffer.stage,
                                         argument_buffer.buffer.as_raw(),
@@ -16763,6 +16783,19 @@ fn encode_indirect_render_segment(
                 }
             }
             PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
+                // A vertex-stage argument buffer at an index the pipeline
+                // installs as a dynamic vertex slot is the named collision
+                // class (the argument buffer would be fetched as vertices),
+                // refused with a count instead of bound plainly on top of the
+                // guest's stream.
+                if argument_buffer.stage == ShaderStage::Vertex
+                    && let Ok(slot) = u8::try_from(argument_buffer.index)
+                    && dynamic_slots.contains(&slot)
+                    && let Err(refusal) =
+                        crate::macos::vertex_layout::refuse_vertex_slot_collision(&[slot], &[slot])
+                {
+                    return Err(MetalError::from(refusal));
+                }
                 // SAFETY: the buffer is owned by the prepared segment and the
                 // stage/index were validated by the layout.
                 unsafe {

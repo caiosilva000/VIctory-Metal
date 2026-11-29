@@ -2301,6 +2301,13 @@ impl<'a> RenderEncoder<'a> {
     /// `index` is the converter-reflected top-level argument buffer index
     /// (normally `buffer(2)`). Metal copies nothing here: the buffer already
     /// carries checked device addresses.
+    ///
+    /// A vertex-stage argument buffer is not a vertex stream, but it is bound at
+    /// a *vertex buffer index*: when the bound pipeline installs a dynamic
+    /// vertex slot at that same index, the two cannot both own it (the argument
+    /// buffer is bound after the streams and would be fetched as vertices).
+    /// That is the named `vertex-input-slot-collides-argument-buffer` class,
+    /// refused with a count, never a silent bind.
     pub(crate) fn bind_argument_buffer(
         &mut self,
         stage: super::device::ShaderStage,
@@ -2320,6 +2327,14 @@ impl<'a> RenderEncoder<'a> {
         };
         // SAFETY: the caller owns the live `MTLBuffer` for the whole encoder
         // scope; `index` was validated by root-signature layout construction.
+        if stage == BufferStage::Vertex
+            && let Ok(slot) = u8::try_from(index)
+            && self.dynamic_slots.contains(&slot)
+            && let Err(refusal) =
+                crate::macos::vertex_layout::refuse_vertex_slot_collision(&[slot], &[slot])
+        {
+            return Err(MetalError::from(refusal));
+        }
         self.bind_buffer(buffer, 0, index, stage)
     }
 
@@ -3228,7 +3243,7 @@ impl Drop for RenderEncoder<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum BufferStage {
     Vertex,
     Fragment,
