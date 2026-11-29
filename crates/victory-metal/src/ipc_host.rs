@@ -4632,12 +4632,12 @@ impl<E: BatchExecutor> IpcHost<E> {
             // stride and offset check still passed. The comparison decides the
             // pipeline here, before a handle exists.
             match trailing_vertex_layout_offset(&state) {
-                Some(at) => {
+                Some((at, end)) => {
                     // Decode here as well as in the executor: a malformed
                     // guest layout must be a named refusal, and the decode
                     // stats are the only place a per-slot stride fallback is
                     // visible to telemetry.
-                    match VertexLayout::decode_with_stats(&state[at..]) {
+                    match VertexLayout::decode_with_stats(&state[at..end]) {
                         Ok((layout, stats)) => {
                             self.vertex_layout_guest = self.vertex_layout_guest.saturating_add(1);
                             self.vertex_layout_ia_stride_unknown = self
@@ -4882,7 +4882,15 @@ fn pipeline_reply_rejected(reason: &str) -> Vec<u8> {
 /// stray `VMVD` inside an entry-point name never matches. A malformed chunk
 /// with a plausible header still matches and is refused by the caller's
 /// decode rather than silently replaced.
-fn trailing_vertex_layout_offset(state: &[u8]) -> Option<usize> {
+/// The guest's input-layout chunk inside `state`: where it starts and where it
+/// ends.
+///
+/// The end is the start of the `VMPP` clip-position provenance chunk when the
+/// guest appended one (ADR-111), because that chunk is not part of the layout.
+/// A caller that slices to the end of the blob hands the layout decoder a tail
+/// it correctly rejects as trailing bytes, which fails a pipeline the guest
+/// registered perfectly well.
+fn trailing_vertex_layout_offset(state: &[u8]) -> Option<(usize, usize)> {
     use crate::macos::registry::{
         POSITION_PROVENANCE_LEN, POSITION_PROVENANCE_MAGIC, POSITION_PROVENANCE_VERSION,
     };
@@ -4948,7 +4956,7 @@ fn trailing_vertex_layout_offset(state: &[u8]) -> Option<usize> {
             _ => continue,
         };
         if expected == end {
-            return Some(at);
+            return Some((at, end));
         }
     }
     None
@@ -6380,7 +6388,11 @@ mod tests {
 
         let mut state = prefix.clone();
         layout.append_to(&mut state);
-        assert_eq!(trailing_vertex_layout_offset(&state), Some(prefix.len()));
+        let layout_end = state.len();
+        assert_eq!(
+            trailing_vertex_layout_offset(&state),
+            Some((prefix.len(), layout_end))
+        );
         // No chunk at all.
         assert_eq!(trailing_vertex_layout_offset(&prefix), None);
 
@@ -6398,7 +6410,7 @@ mod tests {
             v1.len(),
             prefix.len() + VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN
         );
-        assert_eq!(trailing_vertex_layout_offset(&v1), Some(prefix.len()));
+        assert_eq!(trailing_vertex_layout_offset(&v1), Some((prefix.len(), v1.len())));
 
         // A version 3 chunk (dynamic slot strides) is recognised at the same
         // position: the slot table has version 2's shape and a zero stride
@@ -6428,7 +6440,7 @@ mod tests {
                 + VERTEX_LAYOUT_V2_TRAILER_LEN
                 + VERTEX_SLOT_LEN
         );
-        assert_eq!(trailing_vertex_layout_offset(&v3), Some(prefix.len()));
+        assert_eq!(trailing_vertex_layout_offset(&v3), Some((prefix.len(), v3.len())));
 
         // A stray magic whose header does not span to the end is not a chunk.
         let mut stray = prefix;
@@ -6470,11 +6482,21 @@ mod tests {
         let mut state = prefix.clone();
         layout.append_to(&mut state);
         let layout_at = prefix.len();
+        let layout_end = state.len();
         state.extend_from_slice(&provenance.encode());
         assert_eq!(
             trailing_vertex_layout_offset(&state),
-            Some(layout_at),
+            Some((layout_at, layout_end)),
             "the descriptor still ends where the provenance chunk starts"
+        );
+        // The slice a caller decodes must stop at the provenance chunk: a
+        // slice that runs to the end of the blob is a trailing-bytes refusal,
+        // which is exactly how a registration that appends the chunk failed.
+        let (at, end) = trailing_vertex_layout_offset(&state).expect("the layout is found");
+        assert_eq!(
+            VertexLayout::decode(&state[at..end]).ok(),
+            Some(layout.clone()),
+            "the caller's slice carries the layout and nothing else"
         );
 
         // The host's own decode accepts the same shape from a real body and
@@ -6489,7 +6511,11 @@ mod tests {
         .encode(crate::macos::registry::PipelineStage::Graphics);
         let body_len = real.len();
         real.extend_from_slice(&state[prefix.len()..]);
-        assert_eq!(trailing_vertex_layout_offset(&real), Some(body_len));
+        let real_layout_end = body_len + (layout_end - prefix.len());
+        assert_eq!(
+            trailing_vertex_layout_offset(&real),
+            Some((body_len, real_layout_end))
+        );
         let decoded = PipelineState::decode(&real)
             .expect("a VPS2 body with a descriptor and a provenance tail decodes");
         assert_eq!(decoded.vertex_layout, Some(layout));
