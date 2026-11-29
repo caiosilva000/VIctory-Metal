@@ -68,6 +68,22 @@
 //! guest asking for the packed fallback for that slot only, and the decode
 //! reports that in [`VertexLayoutDecodeStats::unknown_stride_slots`].
 //!
+//! # Version 3: a draw-time stride
+//!
+//! Version 3 keeps the version 2 byte layout and changes one meaning: a zero
+//! slot stride is **dynamic**, not "derive the packed stride". In version 3 the
+//! guest reports no stride at pipeline-creation time, so the stride a draw
+//! binds through its vertex-buffer view is the only authoritative one. Such a
+//! slot installs `MTLBufferLayoutStrideDynamic` in the `MTLVertexDescriptor`
+//! and the draw binds the wire stride with
+//! `setVertexBuffer:offset:attributeStride:atIndex:`.
+//!
+//! A version 3 layout therefore never claims a packed stride for a dynamic
+//! slot, and [`VertexLayoutDecodeStats::unknown_stride_slots`] stays `0` for
+//! it: nothing fell back. [`VertexLayout::is_dynamic_slot`] names the slots, and
+//! [`VertexLayout::check_bound_strides`] proves every attribute on one of them
+//! fits inside the stride the draw binds instead of comparing equality.
+//!
 //! A state blob without this chunk decodes exactly as before and sets no
 //! vertex descriptor.
 //!
@@ -109,6 +125,13 @@
 //!    the fixed word `vertex-input-stride-mismatch`. The guard is a pure
 //!    function so the draw path can call it with the wire's strides; it is not
 //!    called from this module because the binding site owns them.
+//!
+//! A version 3 dynamic slot is the exception that makes both invariants
+//! enforceable: the descriptor installs no stride at all, so the guard proves
+//! instead that `offset + format.byte_size() <= bound_stride` for every
+//! attribute on that slot, and refuses with the fixed word
+//! `vertex-input-attribute-past-bound-stride` when one does not fit. A dynamic
+//! slot the draw never binds is refused with `vertex-input-unbound-dynamic-slot`.
 //!
 //! A stride disagreement cannot be repaired by re-deriving the descriptor: a
 //! wider declared stride and a narrower bound stream are both legal D3D12, and
@@ -154,18 +177,35 @@ pub const VERTEX_INPUT_ATTRIBUTE_PAST_STRIDE: &str = "attribute-past-stride";
 /// Fixed refusal word: a draw's bound stream stride is not the stride the
 /// pipeline's `MTLVertexDescriptor` installs.
 pub const VERTEX_INPUT_STRIDE_MISMATCH: &str = "vertex-input-stride-mismatch";
+/// Fixed refusal word: a dynamic slot's attribute reads past the stride the
+/// draw binds.
+pub const VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE: &str =
+    "vertex-input-attribute-past-bound-stride";
+/// Fixed refusal word: a dynamic slot is never bound by the draw, so the
+/// dynamic descriptor has no stride at fetch time.
+pub const VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT: &str = "vertex-input-unbound-dynamic-slot";
 /// Fixed refusal word: a descriptor slot is never bound by the draw.
 pub const VERTEX_INPUT_SLOT_UNBOUND: &str = "vertex-input-slot-unbound";
 /// Fixed refusal word: a guest vertex stream occupies the slot the converter's
 /// top-level argument buffer uses.
 pub const VERTEX_INPUT_ARGUMENT_BUFFER_COLLISION: &str = "vertex-input-slot-collides-argument-buffer";
 
+/// `MTLBufferLayoutStrideDynamic`: the buffer layout's stride is not installed
+/// in the descriptor and is supplied per draw.
+///
+/// Metal declares it as `NSUIntegerMax`, so `MTLVertexBufferLayoutDescriptor`
+/// receives `usize::MAX` from `setStride:` and the draw supplies the real
+/// stride through `setVertexBuffer:offset:attributeStride:atIndex:`.
+pub const MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC: usize = usize::MAX;
+
 /// Magic that starts the vertex-layout chunk appended to a state blob.
 pub const VERTEX_LAYOUT_MAGIC: [u8; 4] = *b"VMVD";
-/// Version of the vertex-layout chunk this module writes.
+/// Version of the vertex-layout chunk this module writes for a fixed layout.
 pub const VERTEX_LAYOUT_VERSION: u8 = 2;
 /// Version 1 of the chunk: the shape a Cycle 17 host already wrote.
 pub const VERTEX_LAYOUT_VERSION_1: u8 = 1;
+/// Version 3 of the chunk: a zero slot stride means dynamic.
+pub const VERTEX_LAYOUT_VERSION_3: u8 = 3;
 /// Header length shared by both versions (the slot table is appended after
 /// the attributes in version 2).
 pub const VERTEX_LAYOUT_HEADER_LEN: usize = 6;
@@ -383,8 +423,9 @@ pub struct VertexSlot {
 /// What a chunk decode had to fall back on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VertexLayoutDecodeStats {
-    /// Slots the guest carried without a stride; the decode derived the packed
-    /// stride from that slot's attributes only.
+    /// Version 2 slots the guest carried without a stride; the decode derived
+    /// the packed stride from that slot's attributes only. A version 3 zero
+    /// stride is dynamic, not a fallback, so it is never counted here.
     pub unknown_stride_slots: u8,
 }
 
@@ -395,6 +436,10 @@ pub struct VertexLayout {
     attributes: Vec<VertexAttribute>,
     /// Buffer layouts referenced by the attributes, in buffer index order.
     slots: Vec<VertexSlot>,
+    /// Buffer indices whose stride is installed as
+    /// [`MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC`] and supplied by the draw, in
+    /// buffer index order.
+    dynamic_slots: Vec<u8>,
 }
 
 /// Why a vertex layout could not be derived or decoded.
@@ -585,6 +630,24 @@ pub enum VertexInputRefusal {
         /// Metal vertex buffer index.
         buffer: u8,
     },
+    /// A dynamic slot's attribute reads past the stride the draw binds.
+    AttributePastBoundStride {
+        /// Metal vertex buffer index.
+        buffer: u8,
+        /// Metal attribute index.
+        index: u8,
+        /// Byte offset inside the vertex buffer.
+        offset: u32,
+        /// Bytes the attribute's format occupies.
+        size: u32,
+        /// The stride the draw binds.
+        bound: u32,
+    },
+    /// A dynamic slot is never bound by the draw.
+    UnboundDynamicSlot {
+        /// Metal vertex buffer index.
+        buffer: u8,
+    },
     /// A guest vertex stream occupies the converter's argument-buffer slot.
     ArgumentBufferCollision {
         /// The reserved Metal vertex buffer index.
@@ -598,6 +661,8 @@ impl VertexInputRefusal {
         match self {
             Self::StrideMismatch { .. } => VERTEX_INPUT_STRIDE_MISMATCH,
             Self::SlotUnbound { .. } => VERTEX_INPUT_SLOT_UNBOUND,
+            Self::AttributePastBoundStride { .. } => VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE,
+            Self::UnboundDynamicSlot { .. } => VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT,
             Self::ArgumentBufferCollision { .. } => VERTEX_INPUT_ARGUMENT_BUFFER_COLLISION,
         }
     }
@@ -618,6 +683,23 @@ impl std::fmt::Display for VertexInputRefusal {
             Self::SlotUnbound { buffer } => write!(
                 f,
                 "vertex buffer {buffer} is described but never bound ({VERTEX_INPUT_SLOT_UNBOUND})"
+            ),
+            Self::AttributePastBoundStride {
+                buffer,
+                index,
+                offset,
+                size,
+                bound,
+            } => write!(
+                f,
+                "vertex attribute {index} reads {size} bytes at offset {offset} in dynamic vertex \
+                 buffer {buffer}, past the {bound}-byte stride the draw binds \
+                 ({VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE})"
+            ),
+            Self::UnboundDynamicSlot { buffer } => write!(
+                f,
+                "dynamic vertex buffer {buffer} is described but never bound, so its descriptor \
+                 has no stride ({VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT})"
             ),
             Self::ArgumentBufferCollision { buffer } => write!(
                 f,
@@ -643,6 +725,7 @@ impl VertexLayout {
         Self {
             attributes: Vec::new(),
             slots: Vec::new(),
+            dynamic_slots: Vec::new(),
         }
     }
 
@@ -656,6 +739,21 @@ impl VertexLayout {
         &self.slots
     }
 
+    /// The buffer indices whose stride is supplied by the draw.
+    pub fn dynamic_buffers(&self) -> &[u8] {
+        &self.dynamic_slots
+    }
+
+    /// Whether `buffer` installs [`MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC`].
+    pub fn is_dynamic_slot(&self, buffer: u8) -> bool {
+        self.dynamic_slots.contains(&buffer)
+    }
+
+    /// Whether any slot's stride is supplied by the draw.
+    pub fn has_dynamic_slots(&self) -> bool {
+        !self.dynamic_slots.is_empty()
+    }
+
     /// Builds a layout from already-derived attributes, deriving one
     /// per-vertex slot per distinct buffer. This is the historical
     /// signature-derived shape and the shape a version 1 chunk decodes to.
@@ -663,8 +761,12 @@ impl VertexLayout {
         mut attributes: Vec<VertexAttribute>,
     ) -> Result<Self, VertexLayoutError> {
         let mut slots = slots_from_attributes(&attributes);
-        validate(&mut attributes, &mut slots)?;
-        Ok(Self { attributes, slots })
+        validate(&mut attributes, &mut slots, &[])?;
+        Ok(Self {
+            attributes,
+            slots,
+            dynamic_slots: Vec::new(),
+        })
     }
 
     /// Builds a layout from attributes and explicit buffer slots, validating
@@ -674,8 +776,12 @@ impl VertexLayout {
         mut attributes: Vec<VertexAttribute>,
         mut slots: Vec<VertexSlot>,
     ) -> Result<Self, VertexLayoutError> {
-        validate(&mut attributes, &mut slots)?;
-        Ok(Self { attributes, slots })
+        validate(&mut attributes, &mut slots, &[])?;
+        Ok(Self {
+            attributes,
+            slots,
+            dynamic_slots: Vec::new(),
+        })
     }
 
     /// Whether this layout has no attributes.
@@ -702,25 +808,111 @@ impl VertexLayout {
     /// descriptor stride that differs from the bound stream's stride reads
     /// every element after the first at the wrong byte: the fetch is silently
     /// corrupt, never refused by Metal. This guard is the refusal.
+    ///
+    /// A dynamic slot ([`Self::is_dynamic_slot`]) installs no stride, so there
+    /// is nothing to compare: the guard proves every attribute on that slot
+    /// fits inside the stride the draw binds, and refuses with
+    /// [`VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE`] when one does not. A
+    /// dynamic slot the draw never binds is refused with
+    /// [`VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT`].
+    ///
+    /// Every refusal is counted in [`vertex_input_refusals`].
     pub fn check_bound_strides(&self, bound: &[(u8, u32)]) -> Result<(), VertexInputRefusal> {
         for slot in &self.slots {
-            match bound.iter().find(|(index, _)| *index == slot.buffer_index) {
-                Some((_, stride)) if *stride == slot.stride => {}
-                Some((_, stride)) => {
-                    return Err(VertexInputRefusal::StrideMismatch {
-                        buffer: slot.buffer_index,
-                        declared: slot.stride,
-                        bound: *stride,
-                    });
+            let dynamic = self.is_dynamic_slot(slot.buffer_index);
+            let found = bound
+                .iter()
+                .find(|(index, _)| *index == slot.buffer_index)
+                .map(|(_, stride)| *stride);
+            match found {
+                None if dynamic => {
+                    return Err(count_vertex_input_refusal(
+                        VertexInputRefusal::UnboundDynamicSlot {
+                            buffer: slot.buffer_index,
+                        },
+                    ));
                 }
                 None => {
-                    return Err(VertexInputRefusal::SlotUnbound {
-                        buffer: slot.buffer_index,
-                    });
+                    return Err(count_vertex_input_refusal(
+                        VertexInputRefusal::SlotUnbound {
+                            buffer: slot.buffer_index,
+                        },
+                    ));
+                }
+                Some(stride) if dynamic => {
+                    for attribute in self
+                        .attributes
+                        .iter()
+                        .filter(|attribute| attribute.buffer_index == slot.buffer_index)
+                    {
+                        let size = attribute.format.byte_size();
+                        let fits = attribute
+                            .offset
+                            .checked_add(size)
+                            .is_some_and(|end| end <= stride);
+                        if !fits {
+                            return Err(count_vertex_input_refusal(
+                                VertexInputRefusal::AttributePastBoundStride {
+                                    buffer: slot.buffer_index,
+                                    index: attribute.index,
+                                    offset: attribute.offset,
+                                    size,
+                                    bound: stride,
+                                },
+                            ));
+                        }
+                    }
+                }
+                Some(stride) if stride == slot.stride => {}
+                Some(stride) => {
+                    return Err(count_vertex_input_refusal(
+                        VertexInputRefusal::StrideMismatch {
+                            buffer: slot.buffer_index,
+                            declared: slot.stride,
+                            bound: stride,
+                        },
+                    ));
                 }
             }
         }
         Ok(())
+    }
+
+    /// The same layout with every dynamic slot pinned to the packed stride its
+    /// own attributes need.
+    ///
+    /// This is the one-shot fallback for a host whose
+    /// `newRenderPipelineState` rejects `MTLBufferLayoutStrideDynamic`: the
+    /// descriptor installs the smallest stride that can hold the slot's
+    /// attributes, so no attribute reads past it. The result has no dynamic
+    /// slots, and every attribute's stride becomes that packed value.
+    pub fn with_packed_dynamic_strides(&self) -> Option<Self> {
+        if self.dynamic_slots.is_empty() {
+            return Some(self.clone());
+        }
+        let mut attributes = self.attributes.clone();
+        let mut slots = self.slots.clone();
+        for buffer in &self.dynamic_slots {
+            let stride = packed_stride(&attributes, *buffer)?;
+            for slot in slots
+                .iter_mut()
+                .filter(|slot| slot.buffer_index == *buffer)
+            {
+                slot.stride = stride;
+            }
+            for attribute in attributes
+                .iter_mut()
+                .filter(|attribute| attribute.buffer_index == *buffer)
+            {
+                attribute.stride = stride;
+            }
+        }
+        validate(&mut attributes, &mut slots, &[]).ok()?;
+        Some(Self {
+            attributes,
+            slots,
+            dynamic_slots: Vec::new(),
+        })
     }
 
     /// Appends this layout's wire chunk to an existing `state` blob.
@@ -728,12 +920,16 @@ impl VertexLayout {
         state.extend_from_slice(&self.encode());
     }
 
-    /// Encodes this layout as a complete version 2 wire chunk.
+    /// Encodes this layout as a complete wire chunk.
     ///
     /// A layout with no attributes encodes to an empty chunk; callers should
     /// use [`Self::append_to`] only for a non-empty layout. A layout built
     /// without slots (only the internal test constructions do that) derives
     /// per-vertex slots from its attributes, exactly as version 1 meant.
+    ///
+    /// A layout with a dynamic slot encodes as version 3 and writes the zero
+    /// stride that means dynamic; every other layout keeps the version 2 shape
+    /// byte for byte.
     pub fn encode(&self) -> Vec<u8> {
         if self.attributes.is_empty() {
             return Vec::new();
@@ -742,6 +938,11 @@ impl VertexLayout {
         if slots.is_empty() {
             slots = slots_from_attributes(&self.attributes);
         }
+        let version = if self.has_dynamic_slots() {
+            VERTEX_LAYOUT_VERSION_3
+        } else {
+            VERTEX_LAYOUT_VERSION
+        };
         let mut out = Vec::with_capacity(
             VERTEX_LAYOUT_HEADER_LEN
                 + VERTEX_ATTRIBUTE_LEN * self.attributes.len()
@@ -749,7 +950,7 @@ impl VertexLayout {
                 + VERTEX_SLOT_LEN * slots.len(),
         );
         out.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
-        out.push(VERTEX_LAYOUT_VERSION);
+        out.push(version);
         out.push(u8::try_from(self.attributes.len()).expect("attribute count is bounded by 31"));
         for attribute in &self.attributes {
             out.push(attribute.index);
@@ -821,6 +1022,7 @@ impl VertexLayout {
 
         let version = bytes[4];
         let mut stats = VertexLayoutDecodeStats::default();
+        let mut dynamic_slots: Vec<u8> = Vec::new();
         let mut slots = match version {
             VERTEX_LAYOUT_VERSION_1 => {
                 // Version 1 carried no slot table: every buffer was
@@ -834,7 +1036,8 @@ impl VertexLayout {
                 }
                 slots_from_attributes(&attributes)
             }
-            VERTEX_LAYOUT_VERSION => {
+            VERTEX_LAYOUT_VERSION | VERTEX_LAYOUT_VERSION_3 => {
+                let dynamic_version = version == VERTEX_LAYOUT_VERSION_3;
                 let slots_at = attributes_end;
                 let slot_count = usize::from(*bytes.get(slots_at).ok_or(
                     VertexLayoutError::Malformed("the vertex layout chunk is truncated"),
@@ -876,11 +1079,15 @@ impl VertexLayout {
                         step_rate,
                     });
                 }
-                // A zero stride is the guest's "unknown at PSO time" marker:
-                // derive the packed stride for that slot only and report it.
+                // A zero stride means one of two things. In version 2 it is the
+                // guest's "unknown at PSO time" marker: derive the packed
+                // stride for that slot only and report it. In version 3 it is
+                // dynamic: the draw supplies the stride and nothing is derived.
                 for slot in &mut slots {
                     if slot.stride == 0 {
-                        if let Some(stride) = packed_stride(&attributes, slot.buffer_index) {
+                        if dynamic_version {
+                            dynamic_slots.push(slot.buffer_index);
+                        } else if let Some(stride) = packed_stride(&attributes, slot.buffer_index) {
                             slot.stride = stride;
                             stats.unknown_stride_slots =
                                 stats.unknown_stride_slots.saturating_add(1);
@@ -892,22 +1099,28 @@ impl VertexLayout {
             other => return Err(VertexLayoutError::UnsupportedVersion(other)),
         };
 
-        // Version 2's slot table is authoritative; a nonzero attribute stride
-        // that disagrees is a malformed chunk, never a silent override.
+        // The slot table is authoritative; a nonzero attribute stride that
+        // disagrees is a malformed chunk, never a silent override. A dynamic
+        // slot has no installed stride at all, so its attributes carry the
+        // dynamic marker (zero) whatever the chunk wrote for them.
         for attribute in &mut attributes {
             match slots
                 .iter()
                 .find(|slot| slot.buffer_index == attribute.buffer_index)
             {
                 Some(slot) => {
-                    if attribute.stride != 0 && attribute.stride != slot.stride {
-                        return Err(VertexLayoutError::StrideMismatch {
-                            buffer: attribute.buffer_index,
-                            slot: slot.stride,
-                            attribute: attribute.stride,
-                        });
+                    if dynamic_slots.contains(&slot.buffer_index) {
+                        attribute.stride = 0;
+                    } else {
+                        if attribute.stride != 0 && attribute.stride != slot.stride {
+                            return Err(VertexLayoutError::StrideMismatch {
+                                buffer: attribute.buffer_index,
+                                slot: slot.stride,
+                                attribute: attribute.stride,
+                            });
+                        }
+                        attribute.stride = slot.stride;
                     }
-                    attribute.stride = slot.stride;
                 }
                 None => {
                     return Err(VertexLayoutError::MissingSlot(attribute.buffer_index));
@@ -921,8 +1134,22 @@ impl VertexLayout {
                 .iter()
                 .any(|attribute| attribute.buffer_index == slot.buffer_index)
         });
-        validate(&mut attributes, &mut slots)?;
-        Ok((Self { attributes, slots }, stats))
+        dynamic_slots.retain(|buffer| {
+            attributes
+                .iter()
+                .any(|attribute| attribute.buffer_index == *buffer)
+        });
+        dynamic_slots.sort_unstable();
+        dynamic_slots.dedup();
+        validate(&mut attributes, &mut slots, &dynamic_slots)?;
+        Ok((
+            Self {
+                attributes,
+                slots,
+                dynamic_slots,
+            },
+            stats,
+        ))
     }
 
     /// Derives a layout from a vertex stage's DXIL container.
@@ -1029,6 +1256,22 @@ impl VertexLayout {
     }
 }
 
+/// Every refusal [`VertexLayout::check_bound_strides`] has returned.
+static VERTEX_INPUT_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one vertex-input refusal and returns it unchanged.
+fn count_vertex_input_refusal(refusal: VertexInputRefusal) -> VertexInputRefusal {
+    VERTEX_INPUT_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    refusal
+}
+
+/// How many draws this process refused because their bound vertex streams
+/// contradicted the pipeline's vertex input contract.
+pub fn vertex_input_refusals() -> u64 {
+    VERTEX_INPUT_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Every refusal [`refuse_vertex_slot_collision`] has returned.
 static VERTEX_SLOT_COLLISION_REFUSALS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -1102,9 +1345,16 @@ fn packed_stride(attributes: &[VertexAttribute], buffer: u8) -> Option<u32> {
 
 /// Validates a layout's attributes and slots and sorts both into Metal index
 /// order. Every attribute stride is normalised from its slot.
+///
+/// `dynamic` names the slots whose stride is supplied by the draw. Such a slot
+/// may carry a zero stride (it installs no stride) and its attributes are never
+/// checked against a stride, because none exists until a draw binds one:
+/// [`VertexLayout::check_bound_strides`] performs that check with the bound
+/// value.
 fn validate(
     attributes: &mut Vec<VertexAttribute>,
     slots: &mut Vec<VertexSlot>,
+    dynamic: &[u8],
 ) -> Result<(), VertexLayoutError> {
     if attributes.is_empty() || attributes.len() > MAX_VERTEX_ATTRIBUTES {
         return Err(VertexLayoutError::BadCount(attributes.len()));
@@ -1122,7 +1372,7 @@ fn validate(
             return Err(VertexLayoutError::DuplicateSlot(slot.buffer_index));
         }
         seen_slots[buffer] = true;
-        if slot.stride == 0 {
+        if slot.stride == 0 && !dynamic.contains(&slot.buffer_index) {
             return Err(VertexLayoutError::ZeroStride(slot.buffer_index));
         }
         match slot.step_function {
@@ -1153,6 +1403,16 @@ fn validate(
         else {
             return Err(VertexLayoutError::MissingSlot(attribute.buffer_index));
         };
+        if dynamic.contains(&attribute.buffer_index) {
+            if attribute.stride != 0 {
+                return Err(VertexLayoutError::StrideMismatch {
+                    buffer: attribute.buffer_index,
+                    slot: slot.stride,
+                    attribute: attribute.stride,
+                });
+            }
+            continue;
+        }
         if attribute.stride != 0 && attribute.stride != slot.stride {
             return Err(VertexLayoutError::StrideMismatch {
                 buffer: attribute.buffer_index,
@@ -1730,8 +1990,7 @@ mod tests {
     }
 
     #[test]
-    fn a_version_one_chunk_keeps_its_per_vertex_meaning() {
-        // Two buffers, each with its own stride, exactly as a Cycle 17 host
+    fn a_version_one_chunk_keeps_its_per_vertex_meaning() {        // Two buffers, each with its own stride, exactly as a Cycle 17 host
         // wrote them.
         let mut encoded = Vec::new();
         encoded.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
@@ -2043,5 +2302,200 @@ mod tests {
             Ok(())
         );
         assert_eq!(vertex_slot_collision_refusals(), before + 1);
+    }
+
+    /// The measured two-indexed-pipeline shape as a wire chunk: `uchar_norm4`
+    /// at 0, `uchar_norm4` at 4 and `float2` at 8, one slot.
+    fn two_unorm_chunk(version: u8) -> Vec<u8> {
+        let layout = VertexLayout::from_attributes_and_slots(
+            vec![
+                VertexAttribute {
+                    index: 11,
+                    format: unorm8x4(),
+                    offset: 0,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+                VertexAttribute {
+                    index: 12,
+                    format: unorm8x4(),
+                    offset: 4,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+                VertexAttribute {
+                    index: 13,
+                    format: float_format(2),
+                    offset: 8,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+            ],
+            vec![slot(0, 24)],
+        )
+        .expect("the measured shape packs inside its stride");
+        let mut encoded = layout.encode();
+        encoded[4] = version;
+        // A guest-derived stride is written as zero: always in version 3, and
+        // in version 2 as the "unknown at PSO time" marker for the slot too.
+        for i in 0..3 {
+            let at = VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * i + 7;
+            encoded[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        let slots_at = VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * 3;
+        let slot_stride = slots_at + VERTEX_LAYOUT_V2_TRAILER_LEN + 1;
+        // Zero means dynamic in version 3 and "derive the packed stride" in
+        // version 2; the bytes are identical and only the version decides.
+        encoded[slot_stride..slot_stride + 4].copy_from_slice(&0u32.to_le_bytes());
+        encoded
+    }
+
+    #[test]
+    fn a_version_three_zero_stride_slot_is_dynamic_not_packed() {
+        let (layout, stats) =
+            VertexLayout::decode_with_stats(&two_unorm_chunk(VERTEX_LAYOUT_VERSION_3))
+                .expect("a version 3 chunk decodes");
+        assert!(layout.has_dynamic_slots());
+        assert!(layout.is_dynamic_slot(0));
+        assert_eq!(layout.dynamic_buffers(), &[0]);
+        // No stride is invented: the slot installs the dynamic sentinel in the
+        // registry and the draw supplies the real one.
+        assert_eq!(layout.slots()[0].stride, 0);
+        assert_eq!(
+            layout.attributes().iter().map(|a| a.stride).collect::<Vec<_>>(),
+            vec![0, 0, 0],
+            "a dynamic slot's attributes carry no installed stride"
+        );
+        assert_eq!(
+            stats.unknown_stride_slots, 0,
+            "a dynamic slot is not a version 2 fallback"
+        );
+        // The packed stride is still computable: it is what the one-shot
+        // fallback pins the descriptor to when the host refuses the dynamic
+        // layout.
+        assert_eq!(layout.packed_stride_for(0), Some(16));
+
+        // The same zero stride in version 2 keeps today's meaning exactly.
+        let (fixed, stats) =
+            VertexLayout::decode_with_stats(&two_unorm_chunk(VERTEX_LAYOUT_VERSION))
+                .expect("a version 2 zero stride still decodes");
+        assert!(!fixed.has_dynamic_slots());
+        assert_eq!(fixed.slots()[0].stride, 16);
+        assert_eq!(stats.unknown_stride_slots, 1);
+    }
+
+    #[test]
+    fn a_dynamic_slot_proves_the_bound_stride_holds_every_attribute() {
+        let layout =
+            VertexLayout::decode(&two_unorm_chunk(VERTEX_LAYOUT_VERSION_3)).expect("decodes");
+        // Both stream pitches the guest legally binds cover the packed 16.
+        for bound in [16, 24, 32] {
+            assert_eq!(layout.check_bound_strides(&[(0, bound)]), Ok(()), "{bound}");
+        }
+        // A 12-byte stream would place the `float2` at bytes 8..16 across the
+        // next element, so the guard refuses instead of fetching.
+        let refusal = layout.check_bound_strides(&[(0, 12)]).unwrap_err();
+        assert_eq!(
+            refusal,
+            VertexInputRefusal::AttributePastBoundStride {
+                buffer: 0,
+                index: 13,
+                offset: 8,
+                size: 8,
+                bound: 12,
+            }
+        );
+        let text = refusal.to_string();
+        assert!(
+            text.contains(VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE),
+            "{text}"
+        );
+        // The dynamic word is its own fixed word, a-z and '-' only.
+        assert_eq!(
+            refusal.word(),
+            "vertex-input-attribute-past-bound-stride"
+        );
+        assert!(refusal.word().chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+    }
+
+    #[test]
+    fn a_dynamic_slot_without_a_bound_stream_is_refused_by_its_own_word() {
+        let layout =
+            VertexLayout::decode(&two_unorm_chunk(VERTEX_LAYOUT_VERSION_3)).expect("decodes");
+        let refusal = layout.check_bound_strides(&[]).unwrap_err();
+        assert_eq!(
+            refusal,
+            VertexInputRefusal::UnboundDynamicSlot { buffer: 0 },
+            "a dynamic slot has no descriptor stride, so nothing can fetch it"
+        );
+        assert_eq!(refusal.word(), VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT);
+        assert_ne!(refusal.word(), VERTEX_INPUT_SLOT_UNBOUND);
+        assert!(refusal.to_string().contains(VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT));
+        assert!(refusal.word().chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+    }
+
+    #[test]
+    fn every_vertex_input_refusal_is_counted() {
+        let layout =
+            VertexLayout::decode(&two_unorm_chunk(VERTEX_LAYOUT_VERSION_3)).expect("decodes");
+        let before = vertex_input_refusals();
+        assert!(layout.check_bound_strides(&[(0, 12)]).is_err());
+        assert!(layout.check_bound_strides(&[]).is_err());
+        // The counter is process-wide, so another test may only add to it: the
+        // assertion is monotone and still fails if the guard stops counting.
+        let counted = vertex_input_refusals();
+        assert!(counted >= before + 2, "{counted} < {before} + 2");
+        assert!(layout.check_bound_strides(&[(0, 16)]).is_ok());
+        assert!(vertex_input_refusals() >= counted);
+    }
+
+    #[test]
+    fn a_dynamic_layout_round_trips_as_version_three() {
+        let layout =
+            VertexLayout::decode(&two_unorm_chunk(VERTEX_LAYOUT_VERSION_3)).expect("decodes");
+        let encoded = layout.encode();
+        assert_eq!(encoded[4], VERTEX_LAYOUT_VERSION_3);
+        assert_eq!(VertexLayout::decode(&encoded).expect("re-decodes"), layout);
+        // A fixed layout still writes version 2 byte for byte.
+        let fixed = two_unorm_attributes_layout(8);
+        assert_eq!(fixed.encode()[4], VERTEX_LAYOUT_VERSION);
+        assert!(!fixed.has_dynamic_slots());
+    }
+
+    #[test]
+    fn the_dynamic_stride_pins_every_dynamic_slot_to_its_packed_stride() {
+        let layout =
+            VertexLayout::decode(&two_unorm_chunk(VERTEX_LAYOUT_VERSION_3)).expect("decodes");
+        let fixed = layout
+            .with_packed_dynamic_strides()
+            .expect("the packed stride exists for a referenced slot");
+        assert!(!fixed.has_dynamic_slots());
+        assert_eq!(fixed.slots()[0].stride, 16);
+        assert_eq!(
+            fixed.attributes().iter().map(|a| a.stride).collect::<Vec<_>>(),
+            vec![16, 16, 16]
+        );
+        // The fallback descriptor is a fixed 16-byte contract: a 24-byte draw
+        // stream is now the ordinary mismatch, not a dynamic binding.
+        assert_eq!(fixed.check_bound_strides(&[(0, 16)]), Ok(()));
+        assert!(matches!(
+            fixed.check_bound_strides(&[(0, 24)]),
+            Err(VertexInputRefusal::StrideMismatch {
+                buffer: 0,
+                declared: 16,
+                bound: 24,
+            })
+        ));
+        // A fixed layout is its own fallback, unchanged.
+        assert_eq!(
+            two_unorm_attributes_layout(8).with_packed_dynamic_strides(),
+            Some(two_unorm_attributes_layout(8))
+        );
+    }
+
+    #[test]
+    fn the_dynamic_stride_constant_is_the_metal_sentinel() {
+        assert_eq!(MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC, usize::MAX);
+        assert_eq!(MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC, u64::MAX as usize);
     }
 }

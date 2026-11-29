@@ -67,7 +67,9 @@ use std::mem;
 use crate::abi::VmBufferId;
 use crate::macos::device::DirectMetalTransport;
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
-use crate::macos::vertex_layout::{VertexLayout, VertexLayoutError, VertexStepFunction};
+use crate::macos::vertex_layout::{
+    MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC, VertexLayout, VertexLayoutError, VertexStepFunction,
+};
 use crate::macos::views::FormatSupport;
 use crate::transport::MetalError;
 use crate::wire_v3::{
@@ -3934,7 +3936,7 @@ fn build_graphics_pso(
     }
 
     let mut err = objc::empty_id();
-    let raw = unsafe {
+    let mut raw = unsafe {
         objc::msg_send_id_err(
             device,
             objc::sel(c"newRenderPipelineStateWithDescriptor:error:"),
@@ -3942,6 +3944,28 @@ fn build_graphics_pso(
             &mut err,
         )
     };
+    // A host whose Metal predates dynamic vertex strides refuses the whole
+    // pipeline, but the guest layout is still expressible at its packed stride.
+    // Retry exactly once with that stride and record the fallback, so the boot
+    // telemetry says the descriptor is not dynamic. Nothing else is retried and
+    // no refusal in this module is weakened.
+    if raw.is_null()
+        && let Some(layout) = state.vertex_layout.as_ref()
+        && layout.has_dynamic_slots()
+        && let Some(packed) = layout.with_packed_dynamic_strides()
+    {
+        apply_vertex_descriptor(descriptor.as_raw(), &packed)?;
+        note_dynamic_stride_fallback(layout, &packed);
+        err = objc::empty_id();
+        raw = unsafe {
+            objc::msg_send_id_err(
+                device,
+                objc::sel(c"newRenderPipelineStateWithDescriptor:error:"),
+                descriptor.as_raw(),
+                &mut err,
+            )
+        };
+    }
     ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
         RegistryError::Metal(MetalError::CompileFailed(format!(
@@ -3950,15 +3974,57 @@ fn build_graphics_pso(
     })
 }
 
+/// How many converted graphics pipelines fell back from a dynamic vertex stride
+/// to their packed stride.
+static DYNAMIC_STRIDE_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many graphics pipelines this process created without a dynamic stride.
+pub fn dynamic_stride_fallbacks() -> u64 {
+    DYNAMIC_STRIDE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records one dynamic-to-packed fallback: a counter and one bounded log line.
+///
+/// The line names only host-side numbers, never a guest asset: the slots that
+/// lost their dynamic stride and the packed stride each one was given.
+fn note_dynamic_stride_fallback(dynamic: &VertexLayout, packed: &VertexLayout) {
+    let count = DYNAMIC_STRIDE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if count.is_power_of_two() || count == 1 {
+        let slots: Vec<(u8, u32)> = dynamic
+            .dynamic_buffers()
+            .iter()
+            .map(|buffer| {
+                let stride = packed
+                    .slots()
+                    .iter()
+                    .find(|slot| slot.buffer_index == *buffer)
+                    .map_or(0, |slot| slot.stride);
+                (*buffer, stride)
+            })
+            .collect();
+        tracing::warn!(
+            dynamic_stride_fallbacks = count,
+            packed_slots = ?slots,
+            "the host refused MTLBufferLayoutStrideDynamic; the pipeline installed the packed stride"
+        );
+    }
+}
+
 /// The buffer-layout values one slot writes into `MTLVertexDescriptor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VertexSlotValues {
-    /// `setStride:` value in bytes.
+    /// `setStride:` value in bytes, or
+    /// [`crate::macos::vertex_layout::MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC`] when
+    /// the draw supplies it.
     stride: usize,
     /// `setStepFunction:` value (`MTLVertexStepFunction`).
     step_function: usize,
     /// `setStepRate:` value.
     step_rate: usize,
+    /// Whether the draw must bind this slot with
+    /// `setVertexBuffer:offset:attributeStride:atIndex:`.
+    dynamic: bool,
 }
 
 /// The descriptor values every slot of `layout` applies.
@@ -3968,6 +4034,10 @@ struct VertexSlotValues {
 /// already normalised it). A per-instance slot with a zero rate is refused by
 /// name: Metal would read it as "advance never" instead of the guest's
 /// `InstanceDataStepRate`.
+///
+/// A dynamic slot installs `MTLBufferLayoutStrideDynamic` instead of inventing
+/// a packed stride: its authoritative stride is the one the draw binds through
+/// `IASetVertexBuffers`.
 fn vertex_slot_values(layout: &VertexLayout) -> Result<Vec<(u8, VertexSlotValues)>, RegistryError> {
     let mut values = Vec::with_capacity(layout.slots().len());
     for slot in layout.slots() {
@@ -3981,16 +4051,22 @@ fn vertex_slot_values(layout: &VertexLayout) -> Result<Vec<(u8, VertexSlotValues
                 slot.buffer_index
             )));
         }
+        let dynamic = layout.is_dynamic_slot(slot.buffer_index);
         values.push((
             slot.buffer_index,
             VertexSlotValues {
-                stride: slot.stride as usize,
+                stride: if dynamic {
+                    MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC
+                } else {
+                    slot.stride as usize
+                },
                 step_function,
                 step_rate: if slot.step_function == VertexStepFunction::PerVertex {
                     1
                 } else {
                     slot.step_rate as usize
                 },
+                dynamic,
             },
         ));
     }
@@ -4081,9 +4157,10 @@ fn apply_vertex_descriptor(
             )));
         }
         // SAFETY: `target` is a live buffer layout descriptor owned by the
-        // `MTLVertexDescriptor`; `stride` is 4-byte aligned and nonzero, the
-        // step function is one of Metal's two values and a per-instance rate
-        // was validated nonzero above.
+        // `MTLVertexDescriptor`; `stride` is 4-byte aligned and nonzero (or
+        // `MTLBufferLayoutStrideDynamic`, which the draw resolves), the step
+        // function is one of Metal's two values and a per-instance rate was
+        // validated nonzero above.
         unsafe {
             objc::msg_send_void_usize(target, objc::sel(c"setStride:"), values.stride);
             objc::msg_send_void_usize(target, objc::sel(c"setStepFunction:"), values.step_function);
@@ -4809,7 +4886,8 @@ fn wait_for_completion(cb: objc::Id, what: &'static str) -> Result<(), RegistryE
 mod tests {
     use super::*;
     use crate::macos::vertex_layout::{
-        VERTEX_LAYOUT_HEADER_LEN, VERTEX_LAYOUT_MAGIC, VertexAttribute, VertexFormat,
+        VERTEX_LAYOUT_HEADER_LEN, VERTEX_LAYOUT_MAGIC, VERTEX_LAYOUT_VERSION_3, VertexAttribute,
+        VertexFormat,
     };
 
     fn desc() -> TextureDesc {
@@ -5684,6 +5762,7 @@ mod tests {
                         stride: 8,
                         step_function: MTL_VERTEX_STEP_FUNCTION_PER_VERTEX,
                         step_rate: 1,
+                        dynamic: false,
                     },
                 ),
                 (
@@ -5692,6 +5771,7 @@ mod tests {
                         stride: 16,
                         step_function: MTL_VERTEX_STEP_FUNCTION_PER_INSTANCE,
                         step_rate: 2,
+                        dynamic: false,
                     },
                 ),
             ],
@@ -5707,6 +5787,121 @@ mod tests {
             VertexStepFunction::PerInstance.mtl_step_function(),
             MTL_VERTEX_STEP_FUNCTION_PER_INSTANCE as u32
         );
+    }
+
+    /// A version 3 `VMVD` chunk for the measured two-attribute shape:
+    /// `uchar_norm4` at 0 and `float2` at 8, both in slot 0, both dynamic.
+    fn dynamic_vmvd_chunk() -> Vec<u8> {
+        let unorm8x4 = VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap();
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
+        out.push(VERTEX_LAYOUT_VERSION_3);
+        out.push(2);
+        for (index, format, offset) in [(11u8, unorm8x4, 0u32), (12, float2, 8)] {
+            out.push(index);
+            out.push(format.code());
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(VertexStepFunction::PerVertex.code());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_dynamic_slot_installs_the_dynamic_stride_and_never_a_packed_one() {
+        let layout = VertexLayout::decode(&dynamic_vmvd_chunk()).expect("the v3 chunk decodes");
+        assert!(layout.has_dynamic_slots());
+        assert!(layout.is_dynamic_slot(0));
+        assert_eq!(
+            vertex_slot_values(&layout).expect("descriptor values"),
+            vec![(
+                0,
+                VertexSlotValues {
+                    stride: MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC,
+                    step_function: MTL_VERTEX_STEP_FUNCTION_PER_VERTEX,
+                    step_rate: 1,
+                    dynamic: true,
+                },
+            )],
+            "the descriptor installs MTLBufferLayoutStrideDynamic, not a guess"
+        );
+        assert_eq!(MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC, usize::MAX);
+
+        // The same layout survives the pipeline-state wire: a converted
+        // pipeline's `VPS` blob keeps its dynamic slot.
+        let state = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            vertex_layout: Some(layout.clone()),
+            ..PipelineState::default()
+        };
+        let encoded = state.encode(PipelineStage::Graphics);
+        let decoded = PipelineState::decode_for(&encoded, PipelineStage::Graphics).unwrap();
+        assert_eq!(decoded.vertex_layout, Some(layout));
+        let decoded_layout = decoded.vertex_layout.expect("layout");
+        assert!(decoded_layout.is_dynamic_slot(0));
+        assert_eq!(
+            vertex_slot_values(&decoded_layout).expect("descriptor values")[0]
+                .1
+                .stride,
+            MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC
+        );
+
+        // The draw's bound stride is the authority for a dynamic slot, and the
+        // guard refuses one that cannot hold the `float2` at offset 8.
+        assert_eq!(decoded_layout.check_bound_strides(&[(0, 16)]), Ok(()));
+        assert_eq!(decoded_layout.check_bound_strides(&[(0, 24)]), Ok(()));
+        let refusal = decoded_layout.check_bound_strides(&[(0, 12)]).unwrap_err();
+        assert_eq!(
+            refusal.word(),
+            crate::macos::vertex_layout::VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE
+        );
+        assert_eq!(
+            decoded_layout.check_bound_strides(&[]).unwrap_err().word(),
+            crate::macos::vertex_layout::VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT
+        );
+    }
+
+    #[test]
+    fn the_dynamic_fallback_pins_the_packed_stride_and_is_counted() {
+        use crate::macos::vertex_layout::vertex_input_refusals;
+
+        let layout = VertexLayout::decode(&dynamic_vmvd_chunk()).expect("the v3 chunk decodes");
+        let packed = layout
+            .with_packed_dynamic_strides()
+            .expect("the packed stride exists");
+        assert!(!packed.has_dynamic_slots());
+        assert_eq!(
+            vertex_slot_values(&packed).expect("descriptor values"),
+            vec![(
+                0,
+                VertexSlotValues {
+                    stride: 16,
+                    step_function: MTL_VERTEX_STEP_FUNCTION_PER_VERTEX,
+                    step_rate: 1,
+                    dynamic: false,
+                },
+            )],
+            "the fallback installs the packed 16-byte stride"
+        );
+        assert_eq!(
+            packed.attributes().iter().map(|a| a.stride).collect::<Vec<_>>(),
+            vec![16, 16]
+        );
+        // The fallback is telemetry, not silence: the counter moves.
+        let before = dynamic_stride_fallbacks();
+        note_dynamic_stride_fallback(&layout, &packed);
+        assert_eq!(dynamic_stride_fallbacks(), before + 1);
+        // Counting the refusal is independent of the fallback counter.
+        let refusals = vertex_input_refusals();
+        assert!(layout.check_bound_strides(&[(0, 4)]).is_err());
+        assert!(vertex_input_refusals() >= refusals);
     }
 
     #[test]
