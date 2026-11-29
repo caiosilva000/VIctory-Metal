@@ -1423,6 +1423,11 @@ impl GraphicsPipeline {
             MetalError::CompileFailed(message)
         })?;
 
+        // Record the pipeline's fragment-export facts for the per-pass landing
+        // rows. Bounded to one row per compiled state and keyed by the object
+        // `set_pipeline_state` later binds, so it is the exact pipeline the
+        // draw runs with, not a guess from a pipeline id.
+        state_trace::note_pipeline_landing(state.as_raw(), color_formats, blend);
         Ok(Self {
             state,
             color_formats: color_formats.to_vec(),
@@ -1978,6 +1983,9 @@ impl<'a> RenderEncoder<'a> {
     ) -> Result<(), MetalError> {
         self.ensure_encoder()?;
         self.trace_pipeline_id = pipeline_id;
+        if let Some(pass) = self.state_trace.as_mut() {
+            pass.note_landing_pipeline(state_trace::pipeline_landing_for(state));
+        }
         // The pipeline's own descriptor is authoritative for which slots carry
         // a draw-time stride; every later vertex bind consults this set.
         //
@@ -2863,7 +2871,7 @@ impl<'a> RenderEncoder<'a> {
             );
         }
         if let Some(pass) = self.state_trace.as_mut() {
-            pass.note_draw(primitive);
+            pass.note_draw_indexed(primitive);
         }
         self.note_draw_depth();
         Ok(())
@@ -3315,6 +3323,13 @@ impl<'a> RenderEncoder<'a> {
                 build_render_pass_descriptor(pass)?
             }
         };
+        // A registered surface's colour is the only copy a present can show, so
+        // a `DontCare` store there is a proven drop, not a transient hint. The
+        // promotion runs before the encoder reads the descriptor, so both the
+        // encoder and the landing row see `Store`.
+        if self.trace_attachment == "swapchain" && promote_surface_color_store(descriptor) {
+            state_trace::note_surface_store_promoted();
+        }
         // SAFETY: `cb` is a live uncommitted command buffer and `descriptor`
         // is a live `MTLRenderPassDescriptor` in this pool.
         let enc = unsafe {
@@ -3385,12 +3400,16 @@ impl<'a> RenderEncoder<'a> {
             // attachment formats are visible to the encoder.
             self.state_trace = read_pass_info(descriptor)
                 .and_then(|info| state_trace::begin_with_attachment(info, self.trace_attachment));
-            if let Some(pass) = self.state_trace.as_mut()
-                && let Some(pipeline) = self.pipeline
-                && pipeline.depth_state_raw().is_some()
-            {
-                // The legacy encoder binds the pipeline's own depth state here.
-                pass.note_depth(state_trace::DepthBind::Explicit);
+            if let Some(pass) = self.state_trace.as_mut() {
+                if let Some(pipeline) = self.pipeline {
+                    pass.note_landing_pipeline(state_trace::pipeline_landing_for(
+                        pipeline.state_raw(),
+                    ));
+                    if pipeline.depth_state_raw().is_some() {
+                        // The legacy encoder binds the pipeline's own depth state here.
+                        pass.note_depth(state_trace::DepthBind::Explicit);
+                    }
+                }
             }
         }
         Ok(())
@@ -3505,6 +3524,7 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
     let mut color_store = 0usize;
     let mut sample = None;
     let mut resolve = None;
+    let mut landing = [state_trace::LandingTarget::default(); state_trace::MAX_LANDED_ATTACHMENTS];
     for index in 0..MAX_COLOR_ATTACHMENTS {
         // SAFETY: `attachments` is the colour attachment array and `index` is
         // below the declared 1..=8 limit.
@@ -3524,8 +3544,21 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
         unsafe {
             let load = objc::msg_send_usize_0(attachment, objc::sel(c"loadAction"));
             let store = objc::msg_send_usize_0(attachment, objc::sel(c"storeAction"));
+            let format = objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat"));
+            let width = objc::msg_send_usize_0(texture, objc::sel(c"width")) as u32;
+            let height = objc::msg_send_usize_0(texture, objc::sel(c"height")) as u32;
+            if let Some(slot) = landing.get_mut(index) {
+                *slot = state_trace::LandingTarget {
+                    index: u8::try_from(index).unwrap_or(u8::MAX),
+                    format,
+                    width,
+                    height,
+                    load,
+                    store,
+                    bound: true,
+                };
+            }
             if index == 0 {
-                let format = objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat"));
                 let parsed = PixelFormat::from_mtl_pixel_format(format);
                 color_format = parsed;
                 color_load = load;
@@ -3537,8 +3570,6 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
                     // rendered into, not level 0 slice 0, and carries the
                     // texture's sample count so a multisampled attachment is
                     // never read as single-sample storage.
-                    let width = objc::msg_send_usize_0(texture, objc::sel(c"width")) as u32;
-                    let height = objc::msg_send_usize_0(texture, objc::sel(c"height")) as u32;
                     let level = objc::msg_send_usize_0(attachment, objc::sel(c"level"));
                     let slice = objc::msg_send_usize_0(attachment, objc::sel(c"slice"));
                     sample = Some(state_trace::SampleTarget::of(
@@ -3586,7 +3617,45 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
         depth_format,
         sample,
         resolve,
+        landing,
     })
+}
+
+/// Promotes colour attachment 0's `DontCare` store to `Store`.
+///
+/// A `DontCare` store discards the pass's colour at `endEncoding`. For an
+/// offscreen transient that is the guest's declared intent, but for a texture
+/// registered as the presented surface it discards the only colour the window
+/// could show: the surface then presents undefined bytes while the draws did
+/// write the attachment. The v3 executor names such a pass `swapchain`; this
+/// is the bounded repair for that case. Returns whether it changed anything.
+fn promote_surface_color_store(descriptor: objc::Id) -> bool {
+    // SAFETY: `descriptor` is a live `MTLRenderPassDescriptor`.
+    let attachments = unsafe { objc::msg_send_id_0(descriptor, objc::sel(c"colorAttachments")) };
+    if attachments.is_null() {
+        return false;
+    }
+    // SAFETY: index 0 always exists in the colour attachment array.
+    let attachment = unsafe {
+        msg_send_id_usize(attachments, objc::sel(c"objectAtIndexedSubscript:"), 0)
+    };
+    if attachment.is_null() {
+        return false;
+    }
+    // SAFETY: `attachment` is a live colour attachment descriptor.
+    let store = unsafe { objc::msg_send_usize_0(attachment, objc::sel(c"storeAction")) };
+    if store != MTL_STORE_ACTION_DONT_CARE {
+        return false;
+    }
+    // SAFETY: the same live descriptor; `MTLStoreAction` is an `NSUInteger`.
+    unsafe {
+        msg_send_void_usize(
+            attachment,
+            objc::sel(c"setStoreAction:"),
+            MTL_STORE_ACTION_STORE,
+        );
+    }
+    true
 }
 
 /// Applies texture/load/store/clear state to an `MTLRenderPassDepthAttachmentDescriptor`.
@@ -5189,7 +5258,11 @@ pub mod state_trace {
     use crate::macos::present::{PixelOrder, analyze_pixels};
     use crate::macos::render::{LoadAction, PixelFormat, PrimitiveType};
     use crate::macos::state::{METAL_DEFAULT_RASTERIZER, RasterizerSource};
-    use crate::wire_v3::{BlendAttachment, CullMode, FrontFaceWinding, RasterizerState};
+    use super::MTL_STORE_ACTION_DONT_CARE;
+    use crate::wire_v3::{
+        BlendAttachment, BlendFactor, BlendOperation, BlendState, CullMode, FrontFaceWinding,
+        RasterizerState,
+    };
 
     /// Environment flag that arms the encoder-state trace. Off when unset.
     pub const STATE_TRACE_ENV: &str = "VICTORY_METAL_STATE_TRACE";
@@ -5391,6 +5464,171 @@ pub mod state_trace {
         pub store: usize,
     }
 
+    /// Colour attachments one landing row carries.
+    ///
+    /// A v3 pass declares 1..=8 colour attachments; the row is bounded to the
+    /// first four, which covers every observed title MRT layout without letting
+    /// one pass grow telemetry without limit. Beyond the bound the row says
+    /// `truncated` and the count stays exact.
+    pub const MAX_LANDED_ATTACHMENTS: usize = 4;
+
+    /// One colour attachment as the render-pass descriptor binds it.
+    ///
+    /// Every field is read back from the live descriptor: the index it is bound
+    /// at, its pixel format, extent, and the load/store actions that decide
+    /// whether the pass's exported colour survives. No texture address is
+    /// carried.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct LandingTarget {
+        /// Colour attachment index on the descriptor.
+        pub index: u8,
+        /// `MTLPixelFormat` code of the bound texture.
+        pub format: usize,
+        /// Level-0 width in texels.
+        pub width: u32,
+        /// Level-0 height in texels.
+        pub height: u32,
+        /// `MTLLoadAction` (`0..=2`).
+        pub load: usize,
+        /// `MTLStoreAction` (`0..=4`).
+        pub store: usize,
+        /// The descriptor really names a texture at this index.
+        pub bound: bool,
+    }
+
+    /// One colour attachment a pipeline state declares for fragment export.
+    ///
+    /// This is the pipeline's half of the landing verdict: which target index
+    /// it was compiled for, the format it requires and the baked blend state
+    /// that can still zero the export. It is read at compile time, before any
+    /// pass is encoded.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct PipelineExport {
+        /// Colour attachment index the pipeline declares.
+        pub index: u8,
+        /// `MTLPixelFormat` the pipeline requires at this index.
+        pub format: usize,
+        /// `MTLColorWriteMask` bits baked for this target.
+        pub write_mask: u8,
+        /// `BlendEnable` baked for this target.
+        pub blend_enabled: bool,
+        /// Source colour factor is `Zero`.
+        pub src_zero: bool,
+        /// Destination colour factor is `Zero`.
+        pub dst_zero: bool,
+        /// Colour blend operation is `Add`.
+        pub color_op_add: bool,
+        /// D3D12 source colour factor code (`0` when no blend state).
+        pub src_color: u16,
+        /// D3D12 destination colour factor code (`0` when no blend state).
+        pub dst_color: u16,
+        /// D3D12 colour blend operation code (`0` when no blend state).
+        pub color_op: u16,
+    }
+
+    /// The bounded fragment-export facts of one compiled pipeline state.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct PipelineLanding {
+        /// Declared colour exports, index order.
+        pub exports: [PipelineExport; MAX_LANDED_ATTACHMENTS],
+        /// Declared exports retained (at most [`MAX_LANDED_ATTACHMENTS`]).
+        pub count: u8,
+        /// Colour attachments the pipeline declares, including truncated ones.
+        pub declared: u8,
+    }
+
+    /// Bounded fragment-export facts of the pipeline states compiled so far.
+    ///
+    /// Keyed by the `MTLRenderPipelineState` object, which is the identity
+    /// `set_pipeline_state` receives on the v3 path. Recording is unconditional
+    /// (a pipeline can be compiled before the trace is armed) but capped at
+    /// [`MAX_PIPELINE_LANDINGS`]; an object past the cap reads as unrecorded,
+    /// which a landing row names instead of guessing.
+    const MAX_PIPELINE_LANDINGS: usize = 64;
+
+    static PIPELINE_LANDINGS: OnceLock<Mutex<Vec<(usize, PipelineLanding)>>> = OnceLock::new();
+
+    fn pipeline_landings() -> &'static Mutex<Vec<(usize, PipelineLanding)>> {
+        PIPELINE_LANDINGS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// Records the export facts a compiled pipeline state will run with.
+    ///
+    /// `state` is the live `MTLRenderPipelineState`; `formats` are the colour
+    /// formats it was compiled for; `blend` is the baked D3D12 blend state, or
+    /// `None` when the pipeline keeps Metal's no-blend, full-write-mask
+    /// default. Called once per compiled pipeline.
+    pub(crate) fn note_pipeline_landing(
+        state: objc::Id,
+        formats: &[PixelFormat],
+        blend: Option<&BlendState>,
+    ) {
+        if state.is_null() {
+            return;
+        }
+        let mut landing = PipelineLanding {
+            declared: u8::try_from(formats.len()).unwrap_or(u8::MAX),
+            ..PipelineLanding::default()
+        };
+        for (index, format) in formats
+            .iter()
+            .take(MAX_LANDED_ATTACHMENTS)
+            .enumerate()
+        {
+            let entry = blend.and_then(|blend| {
+                if blend.independent_blend {
+                    blend.attachments.get(index)
+                } else {
+                    blend.attachments.first()
+                }
+            });
+            landing.exports[index] = PipelineExport {
+                index: u8::try_from(index).unwrap_or(u8::MAX),
+                format: format.mtl_pixel_format(),
+                write_mask: entry.map_or(0x0f, |entry| entry.write_mask & 0x0f),
+                blend_enabled: entry.is_some_and(|entry| entry.enable),
+                src_zero: entry.is_some_and(|entry| entry.src_color == BlendFactor::Zero),
+                dst_zero: entry.is_some_and(|entry| entry.dst_color == BlendFactor::Zero),
+                color_op_add: entry.is_none_or(|entry| entry.color_op == BlendOperation::Add),
+                src_color: entry.map_or(0, |entry| entry.src_color.code()),
+                dst_color: entry.map_or(0, |entry| entry.dst_color.code()),
+                color_op: entry.map_or(0, |entry| entry.color_op.code()),
+            };
+            landing.count = u8::try_from(index + 1).unwrap_or(u8::MAX);
+        }
+        let key = state as usize;
+        let Ok(mut rows) = pipeline_landings().lock() else {
+            return;
+        };
+        if let Some(row) = rows.iter_mut().find(|(seen, _)| *seen == key) {
+            row.1 = landing;
+            return;
+        }
+        if rows.len() < MAX_PIPELINE_LANDINGS {
+            rows.push((key, landing));
+        }
+    }
+
+    /// The export facts recorded for `state`, when it fit the bound.
+    pub(crate) fn pipeline_landing_for(state: objc::Id) -> Option<PipelineLanding> {
+        if state.is_null() {
+            return None;
+        }
+        let key = state as usize;
+        pipeline_landings()
+            .lock()
+            .ok()
+            .and_then(|rows| rows.iter().find(|(seen, _)| *seen == key).map(|(_, l)| *l))
+    }
+
+    /// Clears the pipeline-landing ledger (tests).
+    #[cfg(test)]
+    fn reset_pipeline_landings() {
+        if let Ok(mut rows) = pipeline_landings().lock() {
+            rows.clear();
+        }
+    }
+
     /// Attachment state read back from the live `MTLRenderPassDescriptor`.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct PassInfo {
@@ -5414,6 +5652,8 @@ pub mod state_trace {
         /// The descriptor's `resolveTexture` for colour attachment 0, when the
         /// pass already resolved its multisample storage into one.
         pub resolve: Option<SampleTarget>,
+        /// The first [`MAX_LANDED_ATTACHMENTS`] colour attachments as bound.
+        pub landing: [LandingTarget; MAX_LANDED_ATTACHMENTS],
     }
 
     /// What the frame probe may read after a pass, and how.
@@ -5712,6 +5952,76 @@ pub mod state_trace {
         })
     }
 
+    /// Colour-landing counters for one pass.
+    ///
+    /// A draw is *reachable* when a colour attachment is bound at index 0, the
+    /// pipeline declares an export for index 0, its write mask keeps at least
+    /// one channel, and the blend state cannot multiply the export to zero.
+    /// Every other draw is counted by the one reason that names the drop, so a
+    /// zero pixel verdict is always explained.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct LandingFacts {
+        draws: u64,
+        indexed_draws: u64,
+        nonindexed_draws: u64,
+        reachable: u64,
+        no_attachment: u64,
+        export_missing: u64,
+        write_mask_zero: u64,
+        blend_zero: u64,
+        format_mismatch: u64,
+        store_discarded: u64,
+    }
+
+    /// Fixed verdict word: the export reaches the bound attachment.
+    pub const LANDING_LANDED: &str = "landed";
+    /// Fixed verdict word: the pass bound no colour attachment at index 0.
+    pub const LANDING_NO_ATTACHMENT: &str = "no-colour-attachment";
+    /// Fixed verdict word: the pipeline declares no export for index 0.
+    pub const LANDING_EXPORT_MISSING: &str = "export-missing";
+    /// Fixed verdict word: the bound pipeline's write mask keeps no channel.
+    pub const LANDING_WRITE_MASK_ZERO: &str = "write-mask-zero";
+    /// Fixed verdict word: the blend state multiplies the export to zero.
+    pub const LANDING_BLEND_ZERO: &str = "blend-zero";
+    /// Fixed verdict word: the pipeline's format disagrees with the bound one.
+    pub const LANDING_FORMAT_MISMATCH: &str = "format-mismatch";
+    /// Fixed verdict word: every draw reached, but the store discards the pass.
+    pub const LANDING_STORE_DISCARDED: &str = "store-dont-care";
+
+    impl LandingFacts {
+        /// The one verdict word this pass's draws support.
+        fn verdict(&self) -> &'static str {
+            if self.reachable > 0 {
+                if self.store_discarded > 0 {
+                    LANDING_STORE_DISCARDED
+                } else {
+                    LANDING_LANDED
+                }
+            } else if self.no_attachment > 0 {
+                LANDING_NO_ATTACHMENT
+            } else if self.export_missing > 0 {
+                LANDING_EXPORT_MISSING
+            } else if self.write_mask_zero > 0 {
+                LANDING_WRITE_MASK_ZERO
+            } else if self.blend_zero > 0 {
+                LANDING_BLEND_ZERO
+            } else if self.format_mismatch > 0 {
+                LANDING_FORMAT_MISMATCH
+            } else {
+                LANDING_LANDED
+            }
+        }
+
+        /// Draws that reached no colour attachment, by any named reason.
+        fn unreachable(&self) -> u64 {
+            self.no_attachment
+                .saturating_add(self.export_missing)
+                .saturating_add(self.write_mask_zero)
+                .saturating_add(self.blend_zero)
+                .saturating_add(self.format_mismatch)
+        }
+    }
+
     /// Encoder state accumulated for one pass.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct PassState {
@@ -5726,6 +6036,10 @@ pub mod state_trace {
         /// Source of the encoder's current rasterizer state. [`RasterizerSource::Default`]
         /// until a wire or pipeline state is applied.
         raster_source: RasterizerSource,
+        /// Fragment-export facts of the bound pipeline, when it was recorded.
+        landing: Option<PipelineLanding>,
+        /// Per-pass colour-landing counters.
+        landing_facts: LandingFacts,
     }
 
     /// A retained pass attachment sample that has not completed yet.
@@ -5797,6 +6111,20 @@ pub mod state_trace {
         pub winding: &'static str,
         /// Topology of the pass's draws (`mixed` when they differ).
         pub topology: &'static str,
+        /// One-word colour-landing verdict for the pass.
+        pub landing: &'static str,
+        /// Pipeline's fragment-export index the verdict compares (`0`).
+        pub landing_export: u32,
+        /// Pipeline's baked write mask for that export.
+        pub landing_mask: u32,
+        /// Indexed (and rect-list) draws the landing ledger counted.
+        pub landing_indexed: u64,
+        /// Non-indexed draws the landing ledger counted.
+        pub landing_nonindexed: u64,
+        /// Draws whose export reaches the bound attachment.
+        pub landing_reachable: u64,
+        /// Draws that reach no colour attachment.
+        pub landing_unreachable: u64,
     }
 
     impl PassLine {
@@ -5804,7 +6132,9 @@ pub mod state_trace {
         pub fn line(&self) -> String {
             format!(
                 "state_trace_pass draws={} color={} format={} load={} store={} \
-                 depth={} dformat={} dload={} dstate={} cull={} winding={} topology={}",
+                 depth={} dformat={} dload={} dstate={} cull={} winding={} topology={} \
+                 landing={} export={} mask=0x{:x} indexed={} nonindexed={} \
+                 reachable={} unreachable={}",
                 self.draws,
                 self.color_attachments,
                 self.color_format,
@@ -5816,7 +6146,14 @@ pub mod state_trace {
                 self.depth_bind,
                 self.cull,
                 self.winding,
-                self.topology
+                self.topology,
+                self.landing,
+                self.landing_export,
+                self.landing_mask,
+                self.landing_indexed,
+                self.landing_nonindexed,
+                self.landing_reachable,
+                self.landing_unreachable,
             )
         }
     }
@@ -5925,10 +6262,158 @@ pub mod state_trace {
         /// sample ledger reached. The pair is a named defect: the attachment's
         /// contents after the pass are undefined.
         pub color_store_dont_care_sampled: u64,
+        /// Surface passes whose colour `DontCare` store was promoted to `Store`
+        /// before the encoder ran, so the presented colour is not discarded.
+        pub surface_store_promoted: u64,
+        /// Passes that encoded at least one draw and contributed a landing row.
+        pub landing_passes: u64,
+        /// Draws folded into the landing ledger.
+        pub landing_draws: u64,
+        /// Draws whose fragment export reaches the bound colour attachment.
+        pub landing_reachable_draws: u64,
+        /// Draws that reach no colour attachment, by any named reason.
+        pub landing_unreachable_draws: u64,
+        /// Indexed (and rect-list) draws in the landing ledger.
+        pub landing_indexed_draws: u64,
+        /// Non-indexed draws in the landing ledger.
+        pub landing_nonindexed_draws: u64,
+        /// Draws with no colour attachment bound at index 0.
+        pub landing_no_attachment_draws: u64,
+        /// Draws whose pipeline declares no export for index 0.
+        pub landing_export_missing_draws: u64,
+        /// Draws whose pipeline write mask keeps no channel.
+        pub landing_write_mask_zero_draws: u64,
+        /// Draws a blend state multiplies to zero.
+        pub landing_blend_zero_draws: u64,
+        /// Draws whose pipeline format disagrees with the bound attachment.
+        pub landing_format_mismatch_draws: u64,
+        /// Reachable draws whose attachment store discards the pass.
+        pub landing_store_discarded_draws: u64,
+        /// Bounded per-pass/pipeline colour-landing rows.
+        pub landing_rows: Vec<LandingRow>,
+        /// Distinct landing rows dropped after the bound was reached.
+        pub landing_dropped_rows: u64,
         /// Last bounded pass summary (a pass with at least one draw).
         pub last_pass: Option<PassLine>,
         /// Latest bounded failure reason.
         pub failure: Option<String>,
+    }
+
+    /// One bounded per-pass/pipeline colour-landing row.
+    ///
+    /// It names the colour attachment actually bound (index 0 carries the
+    /// verdict), the pipeline's export target and write mask, the blend state
+    /// that can still zero it, the store action, and whether the export can
+    /// reach the attachment. Both indexed and non-indexed draws are counted.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LandingRow {
+        /// Wire pipeline id whose draws this row describes (`0` when unknown).
+        pub pipeline_id: u64,
+        /// Metal pixel-format name of attachment 0.
+        pub format: &'static str,
+        /// Attachment 0 width in texels.
+        pub width: u32,
+        /// Attachment 0 height in texels.
+        pub height: u32,
+        /// Colour attachments bound on the pass descriptor.
+        pub attachments: u32,
+        /// Attachment 0 load action word.
+        pub load: &'static str,
+        /// Attachment 0 store action word.
+        pub store: &'static str,
+        /// Pipeline export index this row's verdict compares (`0`).
+        pub export_index: u32,
+        /// Pipeline write mask for export 0.
+        pub write_mask: u32,
+        /// Whether blending is baked for export 0.
+        pub blend_enabled: bool,
+        /// Baked source colour factor word (`none` when blending is absent).
+        pub src_factor: &'static str,
+        /// Baked destination colour factor word.
+        pub dst_factor: &'static str,
+        /// Baked colour blend operation word.
+        pub op: &'static str,
+        /// `indexed`, `non-indexed` or `mixed`.
+        pub style: &'static str,
+        /// One-word landing verdict.
+        pub verdict: &'static str,
+        /// Passes folded into this row.
+        pub passes: u64,
+        /// Draws folded into this row.
+        pub draws: u64,
+        /// Indexed draws in this row.
+        pub indexed_draws: u64,
+        /// Non-indexed draws in this row.
+        pub nonindexed_draws: u64,
+        /// Draws reaching attachment 0.
+        pub reachable: u64,
+        /// Draws that reach no colour attachment.
+        pub unreachable: u64,
+    }
+
+    impl LandingRow {
+        /// One stable `landing verdict: ...` line, counts and class names only.
+        pub fn line(&self) -> String {
+            format!(
+                "landing verdict: pipeline={} target=color0 export={} mask=0x{:x} \
+                 blend={} src={} dst={} op={} format={} extent={}x{} bound={} load={} store={} style={} \
+                 passes={} draws={} indexed={} nonindexed={} reachable={} unreachable={} verdict={}",
+                self.pipeline_id,
+                self.export_index,
+                self.write_mask,
+                u8::from(self.blend_enabled),
+                self.src_factor,
+                self.dst_factor,
+                self.op,
+                self.format,
+                self.width,
+                self.height,
+                self.attachments,
+                self.load,
+                self.store,
+                self.style,
+                self.passes,
+                self.draws,
+                self.indexed_draws,
+                self.nonindexed_draws,
+                self.reachable,
+                self.unreachable,
+                self.verdict,
+            )
+        }
+
+        fn json_value(&self) -> String {
+            format!(
+                "{{\"pipeline_id\": {}, \"format\": \"{}\", \"width\": {}, \"height\": {}, \
+                 \"attachments\": {}, \"load\": \"{}\", \"store\": \"{}\", \
+                 \"export_index\": {}, \"write_mask\": {}, \"blend_enabled\": {}, \
+                 \"src_factor\": \"{}\", \"dst_factor\": \"{}\", \"op\": \"{}\", \
+                 \"style\": \"{}\", \"verdict\": \"{}\", \"passes\": {}, \"draws\": {}, \
+                 \"indexed_draws\": {}, \"nonindexed_draws\": {}, \"reachable\": {}, \
+                 \"unreachable\": {}}}",
+                self.pipeline_id,
+                self.format,
+                self.width,
+                self.height,
+                self.attachments,
+                self.load,
+                self.store,
+                self.export_index,
+                self.write_mask,
+                self.blend_enabled,
+                self.src_factor,
+                self.dst_factor,
+                self.op,
+                self.style,
+                self.verdict,
+                self.passes,
+                self.draws,
+                self.indexed_draws,
+                self.nonindexed_draws,
+                self.reachable,
+                self.unreachable,
+            )
+        }
     }
 
     impl StateTraceReport {
@@ -5942,6 +6427,12 @@ pub mod state_trace {
                 || "null".to_string(),
                 |pass| format!("\"{}\"", json_escape(&pass.line())),
             );
+            let landing_rows = self
+                .landing_rows
+                .iter()
+                .map(LandingRow::json_value)
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
                 concat!(
                     "{{",
@@ -6000,6 +6491,21 @@ pub mod state_trace {
                     "\"pass_sample_skip_reason\": \"{}\", ",
                     "\"pass_msaa_resolves\": {}, ",
                     "\"color_store_dont_care_sampled\": {}, ",
+                    "\"surface_store_promoted\": {}, ",
+                    "\"landing_passes\": {}, ",
+                    "\"landing_draws\": {}, ",
+                    "\"landing_reachable_draws\": {}, ",
+                    "\"landing_unreachable_draws\": {}, ",
+                    "\"landing_indexed_draws\": {}, ",
+                    "\"landing_nonindexed_draws\": {}, ",
+                    "\"landing_no_attachment_draws\": {}, ",
+                    "\"landing_export_missing_draws\": {}, ",
+                    "\"landing_write_mask_zero_draws\": {}, ",
+                    "\"landing_blend_zero_draws\": {}, ",
+                    "\"landing_format_mismatch_draws\": {}, ",
+                    "\"landing_store_discarded_draws\": {}, ",
+                    "\"landing_rows\": [{}], ",
+                    "\"landing_dropped_rows\": {}, ",
                     "\"last_pass\": {}, ",
                     "\"failure\": {}",
                     "}}"
@@ -6068,9 +6574,165 @@ pub mod state_trace {
                 self.pass_sample_skip_reason,
                 self.pass_msaa_resolves,
                 self.color_store_dont_care_sampled,
+                self.surface_store_promoted,
+                self.landing_passes,
+                self.landing_draws,
+                self.landing_reachable_draws,
+                self.landing_unreachable_draws,
+                self.landing_indexed_draws,
+                self.landing_nonindexed_draws,
+                self.landing_no_attachment_draws,
+                self.landing_export_missing_draws,
+                self.landing_write_mask_zero_draws,
+                self.landing_blend_zero_draws,
+                self.landing_format_mismatch_draws,
+                self.landing_store_discarded_draws,
+                landing_rows,
+                self.landing_dropped_rows,
                 last_pass,
                 failure
             )
+        }
+    }
+
+    /// Bounded colour-landing rows retained per process.
+    const MAX_LANDING_ROWS: usize = 16;
+
+    /// Identity of one retained landing row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LandingRowKey {
+        pipeline_id: u64,
+        format: usize,
+        width: u32,
+        height: u32,
+        load: usize,
+        store: usize,
+        attachments: u32,
+        /// `0` non-indexed only, `1` indexed only, `2` mixed.
+        style: u8,
+        verdict: &'static str,
+        /// Pipeline's export index the verdict compares.
+        export_index: u8,
+        /// Pipeline's baked write mask for that export.
+        write_mask: u8,
+        /// Whether blending is baked for that export.
+        blend_enabled: bool,
+        /// Baked source colour factor code.
+        src_color: u16,
+        /// Baked destination colour factor code.
+        dst_color: u16,
+        /// Baked colour blend operation code.
+        color_op: u16,
+    }
+
+    /// The bounded per-pass/pipeline colour-landing ledger.
+    #[derive(Default)]
+    struct LandingLedger {
+        passes: u64,
+        draws: u64,
+        reachable: u64,
+        unreachable: u64,
+        indexed: u64,
+        nonindexed: u64,
+        no_attachment: u64,
+        export_missing: u64,
+        write_mask_zero: u64,
+        blend_zero: u64,
+        format_mismatch: u64,
+        store_discarded: u64,
+        rows: Vec<(LandingRowKey, u64, LandingFacts)>,
+        dropped_rows: u64,
+    }
+
+    impl LandingLedger {
+        /// Folds one finished drawn pass into the totals and its row.
+        fn note(
+            &mut self,
+            pipeline_id: u64,
+            info: &PassInfo,
+            landing: Option<PipelineLanding>,
+            facts: LandingFacts,
+        ) -> Option<LandingRow> {
+            self.passes = self.passes.saturating_add(1);
+            self.draws = self.draws.saturating_add(facts.draws);
+            self.reachable = self.reachable.saturating_add(facts.reachable);
+            self.unreachable = self.unreachable.saturating_add(facts.unreachable());
+            self.indexed = self.indexed.saturating_add(facts.indexed_draws);
+            self.nonindexed = self.nonindexed.saturating_add(facts.nonindexed_draws);
+            self.no_attachment = self.no_attachment.saturating_add(facts.no_attachment);
+            self.export_missing = self.export_missing.saturating_add(facts.export_missing);
+            self.write_mask_zero = self.write_mask_zero.saturating_add(facts.write_mask_zero);
+            self.blend_zero = self.blend_zero.saturating_add(facts.blend_zero);
+            self.format_mismatch = self.format_mismatch.saturating_add(facts.format_mismatch);
+            self.store_discarded = self.store_discarded.saturating_add(facts.store_discarded);
+            let attachment = info.landing[0];
+            let style = if facts.indexed_draws > 0 && facts.nonindexed_draws > 0 {
+                2
+            } else if facts.indexed_draws > 0 {
+                1
+            } else {
+                0
+            };
+            let key = LandingRowKey {
+                pipeline_id,
+                format: attachment.format,
+                width: attachment.width,
+                height: attachment.height,
+                load: attachment.load,
+                store: attachment.store,
+                attachments: info.color_attachments,
+                style,
+                verdict: facts.verdict(),
+                export_index: landing.map_or(0, |landing| landing.exports[0].index),
+                write_mask: landing.map_or(0, |landing| landing.exports[0].write_mask),
+                blend_enabled: landing.is_some_and(|landing| landing.exports[0].blend_enabled),
+                src_color: landing.map_or(0, |landing| landing.exports[0].src_color),
+                dst_color: landing.map_or(0, |landing| landing.exports[0].dst_color),
+                color_op: landing.map_or(0, |landing| landing.exports[0].color_op),
+            };
+            if let Some((_, passes, retained)) =
+                self.rows.iter_mut().find(|(seen, _, _)| *seen == key)
+            {
+                *passes = passes.saturating_add(1);
+                retained.draws = retained.draws.saturating_add(facts.draws);
+                retained.indexed_draws = retained.indexed_draws.saturating_add(facts.indexed_draws);
+                retained.nonindexed_draws = retained
+                    .nonindexed_draws
+                    .saturating_add(facts.nonindexed_draws);
+                retained.reachable = retained.reachable.saturating_add(facts.reachable);
+                retained.store_discarded = retained.store_discarded.saturating_add(facts.store_discarded);
+            } else if self.rows.len() < MAX_LANDING_ROWS {
+                self.rows.push((key, 1, facts));
+            } else {
+                self.dropped_rows = self.dropped_rows.saturating_add(1);
+            }
+            Some(LandingRow {
+                pipeline_id,
+                format: format_name(PixelFormat::from_mtl_pixel_format(attachment.format)),
+                width: attachment.width,
+                height: attachment.height,
+                attachments: info.color_attachments,
+                load: load_name(attachment.load),
+                store: store_name(attachment.store),
+                export_index: landing.map_or(0, |landing| u32::from(landing.exports[0].index)),
+                write_mask: landing.map_or(0, |landing| u32::from(landing.exports[0].write_mask)),
+                blend_enabled: landing.is_some_and(|landing| landing.exports[0].blend_enabled),
+                src_factor: blend_factor_name(landing.map_or(0, |landing| landing.exports[0].src_color)),
+                dst_factor: blend_factor_name(landing.map_or(0, |landing| landing.exports[0].dst_color)),
+                op: blend_op_name(landing.map_or(0, |landing| landing.exports[0].color_op)),
+                style: match style {
+                    2 => "mixed",
+                    1 => "indexed",
+                    _ => "non-indexed",
+                },
+                verdict: facts.verdict(),
+                passes: 1,
+                draws: facts.draws,
+                indexed_draws: facts.indexed_draws,
+                nonindexed_draws: facts.nonindexed_draws,
+                reachable: facts.reachable,
+                unreachable: facts.unreachable(),
+            })
         }
     }
 
@@ -6114,6 +6776,10 @@ pub mod state_trace {
         last_skip: Option<&'static str>,
         pass_msaa_resolves: u64,
         color_store_dont_care_sampled: u64,
+        /// Surface passes whose `DontCare` colour store was promoted to `Store`.
+        surface_store_promoted: u64,
+        /// Colour-landing totals and bounded rows.
+        landing: LandingLedger,
         failure: Option<String>,
         last_pass: Option<PassLine>,
         /// Distinct pipeline ids whose pass was sampled (bounded).
@@ -6391,6 +7057,47 @@ pub mod state_trace {
         }
     }
 
+    /// Names one D3D12 blend-factor code.
+    ///
+    /// `0` is reserved for "no blend state was baked", so a disabled blend
+    /// never pretends to carry factors the pipeline does not have.
+    const fn blend_factor_name(code: u16) -> &'static str {
+        match code {
+            1 => "zero",
+            2 => "one",
+            3 => "src_color",
+            4 => "inv_src_color",
+            5 => "src_alpha",
+            6 => "inv_src_alpha",
+            7 => "dest_alpha",
+            8 => "inv_dest_alpha",
+            9 => "dest_color",
+            10 => "inv_dest_color",
+            11 => "src_alpha_sat",
+            14 => "blend_factor",
+            15 => "inv_blend_factor",
+            16 => "src1_color",
+            17 => "inv_src1_color",
+            18 => "src1_alpha",
+            19 => "inv_src1_alpha",
+            0 => "none",
+            _ => "other",
+        }
+    }
+
+    /// Names one D3D12 blend-operation code (`0` is "no blend state").
+    const fn blend_op_name(code: u16) -> &'static str {
+        match code {
+            1 => "add",
+            2 => "subtract",
+            3 => "rev_subtract",
+            4 => "min",
+            5 => "max",
+            0 => "none",
+            _ => "other",
+        }
+    }
+
     /// Names the depth attachment's `MTLPixelFormat` value.
     const fn depth_format_name(value: usize) -> &'static str {
         match value {
@@ -6424,6 +7131,8 @@ pub mod state_trace {
             winding: None,
             raster_source: RasterizerSource::Default,
             attachment,
+            landing: None,
+            landing_facts: LandingFacts::default(),
         })
     }
 
@@ -6437,6 +7146,17 @@ pub mod state_trace {
         /// again: `cull_none == draws` means no culling was active, which is a
         /// fact about the draw rather than a missing record.
         pub(crate) fn note_draw(&mut self, primitive: PrimitiveType) {
+            self.note_draw_kind(primitive, false);
+        }
+
+        /// Records one indexed draw: same counters as [`Self::note_draw`], with
+        /// the indexed shape named separately so the landing row covers both
+        /// non-indexed and indexed/rect-list work.
+        pub(crate) fn note_draw_indexed(&mut self, primitive: PrimitiveType) {
+            self.note_draw_kind(primitive, true);
+        }
+
+        fn note_draw_kind(&mut self, primitive: PrimitiveType, indexed: bool) {
             self.draws += 1;
             let index = primitive.mtl_value();
             if let Some(slot) = self.topology.get_mut(index) {
@@ -6447,10 +7167,69 @@ pub mod state_trace {
             // Publish the effective decision so `finish` can name its source.
             self.cull = Some(cull);
             self.winding = Some(winding);
+            self.note_landing_draw(indexed);
             with_global(|global| {
                 global.cull[cull_index(cull)] += 1;
                 global.winding[winding_index(winding)] += 1;
             });
+        }
+
+        /// Folds one encoded draw into this pass's colour-landing counters.
+        ///
+        /// The verdict is decided from measured facts only: the attachment the
+        /// descriptor really binds and the export facts the bound pipeline was
+        /// compiled with. A draw is never left uncounted: the one reason that
+        /// keeps its export from the attachment is incremented, and a reachable
+        /// draw increments `reachable`.
+        fn note_landing_draw(&mut self, indexed: bool) {
+            let facts = &mut self.landing_facts;
+            facts.draws = facts.draws.saturating_add(1);
+            if indexed {
+                facts.indexed_draws = facts.indexed_draws.saturating_add(1);
+            } else {
+                facts.nonindexed_draws = facts.nonindexed_draws.saturating_add(1);
+            }
+            let attachment = self.info.landing[0];
+            if !attachment.bound {
+                facts.no_attachment = facts.no_attachment.saturating_add(1);
+                return;
+            }
+            if attachment.store == MTL_STORE_ACTION_DONT_CARE {
+                facts.store_discarded = facts.store_discarded.saturating_add(1);
+            }
+            let Some(landing) = self.landing else {
+                facts.export_missing = facts.export_missing.saturating_add(1);
+                return;
+            };
+            let export = landing
+                .exports
+                .iter()
+                .find(|export| export.index == 0)
+                .copied();
+            let Some(export) = export else {
+                facts.export_missing = facts.export_missing.saturating_add(1);
+                return;
+            };
+            if export.write_mask == 0 {
+                facts.write_mask_zero = facts.write_mask_zero.saturating_add(1);
+                return;
+            }
+            if export.blend_enabled && export.src_zero && export.dst_zero && export.color_op_add {
+                facts.blend_zero = facts.blend_zero.saturating_add(1);
+                return;
+            }
+            if export.format != 0 && export.format != attachment.format {
+                facts.format_mismatch = facts.format_mismatch.saturating_add(1);
+                return;
+            }
+            facts.reachable = facts.reachable.saturating_add(1);
+        }
+
+        /// Records the fragment-export facts of the pipeline in force.
+        pub(crate) fn note_landing_pipeline(&mut self, landing: Option<PipelineLanding>) {
+            if landing.is_some() {
+                self.landing = landing;
+            }
         }
 
         /// Draws encoded in this pass so far.
@@ -6594,6 +7373,23 @@ pub mod state_trace {
                 global.color_store_dont_care_sampled.saturating_add(1);
         });
         note_failure("color_store_dont_care_sampled");
+    }
+
+    /// Records that a pass targeting a registered surface had its colour
+    /// `DontCare` store promoted to `Store`.
+    ///
+    /// This is the concrete drop the landing rows prove: a `DontCare` store
+    /// discards the only colour a presented surface has, so the surface would
+    /// present undefined bytes. The promotion is bounded to the surface path;
+    /// an offscreen `DontCare` attachment keeps its declared action and stays a
+    /// named counter.
+    pub(crate) fn note_surface_store_promoted() {
+        if !enabled() {
+            return;
+        }
+        with_global(|global| {
+            global.surface_store_promoted = global.surface_store_promoted.saturating_add(1);
+        });
     }
 
     /// Reads every completed sample without blocking.
@@ -6763,6 +7559,14 @@ pub mod state_trace {
             }
             if mixed { "mixed" } else { topology_name(best) }
         };
+        let facts = pass.landing_facts;
+        let verdict = facts.verdict();
+        let export = pass
+            .landing
+            .map_or(0, |landing| u32::from(landing.exports[0].index));
+        let mask = pass
+            .landing
+            .map_or(0, |landing| u32::from(landing.exports[0].write_mask));
         let line = PassLine {
             draws: pass.draws,
             color_attachments: pass.info.color_attachments,
@@ -6776,6 +7580,13 @@ pub mod state_trace {
             cull: cull_label(pass.cull, pass.raster_source),
             winding: winding_label(pass.winding, pass.raster_source),
             topology: dominant,
+            landing: verdict,
+            landing_export: export,
+            landing_mask: mask,
+            landing_indexed: facts.indexed_draws,
+            landing_nonindexed: facts.nonindexed_draws,
+            landing_reachable: facts.reachable,
+            landing_unreachable: facts.unreachable(),
         };
         let log_line = with_global(|global| {
             global.passes += 1;
@@ -6807,6 +7618,14 @@ pub mod state_trace {
                 global.last_pass = Some(line);
                 if pipeline_id != 0 {
                     global.note_pass_class(pipeline_id, pass.attachment, pass.draws);
+                }
+                let landing = global
+                    .landing
+                    .note(pipeline_id, &pass.info, pass.landing, facts);
+                if let Some(row) = landing
+                    && global.logged < MAX_LOGGED_PASSES
+                {
+                    eprintln!("{}", row.line());
                 }
             }
             if global.logged < MAX_LOGGED_PASSES {
@@ -6882,6 +7701,52 @@ pub mod state_trace {
                 pass_sample_skip_reason: global.last_skip.unwrap_or("none"),
                 pass_msaa_resolves: global.pass_msaa_resolves,
                 color_store_dont_care_sampled: global.color_store_dont_care_sampled,
+                surface_store_promoted: global.surface_store_promoted,
+                landing_passes: global.landing.passes,
+                landing_draws: global.landing.draws,
+                landing_reachable_draws: global.landing.reachable,
+                landing_unreachable_draws: global.landing.unreachable,
+                landing_indexed_draws: global.landing.indexed,
+                landing_nonindexed_draws: global.landing.nonindexed,
+                landing_no_attachment_draws: global.landing.no_attachment,
+                landing_export_missing_draws: global.landing.export_missing,
+                landing_write_mask_zero_draws: global.landing.write_mask_zero,
+                landing_blend_zero_draws: global.landing.blend_zero,
+                landing_format_mismatch_draws: global.landing.format_mismatch,
+                landing_store_discarded_draws: global.landing.store_discarded,
+                landing_rows: global
+                    .landing
+                    .rows
+                    .iter()
+                    .map(|(key, passes, facts)| LandingRow {
+                        pipeline_id: key.pipeline_id,
+                        format: format_name(PixelFormat::from_mtl_pixel_format(key.format)),
+                        width: key.width,
+                        height: key.height,
+                        attachments: key.attachments,
+                        load: load_name(key.load),
+                        store: store_name(key.store),
+                        export_index: u32::from(key.export_index),
+                        write_mask: u32::from(key.write_mask),
+                        blend_enabled: key.blend_enabled,
+                        src_factor: blend_factor_name(key.src_color),
+                        dst_factor: blend_factor_name(key.dst_color),
+                        op: blend_op_name(key.color_op),
+                        style: match key.style {
+                            2 => "mixed",
+                            1 => "indexed",
+                            _ => "non-indexed",
+                        },
+                        verdict: key.verdict,
+                        passes: *passes,
+                        draws: facts.draws,
+                        indexed_draws: facts.indexed_draws,
+                        nonindexed_draws: facts.nonindexed_draws,
+                        reachable: facts.reachable,
+                        unreachable: facts.unreachable(),
+                    })
+                    .collect(),
+                landing_dropped_rows: global.landing.dropped_rows,
                 last_pass: global.last_pass,
                 failure: global.failure.clone(),
             }
@@ -6924,6 +7789,8 @@ pub mod state_trace {
     /// Drops every counter, classification and pending sample.
     pub fn reset() {
         ENABLED.store(0, Ordering::Relaxed);
+        #[cfg(test)]
+        reset_pipeline_landings();
         with_global(|global| {
             for sample in &global.pending {
                 sample.release();
@@ -6968,6 +7835,7 @@ pub mod state_trace {
                 depth_format: 0,
                 sample: None,
                 resolve: None,
+                landing: [LandingTarget::default(); MAX_LANDED_ATTACHMENTS],
             }
         }
 
@@ -7011,6 +7879,150 @@ pub mod state_trace {
             let line = report.last_pass.expect("the pass summary").line();
             assert!(line.contains("cull=none/default"), "{line}");
             assert!(line.contains("winding=clockwise/default"), "{line}");
+            reset();
+        }
+
+        /// A bound colour attachment plus a pipeline export that keeps every
+        /// channel is the `landed` verdict, and both indexed and non-indexed
+        /// draws are counted in the row.
+        #[test]
+        fn a_bound_export_lands_and_both_draw_shapes_are_counted() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            arm();
+            let mut bound = info();
+            bound.landing[0] = LandingTarget {
+                index: 0,
+                format: 70,
+                width: 64,
+                height: 64,
+                load: 2,
+                store: 1,
+                bound: true,
+            };
+            let mut pass = begin(bound).expect("the trace is armed");
+            pass.note_landing_pipeline(Some(PipelineLanding {
+                exports: [PipelineExport {
+                    index: 0,
+                    format: 70,
+                    write_mask: 0x0f,
+                    blend_enabled: false,
+                    src_zero: false,
+                    dst_zero: false,
+                    color_op_add: true,
+                    src_color: 0,
+                    dst_color: 0,
+                    color_op: 0,
+                }; MAX_LANDED_ATTACHMENTS],
+                count: 1,
+                declared: 1,
+            }));
+            pass.note_draw(PrimitiveType::Triangle);
+            pass.note_draw_indexed(PrimitiveType::Triangle);
+            finish(pass, None, 7);
+
+            let report = report();
+            assert_eq!(report.landing_passes, 1, "{report:?}");
+            assert_eq!(report.landing_draws, 2);
+            assert_eq!(report.landing_reachable_draws, 2);
+            assert_eq!(report.landing_unreachable_draws, 0);
+            assert_eq!(report.landing_indexed_draws, 1);
+            assert_eq!(report.landing_nonindexed_draws, 1);
+            let row = report.landing_rows.first().expect("one landing row");
+            assert_eq!(row.verdict, LANDING_LANDED, "{row:?}");
+            assert_eq!(row.style, "mixed");
+            assert_eq!(row.write_mask, 0x0f);
+            assert_eq!(row.export_index, 0);
+            assert!(row.line().contains("landing verdict:"));
+            reset();
+        }
+
+        /// A reachable export stored `DontCare` keeps reaching the attachment
+        /// during the pass but is discarded at the end: the row says
+        /// `store-dont-care` and the counter is named, never a silent zero.
+        #[test]
+        fn a_dont_care_store_is_a_named_landing_drop() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            arm();
+            let mut bound = info();
+            bound.landing[0] = LandingTarget {
+                index: 0,
+                format: 70,
+                width: 64,
+                height: 64,
+                load: 2,
+                store: 0,
+                bound: true,
+            };
+            let mut pass = begin(bound).expect("the trace is armed");
+            pass.note_landing_pipeline(Some(PipelineLanding {
+                exports: [PipelineExport {
+                    index: 0,
+                    format: 70,
+                    write_mask: 0x0f,
+                    blend_enabled: false,
+                    src_zero: false,
+                    dst_zero: false,
+                    color_op_add: true,
+                    src_color: 0,
+                    dst_color: 0,
+                    color_op: 0,
+                }; MAX_LANDED_ATTACHMENTS],
+                count: 1,
+                declared: 1,
+            }));
+            pass.note_draw(PrimitiveType::Triangle);
+            finish(pass, None, 8);
+
+            let report = report();
+            assert_eq!(report.landing_store_discarded_draws, 1, "{report:?}");
+            assert_eq!(report.landing_reachable_draws, 1);
+            let row = report.landing_rows.first().expect("one landing row");
+            assert_eq!(row.verdict, LANDING_STORE_DISCARDED, "{row:?}");
+            assert_eq!(row.store, "dont_care");
+            reset();
+        }
+
+        /// A pipeline whose bake zeroes the write mask is the named
+        /// `write-mask-zero` drop, not a measured zero pixel count.
+        #[test]
+        fn a_zero_write_mask_is_a_named_landing_drop() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            arm();
+            let mut bound = info();
+            bound.landing[0] = LandingTarget {
+                index: 0,
+                format: 70,
+                width: 64,
+                height: 64,
+                load: 2,
+                store: 1,
+                bound: true,
+            };
+            let mut pass = begin(bound).expect("the trace is armed");
+            pass.note_landing_pipeline(Some(PipelineLanding {
+                exports: [PipelineExport {
+                    index: 0,
+                    format: 70,
+                    write_mask: 0,
+                    blend_enabled: false,
+                    src_zero: false,
+                    dst_zero: false,
+                    color_op_add: true,
+                    src_color: 0,
+                    dst_color: 0,
+                    color_op: 0,
+                }; MAX_LANDED_ATTACHMENTS],
+                count: 1,
+                declared: 1,
+            }));
+            pass.note_draw(PrimitiveType::Triangle);
+            finish(pass, None, 9);
+
+            let report = report();
+            assert_eq!(report.landing_write_mask_zero_draws, 1, "{report:?}");
+            assert_eq!(report.landing_reachable_draws, 0);
+            let row = report.landing_rows.first().expect("one landing row");
+            assert_eq!(row.verdict, LANDING_WRITE_MASK_ZERO, "{row:?}");
             reset();
         }
 

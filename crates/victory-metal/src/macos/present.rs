@@ -734,6 +734,44 @@ pub const COMPOSITION_SOURCE_NEVER_SAMPLED: &str = "never-sampled";
 /// Fixed class word: this present recorded no source texture at all.
 pub const COMPOSITION_SOURCE_NONE: &str = "none";
 
+/// Fixed identity path: the presented surface is the traced pass target.
+pub const IDENTITY_PATH_PASS_TARGET: &str = "pass-target";
+/// Fixed identity path: a host copy wrote the presented surface.
+pub const IDENTITY_PATH_COPY: &str = "copy";
+/// Fixed identity path: the pass target shares the surface's guest handle but
+/// was a different `MTLTexture` (the alias was never created).
+pub const IDENTITY_PATH_ALIAS: &str = "alias";
+/// Fixed identity path: the pass target was a different allocation of the same
+/// descriptor and nothing copied into the surface.
+pub const IDENTITY_PATH_UNRELATED: &str = "unrelated";
+/// Fixed identity path: no traced pass or copy reached the surface.
+pub const IDENTITY_PATH_NEVER_SAMPLED: &str = "never-sampled";
+
+/// Resolves one presented surface's identity path from the counted provenance.
+///
+/// The verdict is ordered from strongest to weakest: an exact pass target wins,
+/// then a copy, then a shared-handle alias that was never created, then an
+/// unrelated allocation, and finally "nothing reached this surface". It is a
+/// derivation over observed counters, never a guess about content.
+fn surface_identity_path(
+    targeted_by_pass: bool,
+    targeted_by_copy: bool,
+    alias_missing: bool,
+    unrelated: bool,
+) -> &'static str {
+    if targeted_by_pass {
+        IDENTITY_PATH_PASS_TARGET
+    } else if targeted_by_copy {
+        IDENTITY_PATH_COPY
+    } else if alias_missing {
+        IDENTITY_PATH_ALIAS
+    } else if unrelated {
+        IDENTITY_PATH_UNRELATED
+    } else {
+        IDENTITY_PATH_NEVER_SAMPLED
+    }
+}
+
 /// ADR-068: classifies where one presented frame's pixels came from.
 ///
 /// The three classes answer the boot question directly: `pass-target` means the
@@ -1144,6 +1182,8 @@ pub struct PresentTraceReport {
     pub composition_source_copy: u64,
     /// Presents whose source was neither.
     pub composition_source_never_sampled: u64,
+    /// Distinct presented surfaces resolved per identity path, with counts.
+    pub composition_identity_paths: Vec<PresentIdentityPathEntry>,
     /// ADR-068 per-RT written-after-clear evidence of the draw tracer, folded
     /// so `telemetry.json` carries it in the object the host already writes.
     pub rt_evidence: trace::RtWriteEvidence,
@@ -1188,6 +1228,24 @@ pub struct PresentSurfaceEntry {
     pub targeted_by_copy: bool,
     /// The texture's descriptor changed, or disagreed with a pass target.
     pub descriptor_mismatch: bool,
+    /// The resolved identity path for this surface: `pass-target`, `copy`,
+    /// `alias`, `unrelated` or `never-sampled`.
+    pub identity_path: &'static str,
+}
+
+/// One resolved composition identity path and the surfaces that took it.
+///
+/// This is the count form of the composition question: how many distinct
+/// presented surfaces were the drawn target itself, how many received a copy,
+/// how many shared a guest handle with the pass target but not the object
+/// (alias never created), how many were an unrelated allocation of the same
+/// shape, and how many no traced path reached at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentIdentityPathEntry {
+    /// One of `pass-target`, `copy`, `alias`, `unrelated`, `never-sampled`.
+    pub path: &'static str,
+    /// Distinct presented surfaces resolved to this path.
+    pub surfaces: u64,
 }
 
 /// One distinct pass target observed at present time.
@@ -1319,8 +1377,33 @@ pub fn present_trace_report() -> PresentTraceReport {
             targeted_by_pass: entry.seen_as_pass,
             targeted_by_copy: entry.received_copy,
             descriptor_mismatch: entry.descriptor_mismatch,
+            identity_path: surface_identity_path(
+                entry.seen_as_pass,
+                entry.received_copy,
+                trace.surface_path_alias_missing > 0,
+                trace.surface_path_unrelated > 0,
+            ),
         })
         .collect();
+    let composition_identity_paths = [
+        IDENTITY_PATH_PASS_TARGET,
+        IDENTITY_PATH_COPY,
+        IDENTITY_PATH_ALIAS,
+        IDENTITY_PATH_UNRELATED,
+        IDENTITY_PATH_NEVER_SAMPLED,
+    ]
+    .into_iter()
+    .filter_map(|path| {
+        let count = surfaces
+            .iter()
+            .filter(|surface| surface.identity_path == path)
+            .count() as u64;
+        (count > 0).then_some(PresentIdentityPathEntry {
+            path,
+            surfaces: count,
+        })
+    })
+    .collect();
     let surface_targeted_by_pass = surfaces
         .iter()
         .filter(|entry| entry.targeted_by_pass)
@@ -1421,6 +1504,7 @@ pub fn present_trace_report() -> PresentTraceReport {
         composition_source_pass_target: trace.composition_source_pass_target,
         composition_source_copy: trace.composition_source_copy,
         composition_source_never_sampled: trace.composition_source_never_sampled,
+        composition_identity_paths,
         rt_evidence: trace::rt_write_evidence(),
     }
 }
@@ -1513,13 +1597,20 @@ impl PresentTraceReport {
         let mut out = String::new();
         for (index, surface) in self.surfaces.iter().enumerate() {
             out.push_str(&format!(
-                " surface{index}={}x{}:{}:u{}:pass{}:copy{}",
+                " surface{index}={}x{}:{}:u{}:pass{}:copy{}:path{}",
                 surface.width,
                 surface.height,
                 surface.format,
                 surface.usage,
                 u8::from(surface.targeted_by_pass),
                 u8::from(surface.targeted_by_copy),
+                surface.identity_path,
+            ));
+        }
+        for (index, entry) in self.composition_identity_paths.iter().enumerate() {
+            out.push_str(&format!(
+                " identity_path{index}={}:{}",
+                entry.path, entry.surfaces,
             ));
         }
         for (index, target) in self.pass_targets.iter().enumerate() {
@@ -1581,7 +1672,7 @@ impl PresentTraceReport {
                 format!(
                     "{{\"format\": \"{}\", \"width\": {}, \"height\": {}, \"usage\": {}, \
                      \"targeted_by_pass\": {}, \"targeted_by_copy\": {}, \
-                     \"descriptor_mismatch\": {}}}",
+                     \"descriptor_mismatch\": {}, \"identity_path\": \"{}\"}}",
                     surface.format,
                     surface.width,
                     surface.height,
@@ -1589,6 +1680,7 @@ impl PresentTraceReport {
                     surface.targeted_by_pass,
                     surface.targeted_by_copy,
                     surface.descriptor_mismatch,
+                    surface.identity_path,
                 )
             })
             .collect::<Vec<_>>()
@@ -1632,6 +1724,17 @@ impl PresentTraceReport {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let identity_paths = self
+            .composition_identity_paths
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{{\"path\": \"{}\", \"surfaces\": {}}}",
+                    entry.path, entry.surfaces,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
             "{{\"frames\": {}, \"copied_into_source\": {}, \
              \"copy_kind_copy_texture_region\": {}, \
@@ -1656,6 +1759,7 @@ impl PresentTraceReport {
              \"composition_source_rt_class\": \"{}\", \
              \"composition_source_pass_target\": {}, \"composition_source_copy\": {}, \
              \"composition_source_never_sampled\": {}, \
+             \"composition_identity_paths\": [{}], \
              \"rt_evidence\": {}, \
              \"surfaces\": [{}], \"pass_targets\": [{}], \
              \"texture_objects_per_descriptor\": [{}], \
@@ -1696,6 +1800,7 @@ impl PresentTraceReport {
             self.composition_source_pass_target,
             self.composition_source_copy,
             self.composition_source_never_sampled,
+            identity_paths,
             self.rt_evidence.json_value(),
             surfaces,
             pass_targets,
