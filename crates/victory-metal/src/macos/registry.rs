@@ -2902,6 +2902,46 @@ impl PipelineState {
         }
     }
 
+    /// The vertex-input contract this pipeline's draw must satisfy.
+    ///
+    /// Returns `Ok(())` when the pipeline installs no vertex descriptor, or
+    /// when every slot the descriptor reads is bound with exactly the stride it
+    /// installs. `bound` is each bound slot's `(buffer index, StrideInBytes)`
+    /// in wire order.
+    ///
+    /// This is the hand-off the draw path uses: the descriptor is fixed when
+    /// the pipeline is created, but the stride is a property of the buffer a
+    /// draw binds, so only the draw can compare them. A difference is a
+    /// silently corrupting fetch (Metal reads element `n` at `base + n *
+    /// stride`), never an error Metal reports, so it is refused by its fixed
+    /// word instead.
+    pub fn vertex_input_refusal(
+        &self,
+        bound: &[(u8, u32)],
+    ) -> Result<(), crate::macos::vertex_layout::VertexInputRefusal> {
+        match self.vertex_layout.as_ref() {
+            Some(layout) => layout.check_bound_strides(bound),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this state's vertex descriptor reads the reserved
+    /// argument-buffer slot.
+    ///
+    /// Reports the slot index when a guest stream is routed through
+    /// [`crate::macos::vertex_layout::ARGUMENT_BUFFER_VERTEX_SLOT`], so a draw
+    /// path that is about to bind a stage argument buffer there can refuse
+    /// instead of overwriting the stream.
+    pub fn argument_buffer_slot_collision(&self) -> Option<u8> {
+        let reserved = crate::macos::vertex_layout::ARGUMENT_BUFFER_VERTEX_SLOT;
+        self.vertex_layout
+            .as_ref()?
+            .slots()
+            .iter()
+            .find(|slot| slot.buffer_index == reserved)
+            .map(|slot| slot.buffer_index)
+    }
+
     /// Parses a `VPS1` or `VPS2` state blob, requiring it to belong to `stage`.
     ///
     /// The stage byte is part of the encoding, so a mesh blob passed to the
@@ -5470,6 +5510,126 @@ mod tests {
             PipelineState::decode(&corrupt),
             Err(RegistryError::UnsupportedVertexFormat(0x31))
         ));
+    }
+
+    #[test]
+    fn the_pipeline_state_names_the_stream_stride_its_descriptor_requires() {
+        use crate::macos::vertex_layout::{
+            ARGUMENT_BUFFER_VERTEX_SLOT, VERTEX_INPUT_STRIDE_MISMATCH, VertexSlot,
+        };
+
+        let unorm8x4 = VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap();
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        // The measured two-indexed-pipeline shape: two R8G8B8A8_UNORM
+        // attributes and one R32G32_FLOAT in slot 0, declared 24-byte stride.
+        let layout = VertexLayout::from_attributes_and_slots(
+            vec![
+                VertexAttribute {
+                    index: 11,
+                    format: unorm8x4,
+                    offset: 0,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+                VertexAttribute {
+                    index: 12,
+                    format: unorm8x4,
+                    offset: 4,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+                VertexAttribute {
+                    index: 13,
+                    format: float2,
+                    offset: 8,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+            ],
+            vec![VertexSlot {
+                buffer_index: 0,
+                stride: 24,
+                step_function: VertexStepFunction::PerVertex,
+                step_rate: 1,
+            }],
+        )
+        .expect("the declared layout packs inside its stride");
+        assert_eq!(layout.packed_stride_for(0), Some(16));
+
+        let state = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            vertex_layout: Some(layout.clone()),
+            ..PipelineState::default()
+        };
+        let encoded = state.encode(PipelineStage::Graphics);
+        let decoded = PipelineState::decode_for(&encoded, PipelineStage::Graphics).unwrap();
+        assert_eq!(decoded.vertex_layout, Some(layout));
+        assert_eq!(
+            vertex_slot_values(decoded.vertex_layout.as_ref().unwrap())
+                .expect("descriptor values")
+                .into_iter()
+                .map(|(buffer, values)| (buffer, values.stride))
+                .collect::<Vec<_>>(),
+            vec![(0, 24)],
+            "the descriptor installs the stride the guest declared"
+        );
+        // The draw's bound stride is the authority: 24 agrees, 16 is refused by
+        // its fixed word instead of fetching every vertex at the wrong byte.
+        assert_eq!(decoded.vertex_input_refusal(&[(0, 24)]), Ok(()));
+        let refusal = decoded.vertex_input_refusal(&[(0, 16)]).unwrap_err();
+        assert_eq!(refusal.word(), VERTEX_INPUT_STRIDE_MISMATCH);
+        assert!(refusal.to_string().contains("stride 24"));
+        assert!(refusal.to_string().contains("stride 16"));
+        assert_eq!(decoded.argument_buffer_slot_collision(), None);
+
+        // A state whose chunk places an attribute past its stride never
+        // reaches Metal: the decode names the contradiction.
+        let mut past = encoded.clone();
+        let magic = past
+            .windows(4)
+            .position(|window| window == VERTEX_LAYOUT_MAGIC)
+            .expect("the encoded state carries a vertex layout chunk");
+        // Third attribute's offset is at +2 of its 11-byte block; byte 13 has
+        // already sorted the attributes by Metal index.
+        past[magic + VERTEX_LAYOUT_HEADER_LEN + 2 * 11 + 2..magic + VERTEX_LAYOUT_HEADER_LEN + 2 * 11 + 6]
+            .copy_from_slice(&20u32.to_le_bytes());
+        let error = PipelineState::decode(&past).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains(crate::macos::vertex_layout::VERTEX_INPUT_ATTRIBUTE_PAST_STRIDE),
+            "{text}"
+        );
+
+        // A guest stream routed through the argument-buffer slot is named.
+        let collision = VertexLayout::from_attributes_and_slots(
+            vec![VertexAttribute {
+                index: 11,
+                format: float2,
+                offset: 0,
+                buffer_index: ARGUMENT_BUFFER_VERTEX_SLOT,
+                stride: 8,
+            }],
+            vec![VertexSlot {
+                buffer_index: ARGUMENT_BUFFER_VERTEX_SLOT,
+                stride: 8,
+                step_function: VertexStepFunction::PerVertex,
+                step_rate: 1,
+            }],
+        )
+        .expect("a layout may declare the reserved slot; the draw must refuse it");
+        let state = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            vertex_layout: Some(collision),
+            ..PipelineState::default()
+        };
+        let decoded =
+            PipelineState::decode(&state.encode(PipelineStage::Graphics)).expect("decodes");
+        assert_eq!(
+            decoded.argument_buffer_slot_collision(),
+            Some(ARGUMENT_BUFFER_VERTEX_SLOT)
+        );
     }
 
     #[test]
