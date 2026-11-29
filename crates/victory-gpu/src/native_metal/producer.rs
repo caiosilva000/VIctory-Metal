@@ -466,11 +466,17 @@ pub mod root_constants_census {
     pub const APPLIED: usize = 0;
     /// Writes the bound stage's declaration has no slot for.
     pub const DROPPED_UNDECLARED: usize = 1;
+    /// Dropped writes the **emitted artifact** did declare a block for but whose
+    /// title slot it names no dword range for. A diagnostic subset of
+    /// [`DROPPED_UNDECLARED`], so the named drop says which of the two reasons
+    /// applied instead of conflating "no block" with "block, no slot".
+    pub const DROPPED_WITH_BLOCK: usize = 2;
 
     /// The static counter names, in the order of the constants above.
-    pub const NAMES: [&str; 2] = [
+    pub const NAMES: [&str; 3] = [
         "root_constants_applied",
         "root_constants_dropped_undeclared",
+        "root_constants_dropped_with_declared_block",
     ];
 
     static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
@@ -492,10 +498,11 @@ pub mod root_constants_census {
     /// Every write the guest classified: `applied + dropped_undeclared`.
     ///
     /// This is the guest's `root_constants_writes`, the same invariant the host
-    /// publishes.
+    /// publishes. [`DROPPED_WITH_BLOCK`] is a subset of the dropped count and is
+    /// deliberately not added again.
     pub fn writes() -> u64 {
         let counts = counts();
-        counts.iter().sum()
+        counts[APPLIED] + counts[DROPPED_UNDECLARED]
     }
 }
 
@@ -1455,6 +1462,10 @@ struct GraphicsState {
     /// statement (a caller that only declared a block size) the older
     /// ascending placement stays, so a pre-declaration caller keeps working.
     constants_declared: bool,
+    /// The user-data dwords the **emitted stage** declared for this domain, or
+    /// `0` when it declared none. It never places a write; it names why a write
+    /// the stated layout does not map was dropped (a block exists, or none).
+    emitted_user_data_dwords: u32,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
     /// Last `SetPixelShaderDepthOrder` value, kept for a consistent read.
@@ -1486,6 +1497,9 @@ struct ComputeState {
     constants_layout: BTreeMap<u16, ConstantsSlot>,
     /// Whether a bound pipeline stated this stage's root-constant layout.
     constants_declared: bool,
+    /// The user-data dwords the emitted stage declared for this domain (see
+    /// [`GraphicsState::emitted_user_data_dwords`]).
+    emitted_user_data_dwords: u32,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
 }
@@ -1816,9 +1830,11 @@ impl MetalProducer {
         if graphics {
             self.graphics.constants_layout.clear();
             self.graphics.constants_declared = true;
+            self.graphics.emitted_user_data_dwords = 0;
         } else {
             self.compute.constants_layout.clear();
             self.compute.constants_declared = true;
+            self.compute.emitted_user_data_dwords = 0;
         }
         for entry in layout {
             // D3D12 caps a root-constant parameter at 64 dwords; a declared
@@ -1838,6 +1854,20 @@ impl MetalProducer {
                 &mut self.compute.constants_layout
             };
             map.insert(entry.slot, *entry);
+        }
+    }
+
+    /// Declares the user-data dword count the **emitted stage** produced for
+    /// this domain.
+    ///
+    /// It is telemetry for a drop reason, never a placement: a write the stated
+    /// layout does not map is still dropped, but the reason says whether the
+    /// artifact declared a block at all. `0` is the honest "no block" answer.
+    pub fn declare_root_constant_block_size(&mut self, stage: RootSignatureStage, dwords: u32) {
+        if stage == RootSignatureStage::Graphics {
+            self.graphics.emitted_user_data_dwords = dwords;
+        } else {
+            self.compute.emitted_user_data_dwords = dwords;
         }
     }
 
@@ -2128,15 +2158,35 @@ impl MetalProducer {
         if space != USER_DATA_SPACE as u16 {
             return false;
         }
-        let (layout, declared) = if stage == RootSignatureStage::Graphics {
-            (&self.graphics.constants_layout, self.graphics.constants_declared)
+        let (layout, declared, emitted) = if stage == RootSignatureStage::Graphics {
+            (
+                &self.graphics.constants_layout,
+                self.graphics.constants_declared,
+                self.graphics.emitted_user_data_dwords,
+            )
         } else {
-            (&self.compute.constants_layout, self.compute.constants_declared)
+            (
+                &self.compute.constants_layout,
+                self.compute.constants_declared,
+                self.compute.emitted_user_data_dwords,
+            )
         };
         if !declared || layout.contains_key(&slot) {
             return false;
         }
         root_constants_census::note(root_constants_census::DROPPED_UNDECLARED);
+        // The emitted artifact may declare a block that still names no dword
+        // range for this title slot. That is a *different* named drop from "the
+        // stage declares no user-data block at all", and the counter says which
+        // one happened without placing the words at a guessed dword.
+        if emitted > 0 {
+            root_constants_census::note(root_constants_census::DROPPED_WITH_BLOCK);
+        }
+        let reason = if emitted > 0 {
+            "the emitted stage declares a user-data block but names no dword range for the title slot"
+        } else {
+            "the emitted stage declares no user-data block for the title slot"
+        };
         use std::sync::LazyLock;
         // One named line per (stage, slot): a title that repeats the write on
         // every draw must not fill the log.
@@ -2153,7 +2203,8 @@ impl MetalProducer {
                     "compute"
                 },
                 slot,
-                reason = "no declared root-constant parameter for the title slot",
+                emitted_user_data_dwords = emitted,
+                reason,
                 "root-constant write dropped undeclared"
             );
         }
@@ -8519,6 +8570,51 @@ mod tests {
         );
     }
 
+    /// The `p6` shape: the emitted stage declares a 12-dword block but the
+    /// stated layout names no dword range for the written title slot. The write
+    /// is still a **named** drop (it is never placed at a guessed dword), and
+    /// the census says the block existed rather than conflating it with "the
+    /// stage declares nothing".
+    #[test]
+    fn a_dropped_write_names_whether_the_emitted_stage_declared_a_block() {
+        let before = root_constants_census::counts();
+        let mut producer = drawable(63);
+        producer.declare_root_constant_layout(
+            RootSignatureStage::Graphics,
+            &[ConstantsSlot::new(0, 0, 4)],
+        );
+        producer.declare_root_constant_block_size(RootSignatureStage::Graphics, 12);
+        producer.set_pipeline(0x902).expect("pipeline");
+        producer
+            .set_graphics_root_constants(2, &[0x3f80_0000, 0xc000_0000], 0)
+            .expect("an unmapped write still succeeds");
+        producer.draw(3, 1, 0, 0).expect("draw");
+
+        let after = root_constants_census::counts();
+        assert_eq!(
+            after[root_constants_census::DROPPED_UNDECLARED]
+                - before[root_constants_census::DROPPED_UNDECLARED],
+            1,
+            "the write is still counted as an undeclared drop"
+        );
+        assert_eq!(
+            after[root_constants_census::DROPPED_WITH_BLOCK]
+                - before[root_constants_census::DROPPED_WITH_BLOCK],
+            1,
+            "the drop names the declared block it could not map"
+        );
+        assert_eq!(
+            root_constants_census::writes(),
+            after[root_constants_census::APPLIED]
+                + after[root_constants_census::DROPPED_UNDECLARED],
+            "the diagnostic subset never inflates root_constants_writes"
+        );
+        assert!(
+            !producer.graphics.constants.contains_key(&2),
+            "the unmapped words are not kept at a guessed dword"
+        );
+    }
+
     /// A stage that stated an empty layout declares no root-constant parameter:
     /// a write there is still a named drop, not a fabricated dword 0.
     #[test]
@@ -8589,10 +8685,17 @@ mod tests {
             4,
             "writes == applied + dropped_undeclared"
         );
+        let counts = root_constants_census::counts();
         assert_eq!(
             root_constants_census::writes(),
-            root_constants_census::counts().iter().sum::<u64>(),
+            counts[root_constants_census::APPLIED]
+                + counts[root_constants_census::DROPPED_UNDECLARED],
             "the published writes are the sum of the two named counters"
+        );
+        assert!(
+            counts[root_constants_census::DROPPED_WITH_BLOCK]
+                <= counts[root_constants_census::DROPPED_UNDECLARED],
+            "the block diagnostic is a subset of the drops, never a third outcome"
         );
     }
 

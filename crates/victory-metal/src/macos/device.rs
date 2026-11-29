@@ -9712,6 +9712,187 @@ fn declared_root_shape(abi: &PipelineAbi) -> [u16; 3] {
     counts
 }
 
+/// The three-way constants-declaration census: what the guest's wire declared,
+/// what the converter reflected, and what the host can therefore bind.
+///
+/// Boot #64 published `pipeline_bind_facts ... user_data_dwords = 12` beside
+/// `root_argument_census ... declared_constants = 0`, which contradicted each
+/// other without naming which side lost the declaration. This census publishes
+/// both halves per pipeline at registration: `wire_*` is the translated root
+/// signature's `Constants` slot the guest encoded (the `RootParameterMap`), and
+/// `reflected_*` is the converter reflection's stage layouts — the only
+/// declaration [`bindable_root_kind_count`] and the argument-buffer writer can
+/// fill. `root_constants_writes/applied/dropped` then complete the three-way
+/// count over the boot. Counts only; at most [`MAX_ROWS`] pipelines.
+pub mod constants_declaration_census {
+    /// Pipelines the census retains; a title registers far more, and the first
+    /// pipelines are the drawing ones the boot measures.
+    pub const MAX_ROWS: usize = 16;
+    /// Bounded stderr lines, one per retained pipeline.
+    const MAX_NOTES: usize = 16;
+
+    /// One pipeline's constants declaration, in counts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Row {
+        /// Host pipeline id.
+        pub pipeline_id: u64,
+        /// `graphics` or `compute`.
+        pub domain: &'static str,
+        /// Which stage layouts are present (`1 << abi_stage_slot`).
+        pub stage_mask: u8,
+        /// `Constants` slots the guest's translated signature declares.
+        pub wire_constants: u16,
+        /// Dwords those slots span.
+        pub wire_dwords: u32,
+        /// `Constants` parameters the converter reflection declares.
+        pub reflected_constants: u16,
+        /// Dwords those parameters span.
+        pub reflected_dwords: u32,
+    }
+
+    impl Row {
+        /// The row as one JSON object (stable numeric field names).
+        pub fn json(&self) -> String {
+            format!(
+                "{{\"pipeline_id\":{},\"domain\":\"{}\",\"stage_mask\":{},\
+                 \"wire_constants\":{},\"wire_dwords\":{},\
+                 \"reflected_constants\":{},\"reflected_dwords\":{}}}",
+                self.pipeline_id,
+                self.domain,
+                self.stage_mask,
+                self.wire_constants,
+                self.wire_dwords,
+                self.reflected_constants,
+                self.reflected_dwords,
+            )
+        }
+    }
+
+    static ROWS: std::sync::Mutex<Vec<Row>> = std::sync::Mutex::new(Vec::new());
+    static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Records one pipeline's declaration, replacing an earlier row for the id.
+    pub(super) fn note(row: Row) {
+        let mut rows = ROWS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = rows
+            .iter_mut()
+            .find(|known| known.pipeline_id == row.pipeline_id)
+        {
+            *existing = row;
+            return;
+        }
+        if rows.len() >= MAX_ROWS {
+            return;
+        }
+        rows.push(row);
+        let notes = NOTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if notes < MAX_NOTES as u64 {
+            eprintln!(
+                "victory-metal-host: constants declaration pipeline={} domain={} stages=0x{:x} \
+                 wire_constants={} wire_dwords={} reflected_constants={} reflected_dwords={}",
+                row.pipeline_id,
+                row.domain,
+                row.stage_mask,
+                row.wire_constants,
+                row.wire_dwords,
+                row.reflected_constants,
+                row.reflected_dwords,
+            );
+        }
+    }
+
+    /// Every retained row.
+    pub fn rows() -> Vec<Row> {
+        ROWS.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// The census as one bounded JSON array.
+    pub fn json() -> String {
+        let rows = rows();
+        let body: Vec<String> = rows.iter().map(Row::json).collect();
+        format!(
+            "{{\"rows\":[{}],\"bounded\":true,\"max_rows\":{MAX_ROWS}}}",
+            body.join(",")
+        )
+    }
+
+    /// Drops every retained row (tests).
+    #[doc(hidden)]
+    pub fn reset() {
+        ROWS.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+}
+
+/// Records the constants declaration of a newly registered pipeline.
+fn note_constants_declaration(abi: &PipelineAbi, pipeline_id: u64, domain: &'static str) {
+    let (wire_constants, wire_dwords) = abi.root_parameters.as_ref().map_or((0, 0), |map| {
+        let mut count = 0u16;
+        let mut dwords = 0u32;
+        for slot in map.slots() {
+            if slot.kind() != RootParameterKind::Constants {
+                continue;
+            }
+            count = count.saturating_add(1);
+            dwords = dwords.saturating_add(u32::try_from(slot.size() / 4).unwrap_or(u32::MAX));
+        }
+        (count, dwords)
+    });
+    let mut reflected_constants = 0u16;
+    let mut reflected_dwords = 0u32;
+    let mut stage_mask = 0u8;
+    for (stage, layout) in [
+        (ShaderStage::Vertex, abi.vertex.as_ref()),
+        (ShaderStage::Fragment, abi.fragment.as_ref()),
+        (ShaderStage::Mesh, abi.mesh.as_ref()),
+        (ShaderStage::Object, abi.object.as_ref()),
+        (ShaderStage::Compute, abi.compute.as_ref()),
+    ] {
+        let Some(layout) = layout else { continue };
+        stage_mask |= 1u8 << abi_stage_slot(stage);
+        for parameter in layout.parameters() {
+            if parameter.kind() != RootParameterKind::Constants {
+                continue;
+            }
+            reflected_constants = reflected_constants.saturating_add(1);
+            reflected_dwords = reflected_dwords
+                .saturating_add(u32::try_from(parameter.size() / 4).unwrap_or(u32::MAX));
+        }
+    }
+    constants_declaration_census::note(constants_declaration_census::Row {
+        pipeline_id,
+        domain,
+        stage_mask,
+        wire_constants,
+        wire_dwords,
+        reflected_constants,
+        reflected_dwords,
+    });
+}
+
+/// The census's fixed domain word for one registered pipeline kind.
+fn pipeline_domain_word(stage: PipelineStage) -> &'static str {
+    if stage == PipelineStage::Compute {
+        "compute"
+    } else {
+        "graphics"
+    }
+}
+
+/// The bounded constants-declaration census as one JSON value.
+pub fn constants_declaration_json() -> String {
+    constants_declaration_census::json()
+}
+
+/// Drops the constants-declaration census (tests).
+#[doc(hidden)]
+pub fn reset_constants_declaration_census() {
+    constants_declaration_census::reset();
+}
+
 /// Counts one root-argument decision in the bounded telemetry census.
 ///
 /// The identity is exactly what the resolver decided on - pipeline, domain, wire
@@ -14975,6 +15156,7 @@ impl DirectMetalTransport {
         }
         .map_err(registry_error)?;
         state.content_pipelines.insert(handle, pipeline);
+        note_constants_declaration(&abi, handle, pipeline_domain_word(stage));
         state.abis.insert(handle, abi);
         Ok(())
     }
@@ -15003,6 +15185,7 @@ impl DirectMetalTransport {
         }
         .map_err(registry_error)?;
         state.content_pipelines.insert(handle, pipeline);
+        note_constants_declaration(&abi, handle, pipeline_domain_word(stage));
         state.abis.insert(handle, abi);
         Ok(())
     }
@@ -18694,6 +18877,86 @@ mod tests {
             "a shape refusal is never reported as an extent refusal"
         );
         assert!(partial.bindings.is_empty());
+    }
+
+    /// The three-way census names, per pipeline, what the guest's wire declared
+    /// (`wire_*`, the translated root signature) and what the converter
+    /// reflected (`reflected_*`, the argument-buffer layouts) — the two numbers
+    /// Boot #64 could not compare.
+    #[test]
+    fn the_constants_declaration_census_names_the_wire_and_the_reflection() {
+        use super::{
+            PipelineAbi, constants_declaration_census, note_constants_declaration,
+            reset_constants_declaration_census,
+        };
+        use crate::macos::bindings::{
+            ReflectedStage, RootParameterKind, RootParameterMap, RootParameterSlot,
+            RootSignatureLayout,
+        };
+
+        reset_constants_declaration_census();
+        // The live shape: twelve wire dwords, and a reflection that declares the
+        // same 48-byte block once the signature is embedded.
+        const REFLECTION: &str = r#"{"EntryPoint":"main","ShaderType":"Vertex","TopLevelArgumentBuffer":[{"EltOffset":0,"Name":"","Size":48,"Slot":0,"Space":0,"Type":"Constant"}]}"#;
+        let layout = RootSignatureLayout::from_converter_reflection_json(REFLECTION)
+            .expect("the reflected block parses");
+        let map = RootParameterMap::from_slots(vec![RootParameterSlot::new(
+            0,
+            0,
+            RootParameterKind::Constants,
+            48,
+        )]);
+        let abi = PipelineAbi::graphics(Some(layout), None).with_root_parameters(map);
+        note_constants_declaration(&abi, 0xC32, "graphics");
+
+        let rows = constants_declaration_census::rows();
+        assert_eq!(rows.len(), 1, "one pipeline row");
+        let row = rows[0];
+        assert_eq!(row.pipeline_id, 0xC32);
+        assert_eq!(row.domain, "graphics");
+        assert_eq!(row.stage_mask, 1, "the vertex stage layout is present");
+        assert_eq!((row.wire_constants, row.wire_dwords), (1, 12));
+        assert_eq!((row.reflected_constants, row.reflected_dwords), (1, 12));
+        assert!(
+            constants_declaration_census::json().contains("\"wire_dwords\":12"),
+            "the census renders both halves"
+        );
+
+        // A wire-only declaration is visible as such: the map declares the
+        // block and the reflection does not, which is exactly the shape the
+        // inert gate must see.
+        let view = RootSignatureLayout::from_parameters(
+            ReflectedStage::Vertex,
+            &[crate::macos::bindings::RootParameterSpec {
+                kind: RootParameterKind::ConstantBufferView,
+                size: 8,
+                register: 1,
+                space: 1,
+            }],
+        )
+        .expect("one root view");
+        let map = RootParameterMap::from_slots(vec![RootParameterSlot::new(
+            0,
+            0,
+            RootParameterKind::Constants,
+            48,
+        )]);
+        note_constants_declaration(
+            &PipelineAbi::graphics(Some(view), None).with_root_parameters(map),
+            0xC33,
+            "graphics",
+        );
+        let row = constants_declaration_census::rows()
+            .into_iter()
+            .find(|row| row.pipeline_id == 0xC33)
+            .expect("the second row is retained");
+        assert_eq!((row.wire_constants, row.wire_dwords), (1, 12));
+        assert_eq!(
+            (row.reflected_constants, row.reflected_dwords),
+            (0, 0),
+            "the reflection declares no constants parameter"
+        );
+        reset_constants_declaration_census();
     }
 
     /// Cycle 32: `root_constants_dropped_undeclared` moves for exactly one
