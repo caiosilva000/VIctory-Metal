@@ -258,6 +258,8 @@ mod image_store_tests;
 mod lower;
 mod mesh_pack;
 #[cfg(test)]
+mod position_store_tests;
+#[cfg(test)]
 mod mark_tests;
 mod deltas;
 mod rect;
@@ -298,7 +300,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use lower::{POSITION_CHANNEL_UNSOURCED, PositionRow, PositionSource};
+pub use lower::{POSITION_CHANNEL_UNSOURCED, POSITION_CHANNEL_UNSTORED, PositionRow, PositionSource};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
