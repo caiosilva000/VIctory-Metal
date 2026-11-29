@@ -177,6 +177,94 @@ pub fn enabled_from(value: Option<&str>) -> bool {
     )
 }
 
+/// A bounded diagnostic audit of one presenting frame. Object addresses stay
+/// private and receive temporary ordinal numbers for cross-pass comparisons.
+#[derive(Default)]
+struct FrameAudit {
+    frame: u64,
+    submission: Option<u32>,
+    work: u32,
+    textures: Vec<usize>,
+}
+
+thread_local! {
+    static FRAME_AUDIT: std::cell::RefCell<FrameAudit> = Default::default();
+}
+
+/// Runs one host submission with its frame audit enabled.
+pub fn with_frame_audit<T>(frame: u64, submission: u32, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FRAME_AUDIT.with_borrow_mut(|audit| audit.submission = None);
+        }
+    }
+    FRAME_AUDIT.with_borrow_mut(|audit| {
+        if audit.frame != frame {
+            *audit = FrameAudit {
+                frame,
+                ..FrameAudit::default()
+            };
+        }
+        audit.submission = Some(submission);
+        audit.work = 0;
+    });
+    let _reset = Reset;
+    run()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AuditPoint {
+    pub frame: u64,
+    pub submission: u32,
+    pub work: u32,
+}
+
+impl std::fmt::Display for AuditPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "frame={} submission={} work={}",
+            self.frame, self.submission, self.work
+        )
+    }
+}
+
+pub(crate) fn audit_point() -> Option<AuditPoint> {
+    FRAME_AUDIT.with_borrow(|audit| {
+        Some(AuditPoint {
+            frame: audit.frame,
+            submission: audit.submission?,
+            work: audit.work,
+        })
+    })
+}
+
+pub(crate) fn audit_next_work() -> Option<AuditPoint> {
+    FRAME_AUDIT.with_borrow_mut(|audit| {
+        let submission = audit.submission?;
+        audit.work += 1;
+        Some(AuditPoint {
+            frame: audit.frame,
+            submission,
+            work: audit.work,
+        })
+    })
+}
+
+pub(crate) fn audit_texture(texture: usize) -> usize {
+    FRAME_AUDIT.with_borrow_mut(|audit| {
+        if let Some(index) = audit.textures.iter().position(|&known| known == texture) {
+            return index + 1;
+        }
+        if audit.textures.len() == 64 {
+            return 0;
+        }
+        audit.textures.push(texture);
+        audit.textures.len()
+    })
+}
+
 /// The exact encoded-work counters of one host process (ADR-053).
 ///
 /// They are atomics so a read-only planner path can count without taking the
@@ -5214,6 +5302,7 @@ impl PipelineCensus {
         let mut keep = rows.len();
         loop {
             let mut matched = 0u64;
+            let mut reordered = 0u64;
             let mut order = 0u64;
             let mut format = 0u64;
             let mut component = 0u64;
@@ -5223,10 +5312,11 @@ impl PipelineCensus {
                 use crate::macos::vertex_layout::{
                     STAGE_IN_COMPONENT_MISMATCH, STAGE_IN_COUNT_MISMATCH,
                     STAGE_IN_FORMAT_MISMATCH, STAGE_IN_MATCH, STAGE_IN_ORDER_MISMATCH,
-                    STAGE_IN_UNAVAILABLE,
+                    STAGE_IN_REORDERED, STAGE_IN_UNAVAILABLE,
                 };
                 match row.verdict {
                     STAGE_IN_MATCH => matched = matched.saturating_add(1),
+                    STAGE_IN_REORDERED => reordered = reordered.saturating_add(1),
                     STAGE_IN_ORDER_MISMATCH => order = order.saturating_add(1),
                     STAGE_IN_FORMAT_MISMATCH => format = format.saturating_add(1),
                     STAGE_IN_COMPONENT_MISMATCH => component = component.saturating_add(1),
@@ -5242,7 +5332,7 @@ impl PipelineCensus {
                 .join(", ");
             let json = format!(
                 "{{\"registered\": {registered}, \"refused\": {}, \"rows\": {keep}, \
-                 \"omitted\": {}, \"match\": {matched}, \"order_mismatch\": {order}, \
+                 \"omitted\": {}, \"match\": {matched}, \"reordered\": {reordered}, \"order_mismatch\": {order}, \
                  \"format_mismatch\": {format}, \"component_mismatch\": {component}, \
                  \"count_mismatch\": {count}, \"unavailable\": {unavailable}, \
                  \"pipelines\": [{body}]}}",
@@ -8194,11 +8284,7 @@ pub fn note_fragment_vertex_window(
 /// `null`), so a row can distinguish "the slot has no draw-time stride" from
 /// "the producer never reached the stream". `reason` is one of the fixed
 /// `FRAGMENT_REASON_*` words and names the seam that stopped the decode.
-pub fn note_fragment_vertex_window_absent(
-    pipeline_id: u64,
-    stride: u32,
-    reason: &'static str,
-) {
+pub fn note_fragment_vertex_window_absent(pipeline_id: u64, stride: u32, reason: &'static str) {
     if pipeline_id == 0 {
         return;
     }
@@ -8976,9 +9062,8 @@ fn fragment_vertex_members(
 /// write/read facts come from a producer this host may not reach. An absent
 /// pair of numbers keeps its named reason instead of a zero.
 fn fragment_stage_members(stage: Option<FragmentStageInputs>) -> String {
-    let flag = |value: Option<bool>| {
-        value.map_or_else(|| "null".to_string(), |value| value.to_string())
-    };
+    let flag =
+        |value: Option<bool>| value.map_or_else(|| "null".to_string(), |value| value.to_string());
     match stage {
         Some(stage) => {
             let (nonzero, scan, total, textures, samplers, source, argbuf_reason) =
@@ -9162,9 +9247,10 @@ fn fragment_row_line(row: &FragmentProbeRow) -> String {
         .unwrap_or_else(|| "null".to_string());
     let (argbuf_words, textures, writes_target) = match row.stage {
         Some(stage) => (
-            stage
-                .argbuf
-                .map_or_else(|| "null".to_string(), |argbuf| argbuf.nonzero_words.to_string()),
+            stage.argbuf.map_or_else(
+                || "null".to_string(),
+                |argbuf| argbuf.nonzero_words.to_string(),
+            ),
             stage
                 .argbuf
                 .map_or_else(|| "null".to_string(), |argbuf| argbuf.textures.to_string()),
@@ -12479,8 +12565,8 @@ mod pipeline_census_tests {
 mod draw_probe_publish_tests {
     use super::*;
     use crate::macos::draw_probe::{
-        self, CullMode, DrawState as ProbeDrawState, StepFunction, VertexBounds, VmvdSlot,
-        VmvdSummary, Winding, MAX_PIPELINES, MAX_VMVD_FORMATS, MAX_VMVD_SLOTS,
+        self, CullMode, DrawState as ProbeDrawState, MAX_PIPELINES, MAX_VMVD_FORMATS,
+        MAX_VMVD_SLOTS, StepFunction, VertexBounds, VmvdSlot, VmvdSummary, Winding,
     };
     use crate::wire_v3::{DrawIndexedState, PipelineRef};
 
@@ -13030,8 +13116,13 @@ mod draw_probe_publish_tests {
         let mut words = [0.0f32; ROOT_VIEW_WORD_COUNT];
         assert_eq!(classify_root_view_shape(&words), ROOT_VIEW_SHAPE_ZEROS);
 
-        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-        assert_eq!(classify_root_view_shape(&identity), ROOT_VIEW_SHAPE_IDENTITY);
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        assert_eq!(
+            classify_root_view_shape(&identity),
+            ROOT_VIEW_SHAPE_IDENTITY
+        );
 
         // A pure 2D scale with no translation is still a 2D affine transform.
         words = [0.0; ROOT_VIEW_WORD_COUNT];

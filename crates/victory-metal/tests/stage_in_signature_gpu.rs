@@ -12,9 +12,9 @@
 //! This proof pins that discriminator with one vertex function and two
 //! descriptors built from the same 16-byte stream:
 //!
-//! * the signature is `(float2 position, uchar4 colour)`, so the program reads
+//! * the signature is `(float2 position, uchar4 colour, float factor)`, so the program reads
 //!   attribute 11 as the position and attribute 12 as the colour;
-//! * the guest declares `(uchar4 colour, float2 position)`, i.e. attribute 11
+//! * the guest declares `(uchar4 colour, float2 position, float factor)`, i.e. attribute 11
 //!   is the colour and attribute 12 is the position.
 //!
 //! The declaration-order descriptor is the shape today's mapping installs. The
@@ -55,7 +55,7 @@ use victory_metal::macos::render::PixelFormat;
 use victory_metal::macos::trace;
 use victory_metal::macos::vertex_layout::{
     STAGE_IN_ORDER_MISMATCH, StageInComparison, StageInVerdict, VertexAttribute, VertexFormat,
-    VertexLayout, VertexSlot, VertexStepFunction, signature_elements,
+    VertexLayout, VertexSlot, VertexStepFunction, signature_elements, signature_semantics,
 };
 use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
@@ -109,6 +109,7 @@ using namespace metal;
 struct VIn {
     float2 position [[attribute(11)]];
     float4 colour [[attribute(12)]];
+    float factor [[attribute(13)]];
 };
 
 struct VOut {
@@ -120,7 +121,7 @@ vertex VOut stage_in_vertex(VIn in [[stage_in]]) {
     VOut out;
     // A two-component attribute is a 2D clip-space position: z is 0, w is 1.
     out.position = float4(in.position, 0.0, 1.0);
-    out.color = in.colour;
+    out.color = in.colour * in.factor;
     return out;
 }
 
@@ -263,7 +264,7 @@ fn container(fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The vertex function's signature: `(float2 position, uchar4 colour)`.
+/// The vertex function's signature: `(float2 position, uchar4 colour, float factor)`.
 ///
 /// The colour row is a `float` register because the guest's `R8G8B8A8_UNORM`
 /// element is fetched into one; D3D12 matches a layout element to a shader
@@ -282,6 +283,12 @@ fn signature_container() -> Vec<u8> {
                 name: "B",
                 component_type: D3D_COMPONENT_FLOAT,
                 mask: 0x0f,
+                system_value: 0,
+            },
+            SignatureRow {
+                name: "C",
+                component_type: D3D_COMPONENT_FLOAT,
+                mask: 0x01,
                 system_value: 0,
             },
         ]),
@@ -322,6 +329,7 @@ fn declaration_order_layout() -> VertexLayout {
     descriptor(&[
         (FIRST_ATTRIBUTE, format(VertexFormat::UNORM8, 4), 0),
         (SECOND_ATTRIBUTE, format(VertexFormat::FLOAT, 2), 8),
+        (13, format(VertexFormat::FLOAT, 1), 4),
     ])
 }
 
@@ -330,6 +338,7 @@ fn signature_order_layout() -> VertexLayout {
     descriptor(&[
         (FIRST_ATTRIBUTE, format(VertexFormat::FLOAT, 2), 8),
         (SECOND_ATTRIBUTE, format(VertexFormat::UNORM8, 4), 0),
+        (13, format(VertexFormat::FLOAT, 1), 4),
     ])
 }
 
@@ -385,12 +394,13 @@ impl Drop for HostPage {
 const CORNERS: [[f32; 2]; 4] = [[-1.0, -1.0], [0.0, -1.0], [-1.0, 0.0], [0.0, 0.0]];
 
 /// One interleaved stream: `uchar_norm4` colour at offset 0, `float2` position
-/// at offset 8, 16 bytes per vertex.
+/// at offset 8, and a float factor at offset 4, 16 bytes per vertex.
 fn vertex_stream() -> Vec<u8> {
     let mut bytes = Vec::with_capacity(CORNERS.len() * STRIDE as usize);
     for corner in CORNERS {
         let mut vertex = vec![0u8; STRIDE as usize];
         vertex[0..4].copy_from_slice(&TINT);
+        vertex[4..8].copy_from_slice(&1f32.to_le_bytes());
         for (component, value) in corner.iter().enumerate() {
             let at = 8 + component * 4;
             vertex[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -566,7 +576,7 @@ fn the_stage_in_slot_is_addressed_by_signature_order() {
     let signature = signature_elements(&signature_container())
         .expect("the fixture signature parses")
         .expect("the fixture carries an ISG1 part");
-    assert_eq!(signature.len(), 2, "two signature rows");
+    assert_eq!(signature.len(), 3, "three signature rows");
     assert!(signature.iter().all(|row| !row.system_value));
     assert_eq!(signature[0].components, 2, "the first row is the float2");
     assert_eq!(signature[1].components, 4, "the second row is the uchar4");
@@ -578,8 +588,15 @@ fn the_stage_in_slot_is_addressed_by_signature_order() {
         "the guest's declaration order is the signature order transposed: {declaration:?}"
     );
     assert_eq!(declaration.refusal_word(), Some(STAGE_IN_ORDER_MISMATCH));
-    assert_eq!(declaration.guest_attributes(), 2);
-    assert_eq!(declaration.signature_attributes(), 2);
+    assert_eq!(declaration.guest_attributes(), 3);
+    assert_eq!(declaration.signature_attributes(), 3);
+
+    use victory_metal::input_semantics::identity;
+    let semantics = signature_semantics(&signature_container()).unwrap();
+    let remapped = declaration_order_layout()
+        .reorder_to_signature(&[identity(b"B", 1), identity(b"a", 0), identity(b"C", 2)], &semantics)
+        .expect("a three-attribute semantic permutation");
+    assert_eq!(remapped, signature_order_layout());
 
     let ordered = StageInComparison::compare(&signature_order_layout(), &signature);
     assert_eq!(
@@ -616,7 +633,7 @@ fn the_stage_in_slot_is_addressed_by_signature_order() {
         let layout = if *label == "declaration" {
             declaration_order_layout()
         } else {
-            signature_order_layout()
+            remapped.clone()
         };
         let state = PipelineState {
             color_formats: vec![TextureFormat::Rgba8Unorm],
@@ -742,7 +759,7 @@ fn the_stage_in_slot_is_addressed_by_signature_order() {
 
     eprintln!(
         "stage-in order proof: declaration_order={declaration_pixels} \
-         signature_order={signature_pixels} pixels"
+         signature_order={signature_pixels} pixels remapped_attributes=3"
     );
     let elapsed = started.elapsed();
     eprintln!(

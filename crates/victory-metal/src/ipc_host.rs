@@ -2937,7 +2937,18 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// that serves concurrent peers therefore gives every connection its own
     /// thread and its own host; two peers' frames can never interleave on one
     /// stream and a slow pipeline translation cannot delay a submission.
-    pub fn serve_once(&mut self, mut stream: TcpStream) -> Result<SessionSummary, HostError> {
+    pub fn serve_once(&mut self, stream: TcpStream) -> Result<SessionSummary, HostError> {
+        self.serve_once_with_idle(stream, self.io_timeout, || true)
+    }
+
+    /// Serves an authenticated stream, calling `keep_running` between frames.
+    /// An idle timeout polls the callback. A timeout after any byte is fatal.
+    pub fn serve_once_with_idle(
+        &mut self,
+        mut stream: TcpStream,
+        idle_poll: Duration,
+        mut keep_running: impl FnMut() -> bool,
+    ) -> Result<SessionSummary, HostError> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(self.io_timeout))?;
         stream.set_write_timeout(Some(self.io_timeout))?;
@@ -2959,7 +2970,27 @@ impl<E: BatchExecutor> IpcHost<E> {
         }
         write_frame(&mut stream, KIND_ACK, &[0])?;
 
-        while let Some((kind, payload)) = read_frame(&mut stream)? {
+        let switched_timeout = idle_poll != self.io_timeout;
+        if switched_timeout {
+            stream.set_read_timeout(Some(idle_poll))?;
+        }
+        while keep_running() {
+            let mut header = [0u8; ENVELOPE_LEN];
+            let read = match stream.read(&mut header) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if switched_timeout {
+                stream.set_read_timeout(Some(self.io_timeout))?;
+            }
+            stream.read_exact(&mut header[read..])?;
+            let (kind, payload) = read_payload(&mut stream, header)?;
+            if switched_timeout {
+                stream.set_read_timeout(Some(idle_poll))?;
+            }
             match kind {
                 KIND_REGISTER => {
                     if let Err(error) = self.register(&payload) {
@@ -4473,7 +4504,16 @@ impl<E: BatchExecutor> IpcHost<E> {
     fn register_pipeline_v3(&mut self, request: &PipelineRequestV3) -> Vec<u8> {
         self.last_pipeline_rejection = None;
         let compute = request.kind == PIPELINE_KIND_COMPUTE;
-        if let Err(reason) = validate_pipeline_v3(request) {
+        let mut state = request.state.clone();
+        let guest_semantics = if request.kind == PIPELINE_KIND_GRAPHICS {
+            match take_input_semantics(&mut state) {
+                Ok(semantics) => semantics,
+                Err(reason) => return self.reject_host_translation(reason),
+            }
+        } else {
+            None
+        };
+        if let Err(reason) = validate_pipeline_v3(request, &state) {
             if compute {
                 if reason.contains("threadgroup") {
                     self.host_compute_threadgroup_invalid =
@@ -4622,21 +4662,9 @@ impl<E: BatchExecutor> IpcHost<E> {
         // from its own `D3D12_INPUT_LAYOUT_DESC` (slots, offsets, strides and
         // step rates); only a frame without one falls back to the vertex
         // stage's DXIL `ISG1` signature, and both paths are counted.
-        let mut state = request.state.clone();
         // Cycle 28B: the stage-in verdict of this registration, noted in the
         // per-pipeline telemetry once the pipeline exists.
         let mut stage_in_comparison: Option<StageInComparison> = None;
-        // Cycle 29: the blob's clip-position provenance tail. It is decoded
-        // from the guest's bytes before the host appends its own descriptor
-        // chunk, so the publication names what the producer stated and never a
-        // host-derived guess.
-        let position_provenance = if compute {
-            None
-        } else {
-            PipelineState::decode(&request.state)
-                .ok()
-                .and_then(|state| state.position_provenance)
-        };
         if request.kind == PIPELINE_KIND_COMPUTE {
             // The translated compute container's `PSV0` is the authoritative
             // `[numthreads]` source: the guest cannot be trusted to declare it,
@@ -4699,15 +4727,37 @@ impl<E: BatchExecutor> IpcHost<E> {
                     // stats are the only place a per-slot stride fallback is
                     // visible to telemetry.
                     match VertexLayout::decode_with_stats(&state[at..end]) {
-                        Ok((layout, stats)) => {
+                        Ok((mut layout, stats)) => {
                             self.vertex_layout_guest = self.vertex_layout_guest.saturating_add(1);
                             self.vertex_layout_ia_stride_unknown = self
                                 .vertex_layout_ia_stride_unknown
                                 .saturating_add(u64::from(stats.unknown_stride_slots));
                             self.vertex_layout_source = "guest";
+                            let mut reordered = false;
+                            if let Some(guest) = &guest_semantics {
+                                let result = crate::macos::vertex_layout::signature_semantics(
+                                    &dxil[vertex_index],
+                                )
+                                .and_then(|signature| layout.reorder_to_signature(guest, &signature));
+                                match result {
+                                    Ok(ordered) => {
+                                        reordered = layout != ordered;
+                                        if reordered {
+                                            state.splice(at..end, ordered.encode());
+                                        }
+                                        layout = ordered;
+                                    }
+                                    Err(error) => {
+                                        count_stage_in_refusal("stage-in-semantic-mismatch");
+                                        return self.reject_host_translation(format!(
+                                            "stage-in semantic remap failed: {error}"
+                                        ));
+                                    }
+                                }
+                            }
                             match signature_elements(&dxil[vertex_index]) {
                                 Ok(Some(signature)) => {
-                                    let comparison = StageInComparison::compare(&layout, &signature);
+                                    let mut comparison = StageInComparison::compare(&layout, &signature);
                                     if let Some(word) = comparison.refusal_word() {
                                         let word = count_stage_in_refusal(word);
                                         return self.reject_host_translation(format!(
@@ -4717,6 +4767,9 @@ impl<E: BatchExecutor> IpcHost<E> {
                                             comparison.guest_attributes(),
                                             comparison.signature_attributes(),
                                         ));
+                                    }
+                                    if reordered {
+                                        comparison.note_reordered();
                                     }
                                     stage_in_comparison = Some(comparison);
                                 }
@@ -4757,6 +4810,12 @@ impl<E: BatchExecutor> IpcHost<E> {
                 },
             }
         }
+
+        let position_provenance = if compute {
+            None
+        } else {
+            PipelineState::decode(&state).ok().and_then(|state| state.position_provenance)
+        };
 
         let stages: Vec<PipelineStageLibrary<'_>> = request
             .stages
@@ -4825,6 +4884,12 @@ impl<E: BatchExecutor> IpcHost<E> {
         // so a boot reads the fixed verdict word and the two attribute counts
         // beside the pipeline that drew.
         if let Some(comparison) = &stage_in_comparison {
+            if comparison.verdict() == crate::macos::vertex_layout::StageInVerdict::Reordered {
+                eprintln!(
+                    "stage-in-reordered pipeline={handle} attributes={}",
+                    comparison.guest_attributes()
+                );
+            }
             crate::macos::trace::note_stage_in(
                 handle,
                 comparison.verdict(),
@@ -4934,6 +4999,29 @@ fn pipeline_reply_rejected(reason: &str) -> Vec<u8> {
     reply.extend_from_slice(&u16::try_from(len).expect("reason is bounded").to_le_bytes());
     reply.extend_from_slice(&bytes[..len]);
     reply
+}
+
+/// Removes the optional guest identity list before normal VPS validation.
+fn take_input_semantics(
+    state: &mut Vec<u8>,
+) -> Result<Option<Vec<[u8; crate::input_semantics::ID_LEN]>>, &'static str> {
+    use crate::input_semantics::{ID_LEN, MAGIC};
+    let Some((layout, _)) = trailing_vertex_layout_offset(state) else {
+        return Ok(None);
+    };
+    let Some(footer) = layout.checked_sub(MAGIC.len())
+        .filter(|&start| state[start..layout] == MAGIC)
+    else {
+        return Ok(None);
+    };
+    let count = usize::from(state[layout + 5]);
+    let start = footer.checked_sub(count * ID_LEN)
+        .ok_or("truncated stage-in semantic metadata")?;
+    let ids = state[start..footer].chunks_exact(ID_LEN)
+        .map(|id| id.try_into().expect("fixed semantic ID width"))
+        .collect();
+    state.drain(start..layout);
+    Ok(Some(ids))
 }
 
 /// Offset of the trailing `VMVD` chunk a guest appended to a pipeline state
@@ -5672,7 +5760,7 @@ fn validate_compute_state(state: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Validates a version 3 request before any file is opened or GPU work exists.
-fn validate_pipeline_v3(request: &PipelineRequestV3) -> Result<(), &'static str> {
+fn validate_pipeline_v3(request: &PipelineRequestV3, state: &[u8]) -> Result<(), &'static str> {
     let mut seen = Vec::with_capacity(request.stages.len());
     for stage in &request.stages {
         if !matches!(
@@ -5703,7 +5791,7 @@ fn validate_pipeline_v3(request: &PipelineRequestV3) -> Result<(), &'static str>
                 return Err("a compute pipeline needs exactly one stage");
             }
             index_of(PIPELINE_STAGE_COMPUTE).ok_or("a compute pipeline needs a compute stage")?;
-            validate_compute_state(&request.state)?;
+            validate_compute_state(state)?;
         }
         PIPELINE_KIND_GRAPHICS => {
             if stage_count != 2
@@ -5716,7 +5804,7 @@ fn validate_pipeline_v3(request: &PipelineRequestV3) -> Result<(), &'static str>
             index_of(PIPELINE_STAGE_VERTEX).ok_or("a graphics pipeline needs a vertex stage")?;
             let pixel =
                 index_of(PIPELINE_STAGE_PIXEL).ok_or("a graphics pipeline needs a pixel stage")?;
-            let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
+            let state = PipelineState::decode_for(state, RegistryPipelineStage::Graphics)
                 .map_err(|_| "the graphics pipeline state is not a valid VPS1 blob")?;
             if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str())
                 || state.object_entry.is_some()
@@ -5741,7 +5829,7 @@ fn validate_pipeline_v3(request: &PipelineRequestV3) -> Result<(), &'static str>
             let pixel =
                 index_of(PIPELINE_STAGE_PIXEL).ok_or("a mesh pipeline needs a pixel stage")?;
             let object = index_of(PIPELINE_STAGE_OBJECT);
-            let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Mesh)
+            let state = PipelineState::decode_for(state, RegistryPipelineStage::Mesh)
                 .map_err(|_| "the mesh pipeline state is not a valid VPS1 blob")?;
             if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str()) {
                 return Err("the mesh pipeline state does not match the pixel stage");
@@ -6224,6 +6312,10 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, HostError
     let Some(header) = read_header(stream)? else {
         return Ok(None);
     };
+    read_payload(stream, header).map(Some)
+}
+
+fn read_payload(stream: &mut TcpStream, header: [u8; ENVELOPE_LEN]) -> Result<(u8, Vec<u8>), HostError> {
     let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
     let limit = if header[0] == KIND_SUBMISSION_V3 || header[0] == KIND_SUBMISSION_ASYNC {
         MAX_PAYLOAD_LEN_V3
@@ -6237,7 +6329,7 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, HostError
     }
     let mut payload = vec![0u8; len as usize];
     stream.read_exact(&mut payload)?;
-    Ok(Some((header[0], payload)))
+    Ok((header[0], payload))
 }
 
 fn read_header(stream: &mut TcpStream) -> Result<Option<[u8; ENVELOPE_LEN]>, HostError> {
@@ -6629,6 +6721,24 @@ mod tests {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&data);
         out
+    }
+
+    #[test]
+    fn semantic_metadata_is_detached_before_render_state_validation() {
+        use crate::input_semantics::{MAGIC, identity};
+        use crate::macos::vertex_layout::VertexFormat;
+        let mut plain = graphics_state();
+        let layout = stage_in_chunk(&[(11, VertexFormat::from_code(2).unwrap(), 0)]);
+        plain.extend_from_slice(&layout);
+        let mut extended = graphics_state();
+        let id = identity(b"POSITION", 0);
+        extended.extend_from_slice(&id);
+        extended.extend_from_slice(&MAGIC);
+        extended.extend_from_slice(&layout);
+        assert_eq!(take_input_semantics(&mut extended).unwrap(), Some(vec![id]));
+        assert_eq!(extended, plain);
+        assert!(PipelineState::decode(&extended).is_ok());
+        assert_eq!(take_input_semantics(&mut extended).unwrap(), None);
     }
 
     /// A version 3 guest chunk in `entries` order: `(attribute index, format,
@@ -8572,6 +8682,38 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_peer_can_idle_before_submission() {
+        let dir = TestDir::new();
+        dir.write_allocation(ALLOCATION_ID, &vec![0; BYTES]);
+        let server = start(host(&dir, StubExecutor::new(4096))
+            .with_io_timeout(Duration::from_millis(50)));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+        thread::sleep(Duration::from_millis(150));
+        write_frame(&mut client, KIND_REGISTER, &registration(ALLOCATION_ID, BYTES as u64)).unwrap();
+        expect_ack(&mut client, true);
+        write_frame(&mut client, KIND_SUBMISSION_V3,
+            &v3_envelope(&v3_submission(1, None, full_binding(BYTES as u64)))).unwrap();
+        let (kind, reply) = read_frame(&mut client).unwrap().unwrap();
+        assert_eq!(kind, KIND_SUBMISSION_V3);
+        assert_eq!(wire::decode_reply(&reply).unwrap().status, ReplyStatus::Ok);
+        drop(client);
+        assert_eq!(server.handle.join().unwrap().0.unwrap().submissions, 1);
+    }
+
+    #[test]
+    fn authenticated_partial_frame_still_times_out() {
+        let dir = TestDir::new();
+        let server = start(host(&dir, StubExecutor::new(4096))
+            .with_io_timeout(Duration::from_millis(50)));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+        client.write_all(&[KIND_SUBMISSION]).unwrap();
+        assert!(matches!(server.handle.join().unwrap().0, Err(HostError::Io(error))
+            if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+    }
+
+    #[test]
     fn idle_peer_hits_bounded_read_timeout() {
         let dir = TestDir::new();
         let host = host(&dir, StubExecutor::new(4096)).with_io_timeout(Duration::from_millis(50));
@@ -10047,20 +10189,20 @@ exit 0
             }
         };
 
-        assert!(validate_pipeline_v3(&request(&[])).is_ok(), "empty state");
+        assert!(validate_pipeline_v3(&request(&[]), &[]).is_ok(), "empty state");
         let threadgroup = crate::macos::registry::encode_compute_threadgroup_state([64, 1, 1]);
         assert!(
-            validate_pipeline_v3(&request(&threadgroup)).is_ok(),
+            validate_pipeline_v3(&request(&threadgroup), &threadgroup).is_ok(),
             "the ADR-067 VCTG state is not a VPS1 blob and must validate"
         );
         assert!(
-            validate_pipeline_v3(&request(b"VPS1 opaque compute state")).is_ok(),
+            validate_pipeline_v3(&request(b"VPS1 opaque compute state"), b"VPS1 opaque compute state").is_ok(),
             "historical opaque compute state stays accepted"
         );
 
         let mut malformed = threadgroup;
         malformed.pop();
-        let error = validate_pipeline_v3(&request(&malformed))
+        let error = validate_pipeline_v3(&request(&malformed), &malformed)
             .expect_err("a truncated VCTG record is a named refusal");
         assert!(error.contains("threadgroup record is malformed"), "{error}");
     }

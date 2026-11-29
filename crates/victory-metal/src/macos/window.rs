@@ -25,6 +25,7 @@ use std::ffi::c_void;
 use std::mem;
 use std::ptr::null_mut;
 
+use super::input::{InputWriter, modifier, virtual_key};
 use crate::macos::device::DirectMetalTransport;
 use crate::macos::objc::{self, AutoreleasePool, ObjcObject};
 use crate::macos::present::{NativeSwapchain, PresentError};
@@ -165,6 +166,7 @@ pub struct NativeWindow {
     drawable_serial: u64,
     presented: u64,
     open: bool,
+    input: Option<InputWriter>,
 }
 
 impl std::fmt::Debug for NativeWindow {
@@ -368,7 +370,61 @@ impl NativeWindow {
             drawable_serial: 0,
             presented: 0,
             open: true,
+            input: None,
         })
+    }
+
+    /// Publishes input from this window through the host share directory.
+    pub fn enable_input(&mut self, share: &std::path::Path) -> std::io::Result<()> {
+        self.input = Some(InputWriter::create(share)?);
+        Ok(())
+    }
+
+    fn sync_input_focus(&self) -> bool {
+        // SAFETY: both objects are live AppKit objects on the main thread.
+        let focused = unsafe {
+            objc::msg_send_u8_0(self.window.as_raw(), objc::sel(c"isKeyWindow")) != 0
+                && objc::msg_send_u8_0(self.app.as_raw(), objc::sel(c"isActive")) != 0
+        };
+        if let Some(input) = &self.input {
+            input.page().focus(focused);
+        }
+        focused
+    }
+
+    fn handle_input(&self, event: objc::Id) -> bool {
+        let Some(input) = &self.input else {
+            return false;
+        };
+        if !self.sync_input_focus() {
+            return false;
+        }
+        // SAFETY: these selectors are called on a live NSEvent; keyCode is
+        // queried only for keyboard events and has the documented u16 ABI.
+        unsafe {
+            let kind = objc::msg_send_usize_0(event, objc::sel(c"type"));
+            if !matches!(kind, 10..=12) {
+                return false;
+            }
+            let flags = objc::msg_send_usize_0(event, objc::sel(c"modifierFlags"));
+            type GetCode = unsafe extern "C" fn(objc::Id, objc::Sel) -> u16;
+            let get_code: GetCode = mem::transmute(objc::msg_send_entry());
+            let code = get_code(event, objc::sel(c"keyCode"));
+            if kind == 12 {
+                if let Some((vk, pressed)) = modifier(code, flags) {
+                    input.page().key(vk, pressed);
+                }
+                return false;
+            }
+            let command = flags & (1 << 20) != 0;
+            if let Some(vk) = virtual_key(code) {
+                // Release keys even if Command was pressed after KeyDown.
+                if kind == 11 || !command {
+                    input.page().key(vk, kind == 10);
+                }
+            }
+            !command
+        }
     }
 
     /// The configuration this window was opened with.
@@ -494,17 +550,23 @@ impl NativeWindow {
                 if event.is_null() {
                     break;
                 }
-                objc::msg_send_void_1(self.app.as_raw(), objc::sel(c"sendEvent:"), event);
+                if !self.handle_input(event) {
+                    objc::msg_send_void_1(self.app.as_raw(), objc::sel(c"sendEvent:"), event);
+                }
+                self.sync_input_focus();
             }
             objc::msg_send_void_0(self.app.as_raw(), objc::sel(c"updateWindows"));
+            self.sync_input_focus();
             if objc::msg_send_u8_0(self.window.as_raw(), objc::sel(c"isVisible")) == 0 {
                 self.open = false;
+                self.input.take();
             }
         }
     }
 
     /// Closes the window and stops presenting. Idempotent and non-blocking.
     pub fn close(&mut self) {
+        self.input.take();
         if !self.open {
             return;
         }

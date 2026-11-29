@@ -33,6 +33,7 @@
 //! No window server object is created by this module, so the headless test
 //! path works in a windowless session.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
 use std::sync::{Mutex, OnceLock};
@@ -2689,9 +2690,139 @@ pub struct FrameProbeSample {
     pub uniform_rgba: Option<[u8; 4]>,
 }
 
+const FULL_SURFACE_FRAMES: [u64; 3] = [60, 180, 600];
+
+/// Exact statistics for one drawable, in row-major pixel order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullSurfaceSample {
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+    pub unique_rgba_count: usize,
+    pub unique_luma_buckets: u32,
+    pub mode_rgba: [u8; 4],
+    pub diff_from_mode_pixels: usize,
+    /// Inclusive bounds in the order [min x, min y, max x, max y].
+    pub diff_bounds: Option<[usize; 4]>,
+    pub min_rgba: [u8; 4],
+    pub max_rgba: [u8; 4],
+    pub frame_crc: u64,
+    pub fallback_clear: bool,
+}
+
+impl FullSurfaceSample {
+    pub fn json(&self) -> String {
+        let bounds = self
+            .diff_bounds
+            .map_or_else(|| "null".into(), |b| format!("{b:?}"));
+        format!(
+            concat!(
+                "{{\"frame\":{},\"width\":{},\"height\":{},\"pixels\":{},",
+                "\"unique_rgba_count\":{},\"unique_luma_buckets\":{},",
+                "\"mode_rgba\":{:?},\"diff_from_mode_pixels\":{},\"diff_bounds\":{},",
+                "\"min_rgba\":{:?},\"max_rgba\":{:?},\"frame_crc\":{},\"fallback_clear\":{}}}"
+            ),
+            self.frame,
+            self.width,
+            self.height,
+            u64::from(self.width) * u64::from(self.height),
+            self.unique_rgba_count,
+            self.unique_luma_buckets,
+            self.mode_rgba,
+            self.diff_from_mode_pixels,
+            bounds,
+            self.min_rgba,
+            self.max_rgba,
+            self.frame_crc,
+            self.fallback_clear,
+        )
+    }
+}
+
+fn analyze_full_surface(
+    pixels: &[[u8; 4]],
+    order: PixelOrder,
+    width: u32,
+    height: u32,
+    frame: u64,
+    fallback_clear: bool,
+) -> FullSurfaceSample {
+    let mut histogram = HashMap::<[u8; 4], usize>::new();
+    let mut crc = 0;
+    // Avoid a hash lookup per pixel on long runs of equal colour.
+    let mut run = pixels[0];
+    let mut run_len = 0;
+    for &pixel in pixels {
+        if pixel != run {
+            *histogram.entry(run).or_default() += run_len;
+            run = pixel;
+            run_len = 0;
+        }
+        run_len += 1;
+        crc = crc64_ecma_update(crc, &canonical_rgba(pixel, order));
+    }
+    *histogram.entry(run).or_default() += run_len;
+
+    let mut buckets = 0u32;
+    let mut min_rgba = [u8::MAX; 4];
+    let mut max_rgba = [0; 4];
+    let mut mode_rgba = [u8::MAX; 4];
+    let mut mode_count = 0;
+    for (&pixel, &count) in &histogram {
+        let rgba = canonical_rgba(pixel, order);
+        buckets |= 1 << luma_bucket(rgba, PixelOrder::Rgba);
+        if count > mode_count || (count == mode_count && rgba < mode_rgba) {
+            mode_rgba = rgba;
+            mode_count = count;
+        }
+        for (channel, value) in rgba.into_iter().enumerate() {
+            min_rgba[channel] = min_rgba[channel].min(value);
+            max_rgba[channel] = max_rgba[channel].max(value);
+        }
+    }
+
+    let diff_from_mode_pixels = pixels.len() - mode_count;
+    let diff_bounds = if diff_from_mode_pixels > 0 {
+        let mode = canonical_rgba(mode_rgba, order);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (width as usize, height as usize, 0, 0);
+        for (y, row) in pixels.chunks_exact(width as usize).enumerate() {
+            if let Some(first) = row.iter().position(|&pixel| pixel != mode) {
+                let last = row
+                    .iter()
+                    .rposition(|&pixel| pixel != mode)
+                    .unwrap_or(first);
+                min_x = min_x.min(first);
+                min_y = min_y.min(y);
+                max_x = max_x.max(last);
+                max_y = y;
+            }
+        }
+        Some([min_x, min_y, max_x, max_y])
+    } else {
+        None
+    };
+
+    FullSurfaceSample {
+        frame,
+        width,
+        height,
+        unique_rgba_count: histogram.len(),
+        unique_luma_buckets: buckets.count_ones(),
+        mode_rgba,
+        diff_from_mode_pixels,
+        diff_bounds,
+        min_rgba,
+        max_rgba,
+        frame_crc: crc,
+        fallback_clear,
+    }
+}
+
 /// The accumulated probe result reported in telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameProbeReport {
+    /// Exact readbacks at the fixed full-surface frame indices.
+    pub full_surface: Vec<FullSurfaceSample>,
     /// Sampled frames that were actually read back.
     pub sampled_frames: u64,
     /// Pixels measured per sample.
@@ -2775,6 +2906,7 @@ pub struct FrameProbeReport {
 impl Default for FrameProbeReport {
     fn default() -> Self {
         Self {
+            full_surface: Vec::new(),
             sampled_frames: 0,
             probe_pixels: 0,
             last_sampled_frame: None,
@@ -2963,7 +3095,7 @@ pub fn frame_crc64(pixels: &[[u8; 4]]) -> u64 {
     crc
 }
 
-fn crc64_ecma_update(mut crc: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn crc64_ecma_update(mut crc: u64, bytes: &[u8]) -> u64 {
     const POLYNOMIAL: u64 = 0x42F0_E1EB_A9EA_3693;
     // Byte-at-a-time table: 4096 sampled pixels are 16 KiB, and the bitwise
     // form would spend most of a sample's cost on the checksum.
@@ -3248,6 +3380,8 @@ struct FrameProbe {
     every: u64,
     device: ObjcObject,
     staging: Option<StagingTexture>,
+    full_staging: Option<ObjcObject>,
+    full_analysis: Option<std::thread::JoinHandle<FullSurfaceSample>>,
     /// Retained probe command buffer; at most one exists.
     in_flight: Option<ObjcObject>,
     in_flight_frame: u64,
@@ -3279,20 +3413,26 @@ impl FrameProbe {
         unsafe {
             objc::msg_send_void_u8(layer, objc::sel(c"setFramebufferOnly:"), 0);
         }
-        Some(Self {
-            every: config.every,
+        Some(Self::new(device, config.every))
+    }
+
+    fn new(device: ObjcObject, every: u64) -> Self {
+        Self {
+            every,
             device,
             staging: None,
+            full_staging: None,
+            full_analysis: None,
             in_flight: None,
             in_flight_frame: 0,
             in_flight_started: Instant::now(),
             in_flight_fallback_clear: false,
             report: FrameProbeReport {
-                probe_every: config.every,
+                probe_every: every,
                 ..FrameProbeReport::default()
             },
             abandoned: false,
-        })
+        }
     }
 
     /// Called once per successful present. Returns whether this frame was
@@ -3320,11 +3460,30 @@ impl FrameProbe {
             return false;
         }
         self.harvest_if_complete();
-        let due = probe_due(frame_index, self.every);
+        if self
+            .full_analysis
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+            && let Some(task) = self.full_analysis.take()
+        {
+            match task.join() {
+                Ok(sample) => {
+                    eprintln!("frame_probe_full={}", sample.json());
+                    self.report.full_surface.push(sample);
+                    publish_frame_probe_report(&self.report);
+                }
+                Err(_) => eprintln!("frame_probe_full_failure=analysis"),
+            }
+        }
+        let full_due = FULL_SURFACE_FRAMES.contains(&frame_index);
+        let due = full_due || probe_due(frame_index, self.every);
         if self.in_flight.is_some() {
             if self.in_flight_started.elapsed() > FRAME_PROBE_MAX_IN_FLIGHT {
                 self.fail("probe_in_flight_timeout");
             } else if due {
+                if full_due {
+                    eprintln!("frame_probe_full_failure=readback_busy frame={frame_index}");
+                }
                 // One probe at a time: drop this sampling opportunity instead
                 // of queuing another command buffer.
                 self.report.dropped_samples = self.report.dropped_samples.saturating_add(1);
@@ -3376,6 +3535,12 @@ impl FrameProbe {
         let layout = ProbeLayout::new(width, height).ok_or("probe_zero_extent".to_string())?;
         self.ensure_staging(format, layout)?;
         let staging = self.staging.as_ref().ok_or("probe_staging_missing")?;
+        if FULL_SURFACE_FRAMES.contains(&frame_index) {
+            match create_probe_staging_texture(self.device.as_raw(), format, width, height) {
+                Ok(texture) => self.full_staging = Some(texture),
+                Err(reason) => eprintln!("frame_probe_full_failure={reason} frame={frame_index}"),
+            }
+        }
 
         // SAFETY: `queue` is the live transport queue; `commandBuffer` returns
         // an autoreleased buffer that lives in the caller's pool.
@@ -3405,6 +3570,21 @@ impl FrameProbe {
                         layout.staging_origin(grid_x, grid_y),
                     );
                 }
+            }
+        }
+        if let Some(full) = &self.full_staging {
+            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+            // SAFETY: the staging image matches the source size and format.
+            unsafe {
+                encode_texture_block_copy(
+                    encoder,
+                    target,
+                    origin,
+                    width,
+                    height,
+                    full.as_raw(),
+                    origin,
+                );
             }
         }
         // SAFETY: `encoder` is an active blit encoder and `command_buffer` is
@@ -3579,6 +3759,41 @@ impl FrameProbe {
             self.report.probe_bytes = geometry.probe_bytes;
         }
         self.report.nonzero_bytes = sample.nonzero_bytes;
+        if let Some(full) = self.full_staging.take() {
+            let width = staging.layout.source_width;
+            let height = staging.layout.source_height;
+            let frame = self.in_flight_frame;
+            let fallback_clear = self.in_flight_fallback_clear;
+            let mut pixels = vec![[0; 4]; width as usize * height as usize];
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: objc::MTLSize {
+                    width: width as usize,
+                    height: height as usize,
+                    depth: 1,
+                },
+            };
+            // SAFETY: the full copy completed on this command buffer and the
+            // destination allocation spans its entire tightly packed region.
+            unsafe {
+                get_texture_bytes(
+                    full.as_raw(),
+                    pixels.as_mut_ptr().cast(),
+                    width as usize * 4,
+                    region,
+                );
+            }
+            if self.full_analysis.is_none() {
+                match std::thread::Builder::new().spawn(move || {
+                    analyze_full_surface(&pixels, order, width, height, frame, fallback_clear)
+                }) {
+                    Ok(task) => self.full_analysis = Some(task),
+                    Err(_) => eprintln!("frame_probe_full_failure=spawn frame={frame}"),
+                }
+            } else {
+                eprintln!("frame_probe_full_failure=analysis_busy frame={frame}");
+            }
+        }
         drop(command_buffer);
         self.publish();
     }
@@ -5318,6 +5533,7 @@ mod tests {
             probe_bytes: 16_384,
             nonzero_bytes: 16_384,
             probe_source_mismatch: false,
+            full_surface: Vec::new(),
         };
         let line = report.log_line();
         assert!(line.starts_with("frame_probe="), "{line}");
@@ -5862,6 +6078,75 @@ mod tests {
         let expected = expected_bgra(ClearColor::OPAQUE_RED);
         let mismatch = pixels.iter().position(|pixel| *pixel != expected);
         assert_eq!(mismatch, None, "staging copy differs at pixel {mismatch:?}");
+    }
+
+    #[test]
+    fn frame_probe_full_surface_gpu_sees_and_tracks_pixels_between_grid_blocks() {
+        let (width, height) = (3840, 2160);
+        let size = width as usize * height as usize;
+        let transport = open_transport();
+        let image = create_surface(&transport, width, height);
+        let _pool = AutoreleasePool::new();
+        // SAFETY: the transport owns a live Metal device. Retain it for the
+        // frame probe, just as the window path retains the CAMetalLayer device.
+        let device = unsafe { objc::msg_send_id_0(transport.device_raw(), objc::sel(c"retain")) };
+        let mut probe = FrameProbe::new(ObjcObject::from_retained(device).unwrap(), 60);
+
+        let scan = |probe: &mut FrameProbe, frame, bytes: &[u8]| {
+            image.write_bgra_rows(bytes);
+            probe
+                .encode(transport.queue_raw(), image.texture_raw(), frame, false)
+                .unwrap();
+            let command_buffer = probe.in_flight.as_ref().unwrap().as_raw();
+            wait_for_completion_bounded(command_buffer, "full surface test").unwrap();
+            probe.harvest();
+            probe.full_analysis.take().unwrap().join().unwrap()
+        };
+        let layout = ProbeLayout::new(width, height).unwrap();
+        let bgra = [44, 32, 32, 255];
+        let mut source = bgra.repeat(size);
+        let uniform = scan(&mut probe, 60, &source);
+        assert_eq!(uniform.unique_rgba_count, 1);
+        assert_eq!(uniform.mode_rgba, [32, 32, 44, 255]);
+        assert_eq!(uniform.diff_from_mode_pixels, 0);
+        assert_eq!(uniform.diff_bounds, None);
+        let sparse_crc = probe.report.frame_crc;
+
+        let (x, y) = (2479, 2073);
+        let off_grid = |x, y| {
+            (0..FRAME_PROBE_GRID).all(|gy| {
+                (0..FRAME_PROBE_GRID).all(|gx| {
+                    let origin = layout.block_origin(gx, gy, width, height);
+                    !(origin.x..origin.x + layout.block_width as usize).contains(&x)
+                        || !(origin.y..origin.y + layout.block_height as usize).contains(&y)
+                })
+            })
+        };
+        assert!(off_grid(x, y) && off_grid(x + 1, y));
+        let first = 4 * (y * width as usize + x);
+        let accent = [54, 120, 235, 255];
+        source[first..first + 4].copy_from_slice(&accent);
+        let marked = scan(&mut probe, 180, &source);
+        assert_eq!(probe.report.frame_crc, sparse_crc);
+        assert_eq!(marked.unique_rgba_count, 2);
+        assert_eq!(marked.unique_luma_buckets, 2);
+        assert_eq!(marked.diff_from_mode_pixels, 1);
+        assert_eq!(marked.diff_bounds, Some([x, y, x, y]));
+        assert_eq!(marked.min_rgba, [32, 32, 44, 255]);
+        assert_eq!(marked.max_rgba, [235, 120, 54, 255]);
+        assert_ne!(marked.frame_crc, uniform.frame_crc);
+
+        source[first..first + 4].copy_from_slice(&bgra);
+        source[first + 4..first + 8].copy_from_slice(&accent);
+        let moved = scan(&mut probe, 600, &source);
+        assert_eq!(probe.report.frame_crc, sparse_crc);
+        assert_eq!(moved.diff_bounds, Some([x + 1, y, x + 1, y]));
+        assert_eq!(moved.unique_rgba_count, 2);
+        assert_ne!(moved.frame_crc, marked.frame_crc);
+        eprintln!(
+            "full-surface GPU proof pixels={size} off_grid=1 rgba=2 sparse_crc={sparse_crc:016x} full_crcs={:016x},{:016x},{:016x}",
+            uniform.frame_crc, marked.frame_crc, moved.frame_crc
+        );
     }
 
     #[test]

@@ -515,6 +515,8 @@ struct Stats {
     present_checksum: Option<u64>,
     /// Drawables presented by the opt-in native window.
     window_presented: u64,
+    window_last_present: Option<Instant>,
+    window_intervals_ms: Vec<f64>,
     /// Drawables acquired by the opt-in native window.
     window_drawables: u64,
     /// First native-window error, if any.
@@ -623,6 +625,8 @@ impl Default for Stats {
             present_texture_id: None,
             present_checksum: None,
             window_presented: 0,
+            window_last_present: None,
+            window_intervals_ms: Vec::new(),
             window_drawables: 0,
             window_error: None,
             last_error: None,
@@ -676,6 +680,7 @@ struct DaemonExecutor {
     transport: Arc<DirectMetalTransport>,
     stats: Arc<Mutex<Stats>>,
     window: Option<Arc<Mutex<NativeWindow>>>,
+    audit_frame: Option<u64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -689,6 +694,9 @@ impl DaemonExecutor {
             transport,
             stats,
             window,
+            audit_frame: std::env::var("VICTORY_METAL_FRAME_AUDIT")
+                .ok()
+                .and_then(|frame| frame.parse().ok()),
         }
     }
 
@@ -736,6 +744,12 @@ impl DaemonExecutor {
             .stats
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if presented > stats.window_presented {
+            let now = Instant::now();
+            if let Some(previous) = stats.window_last_present.replace(now) {
+                stats.window_intervals_ms.push((now - previous).as_secs_f64() * 1_000.0);
+            }
+        }
         stats.window_presented = presented;
         stats.window_drawables = drawables;
         if stats.window_error.is_none() {
@@ -777,12 +791,24 @@ impl DaemonExecutor {
         plan: Option<&victory_metal::root_arguments::RootParameterPlan>,
     ) -> Result<Reply, MetalError> {
         let started = Instant::now();
-        let result = DirectMetalTransport::submit_v3_with_root_plan(
-            self.transport.as_ref(),
-            submission,
-            allocations,
-            plan,
-        );
+        let submit = || {
+            DirectMetalTransport::submit_v3_with_root_plan(
+                self.transport.as_ref(),
+                submission,
+                allocations,
+                plan,
+            )
+        };
+        let result = if let Some(frame) = self.audit_frame
+            && self
+                .stats
+                .lock()
+                .is_ok_and(|stats| stats.window_presented == frame)
+        {
+            victory_metal::macos::trace::with_frame_audit(frame, submission.sequence, submit)
+        } else {
+            submit()
+        };
         self.record_v3(started, submission, &result);
         self.present_window_frame(submission, &result);
         // ADR-053: publish the process-wide exact encode counters.
@@ -1271,6 +1297,7 @@ fn serve_session(
     window: Option<Arc<Mutex<NativeWindow>>>,
     pipeline_handles: &Arc<AtomicU64>,
     aaa_frame: bool,
+    stop: &AtomicBool,
 ) -> Result<(), String> {
     // On macOS an accepted socket inherits the listener's non-blocking flag, so
     // a `--once` daemon whose listener is non-blocking would hand every session
@@ -1279,13 +1306,28 @@ fn serve_session(
     stream
         .set_nonblocking(false)
         .map_err(|error| format!("cannot make the session from {peer} blocking: {error}"))?;
-    let executor = build_executor(transport, stats, window);
+    let executor = build_executor(transport, stats, window.clone());
     let mut host = IpcHost::new(secret, share, executor)
         .map_err(|error| format!("cannot start the session for {peer}: {error}"))?
         .with_io_timeout(SESSION_IO_TIMEOUT)
         .with_content_pipeline_handles(Arc::clone(pipeline_handles));
 
-    let session = host.serve_once(stream);
+    let idle_poll = Duration::from_millis(if window.is_some() { 16 } else { 250 });
+    let mut last_pump = std::time::Instant::now();
+    let session = host.serve_once_with_idle(stream, idle_poll, || {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(window) = &window {
+            if last_pump.elapsed() >= idle_poll {
+                let mut window = window.lock().unwrap_or_else(|poison| poison.into_inner());
+                window.pump_events();
+                last_pump = std::time::Instant::now();
+                return window.is_open();
+            }
+        }
+        true
+    });
     // Publish session counters even when `serve_once` returned a protocol or
     // transport error: Boot #1 reached sequence 586 and telemetry still
     // reported `sessions=0, submissions=0` because this copy only ran on `Ok`.
@@ -1408,6 +1450,12 @@ fn frame_probe_json_for(
             } else {
                 format!("\"{}\"", json_escape(&report.uniform_color))
             };
+            let full_surface = report
+                .full_surface
+                .iter()
+                .map(victory_metal::macos::present::FullSurfaceSample::json)
+                .collect::<Vec<_>>()
+                .join(",");
             format!(
                 concat!(
                     "{{",
@@ -1423,7 +1471,7 @@ fn frame_probe_json_for(
                     "\"dropped_samples\": {}, ",
                     "\"fallback_clear\": {}, ",
                     "\"probe_every\": {}, ",
-                    "\"failure\": {}",
+                    "\"failure\": {}, \"full_surface\": [{}]",
                     "}}"
                 ),
                 report.sampled_frames,
@@ -1439,6 +1487,7 @@ fn frame_probe_json_for(
                 report.fallback_clear,
                 report.probe_every,
                 failure,
+                full_surface,
             )
         }
         None => match opted_in_every {
@@ -1457,7 +1506,7 @@ fn frame_probe_json_for(
                     "\"dropped_samples\": 0, ",
                     "\"fallback_clear\": false, ",
                     "\"probe_every\": {}, ",
-                    "\"failure\": \"probe_not_sampled\"",
+                    "\"failure\": \"probe_not_sampled\", \"full_surface\": []",
                     "}}"
                 ),
                 every
@@ -1733,6 +1782,11 @@ fn write_telemetry(
 ) -> Result<(), String> {
     let mut frame_ms = stats.frame_ms.clone();
     frame_ms.sort_by(|left, right| left.total_cmp(right));
+    let mut window_intervals = stats.window_intervals_ms.clone();
+    window_intervals.sort_by(f64::total_cmp);
+    let window_p50 = percentile(&window_intervals, 50.0);
+    let window_p95 = percentile(&window_intervals, 95.0);
+    let window_p99 = percentile(&window_intervals, 99.0);
     let p50 = percentile(&frame_ms, 50.0);
     let p95 = percentile(&frame_ms, 95.0);
     let p99 = percentile(&frame_ms, 99.0);
@@ -1871,6 +1925,10 @@ fn write_telemetry(
             "  \"present_status\": {present_status},\n",
             "  \"present_checksum\": {present_checksum},\n",
             "  \"window_presented\": {window_presented},\n",
+            "  \"window_interval_samples\": {window_interval_samples},\n",
+            "  \"window_p50_ms\": {window_p50:.3},\n",
+            "  \"window_p95_ms\": {window_p95:.3},\n",
+            "  \"window_p99_ms\": {window_p99:.3},\n",
             "  \"window_drawables\": {window_drawables},\n",
             "  \"window_error\": {window_error},\n",
             "  \"last_error\": {last_error},\n",
@@ -1980,6 +2038,10 @@ fn write_telemetry(
             .present_checksum
             .map_or_else(|| "-1".to_string(), |value| value.to_string()),
         window_presented = stats.window_presented,
+        window_interval_samples = window_intervals.len(),
+        window_p50 = window_p50,
+        window_p95 = window_p95,
+        window_p99 = window_p99,
         window_drawables = stats.window_drawables,
         window_error = window_error,
         last_error = last_error,
@@ -2109,8 +2171,10 @@ fn run(args: Args) -> Result<(), String> {
     // never a silent fallback to headless.
     let window = match args.window.clone() {
         Some(config) => {
-            let open = NativeWindow::open(config)
+            let mut open = NativeWindow::open(config)
                 .map_err(|error| format!("cannot open the native window: {error}"))?;
+            open.enable_input(&share.path)
+                .map_err(|error| format!("cannot open the native input page: {error}"))?;
             Some(Arc::new(Mutex::new(open)))
         }
         None => None,
@@ -2218,6 +2282,7 @@ fn run(args: Args) -> Result<(), String> {
                 let transport = Arc::clone(&transport);
                 let pipeline_handles = Arc::clone(&pipeline_handles);
                 let share_path = share_path.clone();
+                let stop = Arc::clone(&stop_extras);
                 extras.push(thread::spawn(move || {
                     if let Err(error) = serve_session(
                         stream,
@@ -2229,6 +2294,7 @@ fn run(args: Args) -> Result<(), String> {
                         None,
                         &pipeline_handles,
                         aaa_frame,
+                        &stop,
                     ) {
                         {
                             let mut stats =
@@ -2275,6 +2341,7 @@ fn run(args: Args) -> Result<(), String> {
             window.clone(),
             &pipeline_handles,
             args.aaa_frame,
+            &stop_extras,
         );
         primary_active.store(false, Ordering::Release);
         // `--once` serves this guest: its render session here and its pipeline
@@ -2456,6 +2523,8 @@ impl Clone for Stats {
             refusals: self.refusals.clone(),
             pipeline_refusal_classes: self.pipeline_refusal_classes.clone(),
             window_presented: self.window_presented,
+            window_last_present: self.window_last_present,
+            window_intervals_ms: self.window_intervals_ms.clone(),
             window_drawables: self.window_drawables,
             window_error: self.window_error.clone(),
             last_error: self.last_error.clone(),

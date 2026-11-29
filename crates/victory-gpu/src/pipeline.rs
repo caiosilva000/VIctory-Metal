@@ -1000,7 +1000,10 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
                 // signature and counts that path.
                 if !mesh {
                     match graphics.guest_input_layout() {
-                        Ok(Some(layout)) => layout.append_to(&mut state),
+                        Ok(Some(layout)) => {
+                            graphics.append_input_semantics(&mut state);
+                            layout.append_to(&mut state);
+                        }
                         Ok(None) => {}
                         Err(error) => tracing::warn!(
                             pipeline = ?this,

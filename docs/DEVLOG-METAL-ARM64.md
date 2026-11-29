@@ -4101,3 +4101,71 @@ come from the diagnostic present call. Host submission p50/p95/p99 was
 Cycle 33 regression passed 70/70 steps with zero `PARTIAL` skips. The two
 pre-boot gate runs passed at 120 frames each, with matching checksums and
 p99 of 0.921 and 0.916 ms for the synthetic gate workload.
+
+## Cycle 34 — Native input and loading progression
+
+- **ADR-134** publishes keyboard state from the key, active AppKit window to
+  a Win64 read-only mapping of `input.v1.page`. The 4 KiB page uses an
+  odd/even sequence around focus and bitmap writes. Focus loss clears the
+  bitmap. GameInput merges the snapshot with scripted and Wine keyboard
+  input for the keyboard device and its stand-in pad.
+- **ADR-135** retries authenticated boundary reads after idle timeouts.
+  Authentication, partial frames and writes retain their I/O bounds. The
+  window pumps events between frames, including during loading pauses.
+- **ADR-136** carries case-folded semantic identities with the guest's
+  vertex layout in the existing pipeline state. The host removes the
+  identities before state validation, matches the ISG1 rows, and changes
+  only Metal attribute indices. The stage-in guard still verifies register
+  class and component width. The host reports a verified permutation as
+  `stage-in-reordered`.
+- **ADR-137** accepts R8Unorm and RGBA8Unorm_sRGB render attachments with
+  their actual Metal formats and texel sizes. Four-channel readback helpers
+  require a four-channel 8-bit format.
+
+Boot #72 reached 88 logged guest registration failures. The value 241
+counts window presents. Repeated stage-in refusals occurred while other
+submissions still completed. The first scripted Boot #74 attempt registered
+ten pipelines and reproduced the null write with a clean host exit and zero
+stage-in refusals. The host identified the last unknown handle as a
+registered sRGB attachment whose geometry reader rejected its format. The
+same reader also rejected an R8 attachment.
+
+Boot #73 presented 2,275 frames with 2,274 measured presentation intervals.
+The window interval p50/p95/p99 was 33.335/33.657/35.518 ms. All six pipeline
+translations succeeded, the last guest registration failure counter was 29,
+and there were no refused submissions or socket timeout kills. At both
+frame 180 and frame 600 the full probe measured 49,100 pixels different from
+the mode, 326 distinct RGBA values, and bounds `[2461,2044,3839,2104]`.
+The full-probe checksum matched the Boot #71 startup image.
+
+The frame 179 audit sampled the right-edge region `[3550,2044,290,61]` as
+`[x,y,width,height]`. Pipeline 6 work 16–17 added dark pixels. Work 19 first
+raised the maximum to `[249,249,249,255]` and work 20 changed the sampled
+region again. Work 21 left the region checksum unchanged. Pipeline 3
+composited that target in work 22. The audit narrows the bright pixels to
+work 19–20. Per-row coverage is still needed to attribute the three bars
+individually, so the draw path keeps the existing geometry and shader logic.
+
+The final Boot #74 used three timed Enter presses and advanced beyond the
+startup screen. All ten pipeline translations succeeded. Graphics pipeline
+7 accepted a three-attribute semantic reorder, and compute pipeline 10
+compiled. After 541 presents, the guest reproduced the same null write.
+The host exited cleanly with zero socket timeout kills and zero attachment
+geometry failures. The guest registration failure counter peaked at 29.
+The window interval p50/p95/p99 was 33.334/33.724/94.385 ms. The frame 180
+full probe matched Boot #73 and the run ended before frame 600.
+
+The remaining 63 submission refusals reported a linear RGBA8 pipeline and
+an sRGB color attachment, both with sample count one and no depth
+attachment. The guest resolves an RTV descriptor, but the pass wire record
+carries only the resource identity. Escalón 2 should measure the effective
+guest RTV view format and carry that format through to the host attachment
+view, then repeat the scripted progression and correlate the first refusal
+with the null write.
+
+All 71 regression steps passed with zero PARTIAL skips. The preboot gate
+passed both runs. The three-attribute Metal test rendered exactly 1,024
+expected red pixels, with zero red pixels in the control. The input tests
+covered the shared page and fallback A mapping. The scripted boot exercised
+progression with injected guest keys. Physical AppKit key delivery remains
+unverified because the automated session lacked event posting access.

@@ -444,6 +444,14 @@ impl GraphicsState {
             .collect()
     }
 
+    pub(crate) fn append_input_semantics(&self, state: &mut Vec<u8>) {
+        use victory_metal::input_semantics::{MAGIC, identity};
+        for (element, name) in self.inputs.iter().zip(&self.names) {
+            state.extend_from_slice(&identity(name.as_bytes(), element.SemanticIndex));
+        }
+        state.extend_from_slice(&MAGIC);
+    }
+
     /// The title's `D3D12_INPUT_LAYOUT_DESC` in `VMVD` version 3 form.
     ///
     /// Element order is preserved and the Metal attribute index is

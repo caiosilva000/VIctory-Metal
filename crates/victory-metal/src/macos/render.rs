@@ -31,7 +31,7 @@ use crate::abi::VmBufferId;
 use crate::macos::device::{DirectMetalTransport, RegisteredBuffer};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::texture::VmTextureId;
-use crate::macos::vertex_layout::{vertex_binding_selector, VertexBindingSelector};
+use crate::macos::vertex_layout::{VertexBindingSelector, vertex_binding_selector};
 use crate::transport::MetalError;
 use crate::wire_v3::{
     BlendState, CommandV3, DepthStencilState, IndexFormat, MAX_COLOR_ATTACHMENTS, PrimitiveTopology,
@@ -39,6 +39,8 @@ use crate::wire_v3::{
 
 /// `MTLPixelFormatRGBA8Unorm`.
 const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
+const MTL_PIXEL_FORMAT_RGBA8_SRGB: usize = 71;
+const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
 /// `MTLPixelFormatBGRA8Unorm`.
 const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
 /// `MTLPixelFormatDepth32Float`.
@@ -163,6 +165,10 @@ pub enum PixelFormat {
     Bgra8Unorm,
     /// `MTLPixelFormatRGBA8Unorm`.
     Rgba8Unorm,
+    /// `MTLPixelFormatRGBA8Unorm_sRGB`, with sRGB color conversion.
+    Rgba8Srgb,
+    /// `MTLPixelFormatR8Unorm`, a one-channel colour attachment.
+    R8Unorm,
     /// `MTLPixelFormatDepth32Float`, valid only for depth attachments.
     Depth32Float,
     /// `MTLPixelFormatDepth32Float_Stencil8`, a depth/stencil attachment.
@@ -175,7 +181,14 @@ pub enum PixelFormat {
 impl PixelFormat {
     /// Whether this format can back a colour attachment.
     pub const fn is_color(self) -> bool {
-        matches!(self, Self::Bgra8Unorm | Self::Rgba8Unorm)
+        matches!(
+            self,
+            Self::Bgra8Unorm | Self::Rgba8Unorm | Self::Rgba8Srgb | Self::R8Unorm
+        )
+    }
+
+    pub(crate) const fn is_rgba8(self) -> bool {
+        matches!(self, Self::Bgra8Unorm | Self::Rgba8Unorm | Self::Rgba8Srgb)
     }
 
     /// Whether this format can back a depth attachment.
@@ -194,7 +207,8 @@ impl PixelFormat {
     /// Bytes per texel for the supported uncompressed formats.
     pub const fn bytes_per_texel(self) -> u32 {
         match self {
-            Self::Bgra8Unorm | Self::Rgba8Unorm => 4,
+            Self::Bgra8Unorm | Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
+            Self::R8Unorm => 1,
             Self::Depth32Float => 4,
             Self::Depth32FloatStencil8 => 8,
             Self::Depth16Unorm => 2,
@@ -205,6 +219,8 @@ impl PixelFormat {
         match self {
             Self::Bgra8Unorm => MTL_PIXEL_FORMAT_BGRA8_UNORM,
             Self::Rgba8Unorm => MTL_PIXEL_FORMAT_RGBA8_UNORM,
+            Self::Rgba8Srgb => MTL_PIXEL_FORMAT_RGBA8_SRGB,
+            Self::R8Unorm => MTL_PIXEL_FORMAT_R8_UNORM,
             Self::Depth32Float => MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
             Self::Depth32FloatStencil8 => MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8,
             Self::Depth16Unorm => 250,
@@ -215,6 +231,8 @@ impl PixelFormat {
         match value {
             MTL_PIXEL_FORMAT_BGRA8_UNORM => Some(Self::Bgra8Unorm),
             MTL_PIXEL_FORMAT_RGBA8_UNORM => Some(Self::Rgba8Unorm),
+            MTL_PIXEL_FORMAT_RGBA8_SRGB => Some(Self::Rgba8Srgb),
+            MTL_PIXEL_FORMAT_R8_UNORM => Some(Self::R8Unorm),
             MTL_PIXEL_FORMAT_DEPTH32_FLOAT => Some(Self::Depth32Float),
             MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 => Some(Self::Depth32FloatStencil8),
             250 => Some(Self::Depth16Unorm),
@@ -938,7 +956,7 @@ pub(crate) fn texture_info(raw: objc::Id) -> Result<TextureInfo, MetalError> {
     let slices = u32::try_from(slices)
         .map_err(|_| MetalError::InternalError("texture slice count exceeds u32".to_string()))?;
     let format = PixelFormat::from_mtl_pixel_format(format).ok_or(MetalError::NotSupported(
-        "texture must be BGRA8Unorm, RGBA8Unorm, Depth32Float or Depth32Float_Stencil8",
+        "texture format is unsupported for render attachments",
     ))?;
     Ok(TextureInfo {
         width,
@@ -1580,6 +1598,7 @@ pub struct RenderEncoder<'a> {
     trace_attachment: &'static str,
     /// Wire pipeline selected for the pass's last draw-family work.
     trace_pipeline_id: u64,
+    frame_audit: Option<crate::macos::trace::AuditPoint>,
     /// Synthesized rect-list vertex/index buffers kept alive until the render
     /// encoder ends. Metal's command buffer retains resources named by encoded
     /// draws, so they can be released after `endEncoding`.
@@ -1638,6 +1657,7 @@ impl<'a> RenderEncoder<'a> {
             trace_target: Some(pass.color.target.as_raw() as usize),
             trace_attachment: "offscreen",
             trace_pipeline_id: 0,
+            frame_audit: None,
             rect_list_scratch: Vec::new(),
             // A `GraphicsPipeline` never installs an `MTLVertexDescriptor`, so
             // no slot of it is dynamic: the plain selector stays correct for
@@ -1683,6 +1703,7 @@ impl<'a> RenderEncoder<'a> {
             trace_target: None,
             trace_attachment,
             trace_pipeline_id: 0,
+            frame_audit: None,
             rect_list_scratch: Vec::new(),
             // Set by `set_pipeline_state` from the bound pipeline's own
             // descriptor; until then no slot is known to be dynamic.
@@ -1715,10 +1736,15 @@ impl<'a> RenderEncoder<'a> {
     /// appends the after-pass attachment sample to the still-open command
     /// buffer. Must run after the render encoder ended and before the caller
     /// commits.
+    pub(crate) fn set_frame_audit(&mut self, audit: Option<crate::macos::trace::AuditPoint>) {
+        self.frame_audit = audit;
+    }
+
     fn finish_state_trace(&mut self) {
         if let Some(pass) = self.state_trace.take() {
             let pipeline_id = self.trace_pipeline_id;
-            let wanted = pass.draws() > 0 && state_trace::should_sample_pipeline(pipeline_id);
+            let wanted = pass.draws() > 0
+                && (self.frame_audit.is_some() || state_trace::should_sample_pipeline(pipeline_id));
             let sample = if wanted {
                 self.encode_state_sample(pass.sample_targets(), pipeline_id)
             } else {
@@ -1824,20 +1850,20 @@ impl<'a> RenderEncoder<'a> {
             height: block as usize,
             depth: 1,
         };
+        // The opt-in 4K frame audit samples the UI band, including the
+        // rightmost column. Ordinary pass probes keep their full-target grid.
+        let (start_x, start_y, width, height) =
+            if self.frame_audit.is_some() && (source.width, source.height) == (3840, 2160) {
+                (3550, 2044, 290, 61)
+            } else {
+                (0, 0, source.width, source.height)
+            };
         for grid_row in 0..grid.grid {
-            let y = state_trace::sample_block_origin(
-                grid_row,
-                grid.grid,
-                source.height,
-                grid.block,
-            );
+            let y = start_y
+                + state_trace::sample_block_origin(grid_row, grid.grid, height, grid.block);
             for grid_column in 0..grid.grid {
-                let x = state_trace::sample_block_origin(
-                    grid_column,
-                    grid.grid,
-                    source.width,
-                    grid.block,
-                );
+                let x = start_x
+                    + state_trace::sample_block_origin(grid_column, grid.grid, width, grid.block);
                 let offset = state_trace::sample_block_offset(grid, grid_column, grid_row);
                 // SAFETY: `blit` is a live blit encoder, `source.texture` is a
                 // live attachment texture at least one block square at the
@@ -1886,6 +1912,13 @@ impl<'a> RenderEncoder<'a> {
             grid,
             order: pixel_order(source.pixel_format),
             pipeline_id,
+            audit: self.frame_audit.map(|point| {
+                (
+                    point,
+                    crate::macos::trace::audit_texture(target.texture as usize),
+                    [start_x, start_y, width, height],
+                )
+            }),
         })
     }
 
@@ -2294,9 +2327,8 @@ impl<'a> RenderEncoder<'a> {
                 "dynamic vertex attribute stride must be nonzero",
             ));
         }
-        let stride = u32::try_from(stride).map_err(|_| {
-            MetalError::InvalidArg("dynamic vertex attribute stride exceeds u32")
-        })?;
+        let stride = u32::try_from(stride)
+            .map_err(|_| MetalError::InvalidArg("dynamic vertex attribute stride exceeds u32"))?;
         // SAFETY: the caller guarantees the buffer is live for the pass.
         unsafe { self.bind_vertex_stream(buffer, offset, index, stride) }
     }
@@ -2329,10 +2361,8 @@ impl<'a> RenderEncoder<'a> {
         }
         let slot = u8::try_from(index).ok();
         let selector = match slot {
-            Some(slot) => {
-                vertex_binding_selector(&self.dynamic_slots, slot, wire_stride)
-                    .map_err(MetalError::InvalidArg)?
-            }
+            Some(slot) => vertex_binding_selector(&self.dynamic_slots, slot, wire_stride)
+                .map_err(MetalError::InvalidArg)?,
             // Metal accepts vertex buffer indices 0..=31; an index outside `u8`
             // cannot be a slot the layout names, so it stays a plain bind and
             // Metal refuses it at encode time exactly as before.
@@ -2360,7 +2390,15 @@ impl<'a> RenderEncoder<'a> {
                 // SAFETY: `self.enc` is a live render encoder and `buffer` is
                 // the caller's live `MTLBuffer`; the plain selector takes the
                 // descriptor's own stride.
-                unsafe { msg_send_void_buffer(self.enc, objc::sel(c"setVertexBuffer:offset:atIndex:"), buffer, offset, index) };
+                unsafe {
+                    msg_send_void_buffer(
+                        self.enc,
+                        objc::sel(c"setVertexBuffer:offset:atIndex:"),
+                        buffer,
+                        offset,
+                        index,
+                    )
+                };
             }
         }
         self.note_bound_vertex_slot(index, offset, wire_stride, selector);
@@ -4010,7 +4048,7 @@ impl DirectMetalTransport {
         height: u32,
         format: PixelFormat,
     ) -> Result<SharedTexture2d, MetalError> {
-        if !format.is_color() {
+        if !matches!(format, PixelFormat::Bgra8Unorm | PixelFormat::Rgba8Unorm) {
             return Err(MetalError::InvalidArg(
                 "shared texture format must be BGRA8Unorm or RGBA8Unorm",
             ));
@@ -5226,7 +5264,7 @@ fn pixel_order(pixel_format: usize) -> Option<crate::macos::present::PixelOrder>
     use crate::macos::present::PixelOrder;
     match PixelFormat::from_mtl_pixel_format(pixel_format) {
         Some(PixelFormat::Bgra8Unorm) => Some(PixelOrder::Bgra),
-        Some(PixelFormat::Rgba8Unorm) => Some(PixelOrder::Rgba),
+        Some(PixelFormat::Rgba8Unorm | PixelFormat::Rgba8Srgb) => Some(PixelOrder::Rgba),
         _ => None,
     }
 }
@@ -5255,10 +5293,10 @@ pub mod state_trace {
     use crate::macos::objc;
     // Cycle 32: the pixel verdict is the swapchain probe's own classifier, so
     // "luma bucket" has exactly one definition in this crate.
+    use super::MTL_STORE_ACTION_DONT_CARE;
     use crate::macos::present::{PixelOrder, analyze_pixels};
     use crate::macos::render::{LoadAction, PixelFormat, PrimitiveType};
     use crate::macos::state::{METAL_DEFAULT_RASTERIZER, RasterizerSource};
-    use super::MTL_STORE_ACTION_DONT_CARE;
     use crate::wire_v3::{
         BlendAttachment, BlendFactor, BlendOperation, BlendState, CullMode, FrontFaceWinding,
         RasterizerState,
@@ -5875,10 +5913,9 @@ pub mod state_trace {
                         + x as usize * grid.bytes_per_texel as usize;
                     let dst = offset + line * grid.row_bytes();
                     let len = grid.row_bytes();
-                    if let (Some(from), Some(to)) = (
-                        source.get(src..src + len),
-                        out.get_mut(dst..dst + len),
-                    ) {
+                    if let (Some(from), Some(to)) =
+                        (source.get(src..src + len), out.get_mut(dst..dst + len))
+                    {
                         to.copy_from_slice(from);
                     }
                 }
@@ -6064,6 +6101,7 @@ pub mod state_trace {
         pub(crate) order: Option<PixelOrder>,
         /// Wire pipeline handle the sampled pass encoded with.
         pub(crate) pipeline_id: u64,
+        pub(crate) audit: Option<(crate::macos::trace::AuditPoint, usize, [u32; 4])>,
     }
 
     impl PendingSample {
@@ -6717,8 +6755,12 @@ pub mod state_trace {
                 export_index: landing.map_or(0, |landing| u32::from(landing.exports[0].index)),
                 write_mask: landing.map_or(0, |landing| u32::from(landing.exports[0].write_mask)),
                 blend_enabled: landing.is_some_and(|landing| landing.exports[0].blend_enabled),
-                src_factor: blend_factor_name(landing.map_or(0, |landing| landing.exports[0].src_color)),
-                dst_factor: blend_factor_name(landing.map_or(0, |landing| landing.exports[0].dst_color)),
+                src_factor: blend_factor_name(
+                    landing.map_or(0, |landing| landing.exports[0].src_color),
+                ),
+                dst_factor: blend_factor_name(
+                    landing.map_or(0, |landing| landing.exports[0].dst_color),
+                ),
                 op: blend_op_name(landing.map_or(0, |landing| landing.exports[0].color_op)),
                 style: match style {
                     2 => "mixed",
@@ -7051,6 +7093,8 @@ pub mod state_trace {
     const fn format_name(format: Option<PixelFormat>) -> &'static str {
         match format {
             Some(PixelFormat::Rgba8Unorm) => "rgba8unorm",
+            Some(PixelFormat::Rgba8Srgb) => "rgba8srgb",
+            Some(PixelFormat::R8Unorm) => "r8unorm",
             Some(PixelFormat::Bgra8Unorm) => "bgra8unorm",
             Some(_) => "non_colour",
             None => "none",
@@ -7311,7 +7355,8 @@ pub mod state_trace {
             {
                 global.sampled_pipelines.push(sample.pipeline_id);
             }
-            if global.pending.len() >= MAX_PENDING_SAMPLES {
+            let limit = MAX_PENDING_SAMPLES + if sample.audit.is_some() { 40 } else { 0 };
+            if global.pending.len() >= limit {
                 if let Some(oldest) = global.pending.first() {
                     oldest.release();
                 }
@@ -7435,6 +7480,19 @@ pub mod state_trace {
                     // read keeps the byte verdict and names the pixel verdict
                     // unavailable instead of publishing zeros.
                     let verdict = analyze_sample(bytes, sample.grid, sample.order);
+                    if let Some((point, rt, region)) = sample.audit
+                        && let Some(verdict) = verdict
+                    {
+                        let crc = crate::macos::present::crc64_ecma_update(0, bytes);
+                        eprintln!(
+                            "frame_audit_rt {point} pipeline={} rt={rt} region={region:?} pixels={} luma={} min_rgba={:?} max_rgba={:?} crc={crc:016x}",
+                            sample.pipeline_id,
+                            verdict.pixels,
+                            verdict.unique_luma_buckets,
+                            verdict.min_rgba,
+                            verdict.max_rgba,
+                        );
+                    }
                     global.pass_pixel_verdict = verdict;
                     global.pass_pixel_skip = if verdict.is_none() {
                         Some(SAMPLE_PIXEL_SKIP_FORMAT)

@@ -772,6 +772,36 @@ impl VertexLayout {
         }
     }
 
+    /// Matches guest semantic identities to ISG1 rows and installs the
+    /// converter's attribute indices without changing any buffer metadata.
+    pub fn reorder_to_signature(
+        &self,
+        guest: &[[u8; crate::input_semantics::ID_LEN]],
+        signature: &[Option<[u8; crate::input_semantics::ID_LEN]>],
+    ) -> Result<Self, VertexLayoutError> {
+        let mismatch = VertexLayoutError::Malformed("stage-in-semantic-mismatch");
+        if guest.len() != self.attributes.len()
+            || guest.len() != signature.iter().flatten().count()
+            || guest.iter().enumerate().any(|(i, id)| guest[..i].contains(id))
+        {
+            return Err(mismatch);
+        }
+        let mut reordered = self.clone();
+        let mut used = 0u32;
+        for (row, id) in signature.iter().enumerate() {
+            let Some(id) = id else { continue };
+            let index = guest.iter().position(|candidate| candidate == id).ok_or_else(|| mismatch.clone())?;
+            let bit = 1u32 << index;
+            if used & bit != 0 || row >= MAX_VERTEX_ATTRIBUTES {
+                return Err(mismatch);
+            }
+            used |= bit;
+            reordered.attributes[index].index = CONVERTER_ATTRIBUTE_BASE + row as u8;
+        }
+        validate(&mut reordered.attributes, &mut reordered.slots, &reordered.dynamic_slots)?;
+        Ok(reordered)
+    }
+
     /// The attributes in Metal index order.
     pub fn attributes(&self) -> &[VertexAttribute] {
         &self.attributes
@@ -1336,6 +1366,8 @@ pub struct SignatureElement {
 /// Fixed word: the guest layout and the program's signature agree at every
 /// index the program reads.
 pub const STAGE_IN_MATCH: &str = "stage-in-match";
+/// Fixed word for an installed semantic permutation.
+pub const STAGE_IN_REORDERED: &str = "stage-in-reordered";
 /// Fixed word: the guest's declaration order is not the program's signature
 /// order.
 pub const STAGE_IN_ORDER_MISMATCH: &str = "stage-in-order-mismatch";
@@ -1393,6 +1425,8 @@ impl StageInIndexVerdict {
 pub enum StageInVerdict {
     /// Every index the program reads agrees with the guest layout.
     Match,
+    /// A verified semantic match after reordering the descriptor.
+    Reordered,
     /// The two sources describe the same elements in a different order.
     OrderMismatch,
     /// An index's register class disagrees.
@@ -1410,6 +1444,7 @@ impl StageInVerdict {
     pub const fn word(self) -> &'static str {
         match self {
             Self::Match => STAGE_IN_MATCH,
+            Self::Reordered => STAGE_IN_REORDERED,
             Self::OrderMismatch => STAGE_IN_ORDER_MISMATCH,
             Self::FormatClassMismatch => STAGE_IN_FORMAT_MISMATCH,
             Self::ComponentCountMismatch => STAGE_IN_COMPONENT_MISMATCH,
@@ -1420,7 +1455,7 @@ impl StageInVerdict {
 
     /// Whether a descriptor built from the guest layout can be installed.
     pub const fn is_match(self) -> bool {
-        matches!(self, Self::Match)
+        matches!(self, Self::Match | Self::Reordered)
     }
 
     /// Whether there was no signature to compare at all.
@@ -1543,6 +1578,12 @@ impl StageInComparison {
         }
     }
 
+    /// Marks a successful comparison as semantically reordered.
+    pub(crate) fn note_reordered(&mut self) {
+        debug_assert_eq!(self.verdict, StageInVerdict::Match);
+        self.verdict = StageInVerdict::Reordered;
+    }
+
     /// The pipeline's verdict.
     pub const fn verdict(&self) -> StageInVerdict {
         self.verdict
@@ -1581,7 +1622,7 @@ impl StageInComparison {
     /// and matched".
     pub const fn refusal_word(&self) -> Option<&'static str> {
         match self.verdict {
-            StageInVerdict::Match | StageInVerdict::Unavailable => None,
+            StageInVerdict::Match | StageInVerdict::Reordered | StageInVerdict::Unavailable => None,
             other => Some(other.word()),
         }
     }
@@ -1703,6 +1744,33 @@ pub fn signature_elements(
         });
     }
     Ok(Some(elements))
+}
+
+/// Reads semantic identities in ISG1 row order, with system-value holes.
+pub fn signature_semantics(
+    bytes: &[u8],
+) -> Result<Vec<Option<[u8; crate::input_semantics::ID_LEN]>>, VertexLayoutError> {
+    let container = Container::parse(bytes).map_err(|_| VertexLayoutError::NotDxbc)?;
+    let part = container.part(FourCC::ISG1)
+        .ok_or(VertexLayoutError::Malformed("stage-in signature is missing"))?;
+    let count = read_u32(part.data, 0)? as usize;
+    let base = read_u32(part.data, 4)? as usize;
+    if count > MAX_VERTEX_ATTRIBUTES {
+        return Err(VertexLayoutError::TooManyAttributes(count));
+    }
+    (0..count).map(|row| {
+        let at = base + row * SIGNATURE_ELEMENT_LEN;
+        if read_u32(part.data, at + ELEMENT_SYSTEM_VALUE)? != 0 {
+            return Ok(None);
+        }
+        let offset = read_u32(part.data, at + 4)? as usize;
+        let name = part.data.get(offset..)
+            .and_then(|tail| tail.iter().position(|&byte| byte == 0).map(|end| &tail[..end]))
+            .filter(|name| !name.is_empty() && name.is_ascii())
+            .ok_or(VertexLayoutError::Malformed("invalid stage-in semantic name"))?;
+        let index = read_u32(part.data, at + 8)?;
+        Ok(Some(crate::input_semantics::identity(name, index)))
+    }).collect()
 }
 
 /// Every graphics pipeline this process refused because its guest vertex layout
@@ -2012,6 +2080,32 @@ fn read_u32(data: &[u8], at: usize) -> Result<u32, VertexLayoutError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn semantic_remap_preserves_slots_and_rejects_ambiguous_inputs() {
+        use crate::input_semantics::identity;
+        let format = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        let layout = VertexLayout::from_attributes_and_slots(
+            vec![
+                VertexAttribute { index: 11, format, offset: 4, buffer_index: 3, stride: 20 },
+                VertexAttribute { index: 12, format, offset: 0, buffer_index: 2, stride: 8 },
+            ],
+            vec![
+                VertexSlot { buffer_index: 2, stride: 8, step_function: VertexStepFunction::PerVertex, step_rate: 1 },
+                VertexSlot { buffer_index: 3, stride: 20, step_function: VertexStepFunction::PerInstance, step_rate: 2 },
+            ],
+        ).unwrap();
+        let a = identity(b"TEXCOORD", 1);
+        let b = identity(b"texcoord", 0);
+        let remap = layout.reorder_to_signature(&[a, b], &[Some(b), None, Some(a)]).unwrap();
+        assert_eq!(remap.slots(), layout.slots());
+        assert_eq!(remap.attributes()[0], VertexAttribute { index: 11, ..layout.attributes()[1] });
+        assert_eq!(remap.attributes()[1], VertexAttribute { index: 13, ..layout.attributes()[0] });
+        assert!(layout.reorder_to_signature(&[a, a], &[Some(a), Some(b)]).is_err());
+        assert!(layout.reorder_to_signature(&[a, b], &[Some(a), Some(a)]).is_err());
+        assert!(layout.reorder_to_signature(&[a, b], &[Some(b)]).is_err());
+        assert!(layout.reorder_to_signature(&[a, b], &[Some(b), Some(identity(b"X", 0))]).is_err());
+    }
+
     use super::*;
 
     /// One synthetic `ISG1` element.

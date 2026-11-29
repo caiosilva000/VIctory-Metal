@@ -2563,9 +2563,9 @@ impl DirectMetalTransport {
         &self,
         target: &RenderTarget,
     ) -> Result<Vec<[u8; 4]>, MetalError> {
-        if !target.pixel_format().is_color() {
+        if !target.pixel_format().is_rgba8() {
             return Err(MetalError::InvalidArg(
-                "readback target must use a colour pixel format",
+                "readback target must use a four-channel 8-bit pixel format",
             ));
         }
         let _state = self.lock_state()?;
@@ -4308,10 +4308,28 @@ impl StaticSamplerTable {
         let _pool = AutoreleasePool::new();
         let mut builder = DescriptorTableBuilder::new(DescriptorTableKind::Sampler);
         let mut objects = Vec::with_capacity(samplers.len());
-        for &[filter, u, v, w, bias, anisotropy, comparison, border, min_lod, max_lod] in samplers {
+        for &[
+            filter,
+            u,
+            v,
+            w,
+            bias,
+            anisotropy,
+            comparison,
+            border,
+            min_lod,
+            max_lod,
+        ] in samplers
+        {
             let address_modes = [2, 3, 0, 5, 1];
-            let address_mode = |mode: u32| address_modes.get(mode.wrapping_sub(1) as usize).copied()
-                .ok_or(MetalError::InvalidArg("static sampler address mode is invalid"));
+            let address_mode = |mode: u32| {
+                address_modes
+                    .get(mode.wrapping_sub(1) as usize)
+                    .copied()
+                    .ok_or(MetalError::InvalidArg(
+                        "static sampler address mode is invalid",
+                    ))
+            };
             let [u, v, w] = [address_mode(u)?, address_mode(v)?, address_mode(w)?];
             let min_lod = f32::from_bits(min_lod);
             let max_lod = f32::from_bits(max_lod);
@@ -4323,18 +4341,37 @@ impl StaticSamplerTable {
             }
             let class = objc::class(c"MTLSamplerDescriptor");
             if class.is_null() {
-                return Err(MetalError::NotSupported("MTLSamplerDescriptor class is unavailable"));
+                return Err(MetalError::NotSupported(
+                    "MTLSamplerDescriptor class is unavailable",
+                ));
             }
             // SAFETY: MTLSamplerDescriptor's new selector returns a retained descriptor.
-            let desc = ObjcObject::from_retained(unsafe { objc::msg_send_id_0(class, objc::sel(c"new")) })
-                .ok_or_else(|| MetalError::InternalError("failed to create a static sampler descriptor".into()))?;
+            let desc =
+                ObjcObject::from_retained(unsafe { objc::msg_send_id_0(class, objc::sel(c"new")) })
+                    .ok_or_else(|| {
+                        MetalError::InternalError(
+                            "failed to create a static sampler descriptor".into(),
+                        )
+                    })?;
             let raw = desc.as_raw();
             // SAFETY: All selectors target a live MTLSamplerDescriptor using the
             // documented NSUInteger, BOOL or float argument type.
             unsafe {
-                objc::msg_send_void_usize(raw, objc::sel(c"setMinFilter:"), ((filter >> 4) & 1) as usize);
-                objc::msg_send_void_usize(raw, objc::sel(c"setMagFilter:"), ((filter >> 2) & 1) as usize);
-                objc::msg_send_void_usize(raw, objc::sel(c"setMipFilter:"), 1 + (filter & 1) as usize);
+                objc::msg_send_void_usize(
+                    raw,
+                    objc::sel(c"setMinFilter:"),
+                    ((filter >> 4) & 1) as usize,
+                );
+                objc::msg_send_void_usize(
+                    raw,
+                    objc::sel(c"setMagFilter:"),
+                    ((filter >> 2) & 1) as usize,
+                );
+                objc::msg_send_void_usize(
+                    raw,
+                    objc::sel(c"setMipFilter:"),
+                    1 + (filter & 1) as usize,
+                );
                 objc::msg_send_void_usize(raw, objc::sel(c"setSAddressMode:"), u);
                 objc::msg_send_void_usize(raw, objc::sel(c"setTAddressMode:"), v);
                 objc::msg_send_void_usize(raw, objc::sel(c"setRAddressMode:"), w);
@@ -4343,15 +4380,25 @@ impl StaticSamplerTable {
                 objc::msg_send_void_f32(raw, objc::sel(c"setLodMinClamp:"), min_lod.max(0.0));
                 objc::msg_send_void_f32(raw, objc::sel(c"setLodMaxClamp:"), max_lod.max(0.0));
                 if filter & 0x40 != 0 {
-                    objc::msg_send_void_usize(raw, objc::sel(c"setMaxAnisotropy:"), anisotropy.max(1) as usize);
+                    objc::msg_send_void_usize(
+                        raw,
+                        objc::sel(c"setMaxAnisotropy:"),
+                        anisotropy.max(1) as usize,
+                    );
                 }
                 if reduction == 0x80 && comparison > 0 {
-                    objc::msg_send_void_usize(raw, objc::sel(c"setCompareFunction:"), (comparison - 1) as usize);
+                    objc::msg_send_void_usize(
+                        raw,
+                        objc::sel(c"setCompareFunction:"),
+                        (comparison - 1) as usize,
+                    );
                 }
                 if reduction >= 0x100 {
                     let selector = objc::sel(c"setReductionMode:");
                     if !objc::msg_send_responds_to(raw, selector) {
-                        return Err(MetalError::NotSupported("static sampler reduction mode is unavailable"));
+                        return Err(MetalError::NotSupported(
+                            "static sampler reduction mode is unavailable",
+                        ));
                     }
                     objc::msg_send_void_usize(raw, selector, ((reduction >> 7) - 1) as usize);
                 }
@@ -4359,11 +4406,17 @@ impl StaticSamplerTable {
             // SAFETY: device and sampler descriptor are live. The returned state is retained.
             let sampler = ObjcObject::from_retained(unsafe {
                 objc::msg_send_id_1(device, objc::sel(c"newSamplerStateWithDescriptor:"), raw)
-            }).ok_or_else(|| MetalError::InternalError("failed to create a static sampler state".into()))?;
+            })
+            .ok_or_else(|| {
+                MetalError::InternalError("failed to create a static sampler state".into())
+            })?;
             builder.push_sampler_with_bias(resource_gpu_id(sampler.as_raw()), bias)?;
             objects.push(sampler);
         }
-        Ok(Self { buffer: new_argument_buffer(device, builder.bytes())?, _samplers: objects })
+        Ok(Self {
+            buffer: new_argument_buffer(device, builder.bytes())?,
+            _samplers: objects,
+        })
     }
 }
 
@@ -4827,6 +4880,7 @@ struct PreparedRenderPass {
     attachment_class: &'static str,
     /// ADR-053: draw-family ops this sub-pass encodes.
     draws: u32,
+    audit: Option<trace::AuditPoint>,
 }
 
 /// Counts the draw-family ops one prepared sub-pass encodes.
@@ -4897,7 +4951,7 @@ fn copy_readable_bytes(buffer: objc::Id, offset: usize, len: usize) -> Option<Ve
 /// this file's two prepare/encode paths and the render encoder — asks one
 /// function with one answer. Re-exported here because the draw probe and the
 /// unit tests below name it beside the encode sites.
-pub use crate::macos::vertex_layout::{vertex_binding_selector, VertexBindingSelector};
+pub use crate::macos::vertex_layout::{VertexBindingSelector, vertex_binding_selector};
 
 /// Refuses a draw whose bound streams cannot satisfy a dynamic vertex slot.
 ///
@@ -5046,11 +5100,7 @@ fn note_fragment_vertex_probe(
         .iter()
         .find(|bound| bound.slot == usize::from(color_slot))
     else {
-        trace::note_fragment_vertex_window_absent(
-            pipeline_id,
-            0,
-            trace::FRAGMENT_REASON_NO_BUFFER,
-        );
+        trace::note_fragment_vertex_window_absent(pipeline_id, 0, trace::FRAGMENT_REASON_NO_BUFFER);
         return;
     };
     // A dynamic slot installs no stride; the draw's own binding is the only
@@ -5066,11 +5116,7 @@ fn note_fragment_vertex_probe(
             .map_or(0, |slot| slot.stride)
     };
     if stride == 0 {
-        trace::note_fragment_vertex_window_absent(
-            pipeline_id,
-            0,
-            trace::FRAGMENT_REASON_NO_STRIDE,
-        );
+        trace::note_fragment_vertex_window_absent(pipeline_id, 0, trace::FRAGMENT_REASON_NO_STRIDE);
         return;
     }
     offsets.stride = stride;
@@ -5094,9 +5140,7 @@ fn note_fragment_vertex_probe(
 /// Records the `MTLVertexDescriptor` a pipeline installs, through the shared
 /// numeric draw-probe contract.
 fn note_vmvd_layout(pipeline_id: u64, layout: &crate::macos::vertex_layout::VertexLayout) {
-    use crate::macos::draw_probe::{
-        self, StepFunction as ProbeStep, VmvdSlot, VmvdSummary,
-    };
+    use crate::macos::draw_probe::{self, StepFunction as ProbeStep, VmvdSlot, VmvdSummary};
     use crate::macos::vertex_layout::VertexStepFunction;
     if !trace::enabled() || pipeline_id == 0 {
         return;
@@ -5556,9 +5600,7 @@ fn note_indexed_draw_probe(
         for chunk in bytes.chunks_exact(width) {
             let index = match index_type {
                 IndexType::Uint16 => u32::from(u16::from_le_bytes([chunk[0], chunk[1]])),
-                IndexType::Uint32 => {
-                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                }
+                IndexType::Uint32 => u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             };
             min = min.min(index);
             max = max.max(index);
@@ -5689,6 +5731,24 @@ fn note_indexed_draw_probe(
             })
             .collect(),
     );
+    if let Some(point) = trace::audit_point() {
+        let colour = report.attributes.iter().find(|extent| {
+            extent.format == "uchar_norm4" && Some(extent.attribute_index) != report.position_index
+        });
+        let colour =
+            colour.filter(|extent| extent.decoded > 0 && extent.reason == VERTEX_DECODE_OK);
+        eprintln!(
+            "frame_audit_vertices {point} pipeline={pipeline_id} position_attribute={:?} position_vertices={} position_min={:?} position_max={:?} rgba_min={:?} rgba_max={:?} measured={} blend={:?}",
+            report.position_index,
+            report.decoded,
+            report.min,
+            report.max,
+            colour.map(|extent| extent.min),
+            colour.map(|extent| extent.max),
+            colour.map_or(0, |extent| extent.decoded),
+            blend.and_then(|blend| blend.attachments.first()),
+        );
+    }
     note_vertex_decode(report);
     // Blend/write/cull/winding/viewport the draw was encoded under.
     let attachment = blend.and_then(|blend| blend.attachments.first());
@@ -6069,6 +6129,7 @@ impl VisibilityProbe {
         PendingVisibility {
             buffer,
             armed: std::mem::take(&mut self.armed),
+            audit: trace::audit_point(),
         }
     }
 }
@@ -6079,6 +6140,7 @@ struct PendingVisibility {
     buffer: ObjcObject,
     /// Armed draws as `(counter slot, wire pipeline handle)`, in encode order.
     armed: Vec<(usize, u64)>,
+    audit: Option<trace::AuditPoint>,
 }
 
 impl PendingVisibility {
@@ -6099,6 +6161,12 @@ impl PendingVisibility {
                     // Keep this draw's own count for the per-draw row a
                     // publisher can embed, then fold it into the pipeline
                     // aggregate the published probe already carries.
+                    if let Some(point) = self.audit {
+                        eprintln!(
+                            "frame_audit_visibility frame={} submission={} slot={slot} pipeline={pipeline_id} samples={value}",
+                            point.frame, point.submission
+                        );
+                    }
                     note_draw_visibility(*pipeline_id, value);
                     crate::macos::draw_probe::note_visibility(*pipeline_id, value);
                 }
@@ -6321,7 +6389,9 @@ fn push_draw_ops(
         None => {
             rect_list_census::note(rect_list_census::UNBOUND_POSITION);
             pipeline_pass_census::note_rect_list(pipeline_id, false, false);
-            Err(MetalError::InvalidArg(rect_list_census::REFUSAL_UNBOUND_POSITION))
+            Err(MetalError::InvalidArg(
+                rect_list_census::REFUSAL_UNBOUND_POSITION,
+            ))
         }
     }
 }
@@ -9376,9 +9446,9 @@ pub(crate) mod pipeline_pass_census {
                 }
                 row.compatibility = class.word();
                 row.selections = row.selections.saturating_add(1);
-                row.refused_selections = row.refused_selections.saturating_add(u64::from(
-                    class != Class::Compatible,
-                ));
+                row.refused_selections = row
+                    .refused_selections
+                    .saturating_add(u64::from(class != Class::Compatible));
             }
             None => {
                 if ledger.rows.len() >= MAX_PIPELINES {
@@ -11529,6 +11599,26 @@ fn flush_abi(
         // vertex row uses, so the two rows are directly comparable. The counts
         // of descriptor tables the layout declares tell a boot whether a stage
         // that writes nothing had a texture to read at all.
+        if let Some(point) = trace::audit_point()
+            && matches!(stage, ShaderStage::Fragment | ShaderStage::Compute)
+        {
+            let nonzero_dwords = builder
+                .bytes()
+                .chunks_exact(4)
+                .filter(|word| word.iter().any(|&byte| byte != 0))
+                .count();
+            let writes = resources
+                .iter()
+                .filter(|(_, usage)| usage & MTL_RESOURCE_USAGE_WRITE != 0)
+                .count();
+            eprintln!(
+                "frame_audit_args {point} stage={stage:?} buffer={} dwords={} nonzero_dwords={nonzero_dwords} resource_slices={} sampler_slices={} writable_resources={writes}",
+                layout.argument_buffer_index(),
+                builder.bytes().len() / 4,
+                resource_slices.len(),
+                sampler_slices.len(),
+            );
+        }
         if *stage == ShaderStage::Fragment && trace_on {
             let slots: Vec<crate::macos::draw_probe::ArgBufSlot> = layout
                 .parameters()
@@ -11664,6 +11754,8 @@ fn fragment_texture_info(texture: usize) -> crate::macos::trace::TextureBindingI
         PixelFormat::from_mtl_pixel_format(pixel_format).map_or("unknown", |format| match format {
             PixelFormat::Bgra8Unorm => "bgra8unorm",
             PixelFormat::Rgba8Unorm => "rgba8unorm",
+            PixelFormat::Rgba8Srgb => "rgba8srgb",
+            PixelFormat::R8Unorm => "r8unorm",
             PixelFormat::Depth32Float => "depth32float",
             PixelFormat::Depth32FloatStencil8 => "depth32float-stencil8",
             PixelFormat::Depth16Unorm => "depth16unorm",
@@ -11698,6 +11790,22 @@ fn trace_encoded_work(
     bindings: crate::macos::trace::AbiBindingSummary,
     target: Option<crate::macos::trace::TraceTarget>,
 ) {
+    if let Some(point) = trace::audit_next_work() {
+        let rt = target.map_or(0, |target| trace::audit_texture(target.texture));
+        let srvs: Vec<_> = bindings.fragment_textures.bindings
+            [..bindings.fragment_textures.len as usize]
+            .iter()
+            .map(|binding| trace::audit_texture(binding.texture))
+            .collect();
+        eprintln!(
+            "frame_audit {point} kind={kind} pipeline={pipeline_id} count={count} rt={rt} srvs={srvs:?} bound_parameters={} bound_bytes={} fragment_constants={} fragment_views={} inert_tables={}",
+            bindings.bound_parameters,
+            bindings.bound_bytes,
+            bindings.fragment_bound_constants,
+            bindings.fragment_bound_views,
+            bindings.tables_dropped_inert,
+        );
+    }
     let Some(trace) = state.trace.as_mut() else {
         return;
     };
@@ -11848,8 +11956,13 @@ fn flush_render_abi(
     let stages = abi_render_stages(abi, mesh_family);
     // `flush_abi` keeps the ADR-058/ADR-060 empty-pending shortcut, but now
     // also fills the per-stage declared/inert counts before it takes it.
-    let (buffers, bytes_ops, summary, argbuf, fragment_stage) =
-        flush_abi(transport, state, &stages, abi.root_parameters.as_ref(), pending)?;
+    let (buffers, bytes_ops, summary, argbuf, fragment_stage) = flush_abi(
+        transport,
+        state,
+        &stages,
+        abi.root_parameters.as_ref(),
+        pending,
+    )?;
     for buffer in buffers {
         ops.push(PreparedRenderOp::ArgumentBuffer(buffer));
     }
@@ -11894,7 +12007,13 @@ fn flush_compute_abi(
         .into_iter()
         .map(|(stage, layout)| (stage, layout.clone()))
         .collect();
-    let (buffers, bytes_ops, summary, _, _) = flush_abi(transport, state, &stages, abi.root_parameters.as_ref(), pending)?;
+    let (buffers, bytes_ops, summary, _, _) = flush_abi(
+        transport,
+        state,
+        &stages,
+        abi.root_parameters.as_ref(),
+        pending,
+    )?;
     for buffer in buffers {
         ops.push(PreparedComputeOp::ArgumentBuffer(buffer));
     }
@@ -12595,7 +12714,7 @@ fn prepare_render_segment(
             )?;
         if !info.format.is_color() {
             return Err(MetalError::InvalidArg(
-                "colour attachment must be BGRA8Unorm or RGBA8Unorm",
+                "render pass colour attachment requires a colour pixel format",
             )
             .into());
         }
@@ -12627,6 +12746,8 @@ fn prepare_render_segment(
                 format: match info.format {
                     PixelFormat::Bgra8Unorm => "bgra8unorm",
                     PixelFormat::Rgba8Unorm => "rgba8unorm",
+                    PixelFormat::Rgba8Srgb => "rgba8srgb",
+                    PixelFormat::R8Unorm => "r8unorm",
                     _ => "non_colour",
                 },
                 swapchain: state
@@ -12759,7 +12880,38 @@ fn prepare_render_segment(
     // A group is only a boundary if the clear is the first command of the
     // group after a run of non-clear commands; adjacent groups are merged by
     // `push_clear_group`.
-    let groups = merge_clear_groups(commands, body.clone(), groups);
+    let mut groups = merge_clear_groups(commands, body.clone(), groups);
+    // The audit may end and reload an ordinary single-sample pass between
+    // indexed draws so the existing attachment probe can read each result.
+    // Keep load/store and subresource semantics for unsupported pass shapes.
+    let audit_split = trace::audit_point().is_some()
+        && groups.is_empty()
+        && pass_sample_count == 1
+        && colors.len() == 1
+        && colors[0].load == LoadAction::Load
+        && colors[0].store == StoreAction::Store
+        && depth.is_none_or(|depth| {
+            depth.depth_load == LoadAction::Load
+                && depth.depth_store == StoreAction::Store
+                && (!depth.has_stencil
+                    || (depth.stencil_load == LoadAction::Load
+                        && depth.stencil_store == StoreAction::Store))
+        });
+    if audit_split {
+        let indexed: Vec<_> = body
+            .clone()
+            .filter(|&index| {
+                matches!(
+                    commands[index],
+                    CommandV3::DrawIndexed(_) | CommandV3::DrawIndexedInstanced(_)
+                )
+            })
+            .take(33)
+            .collect();
+        if indexed.len() <= 32 {
+            groups.extend(indexed.into_iter().skip(1).map(|index| (index, Vec::new())));
+        }
+    }
     let folded_clears: u64 = groups.iter().map(|(_, specs)| specs.len() as u64).sum();
     for _ in 0..folded_clears {
         transport.encode_counters.bump_clear();
@@ -12787,7 +12939,11 @@ fn prepare_render_segment(
             carried,
             body.start,
             body.start..*clear_at,
-            body.start,
+            if audit_split {
+                last_clear_at
+            } else {
+                body.start
+            },
             &color_formats,
             depth_format,
             pass_sample_count,
@@ -12810,6 +12966,7 @@ fn prepare_render_segment(
         passes.push(PreparedRenderPass {
             descriptor,
             draws: draw_op_count(&ops),
+            audit: trace::audit_point(),
             attachment_class: attachment_class(trace_target),
             ops,
             trace_target,
@@ -12850,6 +13007,7 @@ fn prepare_render_segment(
     passes.push(PreparedRenderPass {
         descriptor: final_descriptor,
         draws: draw_op_count(&final_ops),
+        audit: trace::audit_point(),
         attachment_class: attachment_class(trace_target),
         ops: final_ops,
         trace_target,
@@ -15782,9 +15940,9 @@ impl DirectMetalTransport {
             ))
         })?;
         let info = texture_info(raw)?;
-        if !info.format.is_color() {
+        if !info.format.is_rgba8() {
             return Err(MetalError::InvalidArg(
-                "readback texture must use a colour pixel format",
+                "readback texture must use a four-channel 8-bit pixel format",
             ));
         }
         let width = info.width as usize;
@@ -16023,6 +16181,17 @@ impl DirectMetalTransport {
             }
         }
 
+        if let Some(point) = trace::audit_point() {
+            for command in &submission.commands {
+                if let CommandV3::Present(present) = command
+                    && let Some(surface) = state.surfaces.get(&present.surface_id)
+                {
+                    let rt = trace::audit_texture(surface.as_raw() as usize);
+                    eprintln!("frame_audit {point} kind=present rt={rt}");
+                }
+            }
+        }
+
         UNKNOWN_HANDLE_ID.store(0, std::sync::atomic::Ordering::Relaxed);
         let prepared = match prepare_v3(
             &mut state,
@@ -16121,13 +16290,9 @@ impl DirectMetalTransport {
             .map(segment_failure_site)
             .unwrap_or(("command buffer", 0));
         let trace_wait = trace_sample.is_some() || !texture_samples.is_empty();
-        if let Err(error) = self.commit_async(
-            encoded,
-            submission.sequence,
-            site,
-            trace_wait,
-            visibility,
-        ) {
+        if let Err(error) =
+            self.commit_async(encoded, submission.sequence, site, trace_wait, visibility)
+        {
             return Err(error);
         }
         if let Some(target) = trace_sample {
@@ -16351,6 +16516,7 @@ impl DirectMetalTransport {
                             mut ops,
                             draws,
                             attachment_class,
+                            audit,
                             ..
                         } = pass;
                         if draws > 0 {
@@ -16404,6 +16570,7 @@ impl DirectMetalTransport {
                             height,
                             attachment_class,
                         );
+                        encoder.set_frame_audit(audit);
                         encoder.ensure_started()?;
                         stats.render_encoders += 1;
                         if let Some(residency) = residency {
@@ -18342,7 +18509,15 @@ unsafe fn msg_send_use_resource_stages(
     let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
     // SAFETY: `send` matches the selector's documented argument layout: the
     // resource, the `MTLResourceUsage` options and the `MTLRenderStages` mask.
-    unsafe { send(enc, objc::sel(c"useResource:usage:stages:"), resource, usage, stages) }
+    unsafe {
+        send(
+            enc,
+            objc::sel(c"useResource:usage:stages:"),
+            resource,
+            usage,
+            stages,
+        )
+    }
 }
 
 /// `-[MTLRenderCommandEncoder setMeshBuffer:offset:atIndex:]`.
@@ -21525,6 +21700,41 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
     }
 
     #[test]
+    fn v3_render_pass_accepts_r8_and_srgb_attachments() {
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        for (sequence, format) in [(1, PixelFormat::R8Unorm), (2, PixelFormat::Rgba8Srgb)] {
+            let target = transport.create_render_target_2d(64, 4, format).unwrap();
+            let id = transport.register_render_target(&target).unwrap();
+            let attachment = ColorAttachment {
+                clear_color: [1.0, 0.0, 0.0, 1.0],
+                ..v3_color_attachment(1, LoadOp::Clear)
+            };
+            let commands = vec![
+                CommandV3::BeginRenderPass(BeginRenderPass {
+                    colors: vec![attachment],
+                    depth_stencil: None,
+                }),
+                CommandV3::EndRenderPass,
+            ];
+            let reply = transport
+                .submit_v3(
+                    &SubmissionV3 {
+                        sequence,
+                        list: None,
+                        commands,
+                    },
+                    &HashMap::from([((1, 1), VmBufferId(id.0))]),
+                )
+                .unwrap();
+            assert_eq!(reply.status, ReplyStatus::Ok, "{format:?}");
+            if format == PixelFormat::Rgba8Srgb {
+                let pixels = transport.read_render_target_rgba8(&target).unwrap();
+                assert_eq!(pixels, vec![[255, 0, 0, 255]; 64 * 4]);
+            }
+        }
+    }
+
+    #[test]
     fn v3_illegal_ordering_is_rejected_before_any_command_buffer() {
         let transport = DirectMetalTransport::new().expect("Metal device should open");
         let submission = SubmissionV3 {
@@ -23086,9 +23296,9 @@ mod pass_target_snapshot_tests {
 #[cfg(test)]
 mod vertex_decode_tests {
     use super::{
+        ProbeVertexBuffer, VERTEX_DECODE_NO_BUFFER, VertexBindingSelector,
         check_dynamic_bound_strides, decode_attribute_extent, decode_vertex_component,
-        is_position_format, vertex_binding_selector, vertex_format_word, ProbeVertexBuffer,
-        VertexBindingSelector, VERTEX_DECODE_NO_BUFFER,
+        is_position_format, vertex_binding_selector, vertex_format_word,
     };
     use crate::macos::vertex_layout::{VertexAttribute, VertexFormat};
 
@@ -23096,7 +23306,12 @@ mod vertex_decode_tests {
         VertexFormat::with_components(group, components).expect("a supported format")
     }
 
-    fn attribute(index: u8, format: VertexFormat, offset: u32, buffer_index: u8) -> VertexAttribute {
+    fn attribute(
+        index: u8,
+        format: VertexFormat,
+        offset: u32,
+        buffer_index: u8,
+    ) -> VertexAttribute {
         VertexAttribute {
             index,
             format,
@@ -23368,7 +23583,12 @@ mod fragment_vertex_probe_tests {
         VertexFormat::with_components(group, components).expect("a supported format")
     }
 
-    fn attribute(index: u8, format: VertexFormat, offset: u32, buffer_index: u8) -> VertexAttribute {
+    fn attribute(
+        index: u8,
+        format: VertexFormat,
+        offset: u32,
+        buffer_index: u8,
+    ) -> VertexAttribute {
         VertexAttribute {
             index,
             format,

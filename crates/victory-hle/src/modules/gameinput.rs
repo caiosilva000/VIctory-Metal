@@ -1138,6 +1138,10 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+#[cfg(windows)]
+#[path = "../../../input_page.rs"]
+mod input_page;
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -1198,9 +1202,88 @@ mod host {
         }
     }
 
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        PAGE_READONLY, UnmapViewOfFile,
+    };
+
+    struct SharedInput(MEMORY_MAPPED_VIEW_ADDRESS);
+
+    // SAFETY: the view is read-only and owned by the serialized Host source.
+    unsafe impl Send for SharedInput {}
+
+    impl SharedInput {
+        fn open(path: &Path) -> Option<Self> {
+            let file = std::fs::File::open(path).ok()?;
+            if file.metadata().ok()?.len() != input_page::LEN as u64 {
+                return None;
+            }
+            // SAFETY: the file is open for reads and contains a whole page.
+            let view = unsafe {
+                let mapping = CreateFileMappingW(
+                    file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0,
+                    std::ptr::null(),
+                );
+                if mapping.is_null() {
+                    return None;
+                }
+                let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, input_page::LEN);
+                CloseHandle(mapping);
+                view
+            };
+            if view.Value.is_null() {
+                return None;
+            }
+            let mapped = Self(view);
+            mapped.page().valid().then_some(mapped)
+        }
+
+        fn page(&self) -> &input_page::InputPage {
+            // SAFETY: the view is page-aligned, full-sized, and remains mapped.
+            unsafe { &*self.0.Value.cast() }
+        }
+    }
+
+    impl Drop for SharedInput {
+        fn drop(&mut self) {
+            // SAFETY: this object owns the view returned by MapViewOfFile.
+            unsafe { UnmapViewOfFile(self.0) };
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        input: Option<SharedInput>,
+        input_retry: Option<Instant>,
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn shared_input_return_drives_keyboard_and_fallback_pad() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.v1.page");
+        let mut bytes = [0; input_page::LEN];
+        bytes[..4].copy_from_slice(b"VMIN");
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&(1u64 << 13).to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let mut host = Host {
+            input: SharedInput::open(&path),
+            ..Host::default()
+        };
+        assert!(host.input.is_some());
+        let keys: Vec<_> = host.keys().into_iter().filter(|key| key.virtual_key == 13).collect();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(fallback(&keys).buttons, A);
+        drop(host);
+        bytes[16..20].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(SharedInput::open(&path).unwrap().page().keys(), [0; 4]);
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1231,6 +1314,24 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
+            let mut scheduled = [false; 256];
+            down.retain(|&vk| !std::mem::replace(&mut scheduled[usize::from(vk)], true));
+            let now = Instant::now();
+            if self.input.is_none() && self.input_retry.is_none_or(|retry| now >= retry) {
+                let share = std::env::var_os("VICTORY_METAL_SHARE_DIR").filter(|dir| !dir.is_empty());
+                self.input = input_page::path(share.as_deref().map(Path::new))
+                    .as_deref()
+                    .and_then(SharedInput::open);
+                self.input_retry = Some(now + Duration::from_secs(1));
+            }
+            if let Some(input) = &self.input {
+                let bits = input.page().keys();
+                for vk in 0..=u8::MAX {
+                    if bits[usize::from(vk >> 6)] & (1 << (vk & 63)) != 0 && !down.contains(&vk) {
+                        down.push(vk);
+                    }
+                }
+            }
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).

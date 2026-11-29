@@ -26,6 +26,7 @@ pub mod fence_page;
 #[cfg(all(target_os = "macos", test))]
 mod frame_e2e;
 pub mod guest_ipc;
+pub mod input_semantics;
 #[cfg(target_os = "macos")]
 pub mod ipc_host;
 #[cfg(target_os = "macos")]
