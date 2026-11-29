@@ -12,11 +12,15 @@
 //! know which seam refused it. [`StatsUnavailable`] is that class — not a
 //! container, not a vertex program, no program, or a refused translation — and
 //! [`translation_stats_or_reason`] carries it beside the summary.
-//! [`vertex_translation_summary`] is the whole report a pipeline publishes:
-//! the container path when it can state one, otherwise the container's decoded
-//! [`program_words`] through [`program_translation_stats`], with the line's
-//! `src=` tag saying which path produced it (the program path counts every
-//! load unbound, so its `zero=` is over-counted).
+//! [`stage_translation_summary`] is the whole report a pipeline publishes for
+//! one stage: the container path when it can state one, otherwise the
+//! container's decoded [`program_words`] — and, for a payload that is not a
+//! container at all (the stage envelope the guest hands the translator on the
+//! live path), the payload's own bytes read as little-endian `u32` program
+//! words — through [`program_translation_stats`]. [`StatsSource`] is which
+//! intake answered, so the line's `src=` tag says where the numbers came from
+//! (both word paths count every load unbound, so their `zero=` is
+//! over-counted).
 //!
 //! # Where the numbers come from
 //!
@@ -111,6 +115,21 @@ pub struct TranslationStats {
     pub exp_pos0_en_mask: u8,
     /// Any `exp pos0` with `done = 1`.
     pub exp_pos0_done: bool,
+    /// The number of `exp mrt0` instructions (export target 0).
+    pub exp_mrt0_count: usize,
+    /// Any `exp mrt0` with `compr = 1` (fp16-packed colour export).
+    pub exp_mrt0_compr: bool,
+    /// OR of the `en` field across every `exp mrt0`.
+    pub exp_mrt0_en_mask: u8,
+    /// `image_*` reads (stores and atomics excluded) and formatted buffer
+    /// reads (`tbuffer_load_*`): the texture resources a fragment program
+    /// reads.
+    pub reads_texture_count: usize,
+    /// `v_interp_*` reads: the interpolated inputs a fragment program reads.
+    pub reads_interp_count: usize,
+    /// `s_load_*`/`s_buffer_load_*` (and the other scalar-memory classes)
+    /// a program reads.
+    pub reads_smem_count: usize,
     /// The VGPR the program reads the vertex id from.
     pub vertex_id_vgpr: Option<u8>,
     /// The VGPR the program reads the instance id from.
@@ -204,7 +223,7 @@ impl std::fmt::Display for StatsUnavailable {
 /// `None` when the container is not a shader this crate translates, or is not a
 /// vertex program. Mirrors [`super::position_sources`] in shape and cost model.
 pub fn translation_stats(container: &[u8]) -> Result<Option<TranslationStats>, ShaderError> {
-    translation_stats_classified(container).map_err(|(_, error)| error)
+    translation_stats_classified(container, HwStage::Vs).map_err(|(_, error)| error)
 }
 
 /// [`translation_stats`] with the refusal classified, so a caller that reports
@@ -216,13 +235,18 @@ pub fn translation_stats(container: &[u8]) -> Result<Option<TranslationStats>, S
 pub fn translation_stats_or_reason(
     container: &[u8],
 ) -> Result<Option<TranslationStats>, StatsUnavailable> {
-    translation_stats_classified(container).map_err(|(reason, _)| reason)
+    translation_stats_classified(container, HwStage::Vs).map_err(|(reason, _)| reason)
 }
 
 /// The classified summary: `Err` carries both the class a consumer publishes
 /// and the exact [`ShaderError`] [`translation_stats`] returns for it.
+///
+/// `Ok(None)` is a container that parses and carries a program, but not one of
+/// `wanted`'s stage (the class is [`StatsUnavailable::NotAVertexProgram`] for a
+/// vertex query).
 fn translation_stats_classified(
     container: &[u8],
+    wanted: HwStage,
 ) -> Result<Option<TranslationStats>, (StatsUnavailable, ShaderError)> {
     let c = dxbc::Container::parse(container).map_err(|e| (StatsUnavailable::NotAContainer, e))?;
     let dxil = c
@@ -232,20 +256,23 @@ fn translation_stats_classified(
             StatsUnavailable::NotAContainer,
             ShaderError::Malformed("no DXIL part"),
         ))?;
-    let native = crate::native_programs(dxil.data)
+    let programs = crate::native_programs(dxil.data)
         .map_err(|e| (StatsUnavailable::TranslationFailed, e))?
         .into_iter()
-        .find(|p| lowered_stage(p.stage))
-        .ok_or((
+        .filter(|p| lowered_stage(p.stage))
+        .collect::<Vec<_>>();
+    if programs.is_empty() {
+        return Err((
             StatsUnavailable::NoProgram,
             ShaderError::Unsupported {
                 offset: 0,
                 what: "a container without a vertex, pixel, compute, mesh or amplification program",
             },
-        ))?;
-    if native.stage != HwStage::Vs {
-        return Ok(None);
+        ));
     }
+    let Some(native) = programs.into_iter().find(|p| p.stage == wanted) else {
+        return Ok(None);
+    };
     let failed = |e| (StatsUnavailable::TranslationFailed, e);
     // The same three passes `emit::prepare` runs, in the same order.
     let code = native.patched_code();
@@ -263,48 +290,128 @@ fn translation_stats_classified(
     Ok(Some(collect(&decoded, &p, &ctx)))
 }
 
-/// The whole summary for a vertex container: the container path first
-/// ([`translation_stats_or_reason`]), and — when that path cannot state one —
-/// the decoded console program's own words ([`program_words`] through
-/// [`program_translation_stats`]), which need no root signature, resolver or
-/// stage data.
+/// Which intake stated a [`TranslationStats`].
 ///
-/// The returned line is the producer's [`TranslationStats::summary_line`]
-/// prefixed with `src=container` or `src=program`, so a reader knows the
-/// second path counted every scalar and buffer read unbound (its `zero=` is
-/// over-counted). `Err` is the class that refused both paths; a summary is
-/// never fabricated for a program with no decoded instructions.
-pub fn vertex_translation_summary(container: &[u8]) -> Result<String, StatsUnavailable> {
-    let source = |stats: &TranslationStats, source: &str| {
-        format!("src={source} {}", stats.summary_line())
+/// A publication carries the name beside the numbers, so evidence says where
+/// they came from: the two word paths hold no root signature, descriptor
+/// table or stage data, and their `zero=` is over-counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsSource {
+    /// The payload is a container this crate parses and its program of the
+    /// stage answered: the root signature, resource tracker and stage data
+    /// were available.
+    Container,
+    /// The payload's own little-endian program words answered
+    /// ([`program_translation_stats`]): nothing the program loads is bound.
+    Program,
+}
+
+impl StatsSource {
+    /// The stable, bounded tag a publication prefixes its line with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+            Self::Program => "program",
+        }
+    }
+}
+
+/// The whole summary for one stage's program over both intakes.
+///
+/// The container path first: a payload this crate parses as a container
+/// carries the root signature, the resource tracker and the stage data the word
+/// path lacks. When it cannot state a summary — including the `not_a_container`
+/// class the guest's stage envelope answers, which is not a container this
+/// crate parses — the same bytes are read as little-endian `u32` program words
+/// and [`program_translation_stats`] summarises them.
+///
+/// `Err` is the class that refused both intakes. A summary is never fabricated
+/// for a payload with no decoded instruction.
+pub fn stage_translation_summary(
+    payload: &[u8],
+    stage: &'static str,
+) -> Result<(TranslationStats, StatsSource), StatsUnavailable> {
+    let wanted = lowered_stage_named(stage);
+    let reason = match wanted {
+        Some(wanted) => match translation_stats_classified(payload, wanted) {
+            Ok(Some(stats)) => return Ok((stats, StatsSource::Container)),
+            // The container parses and carries a program, just not one of this
+            // stage: the class `translation_stats_or_reason` names for it.
+            Ok(None) => stage_unavailable(stage),
+            Err((reason, _)) => reason,
+        },
+        None => StatsUnavailable::NotAContainer,
     };
-    // `Ok(None)`: the container's first lowered program is not a vertex one.
-    // A container that also carries a vertex program is still reachable
-    // through its words, so the program path is tried for that case too.
-    let reason = match translation_stats_or_reason(container) {
-        Ok(Some(stats)) => return Ok(source(&stats, "container")),
-        Ok(None) => StatsUnavailable::NotAVertexProgram,
-        Err(reason) => reason,
-    };
-    let Ok(words) = program_words(container) else {
+    let Some(words) = stage_program_words(payload, wanted) else {
         return Err(reason);
     };
-    let stats = program_translation_stats(&words, "vs");
+    let stats = program_translation_stats(&words, stage);
     if stats.instruction_count == 0 {
         // Nothing decoded: a zero census is not a summary.
         return Err(reason);
     }
-    Ok(source(&stats, "program"))
+    Ok((stats, StatsSource::Program))
+}
+
+/// The class a container that parses but carries no program of `stage`
+/// publishes.
+fn stage_unavailable(stage: &'static str) -> StatsUnavailable {
+    if stage == "vs" {
+        StatsUnavailable::NotAVertexProgram
+    } else {
+        StatsUnavailable::NoProgram
+    }
+}
+
+/// The program words of `payload` for `wanted`: a container's program of that
+/// stage, or — when the payload is not a container this crate parses, which is
+/// what the guest hands the translator on the live path — the payload itself as
+/// little-endian `u32` words.
+///
+/// A payload that parses as a container is never read as words: its bytes are a
+/// header and parts, not code. `None` is no program either way.
+fn stage_program_words(payload: &[u8], wanted: Option<HwStage>) -> Option<Vec<u32>> {
+    if dxbc::Container::parse(payload).is_ok() {
+        let wanted = wanted?;
+        let programs = container_programs(payload).ok()?;
+        let words = words_of(&programs.iter().find(|p| p.stage == wanted)?.patched_code());
+        return (!words.is_empty()).then_some(words);
+    }
+    // The stage envelope itself: a whole number of words, or no program.
+    (payload.len().is_multiple_of(4) && !payload.is_empty()).then(|| words_of(payload))
+}
+
+/// `code` as little-endian `u32` program words, dropping a trailing partial
+/// word.
+fn words_of(code: &[u8]) -> Vec<u32> {
+    code.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
+}
+
+/// The whole summary for a vertex container, kept for callers that publish a
+/// vertex line: [`stage_translation_summary`] over `"vs"`.
+///
+/// The returned line is the producer's [`TranslationStats::summary_line`]
+/// prefixed with `src=container` or `src=program`, so a reader knows the word
+/// paths counted every scalar and buffer read unbound (their `zero=` is
+/// over-counted). `Err` is the class that refused both intakes; a summary is
+/// never fabricated for a program with no decoded instructions.
+pub fn vertex_translation_summary(container: &[u8]) -> Result<String, StatsUnavailable> {
+    let (stats, source) = stage_translation_summary(container, "vs")?;
+    Ok(format!("src={} {}", source.name(), stats.summary_line()))
 }
 
 /// The code words of the container's vertex console program: the same machine
 /// code [`translation_stats`] decodes, without the root signature, resource
 /// tracking or stage data a later pass can refuse.
 ///
-/// This is the reach fallback for a vertex container the container path cannot
-/// summarise. The container's vertex program is selected by name, not by
-/// position, so a container carrying several still answers for its vertex
-/// stage. The words are all this path knows, so every load is unbound and
+/// This is the container-only form of [`stage_translation_summary`]'s word
+/// path. The container's vertex program is selected by name, not by position,
+/// so a container carrying several still answers for its vertex stage. The
+/// words are all this path knows, so every load is unbound and
 /// [`program_translation_stats`] over-counts `zero=`.
 pub fn program_words(container: &[u8]) -> Result<Vec<u32>, StatsUnavailable> {
     let programs = container_programs(container)?;
@@ -312,13 +419,7 @@ pub fn program_words(container: &[u8]) -> Result<Vec<u32>, StatsUnavailable> {
         .iter()
         .find(|p| p.stage == HwStage::Vs)
         .ok_or(StatsUnavailable::NotAVertexProgram)?;
-    let code = native.patched_code();
-    let words: Vec<u32> = code
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|w| u32::from_le_bytes(*w))
-        .collect();
+    let words = words_of(&native.patched_code());
     if words.is_empty() {
         return Err(StatsUnavailable::NoProgram);
     }
@@ -349,6 +450,19 @@ fn lowered_stage(stage: HwStage) -> bool {
         stage,
         HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
     )
+}
+
+/// The stage a [`TranslationStats::stage`] tag names, when the emitter lowers
+/// it.
+fn lowered_stage_named(name: &str) -> Option<HwStage> {
+    Some(match name {
+        "vs" => HwStage::Vs,
+        "ps" => HwStage::Ps,
+        "cs" => HwStage::Cs,
+        "ms" => HwStage::Ms,
+        "as" => HwStage::As,
+        _ => return None,
+    })
 }
 
 /// The same summary for a console program that has not been packed into a
@@ -424,26 +538,37 @@ fn collect(decoded: &[Instruction], p: &Program, ctx: &Ctx<'_>) -> TranslationSt
         ..TranslationStats::default()
     };
 
-    // Exports: the `exp` fields `io::raise` reads (`Fields::Exp`, target 12).
+    // Exports: the `exp` fields `io::raise` reads (`Fields::Exp`, target 12
+    // is a vertex stage's `pos0`, target 0 a fragment stage's `mrt0`).
     for inst in decoded {
-        let fields = inst.fields(ctx.wave64);
-        if let Fields::Exp {
+        let Fields::Exp {
             target,
             src,
             compr,
             done,
             ..
-        } = fields
-            && target == 12
-        {
+        } = inst.fields(ctx.wave64)
+        else {
+            continue;
+        };
+        if !matches!(target, 0 | 12) {
+            continue;
+        }
+        let mut mask = 0u8;
+        for (channel, source) in src.iter().enumerate() {
+            if source.is_some() {
+                mask |= 1 << channel;
+            }
+        }
+        if target == 12 {
             stats.exp_pos0_count += 1;
             stats.exp_pos0_compr |= compr;
             stats.exp_pos0_done |= done;
-            for (channel, source) in src.iter().enumerate() {
-                if source.is_some() {
-                    stats.exp_pos0_en_mask |= 1 << channel;
-                }
-            }
+            stats.exp_pos0_en_mask |= mask;
+        } else {
+            stats.exp_mrt0_count += 1;
+            stats.exp_mrt0_compr |= compr;
+            stats.exp_mrt0_en_mask |= mask;
         }
     }
 
@@ -454,6 +579,15 @@ fn collect(decoded: &[Instruction], p: &Program, ctx: &Ctx<'_>) -> TranslationSt
         if unimplemented(name, &fields) {
             stats.unimplemented_op_count += 1;
             record(&mut stats.unimplemented_mnemonics, name);
+        }
+        // The reads a fragment program's row explains: what it samples, what it
+        // interpolates and what it reads from scalar memory.
+        match &fields {
+            Fields::Image { .. } if !name.contains("store") => stats.reads_texture_count += 1,
+            Fields::Buffer { format: Some(_), .. } => stats.reads_texture_count += 1,
+            Fields::Vintrp { .. } => stats.reads_interp_count += 1,
+            Fields::Smem { .. } => stats.reads_smem_count += 1,
+            _ => {}
         }
     }
     stats
@@ -1134,6 +1268,18 @@ mod tests {
         [0xF400_0000 | sdst << 6, 0xFA00_0000]
     }
 
+    /// `v_interp_p1_f32 v0, v0, attr0.x` (VINTRP, opcode 0).
+    const VINTRP_P1: u32 = 0xC800_0000;
+
+    /// `image_sample v0, v0, s0, s4` (MIMG, opcode `0x020`).
+    const IMAGE_SAMPLE: [u32; 2] = [0xF080_0000, 0x0000_0000];
+
+    /// `tbuffer_load_format_x v0, v0, s0, 0` (MTBUF, opcode 0).
+    const TBUFFER_LOAD: [u32; 2] = [0xE800_0000, 0x0000_0000];
+
+    /// `s_load_dword s0, s[0:1], 0`.
+    const S_LOAD_DWORD_0: [u32; 2] = [0xF400_0000, 0xFA00_0000];
+
     /// A full-screen-triangle vertex program from the vertex id alone: a
     /// three-channel `exp pos0`, so the fourth channel is the assembler's 1.0
     /// fill. The position for vid = 0, 1, 2 is (-1,-1), (3,-1), (-1,3).
@@ -1481,5 +1627,81 @@ mod tests {
         assert!(summary.contains("clip=eval"), "{summary}");
         // The same code through the word-only path: no layout, no stage data.
         assert_eq!(program_words(&container).unwrap(), fullscreen_vs());
+    }
+
+    /// The payload the guest hands the translator on the live path is the
+    /// stage envelope, not a container this crate parses (Boot #61:
+    /// `reason=not_a_container` for every pipeline). Read as little-endian
+    /// program words, the same bytes are the program.
+    #[test]
+    fn a_raw_program_word_payload_summarises_from_the_program_path() {
+        let words = fullscreen_vs();
+        let payload: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(
+            translation_stats_or_reason(&payload),
+            Err(StatsUnavailable::NotAContainer),
+            "the payload really is not a container"
+        );
+        let (stats, source) = stage_translation_summary(&payload, "vs")
+            .expect("the words are a vertex program");
+        assert_eq!(source, StatsSource::Program);
+        assert_eq!(source.name(), "program");
+        assert_eq!(stats.instruction_count, words.len() - 1);
+        assert_eq!(
+            stats.clip_eval,
+            Some([
+                [-1.0, -1.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0]
+            ]),
+            "the live words evaluate the same corners as the fixture"
+        );
+        let summary = vertex_translation_summary(&payload).expect("a summary");
+        assert!(summary.starts_with("src=program "), "{summary}");
+        assert!(summary.contains("clip=eval"), "{summary}");
+    }
+
+    /// A payload that is neither a container nor a whole number of program
+    /// words stays the named `not_a_container` refusal: no row is fabricated.
+    #[test]
+    fn a_payload_that_is_neither_a_container_nor_words_stays_not_a_container() {
+        for payload in [b"not a container".as_slice(), &[0u8; 4][..0]] {
+            for stage in ["vs", "ps"] {
+                assert_eq!(
+                    stage_translation_summary(payload, stage).unwrap_err(),
+                    StatsUnavailable::NotAContainer,
+                    "{stage}: {payload:?}"
+                );
+            }
+        }
+    }
+
+    /// A pixel program's row: its `mrt0` export facts and its read classes, so
+    /// a colour that never appears can name the export or the resource.
+    #[test]
+    fn a_pixel_program_reports_its_mrt0_export_and_its_reads() {
+        let mut words = vec![VINTRP_P1]; // v_interp_p1_f32 v0, v0, attr0.x
+        words.extend(IMAGE_SAMPLE); // image_sample v0, v0, s0, s4
+        words.extend(TBUFFER_LOAD); // tbuffer_load_format_x v0, v0, s0, 0
+        words.extend(S_LOAD_DWORD_0); // s_load_dword s0, s[0:1], 0
+        words.extend(exp(0, 0b1111, true, true, [0, 0, 0, 0])); // exp mrt0, compr
+        words.push(S_ENDPGM);
+        let stats = program_translation_stats(&words, "ps");
+        assert_eq!(stats.exp_mrt0_count, 1);
+        assert!(stats.exp_mrt0_compr, "compr=1 is an fp16-packed colour");
+        assert_eq!(stats.exp_mrt0_en_mask, 0b1111, "four channels enabled");
+        assert_eq!(stats.exp_pos0_count, 0, "a fragment program exports no pos0");
+        assert_eq!(stats.reads_texture_count, 2, "one image, one tbuffer");
+        assert_eq!(stats.reads_interp_count, 1);
+        assert_eq!(stats.reads_smem_count, 1);
+        assert_eq!(stats.unimplemented_op_count, 0);
+
+        // The same facts through the payload intake, with the source tag.
+        let payload: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (stats, source) =
+            stage_translation_summary(&payload, "ps").expect("the words are a pixel program");
+        assert_eq!(source, StatsSource::Program);
+        assert_eq!(stats.exp_mrt0_en_mask, 0b1111);
+        assert_eq!(stats.reads_texture_count, 2);
     }
 }

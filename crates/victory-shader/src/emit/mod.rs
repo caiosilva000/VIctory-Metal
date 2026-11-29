@@ -307,8 +307,9 @@ pub use lower::{
 };
 pub use sampler::StaticSampler;
 pub use stats::{
-    StatsUnavailable, TranslationStats, program_translation_stats, program_words, translation_stats,
-    translation_stats_or_reason, vertex_translation_summary,
+    StatsSource, StatsUnavailable, TranslationStats, program_translation_stats, program_words,
+    stage_translation_summary, translation_stats, translation_stats_or_reason,
+    vertex_translation_summary,
 };
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
