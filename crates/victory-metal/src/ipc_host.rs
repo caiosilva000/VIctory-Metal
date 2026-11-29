@@ -4818,7 +4818,7 @@ fn trailing_vertex_layout_offset(state: &[u8]) -> Option<usize> {
     use crate::macos::vertex_layout::{
         MAX_VERTEX_ATTRIBUTES, VERTEX_ATTRIBUTE_LEN, VERTEX_LAYOUT_HEADER_LEN, VERTEX_LAYOUT_MAGIC,
         VERTEX_LAYOUT_V2_TRAILER_LEN, VERTEX_LAYOUT_VERSION, VERTEX_LAYOUT_VERSION_1,
-        VERTEX_SLOT_LEN,
+        VERTEX_LAYOUT_VERSION_3, VERTEX_SLOT_LEN,
     };
     if state.len() < VERTEX_LAYOUT_HEADER_LEN {
         return None;
@@ -4839,7 +4839,12 @@ fn trailing_vertex_layout_offset(state: &[u8]) -> Option<usize> {
         let attributes_end = at + VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * count;
         let expected = match state[at + 4] {
             VERTEX_LAYOUT_VERSION_1 => attributes_end,
-            VERTEX_LAYOUT_VERSION => {
+            // Version 3 shares version 2's slot table; it only reinterprets a
+            // zero slot stride as dynamic. Reading it here is what keeps a v3
+            // guest layout from being replaced by the signature-derived fixed
+            // layout, which would reinstate the guessed stride this cycle
+            // removes.
+            VERTEX_LAYOUT_VERSION | VERTEX_LAYOUT_VERSION_3 => {
                 let Some(&slot_count) = state.get(attributes_end) else {
                     continue;
                 };
@@ -6303,6 +6308,36 @@ mod tests {
             prefix.len() + VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN
         );
         assert_eq!(trailing_vertex_layout_offset(&v1), Some(prefix.len()));
+
+        // A version 3 chunk (dynamic slot strides) is recognised at the same
+        // position: the slot table has version 2's shape and a zero stride
+        // means "the draw's binding decides".
+        use crate::macos::vertex_layout::{
+            VERTEX_LAYOUT_V2_TRAILER_LEN, VERTEX_LAYOUT_VERSION_3, VERTEX_SLOT_LEN,
+        };
+        let mut v3 = prefix.clone();
+        v3.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
+        v3.push(VERTEX_LAYOUT_VERSION_3);
+        v3.push(1);
+        v3.push(11);
+        v3.push(float3.code());
+        v3.extend_from_slice(&0u32.to_le_bytes());
+        v3.push(0);
+        v3.extend_from_slice(&0u32.to_le_bytes());
+        v3.push(1);
+        v3.push(0);
+        v3.extend_from_slice(&0u32.to_le_bytes());
+        v3.push(0);
+        v3.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            v3.len(),
+            prefix.len()
+                + VERTEX_LAYOUT_HEADER_LEN
+                + VERTEX_ATTRIBUTE_LEN
+                + VERTEX_LAYOUT_V2_TRAILER_LEN
+                + VERTEX_SLOT_LEN
+        );
+        assert_eq!(trailing_vertex_layout_offset(&v3), Some(prefix.len()));
 
         // A stray magic whose header does not span to the end is not a chunk.
         let mut stray = prefix;
