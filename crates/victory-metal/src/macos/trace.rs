@@ -4932,20 +4932,106 @@ pub struct PipelineVerdict {
     pub visibility_samples_passed: u64,
     /// Maximum `rt_nonzero_bytes_max` over the retained census rows.
     pub rt_nonzero_bytes_max: u64,
+    /// Cycle 31B: how many retained census rows carry a real attachment sample.
+    ///
+    /// A zero `rt_nonzero_bytes_max` beside `rt_sampled_rows == 0` is an
+    /// unmeasured value, never a measured zero: the two must never be read the
+    /// same way.
+    pub rt_sampled_rows: u64,
+    /// Cycle 31B: the pipeline whose sampled target held the most non-zero
+    /// bytes (ties broken by distinct pixels, then by the lower pipeline id).
+    /// `None` when no pipeline was sampled.
+    pub rt_max_pipeline: Option<u64>,
 }
 
 impl PipelineVerdict {
+    /// Whether at least one attachment sample was actually read.
+    pub fn rt_sampled(&self) -> bool {
+        self.rt_sampled_rows > 0
+    }
+
+    /// The fixed word the frame verdict publishes for the colour question.
+    ///
+    /// `unmeasured` is the only correct reading of a zero when no row carries a
+    /// sample; `measured_zero` says the attachment was read and held no
+    /// non-zero byte; `measured_nonzero` says colour reached at least one
+    /// sampled byte.
+    pub fn rt_verdict(&self) -> &'static str {
+        if !self.rt_sampled() {
+            RT_VERDICT_UNMEASURED
+        } else if self.rt_nonzero_bytes_max == 0 {
+            RT_VERDICT_MEASURED_ZERO
+        } else {
+            RT_VERDICT_MEASURED_NONZERO
+        }
+    }
+
     /// The aggregate as telemetry members (no surrounding braces).
     pub fn json_members(&self) -> String {
         format!(
             "\"drawing_pipelines\": {}, \"drawing_pipelines_armed\": {}, \
              \"visibility_armed_draws\": {}, \"visibility_samples_passed\": {}, \
-             \"rt_nonzero_bytes_max\": {}",
+             \"rt_nonzero_bytes_max\": {}, \"rt_sampled\": {}, \
+             \"rt_sampled_rows\": {}, \"rt_max_pipeline\": {}, \
+             \"rt_verdict\": \"{}\"",
             self.drawing_pipelines,
             self.drawing_pipelines_armed,
             self.visibility_armed_draws,
             self.visibility_samples_passed,
-            self.rt_nonzero_bytes_max
+            self.rt_nonzero_bytes_max,
+            self.rt_sampled(),
+            self.rt_sampled_rows,
+            self.rt_max_pipeline
+                .map_or_else(|| "null".to_string(), |id| id.to_string()),
+            self.rt_verdict()
+        )
+    }
+}
+
+/// Fixed verdict word: no attachment sample was read, so a zero is not a
+/// measurement.
+pub const RT_VERDICT_UNMEASURED: &str = "unmeasured";
+/// Fixed verdict word: the attachment was read and held no non-zero byte.
+pub const RT_VERDICT_MEASURED_ZERO: &str = "measured_zero";
+/// Fixed verdict word: the attachment was read and held non-zero bytes.
+pub const RT_VERDICT_MEASURED_NONZERO: &str = "measured_nonzero";
+
+/// The pass-sample counters the frame verdict publishes beside the pipeline
+/// aggregate.
+///
+/// They come from the encoder-state trace, not from the census, so a boot can
+/// say *why* a colour verdict is missing (no sample, a failure, or a named
+/// skip) instead of collapsing every case into zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateSampleVerdict {
+    /// Pass attachments the trace encoded and read.
+    pub sampled_passes: u64,
+    /// Samples that could not be encoded or read.
+    pub sample_failures: u64,
+    /// Samples deliberately not attempted, with the last fixed reason word.
+    pub sample_skips: u64,
+    /// Last skip's fixed reason word, or `none`.
+    pub skip_reason: &'static str,
+}
+
+impl Default for StateSampleVerdict {
+    fn default() -> Self {
+        Self {
+            sampled_passes: 0,
+            sample_failures: 0,
+            sample_skips: 0,
+            skip_reason: "none",
+        }
+    }
+}
+
+impl StateSampleVerdict {
+    /// The counters as telemetry members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        format!(
+            "\"pass_sampled_passes\": {}, \"pass_sample_failures\": {}, \
+             \"pass_sample_skips\": {}, \"pass_sample_skip_reason\": \"{}\"",
+            self.sampled_passes, self.sample_failures, self.sample_skips, self.skip_reason
         )
     }
 }
@@ -5003,6 +5089,11 @@ impl PipelineCensus {
     /// the aggregate says "nothing measured", the row says why.
     pub fn verdict(&self) -> PipelineVerdict {
         let mut verdict = PipelineVerdict::default();
+        // Cycle 31B: the sampled pipeline with the most non-zero bytes. The
+        // tie-breaks (distinct pixels, then the lower id) make the choice
+        // deterministic, and an all-zero boot still names the pipeline whose
+        // target the probe actually read.
+        let mut best: Option<(u64, u32, u64)> = None;
         for entry in self.entries.iter().take(MAX_PIPELINE_CENSUS) {
             let (armed_draws, samples) = entry.probe.as_ref().map_or((0, 0), |probe| {
                 (probe.visibility_draws, probe.visibility_samples_passed)
@@ -5013,6 +5104,27 @@ impl PipelineCensus {
                 verdict.visibility_samples_passed.saturating_add(samples);
             verdict.rt_nonzero_bytes_max =
                 verdict.rt_nonzero_bytes_max.max(entry.rt_nonzero_bytes_max);
+            if entry.rt_sampled {
+                verdict.rt_sampled_rows = verdict.rt_sampled_rows.saturating_add(1);
+                let candidate = (
+                    entry.rt_nonzero_bytes_max,
+                    entry.distinct_pixels_max,
+                    entry.pipeline_id,
+                );
+                let replace = match best {
+                    None => true,
+                    Some(seen) => {
+                        candidate.0 > seen.0
+                            || (candidate.0 == seen.0 && candidate.1 > seen.1)
+                            || (candidate.0 == seen.0
+                                && candidate.1 == seen.1
+                                && candidate.2 < seen.2)
+                    }
+                };
+                if replace {
+                    best = Some(candidate);
+                }
+            }
             if entry.draws.saturating_add(entry.draw_indexed) > 0 || entry.rt_sampled {
                 verdict.drawing_pipelines = verdict.drawing_pipelines.saturating_add(1);
                 if armed_draws > 0 {
@@ -5021,6 +5133,7 @@ impl PipelineCensus {
                 }
             }
         }
+        verdict.rt_max_pipeline = best.map(|(_, _, id)| id);
         verdict
     }
 
@@ -8103,6 +8216,346 @@ pub fn note_fragment_stage_inputs(pipeline_id: u64, inputs: FragmentStageInputs)
         stage: Some(inputs),
         ..FragmentProbeSlot::default()
     });
+}
+
+// ---------------------------------------------------------------------------
+// Cycle 31B: the draw-state probe (`draw_state_probe` in `telemetry.json`).
+//
+// The encode-time probe published blend/write/cull/viewport for *indexed* draws
+// only, so a title whose geometry arrives through `Draw` (including the rect
+// list expansion) had no state row at all: `p2` (4.4e9 samples) and `p3` (zero)
+// could not be compared state-for-state. This probe records the same row for
+// every draw kind: the compiled blend the pipeline was built with, the wire's
+// own declaration, whether they disagree, the depth compare/write/load/store in
+// force, the depth-clip flag, the viewport and the scissor.
+//
+// One bounded row per pipeline. Every field is a fixed word, a count or a
+// number the encoder was actually given; an absent value is `null` with the
+// reason word that says why.
+// ---------------------------------------------------------------------------
+
+/// Pipelines the draw-state probe publishes.
+pub const MAX_DRAW_STATE_ROWS: usize = 8;
+
+/// Hard cap on the serialised `draw_state_probe` member.
+pub const MAX_DRAW_STATE_JSON_BYTES: usize = 8 * 1024;
+
+/// Fixed source word: the value is the state the draw was encoded with.
+pub const DRAW_STATE_SOURCE_ENCODED: &str = "encoded";
+/// Fixed reason word: no draw of this pipeline was encoded with that state.
+pub const DRAW_STATE_REASON_NONE: &str = "none";
+/// Fixed reason word: no pipeline blend state was available for this draw.
+pub const DRAW_STATE_REASON_NO_ENCODED_BLEND: &str = "no_encoded_blend";
+/// Fixed reason word: the guest sent no `SetBlendState` under this pipeline.
+pub const DRAW_STATE_REASON_NO_WIRE_BLEND: &str = "no_wire_blend_state";
+/// Fixed reason word: no depth-stencil state was bound for this draw.
+pub const DRAW_STATE_REASON_NO_DEPTH: &str = "no_depth_state";
+/// Fixed reason word: no viewport command preceded this draw in its pass.
+pub const DRAW_STATE_REASON_NO_VIEWPORT: &str = "no_viewport";
+/// Fixed reason word: no scissor command preceded this draw in its pass.
+pub const DRAW_STATE_REASON_NO_SCISSOR: &str = "no_scissor";
+
+/// The depth decision one encoded draw ran with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawDepthFacts {
+    /// Whether the depth test was enabled.
+    pub enabled: bool,
+    /// Whether depth writes were enabled.
+    pub write: bool,
+    /// Fixed name of the compare function (`less`, `always`, …).
+    pub compare: &'static str,
+}
+
+/// The encoder state one draw was encoded with.
+///
+/// The producer fills this from the state it is about to hand Metal, so the row
+/// is a record of the encode and never a re-derivation from the guest's wire.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawStateRecord {
+    /// Command kind word: `draw`, `draw_instanced`, `draw_indexed` or
+    /// `draw_indexed_instanced`.
+    pub kind: &'static str,
+    /// Whether the draw named an index buffer.
+    pub indexed: bool,
+    /// Whether the pass expanded the draw from a rect list.
+    pub rect_list: bool,
+    /// The blend state the pipeline was built with.
+    pub compiled_blend: Option<FragmentBlendFactors>,
+    /// The blend state the wire declared with `SetBlendState`.
+    pub declared_blend: Option<FragmentBlendFactors>,
+    /// The depth decision in force.
+    pub depth: Option<DrawDepthFacts>,
+    /// Depth load action word of the pass.
+    pub depth_load: &'static str,
+    /// Depth store action word of the pass.
+    pub depth_store: &'static str,
+    /// `DepthClipEnable` of the rasterizer state in force.
+    pub depth_clip_enabled: bool,
+    /// `MTLViewport` in force, when one was set.
+    pub viewport: Option<[f64; 6]>,
+    /// `MTLScissorRect` in force, when one was set.
+    pub scissor: Option<[u32; 4]>,
+}
+
+/// One bounded draw-state row.
+#[derive(Debug, Clone, PartialEq)]
+struct DrawStateSlot {
+    pipeline_id: u64,
+    draws: u64,
+    indexed_draws: u64,
+    rect_list_draws: u64,
+    last_kind: &'static str,
+    compiled_blend: Option<FragmentBlendFactors>,
+    declared_blend: Option<FragmentBlendFactors>,
+    blend_mismatch_draws: u64,
+    depth: Option<DrawDepthFacts>,
+    depth_load: &'static str,
+    depth_store: &'static str,
+    depth_clip_enabled: bool,
+    viewport: Option<[f64; 6]>,
+    scissor: Option<[u32; 4]>,
+}
+
+impl Default for DrawStateSlot {
+    fn default() -> Self {
+        Self {
+            pipeline_id: 0,
+            draws: 0,
+            indexed_draws: 0,
+            rect_list_draws: 0,
+            last_kind: "none",
+            compiled_blend: None,
+            declared_blend: None,
+            blend_mismatch_draws: 0,
+            depth: None,
+            depth_load: "none",
+            depth_store: "none",
+            depth_clip_enabled: false,
+            viewport: None,
+            scissor: None,
+        }
+    }
+}
+
+/// The bounded draw-state ledger.
+#[derive(Default)]
+struct DrawStateLog {
+    rows: Vec<DrawStateSlot>,
+    omitted: u64,
+}
+
+static DRAW_STATE_LOG: OnceLock<Mutex<DrawStateLog>> = OnceLock::new();
+
+fn draw_state_log() -> &'static Mutex<DrawStateLog> {
+    DRAW_STATE_LOG.get_or_init(|| Mutex::new(DrawStateLog::default()))
+}
+
+/// Records the encoder state of one draw of `pipeline_id`.
+///
+/// One row per pipeline: counts accumulate, the state fields describe the most
+/// recent draw, and `blend_mismatch_draws` counts the draws whose compiled and
+/// declared blend both existed and disagreed. A pipeline past
+/// [`MAX_DRAW_STATE_ROWS`] is counted in `omitted`, never silently dropped.
+pub fn note_draw_state(pipeline_id: u64, record: &DrawStateRecord) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let mut log = draw_state_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let slot = if let Some(slot) = log
+        .rows
+        .iter_mut()
+        .find(|slot| slot.pipeline_id == pipeline_id)
+    {
+        slot
+    } else {
+        if log.rows.len() >= MAX_DRAW_STATE_ROWS {
+            log.omitted = log.omitted.saturating_add(1);
+            return;
+        }
+        log.rows.push(DrawStateSlot {
+            pipeline_id,
+            ..DrawStateSlot::default()
+        });
+        log.rows.last_mut().expect("the row was just pushed")
+    };
+    slot.draws = slot.draws.saturating_add(1);
+    if record.indexed {
+        slot.indexed_draws = slot.indexed_draws.saturating_add(1);
+    }
+    if record.rect_list {
+        slot.rect_list_draws = slot.rect_list_draws.saturating_add(1);
+    }
+    slot.last_kind = record.kind;
+    if let Some(compiled) = record.compiled_blend {
+        // A later compile under the same pipeline replaces the stored factors;
+        // `blend_mismatch_draws` keeps the count of disagreeing draws.
+        if let Some(declared) = record.declared_blend
+            && compiled != declared
+        {
+            slot.blend_mismatch_draws = slot.blend_mismatch_draws.saturating_add(1);
+        }
+        slot.compiled_blend = Some(compiled);
+    }
+    slot.declared_blend = record.declared_blend.or(slot.declared_blend);
+    slot.depth = record.depth.or(slot.depth);
+    slot.depth_load = record.depth_load;
+    slot.depth_store = record.depth_store;
+    slot.depth_clip_enabled = record.depth_clip_enabled;
+    slot.viewport = record.viewport;
+    slot.scissor = record.scissor;
+}
+
+/// Drops every draw-state row. Test-only.
+#[cfg(test)]
+fn reset_draw_state() {
+    let mut log = draw_state_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = DrawStateLog::default();
+}
+
+/// One blend-state side of the comparison as JSON.
+fn draw_state_blend_json(
+    state: Option<FragmentBlendFactors>,
+    source: &'static str,
+    absent_reason: &'static str,
+) -> String {
+    match state {
+        Some(state) => format!(
+            "{{\"known\": true, \"enabled\": {}, \"src_rgb\": \"{}\", \
+             \"dst_rgb\": \"{}\", \"rgb_op\": \"{}\", \"src_alpha\": \"{}\", \
+             \"dst_alpha\": \"{}\", \"alpha_op\": \"{}\", \
+             \"write_mask_wire\": {}, \"write_mask_mtl\": {}, \
+             \"source\": \"{}\", \"reason\": \"{}\"}}",
+            state.enabled,
+            state.src_rgb,
+            state.dst_rgb,
+            state.rgb_op,
+            state.src_alpha,
+            state.dst_alpha,
+            state.alpha_op,
+            state.write_mask,
+            state.mask_mtl(),
+            source,
+            DRAW_STATE_REASON_NONE,
+        ),
+        None => format!(
+            "{{\"known\": false, \"enabled\": null, \"src_rgb\": null, \
+             \"dst_rgb\": null, \"rgb_op\": null, \"src_alpha\": null, \
+             \"dst_alpha\": null, \"alpha_op\": null, \
+             \"write_mask_wire\": null, \"write_mask_mtl\": null, \
+             \"source\": \"{}\", \"reason\": \"{}\"}}",
+            source, absent_reason,
+        ),
+    }
+}
+
+/// One draw-state row as JSON.
+fn draw_state_row_json(row: &DrawStateSlot) -> String {
+    let depth = match row.depth {
+        Some(depth) => format!(
+            "{{\"known\": true, \"enabled\": {}, \"write\": {}, \"compare\": \"{}\", \
+             \"load\": \"{}\", \"store\": \"{}\"}}",
+            depth.enabled, depth.write, depth.compare, row.depth_load, row.depth_store,
+        ),
+        None => format!(
+            "{{\"known\": false, \"enabled\": null, \"write\": null, \
+             \"compare\": null, \"load\": \"{}\", \"store\": \"{}\", \
+             \"reason\": \"{}\"}}",
+            row.depth_load, row.depth_store, DRAW_STATE_REASON_NO_DEPTH,
+        ),
+    };
+    let viewport = match row.viewport {
+        Some(viewport) => {
+            let words = viewport
+                .iter()
+                .map(|value| json_f64(*value))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{words}]")
+        }
+        None => "null".to_string(),
+    };
+    let scissor = match row.scissor {
+        Some(scissor) => format!(
+            "{{\"x\": {}, \"y\": {}, \"width\": {}, \"height\": {}}}",
+            scissor[0], scissor[1], scissor[2], scissor[3]
+        ),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"pipeline_id\": {}, \"draws\": {}, \"indexed_draws\": {}, \
+         \"rect_list_draws\": {}, \"last_kind\": \"{}\", \
+         \"compiled_blend\": {}, \"declared_blend\": {}, \
+         \"blend_mismatch_draws\": {}, \"depth\": {}, \
+         \"depth_clip_enabled\": {}, \"viewport\": {}, \"scissor\": {}, \
+         \"source\": \"{}\"}}",
+        row.pipeline_id,
+        row.draws,
+        row.indexed_draws,
+        row.rect_list_draws,
+        row.last_kind,
+        draw_state_blend_json(
+            row.compiled_blend,
+            DRAW_STATE_SOURCE_ENCODED,
+            DRAW_STATE_REASON_NO_ENCODED_BLEND
+        ),
+        draw_state_blend_json(
+            row.declared_blend,
+            FRAGMENT_SOURCE_WIRE,
+            DRAW_STATE_REASON_NO_WIRE_BLEND
+        ),
+        row.blend_mismatch_draws,
+        depth,
+        row.depth_clip_enabled,
+        viewport,
+        scissor,
+        DRAW_STATE_SOURCE_ENCODED,
+    )
+}
+
+/// The `draw_state_probe` telemetry member: totals plus one row per pipeline.
+///
+/// Rows are sorted by pipeline id and trimmed whole from the end when the byte
+/// cap is reached, so the member is always one valid object and every trimmed
+/// row is counted in `omitted`.
+pub fn draw_state_probe_member() -> String {
+    let (mut rows, mut omitted) = {
+        let log = draw_state_log()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (log.rows.clone(), log.omitted)
+    };
+    rows.sort_by_key(|row| row.pipeline_id);
+    let mut keep = rows.len();
+    loop {
+        let body = rows[..keep]
+            .iter()
+            .map(draw_state_row_json)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let json = format!(
+            "\"draw_state_probe\": {{\"rows\": {}, \"omitted\": {}, \"pipelines\": [{body}]}}",
+            rows.len(),
+            omitted
+        );
+        if json.len() <= MAX_DRAW_STATE_JSON_BYTES || keep == 0 {
+            return json;
+        }
+        keep -= 1;
+        omitted = omitted.saturating_add(1);
+    }
+}
+
+/// JSON for one viewport number: `null` when it is not finite.
+fn json_f64(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.6}")
+    } else {
+        "null".to_string()
+    }
 }
 
 /// The fixed word of one `MTLPixelFormat` code, or `unknown`.
@@ -11568,9 +12021,225 @@ mod pipeline_census_tests {
         reset_pipeline_census();
     }
 
-    /// The RT sample ledger is bounded to 32 pipelines and never allocates a
-    /// row for pipeline id 0.
+    /// A zero RT byte count is only a colour verdict when a row was sampled.
+    ///
+    /// This is the combination Boot #62 published without a way to separate:
+    /// `rt_nonzero_bytes_max = 0` beside `rt_sampled = false` is *unmeasured*,
+    /// and the same zero beside a sampled row is a measured zero.
     #[test]
+    fn the_verdict_separates_an_unmeasured_zero_from_a_measured_one() {
+        reset_pipeline_census();
+        note_pipeline_work(&draw(3, 5, 0, 0));
+
+        let unmeasured = pipeline_census().verdict();
+        assert_eq!(unmeasured.rt_nonzero_bytes_max, 0);
+        assert_eq!(unmeasured.rt_sampled_rows, 0);
+        assert!(!unmeasured.rt_sampled());
+        assert_eq!(unmeasured.rt_max_pipeline, None);
+        assert_eq!(unmeasured.rt_verdict(), RT_VERDICT_UNMEASURED);
+        let json = unmeasured.json_members();
+        assert!(json.contains("\"rt_sampled\": false"), "{json}");
+        assert!(json.contains("\"rt_verdict\": \"unmeasured\""), "{json}");
+        assert!(json.contains("\"rt_max_pipeline\": null"), "{json}");
+
+        // A real sample that read zero is a different answer.
+        note_pipeline_rt_sample(3, 0, 0);
+        let measured = pipeline_census().verdict();
+        assert!(measured.rt_sampled());
+        assert_eq!(measured.rt_sampled_rows, 1);
+        assert_eq!(measured.rt_max_pipeline, Some(3));
+        assert_eq!(measured.rt_verdict(), RT_VERDICT_MEASURED_ZERO);
+        // A non-zero sample is the third answer, and names its pipeline.
+        note_pipeline_work(&draw(4, 5, 0, 0));
+        note_pipeline_rt_sample(4, 4096, 2);
+        let coloured = pipeline_census().verdict();
+        assert_eq!(coloured.rt_sampled_rows, 2);
+        assert_eq!(coloured.rt_max_pipeline, Some(4));
+        assert_eq!(coloured.rt_nonzero_bytes_max, 4096);
+        assert_eq!(coloured.rt_verdict(), RT_VERDICT_MEASURED_NONZERO);
+        reset_pipeline_census();
+    }
+
+    /// The draw-state probe publishes every field of one non-indexed draw, and
+    /// counts a compiled/declared blend mismatch.
+    ///
+    /// This is the row `p2` (passes) and `p3` (zero) are compared on, so each
+    /// requested field is pinned here: kind, compiled blend factors, the wire's
+    /// declaration, the mismatch counter, depth compare/write/load/store,
+    /// depth-clip, viewport and scissor.
+    #[test]
+    fn the_draw_state_probe_publishes_every_non_indexed_field() {
+        reset_draw_state();
+        let compiled = crate::wire_v3::BlendState {
+            independent_blend: false,
+            alpha_to_coverage: false,
+            attachments: vec![crate::wire_v3::BlendAttachment {
+                enable: true,
+                src_color: crate::wire_v3::BlendFactor::SrcAlpha,
+                dst_color: crate::wire_v3::BlendFactor::InvSrcAlpha,
+                color_op: crate::wire_v3::BlendOperation::Add,
+                src_alpha: crate::wire_v3::BlendFactor::One,
+                dst_alpha: crate::wire_v3::BlendFactor::Zero,
+                alpha_op: crate::wire_v3::BlendOperation::Add,
+                write_mask: 0b0111,
+            }],
+        };
+        // The wire declares a different destination factor, so the row must
+        // count one mismatch.
+        let declared = crate::wire_v3::BlendState {
+            attachments: vec![crate::wire_v3::BlendAttachment {
+                dst_color: crate::wire_v3::BlendFactor::Zero,
+                ..compiled.attachments[0]
+            }],
+            ..compiled.clone()
+        };
+        note_draw_state(
+            2,
+            &DrawStateRecord {
+                kind: "draw",
+                indexed: false,
+                rect_list: false,
+                compiled_blend: FragmentBlendFactors::from_wire(&compiled),
+                declared_blend: FragmentBlendFactors::from_wire(&declared),
+                depth: Some(DrawDepthFacts {
+                    enabled: true,
+                    write: true,
+                    compare: "less_equal",
+                }),
+                depth_load: "clear",
+                depth_store: "store",
+                depth_clip_enabled: false,
+                viewport: Some([0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0]),
+                scissor: Some([0, 0, 3840, 2160]),
+            },
+        );
+        // A second, agreeing draw under the same pipeline accumulates counts.
+        note_draw_state(
+            2,
+            &DrawStateRecord {
+                kind: "draw",
+                indexed: false,
+                rect_list: true,
+                compiled_blend: FragmentBlendFactors::from_wire(&compiled),
+                declared_blend: FragmentBlendFactors::from_wire(&compiled),
+                depth: Some(DrawDepthFacts {
+                    enabled: true,
+                    write: true,
+                    compare: "less_equal",
+                }),
+                depth_load: "clear",
+                depth_store: "store",
+                depth_clip_enabled: false,
+                viewport: Some([0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0]),
+                scissor: Some([0, 0, 3840, 2160]),
+            },
+        );
+
+        let json = draw_state_probe_member();
+        assert!(json.starts_with("\"draw_state_probe\": {"), "{json}");
+        for expected in [
+            "\"pipeline_id\": 2",
+            "\"draws\": 2",
+            "\"indexed_draws\": 0",
+            "\"rect_list_draws\": 1",
+            "\"compiled_blend\": {\"known\": true, \"enabled\": true",
+            "\"src_rgb\": \"src_alpha\"",
+            "\"dst_rgb\": \"inv_src_alpha\"",
+            "\"rgb_op\": \"add\"",
+            "\"src_alpha\": \"one\"",
+            "\"dst_alpha\": \"zero\"",
+            "\"alpha_op\": \"add\"",
+            "\"write_mask_wire\": 7",
+            "\"write_mask_mtl\": 14",
+            "\"declared_blend\": {\"known\": true, \"enabled\": true",
+            "\"blend_mismatch_draws\": 1",
+            "\"depth\": {\"known\": true, \"enabled\": true, \"write\": true, \
+             \"compare\": \"less_equal\", \"load\": \"clear\", \"store\": \"store\"}",
+            "\"depth_clip_enabled\": false",
+            "\"viewport\": [0.000000,0.000000,3840.000000,2160.000000,0.000000,1.000000]",
+            "\"scissor\": {\"x\": 0, \"y\": 0, \"width\": 3840, \"height\": 2160}",
+            "\"source\": \"encoded\"",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        // `last_kind` names the most recent draw's kind.
+        assert!(json.contains("\"last_kind\": \"draw\""), "{json}");
+        reset_draw_state();
+    }
+
+    /// A pipeline with no measured blend or depth publishes `null` and a
+    /// reason, never a zero that reads as a measurement.
+    #[test]
+    fn an_unmeasured_draw_state_publishes_a_reason_not_a_zero() {
+        reset_draw_state();
+        note_draw_state(
+            5,
+            &DrawStateRecord {
+                kind: "draw_indexed",
+                indexed: true,
+                rect_list: false,
+                compiled_blend: None,
+                declared_blend: None,
+                depth: None,
+                depth_load: "none",
+                depth_store: "none",
+                depth_clip_enabled: true,
+                viewport: None,
+                scissor: None,
+            },
+        );
+        let json = draw_state_probe_member();
+        for expected in [
+            "\"indexed_draws\": 1",
+            "\"last_kind\": \"draw_indexed\"",
+            "\"compiled_blend\": {\"known\": false, \"enabled\": null",
+            "\"reason\": \"no_encoded_blend\"",
+            "\"declared_blend\": {\"known\": false, \"enabled\": null",
+            "\"reason\": \"no_wire_blend_state\"",
+            "\"blend_mismatch_draws\": 0",
+            "\"depth\": {\"known\": false, \"enabled\": null, \"write\": null, \
+             \"compare\": null, \"load\": \"none\", \"store\": \"none\", \
+             \"reason\": \"no_depth_state\"}",
+            "\"viewport\": null",
+            "\"scissor\": null",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        assert!(json.len() <= MAX_DRAW_STATE_JSON_BYTES, "{json}");
+        reset_draw_state();
+    }
+
+    /// The draw-state ledger is bounded to eight rows and counts the rest.
+    #[test]
+    fn the_draw_state_ledger_is_bounded() {
+        reset_draw_state();
+        for pipeline_id in 1..=10u64 {
+            note_draw_state(
+                pipeline_id,
+                &DrawStateRecord {
+                    kind: "draw",
+                    indexed: false,
+                    rect_list: false,
+                    compiled_blend: None,
+                    declared_blend: None,
+                    depth: None,
+                    depth_load: "none",
+                    depth_store: "none",
+                    depth_clip_enabled: false,
+                    viewport: None,
+                    scissor: None,
+                },
+            );
+        }
+        let json = draw_state_probe_member();
+        assert!(json.contains("\"rows\": 8"), "{json}");
+        assert!(json.contains("\"omitted\": 2"), "{json}");
+        assert!(json.len() <= MAX_DRAW_STATE_JSON_BYTES, "{json}");
+        reset_draw_state();
+    }
+
+    /// The RT sample ledger is bounded to 32 pipelines and never allocates a
+    /// row for pipeline id 0.    #[test]
     fn rt_samples_are_bounded_and_ignore_pipeline_zero() {
         reset_pipeline_census();
         note_pipeline_rt_sample(0, 1, 1);

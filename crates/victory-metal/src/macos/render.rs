@@ -70,6 +70,10 @@ const MTL_LOAD_ACTION_DONT_CARE: usize = 0;
 const MTL_STORE_ACTION_STORE: usize = 1;
 /// `MTLStoreActionDontCare`.
 const MTL_STORE_ACTION_DONT_CARE: usize = 0;
+/// `MTLStoreActionMultisampleResolve`: resolves and discards the samples.
+const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: usize = 2;
+/// `MTLStoreActionStoreAndMultisampleResolve`: resolves and keeps the samples.
+const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: usize = 3;
 /// `MTLBarrierScopeBuffers`.
 pub(crate) const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
 /// `MTLBarrierScopeTextures`.
@@ -1709,11 +1713,19 @@ impl<'a> RenderEncoder<'a> {
     fn finish_state_trace(&mut self) {
         if let Some(pass) = self.state_trace.take() {
             let pipeline_id = self.trace_pipeline_id;
-            let sample = if pass.draws() > 0 && state_trace::should_sample_pipeline(pipeline_id) {
-                self.encode_state_sample(pass.sample(), pipeline_id)
+            let wanted = pass.draws() > 0 && state_trace::should_sample_pipeline(pipeline_id);
+            let sample = if wanted {
+                self.encode_state_sample(pass.sample_targets(), pipeline_id)
             } else {
                 None
             };
+            // A `DontCare` colour attachment that a later pass samples has no
+            // defined contents. Counting the pair is a named defect: the
+            // sample plan skips the read, and the counter says why the colour
+            // verdict for this pass is unmeasured rather than zero.
+            if wanted && pass.color_store() == Some(MTL_STORE_ACTION_DONT_CARE) {
+                state_trace::note_color_store_dont_care_sampled();
+            }
             state_trace::finish(pass, sample, pipeline_id);
         }
     }
@@ -1721,14 +1733,55 @@ impl<'a> RenderEncoder<'a> {
     /// Encodes one 4x4 corner and one 4x4 centre block of colour attachment 0
     /// into a shared buffer, so the report can read it once the command buffer
     /// completes without ever blocking the render thread.
+    ///
+    /// The read addresses the subresource the pass rendered into (mip level,
+    /// array slice) and never reads multisample storage as single-sample
+    /// pixels: a multisampled attachment is read from the pass's own resolve
+    /// texture, or resolved into a single-sample scratch first. A subresource
+    /// that cannot be read is a named skip, never a zero byte count.
     fn encode_state_sample(
         &mut self,
-        target: Option<state_trace::SampleTarget>,
+        targets: Option<state_trace::PassSample>,
         pipeline_id: u64,
     ) -> Option<state_trace::PendingSample> {
-        let target = target?;
-        let Some(row) = state_trace::sample_row_bytes(&target) else {
-            state_trace::note_sample_failure("attachment format is not sampleable");
+        let targets = targets?;
+        let target = targets.target;
+        let plan = state_trace::sample_plan(
+            target.sample_count,
+            targets.store,
+            targets.resolve.is_some(),
+            target.bytes_per_texel,
+            target.width,
+            target.height,
+        );
+        let (source, scratch) = match plan {
+            state_trace::SamplePlan::Direct => (target, 0usize),
+            state_trace::SamplePlan::Resolved => match targets.resolve {
+                Some(resolve) => (resolve, 0usize),
+                // `sample_plan` only answers `Resolved` when the descriptor
+                // names a resolve texture; this arm keeps a missing one a named
+                // skip instead of a silent no-op.
+                None => {
+                    state_trace::note_sample_skip(state_trace::SAMPLE_SKIP_MSAA_NO_RESOLVE);
+                    return None;
+                }
+            },
+            state_trace::SamplePlan::ResolveToScratch => {
+                match self.resolve_msaa_to_scratch(target) {
+                    Some(scratch) => (scratch, scratch.texture as usize),
+                    None => {
+                        state_trace::note_sample_skip(state_trace::SAMPLE_SKIP_RESOLVE_FAILED);
+                        return None;
+                    }
+                }
+            }
+            state_trace::SamplePlan::Skip(reason) => {
+                state_trace::note_sample_skip(reason);
+                return None;
+            }
+        };
+        let Some(row) = state_trace::sample_row_bytes(&source) else {
+            state_trace::note_sample_skip(state_trace::SAMPLE_SKIP_FORMAT);
             return None;
         };
         let Some(block) = row.checked_mul(state_trace::SAMPLE_EDGE as usize) else {
@@ -1743,6 +1796,7 @@ impl<'a> RenderEncoder<'a> {
         // read the buffer after the command buffer completes.
         let buffer = unsafe { objc::msg_send_new_buffer(self.transport.device_raw(), len, 0) };
         if buffer.is_null() {
+            release_scratch(scratch);
             state_trace::note_sample_failure("sample buffer allocation failed");
             return None;
         }
@@ -1752,6 +1806,7 @@ impl<'a> RenderEncoder<'a> {
         if blit.is_null() {
             // SAFETY: `buffer` was just retained by `newBufferWithLength:`.
             unsafe { objc::msg_send_void_0(buffer, objc::sel(c"release")) };
+            release_scratch(scratch);
             state_trace::note_sample_failure("blit encoder unavailable");
             return None;
         }
@@ -1763,16 +1818,37 @@ impl<'a> RenderEncoder<'a> {
         };
         let corner = MTLOrigin { x: 0, y: 0, z: 0 };
         let centre = MTLOrigin {
-            x: (target.width / 2 - edge / 2) as usize,
-            y: (target.height / 2 - edge / 2) as usize,
+            x: (source.width / 2 - edge / 2) as usize,
+            y: (source.height / 2 - edge / 2) as usize,
             z: 0,
         };
-        // SAFETY: `blit` is a live blit encoder, `target.texture` is a live
-        // attachment texture at least `SAMPLE_EDGE` square, and `buffer` holds
-        // two blocks with a row pitch that exactly covers one block row.
+        // SAFETY: `blit` is a live blit encoder, `source.texture` is a live
+        // attachment texture at least `SAMPLE_EDGE` square at the level/slice
+        // it names, and `buffer` holds two blocks with a row pitch that exactly
+        // covers one block row.
         unsafe {
-            msg_send_copy_texture_to_buffer(blit, target.texture, corner, size, buffer, 0, row);
-            msg_send_copy_texture_to_buffer(blit, target.texture, centre, size, buffer, block, row);
+            msg_send_copy_texture_to_buffer(
+                blit,
+                source.texture,
+                corner,
+                size,
+                buffer,
+                0,
+                row,
+                source.level,
+                source.slice,
+            );
+            msg_send_copy_texture_to_buffer(
+                blit,
+                source.texture,
+                centre,
+                size,
+                buffer,
+                block,
+                row,
+                source.level,
+                source.slice,
+            );
             objc::msg_send_void_0(blit, objc::sel(c"endEncoding"));
         }
         // SAFETY: `cb` is live; the extra retain keeps it alive until the
@@ -1781,16 +1857,92 @@ impl<'a> RenderEncoder<'a> {
         if retained.is_null() {
             // SAFETY: `buffer` was just retained by `newBufferWithLength:`.
             unsafe { objc::msg_send_void_0(buffer, objc::sel(c"release")) };
+            release_scratch(scratch);
             state_trace::note_sample_failure("command buffer retain failed");
             return None;
+        }
+        if scratch != 0 {
+            state_trace::note_msaa_resolve();
         }
         Some(state_trace::PendingSample {
             cb: retained as usize,
             buffer: buffer as usize,
+            scratch,
             len,
             block,
             pipeline_id,
         })
+    }
+
+    /// Resolves a multisampled attachment into a fresh single-sample texture.
+    ///
+    /// Metal has no resolve on the blit encoder, so the resolve is a render
+    /// pass store action (`blit::encode_resolve`). The scratch is sized to the
+    /// sampled level's extent, in the attachment's own pixel format, and is
+    /// held by the pending sample until its command buffer completes.
+    fn resolve_msaa_to_scratch(
+        &mut self,
+        target: state_trace::SampleTarget,
+    ) -> Option<state_trace::SampleTarget> {
+        let _pool = AutoreleasePool::new();
+        let descriptor = match texture_2d_descriptor(
+            target.pixel_format,
+            target.width as usize,
+            target.height as usize,
+        ) {
+            Ok(descriptor) => descriptor,
+            Err(_) => return None,
+        };
+        // SAFETY: `descriptor` is a live texture descriptor and every value is
+        // a documented `MTLStorageMode`/`MTLTextureUsage` encoding. A resolve
+        // destination is a render target; private storage keeps it off the CPU
+        // and the following blit reads it on the GPU.
+        unsafe {
+            msg_send_void_usize(
+                descriptor,
+                objc::sel(c"setStorageMode:"),
+                MTL_STORAGE_MODE_PRIVATE,
+            );
+            msg_send_void_usize(
+                descriptor,
+                objc::sel(c"setUsage:"),
+                MTL_TEXTURE_USAGE_RENDER_TARGET,
+            );
+        }
+        // SAFETY: `device` is live, `descriptor` is a live descriptor owned by
+        // this pool, and `newTextureWithDescriptor:` returns a retained texture.
+        let raw = unsafe {
+            objc::msg_send_id_1(
+                self.transport.device_raw(),
+                objc::sel(c"newTextureWithDescriptor:"),
+                descriptor,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        let source = crate::macos::blit::TextureSubresourceRef {
+            texture: target.texture,
+            slice: target.slice,
+            level: target.level,
+        };
+        let destination = crate::macos::blit::TextureSubresourceRef {
+            texture: raw,
+            slice: 0,
+            level: 0,
+        };
+        if crate::macos::blit::encode_resolve(self.cb, source, destination).is_err() {
+            // SAFETY: `raw` was just retained by `newTextureWithDescriptor:`.
+            unsafe { objc::msg_send_void_0(raw, objc::sel(c"release")) };
+            return None;
+        }
+        Some(state_trace::SampleTarget::of(
+            raw,
+            target.width,
+            target.height,
+            0,
+            0,
+        ))
     }
 
     /// Raw `MTLRenderCommandEncoder`, or null before the first binding.
@@ -3342,6 +3494,7 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
     let mut color_load = 0usize;
     let mut color_store = 0usize;
     let mut sample = None;
+    let mut resolve = None;
     for index in 0..MAX_COLOR_ATTACHMENTS {
         // SAFETY: `attachments` is the colour attachment array and `index` is
         // below the declared 1..=8 limit.
@@ -3370,12 +3523,27 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
                 if let Some(parsed) = parsed
                     && parsed.is_color()
                 {
-                    sample = Some(state_trace::SampleTarget {
-                        texture,
-                        width: objc::msg_send_usize_0(texture, objc::sel(c"width")) as u32,
-                        height: objc::msg_send_usize_0(texture, objc::sel(c"height")) as u32,
-                        bytes_per_texel: parsed.bytes_per_texel(),
-                    });
+                    // Cycle 31: the sample addresses the subresource the pass
+                    // rendered into, not level 0 slice 0, and carries the
+                    // texture's sample count so a multisampled attachment is
+                    // never read as single-sample storage.
+                    let width = objc::msg_send_usize_0(texture, objc::sel(c"width")) as u32;
+                    let height = objc::msg_send_usize_0(texture, objc::sel(c"height")) as u32;
+                    let level = objc::msg_send_usize_0(attachment, objc::sel(c"level"));
+                    let slice = objc::msg_send_usize_0(attachment, objc::sel(c"slice"));
+                    sample = Some(state_trace::SampleTarget::of(
+                        texture, width, height, level, slice,
+                    ));
+                    let resolved = objc::msg_send_id_0(attachment, objc::sel(c"resolveTexture"));
+                    if !resolved.is_null() {
+                        let rwidth = objc::msg_send_usize_0(resolved, objc::sel(c"width")) as u32;
+                        let rheight = objc::msg_send_usize_0(resolved, objc::sel(c"height")) as u32;
+                        let rlevel = objc::msg_send_usize_0(attachment, objc::sel(c"resolveLevel"));
+                        let rslice = objc::msg_send_usize_0(attachment, objc::sel(c"resolveSlice"));
+                        resolve = Some(state_trace::SampleTarget::of(
+                            resolved, rwidth, rheight, rlevel, rslice,
+                        ));
+                    }
                 }
             }
         }
@@ -3407,6 +3575,7 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
         depth_load,
         depth_format,
         sample,
+        resolve,
     })
 }
 
@@ -3702,6 +3871,8 @@ fn read_back_texture(transport: &DirectMetalTransport, target: &RenderTarget) ->
             buffer.as_raw(),
             0,
             bytes_per_row,
+            0,
+            0,
         );
         objc::msg_send_void_0(enc, objc::sel(c"endEncoding"));
         objc::msg_send_void_0(cb, objc::sel(c"commit"));
@@ -4917,6 +5088,8 @@ unsafe fn msg_send_copy_texture_to_buffer(
     buffer: objc::Id,
     buffer_offset: usize,
     bytes_per_row: usize,
+    source_level: usize,
+    source_slice: usize,
 ) {
     type Fn = unsafe extern "C" fn(
         objc::Id,
@@ -4932,7 +5105,8 @@ unsafe fn msg_send_copy_texture_to_buffer(
         usize,
     );
     // SAFETY: Caller supplies a live blit encoder and live Metal objects. The
-    // per-image stride is `0` for a single level-0 image.
+    // per-image stride is `0` for a single 2D image; `source_level` and
+    // `source_slice` address exactly the subresource the pass rendered into.
     let f: Fn = unsafe { mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
     // SAFETY: `f` matches the selector's documented argument layout.
     unsafe {
@@ -4940,8 +5114,8 @@ unsafe fn msg_send_copy_texture_to_buffer(
             enc,
             objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
             texture,
-            0,
-            0,
+            source_slice,
+            source_level,
             origin,
             size,
             buffer,
@@ -4950,6 +5124,17 @@ unsafe fn msg_send_copy_texture_to_buffer(
             0,
         )
     }
+}
+
+/// Releases a scratch texture the multisample sample path created, if any.
+fn release_scratch(handle: usize) {
+    if handle == 0 {
+        return;
+    }
+    let texture = handle as objc::Id;
+    // SAFETY: `handle` is a texture this process retained with
+    // `newTextureWithDescriptor:` and has not released yet.
+    unsafe { objc::msg_send_void_0(texture, objc::sel(c"release")) };
 }
 
 /// Opt-in, bounded trace of the encoder state a render pass runs with.
@@ -5080,18 +5265,82 @@ pub mod state_trace {
         }
     }
 
-    /// The colour attachment a pass samples after its encoder.
+    /// One colour subresource a pass can sample after its encoder.
+    ///
+    /// A pass renders into one mip level and array slice of a texture that can
+    /// be multisampled. Reading level 0 of a level-N attachment, or reading
+    /// multisample storage as if it were single-sample, produces zeros that
+    /// look like a colour verdict, so every field the reader needs to address
+    /// the *rendered* subresource is carried here.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct SampleTarget {
         /// Live `id<MTLTexture>` owned by the device registry for this
         /// submission.
         pub texture: objc::Id,
-        /// Attachment width in texels.
+        /// Texels of the sampled mip level along x (never the level-0 width).
         pub width: u32,
-        /// Attachment height in texels.
+        /// Texels of the sampled mip level along y (never the level-0 height).
         pub height: u32,
         /// Bytes per texel of the attachment format.
         pub bytes_per_texel: u32,
+        /// `MTLPixelFormat` code of the subresource, needed to build a
+        /// single-sample resolve destination of the same format.
+        pub pixel_format: usize,
+        /// Mip level the attachment descriptor names.
+        pub level: usize,
+        /// Array slice the attachment descriptor names.
+        pub slice: usize,
+        /// `MTLTexture.sampleCount` of the subresource (`1` when resolved).
+        pub sample_count: u32,
+    }
+
+    impl SampleTarget {
+        /// One subresource of `texture`, sized to `level`'s extent.
+        ///
+        /// `width`/`height` are the texture's level-0 extent, so the sampled
+        /// extent is `>> level`, floored at one texel. A level outside the
+        /// texture is clamped rather than shifting by more than the word.
+        pub(crate) fn of(
+            texture: objc::Id,
+            width: u32,
+            height: u32,
+            level: usize,
+            slice: usize,
+        ) -> Self {
+            let shift = u32::try_from(level).unwrap_or(u32::MAX).min(31);
+            // SAFETY: `texture` is a live `MTLTexture`; both properties are
+            // immutable `NSUInteger` fields.
+            let (pixel_format, sample_count) = unsafe {
+                (
+                    objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat")),
+                    objc::msg_send_usize_0(texture, objc::sel(c"sampleCount")),
+                )
+            };
+            let format = PixelFormat::from_mtl_pixel_format(pixel_format);
+            Self {
+                texture,
+                width: (width >> shift).max(1),
+                height: (height >> shift).max(1),
+                bytes_per_texel: format.map_or(0, |format| format.bytes_per_texel()),
+                pixel_format,
+                level,
+                slice,
+                sample_count: u32::try_from(sample_count).unwrap_or(0),
+            }
+        }
+    }
+
+    /// What one pass offers the after-pass sample: the attachment's own
+    /// subresource, the descriptor's resolve texture (when it names one), and
+    /// the store action that decides whether either still holds colour.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct PassSample {
+        /// Colour attachment 0's rendered subresource.
+        pub target: SampleTarget,
+        /// The descriptor's `resolveTexture`, when it names one.
+        pub resolve: Option<SampleTarget>,
+        /// `MTLStoreAction` of colour attachment 0.
+        pub store: usize,
     }
 
     /// Attachment state read back from the live `MTLRenderPassDescriptor`.
@@ -5103,7 +5352,7 @@ pub mod state_trace {
         pub color_format: Option<PixelFormat>,
         /// `MTLLoadAction` of colour attachment 0 (`0..=2`).
         pub color_load: usize,
-        /// `MTLStoreAction` of colour attachment 0 (`0..=1`).
+        /// `MTLStoreAction` of colour attachment 0 (`0..=4`).
         pub color_store: usize,
         /// Whether the pass carries a depth attachment.
         pub depth_attachment: bool,
@@ -5111,8 +5360,102 @@ pub mod state_trace {
         pub depth_load: usize,
         /// `MTLPixelFormat` of the depth attachment (`0` when absent).
         pub depth_format: usize,
-        /// Colour attachment 0, when it can be sampled cheaply.
+        /// Colour attachment 0's own subresource, when its format is cheap to
+        /// read back.
         pub sample: Option<SampleTarget>,
+        /// The descriptor's `resolveTexture` for colour attachment 0, when the
+        /// pass already resolved its multisample storage into one.
+        pub resolve: Option<SampleTarget>,
+    }
+
+    /// What the frame probe may read after a pass, and how.
+    ///
+    /// The decision is pure: it reads the numbers the descriptor and its
+    /// attachment texture expose and names one of four outcomes. A
+    /// multisampled attachment is never read as single-sample storage.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum SamplePlan {
+        /// Read the attachment's own subresource: it is single-sample.
+        Direct,
+        /// Read the pass's own resolve texture: it already holds the resolved
+        /// colour and the multisample storage is not preserved.
+        Resolved,
+        /// Resolve the multisample attachment into a single-sample scratch,
+        /// then read that.
+        ResolveToScratch,
+        /// The subresource cannot be read. The word names why, so the skip is
+        /// never published as a zero byte count.
+        Skip(&'static str),
+    }
+
+    /// Fixed skip word: the attachment is smaller than one sample block.
+    pub const SAMPLE_SKIP_EXTENT: &str = "sample_extent_too_small";
+    /// Fixed skip word: the pixel format has no 4/8-byte readback form.
+    pub const SAMPLE_SKIP_FORMAT: &str = "sample_format_unsupported";
+    /// Fixed skip word: a multisampled attachment whose pass discards it, so
+    /// nothing is left to read.
+    pub const SAMPLE_SKIP_MSAA_DONT_CARE: &str = "msaa_dont_care_store";
+    /// Fixed skip word: a multisampled attachment whose pass resolved it into
+    /// a texture the descriptor does not name.
+    pub const SAMPLE_SKIP_MSAA_NO_RESOLVE: &str = "msaa_no_resolve_path";
+    /// Fixed skip word: the pass stores its colour attachment `DontCare`, so
+    /// the attachment's contents after the pass are undefined.
+    pub const SAMPLE_SKIP_COLOR_DONT_CARE: &str = "color_store_dont_care";
+    /// Fixed skip word: the multisample resolve could not be encoded.
+    pub const SAMPLE_SKIP_RESOLVE_FAILED: &str = "msaa_resolve_failed";
+
+    /// Decides how one colour attachment is read after its pass.
+    ///
+    /// `store` is the attachment's `MTLStoreAction`, `has_resolve` whether the
+    /// descriptor names a `resolveTexture`, and `bytes_per_texel`/extent the
+    /// shape the readback blit needs. A single-sample attachment is read in
+    /// place; a multisampled one is read from its resolve texture when the
+    /// pass produced one, resolved into a scratch texture when the pass kept
+    /// its samples, and skipped by name otherwise.
+    pub(crate) fn sample_plan(
+        sample_count: u32,
+        store: usize,
+        has_resolve: bool,
+        bytes_per_texel: u32,
+        width: u32,
+        height: u32,
+    ) -> SamplePlan {
+        if width < SAMPLE_EDGE || height < SAMPLE_EDGE {
+            return SamplePlan::Skip(SAMPLE_SKIP_EXTENT);
+        }
+        if !matches!(bytes_per_texel, 4 | 8) {
+            return SamplePlan::Skip(SAMPLE_SKIP_FORMAT);
+        }
+        if sample_count <= 1 {
+            if store == super::MTL_STORE_ACTION_DONT_CARE {
+                // A single-sample `DontCare` attachment's contents after the
+                // pass are undefined; reading them would publish undefined
+                // memory as a colour verdict.
+                return SamplePlan::Skip(SAMPLE_SKIP_COLOR_DONT_CARE);
+            }
+            return SamplePlan::Direct;
+        }
+        match store {
+            // The samples were kept, so the host can resolve them itself.
+            super::MTL_STORE_ACTION_STORE => SamplePlan::ResolveToScratch,
+            super::MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE => {
+                if has_resolve {
+                    SamplePlan::Resolved
+                } else {
+                    SamplePlan::ResolveToScratch
+                }
+            }
+            // The samples were resolved and then discarded: only the resolve
+            // texture holds the colour.
+            super::MTL_STORE_ACTION_MULTISAMPLE_RESOLVE => {
+                if has_resolve {
+                    SamplePlan::Resolved
+                } else {
+                    SamplePlan::Skip(SAMPLE_SKIP_MSAA_NO_RESOLVE)
+                }
+            }
+            _ => SamplePlan::Skip(SAMPLE_SKIP_MSAA_DONT_CARE),
+        }
     }
 
     /// Encoder state accumulated for one pass.
@@ -5133,13 +5476,16 @@ pub mod state_trace {
 
     /// A retained pass attachment sample that has not completed yet.
     ///
-    /// The two handles are stored as `usize` because the process-wide report is
+    /// The handles are stored as `usize` because the process-wide report is
     /// a `Sync` static and a raw Objective-C pointer is not `Send`.
     pub(crate) struct PendingSample {
         /// Retained `MTLCommandBuffer` whose completion gates the read.
         pub(crate) cb: usize,
         /// Retained shared `MTLBuffer` holding the two sample blocks.
         pub(crate) buffer: usize,
+        /// Retained single-sample resolve scratch the sample read from, or `0`
+        /// when the attachment was read in place.
+        pub(crate) scratch: usize,
         /// Bytes in `buffer` (`SAMPLE_BLOCKS * SAMPLE_EDGE^2 * bytes_per_texel`).
         pub(crate) len: usize,
         /// Bytes of one block.
@@ -5162,6 +5508,7 @@ pub mod state_trace {
                 // exactly once here.
                 unsafe { objc::msg_send_void_0(buffer, objc::sel(c"release")) };
             }
+            crate::macos::render::release_scratch(self.scratch);
         }
     }
 
@@ -5282,6 +5629,18 @@ pub mod state_trace {
         pub pass_samples_pending: u64,
         /// Samples that could not be encoded or read.
         pub pass_sample_failures: u64,
+        /// Samples deliberately not attempted because the subresource could not
+        /// be read. A skip is never a zero byte count.
+        pub pass_sample_skips: u64,
+        /// The last skip's fixed reason word, or `none` when nothing skipped.
+        pub pass_sample_skip_reason: &'static str,
+        /// Multisampled attachments resolved into a single-sample scratch
+        /// before the read.
+        pub pass_msaa_resolves: u64,
+        /// Drawn passes whose colour attachment stored `DontCare` and that the
+        /// sample ledger reached. The pair is a named defect: the attachment's
+        /// contents after the pass are undefined.
+        pub color_store_dont_care_sampled: u64,
         /// Last bounded pass summary (a pass with at least one draw).
         pub last_pass: Option<PassLine>,
         /// Latest bounded failure reason.
@@ -5345,6 +5704,10 @@ pub mod state_trace {
                     "\"pass_centre_nonzero\": {}, ",
                     "\"pass_samples_pending\": {}, ",
                     "\"pass_sample_failures\": {}, ",
+                    "\"pass_sample_skips\": {}, ",
+                    "\"pass_sample_skip_reason\": \"{}\", ",
+                    "\"pass_msaa_resolves\": {}, ",
+                    "\"color_store_dont_care_sampled\": {}, ",
                     "\"last_pass\": {}, ",
                     "\"failure\": {}",
                     "}}"
@@ -5392,6 +5755,10 @@ pub mod state_trace {
                 self.pass_centre_nonzero,
                 self.pass_samples_pending,
                 self.pass_sample_failures,
+                self.pass_sample_skips,
+                self.pass_sample_skip_reason,
+                self.pass_msaa_resolves,
+                self.color_store_dont_care_sampled,
                 last_pass,
                 failure
             )
@@ -5429,6 +5796,10 @@ pub mod state_trace {
         pass_corner_nonzero: u64,
         pass_centre_nonzero: u64,
         pass_sample_failures: u64,
+        pass_sample_skips: u64,
+        last_skip: Option<&'static str>,
+        pass_msaa_resolves: u64,
+        color_store_dont_care_sampled: u64,
         failure: Option<String>,
         last_pass: Option<PassLine>,
         /// Distinct pipeline ids whose pass was sampled (bounded).
@@ -5773,9 +6144,19 @@ pub mod state_trace {
             self.draws
         }
 
-        /// The colour attachment this pass can sample.
-        pub(crate) fn sample(&self) -> Option<SampleTarget> {
-            self.info.sample
+        /// The colour subresource this pass can sample, its resolve texture and
+        /// the store action that decides whether either holds defined colour.
+        pub(crate) fn sample_targets(&self) -> Option<PassSample> {
+            self.info.sample.map(|target| PassSample {
+                target,
+                resolve: self.info.resolve,
+                store: self.info.color_store,
+            })
+        }
+
+        /// `MTLStoreAction` of the pass's first colour attachment.
+        pub(crate) fn color_store(&self) -> Option<usize> {
+            (self.info.color_attachments > 0).then_some(self.info.color_store)
         }
 
         /// Records which depth state the encoder carries.
@@ -5870,6 +6251,51 @@ pub mod state_trace {
         }
         with_global(|global| global.pass_sample_failures += 1);
         note_failure(message);
+    }
+
+    /// Records a sample the probe deliberately did not attempt.
+    ///
+    /// `reason` is one of the fixed `SAMPLE_SKIP_*` words. A skip is not a
+    /// failure to encode and not a measurement: it is counted on its own so a
+    /// subresource the host could not read can never be published as a zero
+    /// byte count.
+    pub(crate) fn note_sample_skip(reason: &'static str) {
+        if !enabled() {
+            return;
+        }
+        with_global(|global| {
+            global.pass_sample_skips = global.pass_sample_skips.saturating_add(1);
+            global.last_skip = Some(reason);
+        });
+    }
+
+    /// Records one multisampled attachment resolved into a single-sample
+    /// scratch before its read.
+    pub(crate) fn note_msaa_resolve() {
+        if !enabled() {
+            return;
+        }
+        with_global(|global| {
+            global.pass_msaa_resolves = global.pass_msaa_resolves.saturating_add(1);
+        });
+    }
+
+    /// Records a drawn pass whose `DontCare` colour attachment the sample
+    /// ledger reached.
+    ///
+    /// `DontCare` means the attachment's contents after the pass are
+    /// undefined, so a later sample of it is a named defect: the counter says
+    /// the colour verdict for that pass is unmeasured, and the sample plan
+    /// records the reason it was skipped.
+    pub(crate) fn note_color_store_dont_care_sampled() {
+        if !enabled() {
+            return;
+        }
+        with_global(|global| {
+            global.color_store_dont_care_sampled =
+                global.color_store_dont_care_sampled.saturating_add(1);
+        });
+        note_failure("color_store_dont_care_sampled");
     }
 
     /// Reads every completed sample without blocking.
@@ -6104,6 +6530,10 @@ pub mod state_trace {
                 pass_centre_nonzero: global.pass_centre_nonzero,
                 pass_samples_pending: global.pending.len() as u64,
                 pass_sample_failures: global.pass_sample_failures,
+                pass_sample_skips: global.pass_sample_skips,
+                pass_sample_skip_reason: global.last_skip.unwrap_or("none"),
+                pass_msaa_resolves: global.pass_msaa_resolves,
+                color_store_dont_care_sampled: global.color_store_dont_care_sampled,
                 last_pass: global.last_pass,
                 failure: global.failure.clone(),
             }
@@ -6189,6 +6619,7 @@ pub mod state_trace {
                 depth_load: 0,
                 depth_format: 0,
                 sample: None,
+                resolve: None,
             }
         }
 
@@ -6361,6 +6792,127 @@ pub mod state_trace {
             );
             forget_attachment(raw);
             reset();
+        }
+
+        /// The skip vocabulary is fixed, and a skip is counted apart from a
+        /// failure so an unreadable subresource can never look like a measured
+        /// zero.
+        #[test]
+        fn a_skip_is_named_and_counted_apart_from_a_failure() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            arm();
+            note_sample_skip(SAMPLE_SKIP_MSAA_DONT_CARE);
+            note_sample_skip(SAMPLE_SKIP_COLOR_DONT_CARE);
+            note_sample_failure("blit encoder unavailable");
+            let report = report();
+            assert_eq!(report.pass_sample_skips, 2, "two named skips");
+            assert_eq!(
+                report.pass_sample_skip_reason, SAMPLE_SKIP_COLOR_DONT_CARE,
+                "the last skip names its reason"
+            );
+            assert_eq!(report.pass_sample_failures, 1, "one encoded read failed");
+            assert_eq!(
+                report.pass_sampled_passes, 0,
+                "a skip is not a sample and not a measured zero"
+            );
+            let json = report.json_value();
+            assert!(json.contains("\"pass_sample_skips\": 2"), "{json}");
+            assert!(
+                json.contains("\"pass_sample_skip_reason\": \"color_store_dont_care\""),
+                "{json}"
+            );
+            assert!(json.contains("\"pass_sampled_passes\": 0"), "{json}");
+            reset();
+        }
+
+        /// A `DontCare` colour attachment the sample ledger reaches is counted
+        /// as a named defect: its contents after the pass are undefined.
+        #[test]
+        fn a_dont_care_colour_store_is_a_named_defect() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            arm();
+            note_color_store_dont_care_sampled();
+            let report = report();
+            assert_eq!(
+                report.color_store_dont_care_sampled, 1,
+                "the pair is counted"
+            );
+            assert_eq!(
+                report.failure.as_deref(),
+                Some("color_store_dont_care_sampled"),
+                "the defect is named"
+            );
+            let json = report.json_value();
+            assert!(
+                json.contains("\"color_store_dont_care_sampled\": 1"),
+                "{json}"
+            );
+            reset();
+        }
+
+        /// The sample-subresource decision: a multisampled attachment is never
+        /// read in place, a `DontCare` attachment is never read at all, and
+        /// every unreadable subresource names its reason.
+        #[test]
+        fn the_sample_plan_never_reads_multisample_storage_as_one_sample() {
+            use super::super::{
+                MTL_STORE_ACTION_DONT_CARE, MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                MTL_STORE_ACTION_STORE, MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE,
+            };
+            // Single-sample, stored: read in place.
+            assert_eq!(
+                sample_plan(1, MTL_STORE_ACTION_STORE, false, 4, 3840, 2160),
+                SamplePlan::Direct
+            );
+            // Multisample, stored: resolve into a scratch.
+            assert_eq!(
+                sample_plan(4, MTL_STORE_ACTION_STORE, false, 4, 1920, 1080),
+                SamplePlan::ResolveToScratch
+            );
+            // Multisample, stored and resolved: the pass's resolve texture.
+            assert_eq!(
+                sample_plan(
+                    4,
+                    MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE,
+                    true,
+                    4,
+                    1920,
+                    1080
+                ),
+                SamplePlan::Resolved
+            );
+            // Multisample, resolved and discarded without a resolve texture:
+            // nothing is readable.
+            assert_eq!(
+                sample_plan(
+                    4,
+                    MTL_STORE_ACTION_MULTISAMPLE_RESOLVE,
+                    false,
+                    4,
+                    1920,
+                    1080
+                ),
+                SamplePlan::Skip(SAMPLE_SKIP_MSAA_NO_RESOLVE)
+            );
+            // Multisample, `DontCare`: the samples are undefined.
+            assert_eq!(
+                sample_plan(4, MTL_STORE_ACTION_DONT_CARE, false, 4, 1920, 1080),
+                SamplePlan::Skip(SAMPLE_SKIP_MSAA_DONT_CARE)
+            );
+            // Single-sample `DontCare`: also undefined.
+            assert_eq!(
+                sample_plan(1, MTL_STORE_ACTION_DONT_CARE, false, 4, 8, 8),
+                SamplePlan::Skip(SAMPLE_SKIP_COLOR_DONT_CARE)
+            );
+            // An attachment smaller than one block, and an unreadable format.
+            assert_eq!(
+                sample_plan(1, MTL_STORE_ACTION_STORE, false, 4, 2, 4),
+                SamplePlan::Skip(SAMPLE_SKIP_EXTENT)
+            );
+            assert_eq!(
+                sample_plan(1, MTL_STORE_ACTION_STORE, false, 2, 64, 64),
+                SamplePlan::Skip(SAMPLE_SKIP_FORMAT)
+            );
         }
     }
 }

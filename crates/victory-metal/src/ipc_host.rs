@@ -541,6 +541,23 @@ pub trait BatchExecutor {
     fn inert_undeclared_constants_count(&self) -> u64 {
         0
     }
+    /// Cycle 31B: every root-constants write the encoder was handed.
+    ///
+    /// Published as `root_constants_writes` beside the inert-acceptance
+    /// counter; the default is zero for an executor that never classifies a
+    /// write.
+    fn root_constants_writes_count(&self) -> u64 {
+        0
+    }
+    /// Cycle 31B: root-constants writes that reached a declared slot.
+    fn root_constants_applied_count(&self) -> u64 {
+        0
+    }
+    /// Cycle 31B: root-constants writes accepted inertly because the bound
+    /// signature declares no constants parameter.
+    fn root_constants_dropped_undeclared_count(&self) -> u64 {
+        0
+    }
     /// ADR-085: descriptor-table sets accepted inertly because the bound
     /// pipeline declares no table parameter of the wire kind at all.
     ///
@@ -819,6 +836,18 @@ impl BatchExecutor for DirectMetalTransport {
 
     fn inert_undeclared_constants_count(&self) -> u64 {
         DirectMetalTransport::inert_undeclared_constants_count(self)
+    }
+
+    fn root_constants_writes_count(&self) -> u64 {
+        DirectMetalTransport::root_constants_writes_count(self)
+    }
+
+    fn root_constants_applied_count(&self) -> u64 {
+        DirectMetalTransport::root_constants_applied_count(self)
+    }
+
+    fn root_constants_dropped_undeclared_count(&self) -> u64 {
+        DirectMetalTransport::root_constants_dropped_undeclared_count(self)
     }
 
     fn inert_undeclared_table_kind_count(&self) -> u64 {
@@ -1358,6 +1387,20 @@ pub struct SessionStats {
     /// The transport publishes the same number as
     /// `inert_undeclared_constants`; it is a named acceptance, never a refusal.
     pub inert_undeclared_constants: u64,
+    /// Cycle 31B: every root-constants write, and how many of them reached a
+    /// declared slot (`root_constants_applied`) versus an undeclared one
+    /// (`root_constants_dropped_undeclared`).
+    ///
+    /// The three counters make the title's 32-bit constants countable instead
+    /// of silently dropped; `writes - applied - dropped` is the number of
+    /// writes a refused submission aborted. Declaring the slot is a later wave.
+    pub root_constants_writes: u64,
+    /// Cycle 31B: root-constants writes that reached a declared constants slot.
+    pub root_constants_applied: u64,
+    /// Cycle 31B: root-constants writes accepted inertly because the bound
+    /// signature declares no constants parameter. The named reason beside the
+    /// count is `no_declared_parameter` in `root_argument_census`.
+    pub root_constants_dropped_undeclared: u64,
     /// ADR-085: descriptor-table sets accepted inertly because the bound
     /// signature declares no table parameter of the wire kind at all.
     pub inert_undeclared_table_kind: u64,
@@ -2531,6 +2574,11 @@ impl<E: BatchExecutor> IpcHost<E> {
             refusals: self.refusal_telemetry(),
             plan_fallbacks: self.executor.plan_fallback_count(),
             inert_undeclared_constants: self.executor.inert_undeclared_constants_count(),
+            root_constants_writes: self.executor.root_constants_writes_count(),
+            root_constants_applied: self.executor.root_constants_applied_count(),
+            root_constants_dropped_undeclared: self
+                .executor
+                .root_constants_dropped_undeclared_count(),
             inert_undeclared_table_kind: self.executor.inert_undeclared_table_kind_count(),
             clear_ops_encoded: self.host_clear_ops_encoded,
             clear_ops_folded: self.host_clear_ops_folded,

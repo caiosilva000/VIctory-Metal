@@ -1297,6 +1297,25 @@ pub struct DirectMetalTransport {
     /// declares zero constants parameters; a signature that declares one keeps
     /// refusing a write it cannot resolve (fail-closed).
     inert_undeclared_constants: std::sync::atomic::AtomicU64,
+    /// Cycle 31B: every `SetGraphicsRoot32BitConstants`-lowered write the
+    /// encoder was handed, whatever its outcome.
+    ///
+    /// `root_constants_writes == root_constants_applied +
+    /// root_constants_dropped_undeclared` holds for every submission that was
+    /// not refused; a refused write aborts the batch, so the two counters
+    /// together are never larger than the writes.
+    root_constants_writes: std::sync::atomic::AtomicU64,
+    /// Cycle 31B: writes that reached a declared constants slot and were
+    /// encoded (inline in the top-level argument buffer or as `setBytes`).
+    root_constants_applied: std::sync::atomic::AtomicU64,
+    /// Cycle 31B: writes accepted inertly because the bound signature declares
+    /// no `Constants` parameter at all.
+    ///
+    /// This is the honest count of the 32-bit-constant writes the title makes
+    /// into a slot no converted shader can read. The named reason is
+    /// [`crate::macos::trace::ROOT_REASON_NO_DECLARED_PARAMETER`]; declaring
+    /// the slot is Wave 31B-3, so this wave only counts the drop.
+    root_constants_dropped_undeclared: std::sync::atomic::AtomicU64,
     /// ADR-085: descriptor-table sets (or plan entries of another kind) accepted
     /// inertly because the bound pipeline's translated signature declares **no**
     /// `DescriptorTable` parameter of the wire kind at all.
@@ -1402,6 +1421,9 @@ impl DirectMetalTransport {
             descriptor_table_array_adoptions: std::sync::atomic::AtomicU64::new(0),
             abi_stale_parameters_dropped: std::sync::atomic::AtomicU64::new(0),
             inert_undeclared_constants: std::sync::atomic::AtomicU64::new(0),
+            root_constants_writes: std::sync::atomic::AtomicU64::new(0),
+            root_constants_applied: std::sync::atomic::AtomicU64::new(0),
+            root_constants_dropped_undeclared: std::sync::atomic::AtomicU64::new(0),
             inert_undeclared_table_kind: std::sync::atomic::AtomicU64::new(0),
             pass_target_snapshots: std::sync::atomic::AtomicU64::new(0),
             pass_target_snapshot_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -1648,6 +1670,48 @@ impl DirectMetalTransport {
     /// declares **zero** `Constants` parameters may call this (ADR-084).
     pub(crate) fn count_inert_undeclared_constants(&self) {
         self.inert_undeclared_constants
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.root_constants_dropped_undeclared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Cycle 31B: every root-constants write the encoder was handed.
+    ///
+    /// Published as `root_constants_writes` beside `inert_undeclared_constants`
+    /// and `root_argument_census`. The counter exists so a title whose 32-bit
+    /// constants reach no shader is visible as a number instead of an absence:
+    /// `writes - applied - dropped_undeclared` is exactly the number of writes
+    /// a refused submission aborted.
+    pub fn root_constants_writes_count(&self) -> u64 {
+        self.root_constants_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cycle 31B: root-constants writes that reached a declared slot and were
+    /// encoded. Published as `root_constants_applied`.
+    pub fn root_constants_applied_count(&self) -> u64 {
+        self.root_constants_applied
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cycle 31B: root-constants writes accepted inertly because the bound
+    /// signature declares no constants parameter. Published as
+    /// `root_constants_dropped_undeclared`; the reason word beside it is
+    /// [`crate::macos::trace::ROOT_REASON_NO_DECLARED_PARAMETER`].
+    pub fn root_constants_dropped_undeclared_count(&self) -> u64 {
+        self.root_constants_dropped_undeclared
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one constants write the encoder was handed.
+    pub(crate) fn count_root_constants_write(&self) {
+        self.root_constants_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Counts one constants write that reached a declared slot.
+    pub(crate) fn count_root_constants_applied(&self) {
+        self.root_constants_applied
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -4309,6 +4373,19 @@ fn content_hashed_depth_state(
     state::new_depth_stencil_state(transport, &effective)
 }
 
+/// The depth attachment load/store actions one draw-state row publishes.
+///
+/// The words are the same fixed vocabulary the pass line uses (`dont_care`,
+/// `load`, `clear`, `store`), so a `p2`/`p3` comparison reads the same names in
+/// both places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassDepthStore {
+    /// `MTLLoadAction` word of the pass's depth attachment.
+    pub load: &'static str,
+    /// `MTLStoreAction` word of the pass's depth attachment.
+    pub store: &'static str,
+}
+
 /// Bounded vertex slots one published draw row retains.
 const MAX_ROW_SLOTS: usize = 8;
 /// Bounded clip-space corners one published draw row retains.
@@ -5265,6 +5342,58 @@ fn decode_attribute_extent(
     extent
 }
 
+/// Records the draw-state row of one encoded draw.
+///
+/// Producer side of [`crate::macos::trace::draw_state_probe`]. It is called for
+/// indexed and non-indexed draws alike, which is what makes a geometry pass
+/// (`p2`, 4.4e9 samples) and a composition pass (`p3`, zero) comparable
+/// state-for-state: the compiled blend, the wire's declaration, the depth
+/// compare/write/load/store in force, the depth-clip flag, the viewport and the
+/// scissor. Nothing is derived from the guest's wire beyond the blend factors it
+/// declared; every other value is the state the encoder is about to receive.
+#[allow(clippy::too_many_arguments)]
+fn note_draw_state_row(
+    pipeline_id: u64,
+    kind: &'static str,
+    indexed: bool,
+    rect_list: bool,
+    compiled_blend: Option<&crate::wire_v3::BlendState>,
+    declared_blend: Option<&crate::wire_v3::BlendState>,
+    depth: Option<crate::macos::state::DepthTestParams>,
+    pass_depth: Option<PassDepthStore>,
+    rasterizer: crate::wire_v3::RasterizerState,
+    viewport: Option<[f64; 6]>,
+    scissor: Option<[u32; 4]>,
+) {
+    if !trace::enabled() || pipeline_id == 0 {
+        return;
+    }
+    let pass_depth = pass_depth.unwrap_or(PassDepthStore {
+        load: "none",
+        store: "none",
+    });
+    trace::note_draw_state(
+        pipeline_id,
+        &trace::DrawStateRecord {
+            kind,
+            indexed,
+            rect_list,
+            compiled_blend: compiled_blend.and_then(trace::FragmentBlendFactors::from_wire),
+            declared_blend: declared_blend.and_then(trace::FragmentBlendFactors::from_wire),
+            depth: depth.map(|depth| trace::DrawDepthFacts {
+                enabled: depth.enabled,
+                write: depth.write,
+                compare: depth.func,
+            }),
+            depth_load: pass_depth.load,
+            depth_store: pass_depth.store,
+            depth_clip_enabled: rasterizer.depth_clip,
+            viewport,
+            scissor,
+        },
+    );
+}
+
 /// Records the numeric evidence one traced indexed draw can produce without the
 /// GPU: its index range, the vertex extent decoded through the installed
 /// `MTLVertexDescriptor`, its bound root views and its blend/cull/winding/
@@ -6096,6 +6225,23 @@ fn map_store_op(store: StoreOp) -> StoreAction {
     match store {
         StoreOp::Store => StoreAction::Store,
         StoreOp::DontCare => StoreAction::DontCare,
+    }
+}
+
+/// Fixed word of a `MTLLoadAction`, for the draw-state row.
+const fn load_word(load: LoadAction) -> &'static str {
+    match load {
+        LoadAction::Load => "load",
+        LoadAction::Clear => "clear",
+        LoadAction::DontCare => "dont_care",
+    }
+}
+
+/// Fixed word of a `MTLStoreAction`, for the draw-state row.
+const fn store_word(store: StoreAction) -> &'static str {
+    match store {
+        StoreAction::Store => "store",
+        StoreAction::DontCare => "dont_care",
     }
 }
 
@@ -11481,6 +11627,10 @@ fn prepare_compute_segment(
                         MetalError::InvalidArg("root constants must be 1..=256 bytes").into(),
                     );
                 }
+                // Cycle 31B: every write is counted, so a slot whose dwords no
+                // converted shader can read is a number in telemetry instead of
+                // a silent drop.
+                transport.count_root_constants_write();
                 if let Some(active) = abi.as_ref() {
                     // ADR-084: same rule as the graphics arm. A compute
                     // signature that declares no constants parameter cannot let
@@ -11539,11 +11689,13 @@ fn prepare_compute_segment(
                         );
                         return Err(abort);
                     }
+                    transport.count_root_constants_applied();
                 } else {
                     ops.push(PreparedComputeOp::Bytes {
                         slot: usize::from(constants.slot),
                         bytes: constants.bytes.clone(),
                     });
+                    transport.count_root_constants_applied();
                 }
             }
             CommandV3::SetDescriptorTable(table) => {
@@ -11872,6 +12024,14 @@ fn prepare_render_segment(
         }
         None => None,
     };
+    // Cycle 31B: the depth words the pass descriptor declares. The pass line
+    // publishes the *effective* load (a `Load` on an undefined attachment is
+    // promoted to `Clear`); this row republishes the declaration beside the
+    // compare/write decision the draw actually ran with.
+    let trace_depth: Option<PassDepthStore> = depth.as_ref().map(|depth| PassDepthStore {
+        load: load_word(depth.depth_load),
+        store: store_word(depth.depth_store),
+    });
 
     // Group clears that are adjacent in the command stream, so two clears of
     // two attachments share one continuation pass.
@@ -11965,6 +12125,7 @@ fn prepare_render_segment(
             width,
             height,
             trace_target,
+            trace_depth,
             root_plan,
         )?;
         let (descriptor_colors, descriptor_depth) = if first {
@@ -12005,6 +12166,7 @@ fn prepare_render_segment(
         width,
         height,
         trace_target,
+        trace_depth,
         root_plan,
     )?;
     let (final_colors, final_depth) = if first {
@@ -12303,6 +12465,7 @@ fn build_render_ops(
     width: u32,
     height: u32,
     trace_target: Option<crate::macos::trace::TraceTarget>,
+    trace_depth: Option<PassDepthStore>,
     root_plan: Option<&RootParameterPlan>,
 ) -> Result<Vec<PreparedRenderOp>, PrepareAbort> {
     // The pass's attachment facts do not change inside one sub-pass, so their
@@ -12363,6 +12526,9 @@ fn build_render_ops(
     let mut probe_vertex_buffers: Vec<ProbeVertexBuffer> = Vec::new();
     let mut probe_rasterizer = state::METAL_DEFAULT_RASTERIZER;
     let mut probe_blend: Option<crate::wire_v3::BlendState> = None;
+    // Cycle 31B: the depth decision the draw-state row publishes. Captured from
+    // the same state the encoder is given, so `p2` and `p3` compare directly.
+    let mut probe_depth: Option<crate::macos::state::DepthTestParams> = None;
     let mut probe_viewport_depth = (0.0f32, 1.0f32);
     for index in carried.iter().copied().chain(emit.clone()) {
         // Carried state is always recorded before the pass and is applied in
@@ -12494,6 +12660,13 @@ fn build_render_ops(
                             None => None,
                         };
                     }
+                }
+                // Cycle 31B: the depth decision this draw will actually run
+                // with, read from the handle the encoder is about to receive.
+                if trace::enabled() {
+                    probe_depth = depth_state
+                        .as_ref()
+                        .and_then(|state| crate::macos::state::depth_test_state(state.raw()));
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
@@ -12642,6 +12815,13 @@ fn build_render_ops(
                         };
                     }
                 }
+                // Cycle 31B: the depth decision this draw will actually run
+                // with, read from the handle the encoder is about to receive.
+                if trace::enabled() {
+                    probe_depth = depth_state
+                        .as_ref()
+                        .and_then(|state| crate::macos::state::depth_test_state(state.raw()));
+                }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
                 ops.push(pipeline_op(
@@ -12782,6 +12962,11 @@ fn build_render_ops(
             CommandV3::SetDepthStencilState(depth) => {
                 let raw = state.depth_states.get_or_create(transport, depth)?;
                 depth_overridden = true;
+                if trace::enabled() {
+                    // Cycle 31B: a wire depth state overrides the pipeline's, so
+                    // the draw-state row publishes the one in force.
+                    probe_depth = crate::macos::state::depth_test_state(raw);
+                }
                 if last_depth_state.should_emit(raw) {
                     ops.push(PreparedRenderOp::DepthStencil(raw));
                 }
@@ -12945,6 +13130,10 @@ fn build_render_ops(
                         MetalError::InvalidArg("root constants must be 1..=256 bytes").into(),
                     );
                 }
+                // Cycle 31B: every graphics-side write is counted too, so the
+                // three counters always describe the whole title, not one
+                // domain.
+                transport.count_root_constants_write();
                 if let Some(active) = abi.as_ref() {
                     // ADR-084: a translated signature that declares no
                     // constants parameter at all has no shader that can read
@@ -13008,11 +13197,13 @@ fn build_render_ops(
                         );
                         return Err(abort);
                     }
+                    transport.count_root_constants_applied();
                 } else {
                     ops.push(PreparedRenderOp::VertexBytes {
                         slot: usize::from(constants.slot),
                         bytes: constants.bytes.clone(),
                     });
+                    transport.count_root_constants_applied();
                 }
             }
             CommandV3::SetDescriptorTable(table) => {
@@ -13294,6 +13485,25 @@ fn build_render_ops(
                     probe_viewport,
                     scissor_rect,
                 );
+                // Cycle 31B: the non-indexed path records the same state row the
+                // indexed path does, including the rect-list expansion.
+                note_draw_state_row(
+                    current_pipeline_id,
+                    if rect_list {
+                        "draw_rect_list"
+                    } else {
+                        "draw"
+                    },
+                    false,
+                    rect_list,
+                    probe_blend.as_ref(),
+                    current_blend.as_ref(),
+                    probe_depth,
+                    trace_depth,
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
                 trace_encoded_work(
                     state,
                     "draw",
@@ -13372,6 +13582,23 @@ fn build_render_ops(
                     probe_topology_word,
                     topology,
                     None,
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
+                note_draw_state_row(
+                    current_pipeline_id,
+                    if rect_list {
+                        "draw_rect_list_instanced"
+                    } else {
+                        "draw_instanced"
+                    },
+                    false,
+                    rect_list,
+                    probe_blend.as_ref(),
+                    current_blend.as_ref(),
+                    probe_depth,
+                    trace_depth,
                     probe_rasterizer,
                     probe_viewport,
                     scissor_rect,
@@ -13470,6 +13697,19 @@ fn build_render_ops(
                     probe_viewport,
                     scissor_rect,
                 );
+                note_draw_state_row(
+                    current_pipeline_id,
+                    "draw_indexed",
+                    true,
+                    false,
+                    probe_blend.as_ref(),
+                    current_blend.as_ref(),
+                    probe_depth,
+                    trace_depth,
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
                 note_indexed_draw_probe(
                     current_pipeline_id,
                     probe_layout.as_ref(),
@@ -13563,6 +13803,19 @@ fn build_render_ops(
                     probe_topology_word,
                     topology,
                     Some(index_type),
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
+                note_draw_state_row(
+                    current_pipeline_id,
+                    "draw_indexed_instanced",
+                    true,
+                    false,
+                    probe_blend.as_ref(),
+                    current_blend.as_ref(),
+                    probe_depth,
+                    trace_depth,
                     probe_rasterizer,
                     probe_viewport,
                     scissor_rect,
