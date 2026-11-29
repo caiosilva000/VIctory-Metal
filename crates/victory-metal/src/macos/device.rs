@@ -1315,6 +1315,14 @@ pub struct DirectMetalTransport {
     /// into a slot no converted shader can read. The named reason is
     /// [`crate::macos::trace::ROOT_REASON_NO_DECLARED_PARAMETER`]; declaring
     /// the slot is Wave 31B-3, so this wave only counts the drop.
+    ///
+    /// "Declares" here means the converter-reflected **stage layouts**, exactly
+    /// [`bindable_root_kind_count`]'s count. The translated `RTS0` map may still
+    /// name a `Constants` identity the layouts do not declare (ADR-090); no
+    /// shader of that pipeline can read such a block, so it is inert, not
+    /// applied. A write for a *declared* block that is refused for its offset,
+    /// its size or its dword shape is a counted ABI refusal carrying its own
+    /// reason word, never this counter.
     root_constants_dropped_undeclared: std::sync::atomic::AtomicU64,
     /// ADR-085: descriptor-table sets (or plan entries of another kind) accepted
     /// inertly because the bound pipeline's translated signature declares **no**
@@ -8598,6 +8606,15 @@ fn planned_constants_offset(plan: Option<&RootParameterPlan>, wire_slot: u16) ->
         .map_or(0, |entry| entry.offset)
 }
 
+/// The refusal a root-constants write reports when its payload is not a whole
+/// number of dwords.
+///
+/// A converted block is an array of 32-bit values, so a partial dword has no
+/// place in it: the write is refused by this name instead of being rounded,
+/// truncated or dropped into a neighbouring value. It is a **declared**-write
+/// refusal, never the undeclared counter.
+const ROOT_CONSTANTS_NOT_WHOLE_DWORDS: &str = "root constants are not whole dwords";
+
 /// Writes one wire root-constants command into its declared parameter's block.
 ///
 /// A plan entry with `offset > 0` names a dword *inside* the parameter's block:
@@ -8607,9 +8624,11 @@ fn planned_constants_offset(plan: Option<&RootParameterPlan>, wire_slot: u16) ->
 /// `offset == 0` replaces the block, which is the whole-block contract.
 ///
 /// The block never widens past the declared parameter size: a write whose
-/// `offset * 4 + bytes.len()` exceeds it is refused by name (`refusal`). A
-/// partial write with no earlier block starts from a zero-filled block, so the
-/// words before it read zero rather than an unwritten pattern.
+/// `offset * 4 + bytes.len()` exceeds it is refused by name (`refusal`), and a
+/// payload that is not a whole number of dwords is refused by
+/// [`ROOT_CONSTANTS_NOT_WHOLE_DWORDS`]. A partial write with no earlier block
+/// starts from a zero-filled block, so the words before it read zero rather
+/// than an unwritten pattern.
 fn set_root_constants_block(
     pending: &mut AbiPending,
     slot: RootParameterSlot,
@@ -8618,6 +8637,9 @@ fn set_root_constants_block(
     offset_dwords: u32,
     refusal: &'static str,
 ) -> Result<(), PrepareAbort> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(MetalError::InvalidArg(ROOT_CONSTANTS_NOT_WHOLE_DWORDS).into());
+    }
     let start = usize::try_from(offset_dwords)
         .ok()
         .and_then(|offset| offset.checked_mul(4))
@@ -8669,6 +8691,19 @@ fn wire_slot_identity(slot: &RootParameterSlot) -> (Option<u16>, Option<u16>) {
         Some(u16::try_from(slot.space()).unwrap_or(u16::MAX)),
         Some(u16::try_from(slot.register()).unwrap_or(u16::MAX)),
     )
+}
+
+/// The fixed reason word a prepared-stream abort carries, or `fallback` when
+/// the abort names none.
+///
+/// The census and the bounded stderr line publish the reason the encoder
+/// actually refused with, so a declared write refused for its payload shape is
+/// never reported as the extent refusal it was assumed to be.
+fn abort_reason(abort: &PrepareAbort, fallback: &'static str) -> &'static str {
+    match abort {
+        PrepareAbort::Error(MetalError::InvalidArg(reason)) => reason,
+        _ => fallback,
+    }
 }
 
 /// Bounded evidence for root-argument refusals: how often each `(domain, wire
@@ -11685,7 +11720,7 @@ fn prepare_compute_segment(
                             constants.slot,
                             space,
                             register,
-                            overrun,
+                            abort_reason(&abort, overrun),
                         );
                         return Err(abort);
                     }
@@ -13193,7 +13228,7 @@ fn build_render_ops(
                             constants.slot,
                             space,
                             register,
-                            overrun,
+                            abort_reason(&abort, overrun),
                         );
                         return Err(abort);
                     }
@@ -18530,6 +18565,241 @@ mod tests {
             1,
             "a layout-declared constants parameter is bindable and never inert"
         );
+    }
+
+    /// Cycle 32: the host half of the `root_constants_applied = 0` measurement.
+    ///
+    /// The converter reflection for a stage that reads the title's four-dword
+    /// user-data block at `b0` of space 0 declares exactly one `Constants`
+    /// parameter. A wire write resolves to that parameter through the plan's
+    /// identity, is collected as one block and is written inline at the
+    /// parameter's reflected offset. Nothing on this path can classify the
+    /// write as undeclared: the identity is declared, so the inert gate must
+    /// decline it.
+    #[test]
+    fn a_declared_user_data_block_is_applied_at_its_reflected_offset() {
+        use super::{
+            AbiPending, PendingAbiBinding, PipelineAbi, ROOT_CONSTANTS_NOT_WHOLE_DWORDS,
+            RootDomain, abi_parameter_index, bindable_root_kind_count, planned_constants_offset,
+            root_constants_overrun_refusal, set_root_constants_block,
+        };
+        use crate::macos::bindings::{
+            ArgumentBufferBuilder, ReflectedStage, RootParameterKind, RootParameterSlot,
+            RootSignatureLayout,
+        };
+        use crate::root_arguments::{PlanArgumentKind, RootParameterPlan, RootPlanEntry};
+
+        // The converter's shape for a user-data block: one `Constant` entry.
+        const REFLECTION: &str = r#"{"EntryPoint":"main","ShaderType":"Vertex","TopLevelArgumentBuffer":[{"EltOffset":0,"Name":"","Size":16,"Slot":0,"Space":0,"Type":"Constant"}]}"#;
+
+        let layout = RootSignatureLayout::from_converter_reflection_json(REFLECTION)
+            .expect("the converter's user-data entry parses");
+        assert_eq!(layout.stage(), ReflectedStage::Vertex);
+        assert_eq!(layout.parameters().len(), 1);
+        let parameter = layout.parameter(0).expect("one parameter");
+        assert_eq!(parameter.kind(), RootParameterKind::Constants);
+        assert_eq!((parameter.space(), parameter.register()), (0, 0));
+        assert_eq!((parameter.argument_offset(), parameter.size()), (0, 16));
+
+        let slot = RootParameterSlot::new(0, 0, RootParameterKind::Constants, 16);
+        let words: Vec<u8> = [1u32, 2, 3, 4]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let binding = PendingAbiBinding::Constants {
+            slot,
+            wire_slot: 0,
+            bytes: words.clone(),
+        };
+        assert_eq!(
+            abi_parameter_index(&layout, &binding),
+            Some(0),
+            "the wire write resolves to the declared constants parameter"
+        );
+
+        let abi = PipelineAbi::graphics(Some(layout.clone()), None);
+        assert_eq!(
+            bindable_root_kind_count(&abi, PlanArgumentKind::Constants),
+            1,
+            "a declared block is bindable, so the inert gate declines the write"
+        );
+
+        // The plan's title slot 0 names the block's first dword.
+        let plan = RootParameterPlan::from_entries(vec![RootPlanEntry {
+            root_parameter: 0,
+            space: 0,
+            kind: PlanArgumentKind::Constants,
+            register: 0,
+            offset: 0,
+            size: 16,
+        }])
+        .expect("the plan is valid");
+        assert_eq!(planned_constants_offset(Some(&plan), 0), 0);
+
+        let refusal = root_constants_overrun_refusal(RootDomain::Graphics);
+        let mut pending = AbiPending::default();
+        set_root_constants_block(&mut pending, slot, 0, &words, 0, refusal)
+            .unwrap_or_else(|_| panic!("a whole four-dword block fits the declared size"));
+        let collected = match pending.bindings.as_slice() {
+            [
+                PendingAbiBinding::Constants {
+                    bytes, slot: held, ..
+                },
+            ] => {
+                assert_eq!(bytes, &words, "the block is the title's four dwords");
+                assert_eq!(*held, slot, "the block keeps the declared identity");
+                bytes.clone()
+            }
+            other => panic!(
+                "one constants binding was collected: {} entries",
+                other.len()
+            ),
+        };
+
+        // The inline write lands at the parameter's reflected offset and size,
+        // and nowhere else.
+        let mut builder = ArgumentBufferBuilder::new(&layout);
+        builder
+            .set_root_constants(0, &collected)
+            .expect("the collected block fits its reflected extent");
+        let offset = parameter.argument_offset();
+        assert_eq!(
+            &builder.bytes()[offset..offset + parameter.size()],
+            words.as_slice(),
+            "the block is byte-identical at the reflected offset"
+        );
+        assert_eq!(builder.written_extent(0), Some((offset, offset + 16)));
+        assert_eq!(builder.encoded_parameters(), 1);
+
+        // A declared write refused for its extent is named, and records
+        // nothing: it is never folded into the undeclared drop.
+        let mut overrun = AbiPending::default();
+        let abort = set_root_constants_block(&mut overrun, slot, 0, &[0u8; 8], 3, refusal)
+            .expect_err("eight bytes at dword 3 widen a four-dword block");
+        assert_eq!(super::abort_reason(&abort, refusal), refusal);
+        assert!(overrun.bindings.is_empty());
+
+        // A declared write whose payload is not whole dwords is refused by its
+        // own name, not by the extent refusal and not as undeclared.
+        let mut partial = AbiPending::default();
+        let abort = set_root_constants_block(&mut partial, slot, 0, &[0u8; 5], 0, refusal)
+            .expect_err("five bytes are not whole dwords");
+        assert_eq!(
+            super::abort_reason(&abort, refusal),
+            ROOT_CONSTANTS_NOT_WHOLE_DWORDS
+        );
+        assert_ne!(
+            super::abort_reason(&abort, refusal),
+            refusal,
+            "a shape refusal is never reported as an extent refusal"
+        );
+        assert!(partial.bindings.is_empty());
+    }
+
+    /// Cycle 32: `root_constants_dropped_undeclared` moves for exactly one
+    /// condition — the bound pipeline's stage layouts declare no constants
+    /// parameter at all — and an inert acceptance is never an application.
+    #[test]
+    fn the_undeclared_constants_counter_names_only_a_missing_declaration() {
+        use super::{PipelineAbi, RootDomain, accept_inert_undeclared_constants};
+        use crate::macos::bindings::{
+            ReflectedStage, RootParameterKind, RootParameterMap, RootParameterSlot,
+            RootParameterSpec, RootSignatureLayout,
+        };
+
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let declared = PipelineAbi::graphics(
+            Some(
+                RootSignatureLayout::from_parameters(
+                    ReflectedStage::Vertex,
+                    &[RootParameterSpec {
+                        kind: RootParameterKind::Constants,
+                        size: 16,
+                        register: 0,
+                        space: 0,
+                    }],
+                )
+                .expect("one constants parameter"),
+            ),
+            None,
+        );
+        let view_only = PipelineAbi::graphics(
+            Some(
+                RootSignatureLayout::from_parameters(
+                    ReflectedStage::Vertex,
+                    &[RootParameterSpec {
+                        kind: RootParameterKind::ConstantBufferView,
+                        size: 8,
+                        register: 1,
+                        space: 1,
+                    }],
+                )
+                .expect("one root view"),
+            ),
+            None,
+        );
+        // ADR-090's measured asymmetry: the translated map names a constants
+        // identity the stage layouts do not declare.
+        let map_only =
+            PipelineAbi::graphics(Some(view_only.vertex.clone().expect("view layout")), None)
+                .with_root_parameters(RootParameterMap::from_slots(vec![
+                    RootParameterSlot::new(0, 0, RootParameterKind::Constants, 4),
+                    RootParameterSlot::new(1, 1, RootParameterKind::ConstantBufferView, 8),
+                ]));
+
+        let reads = || {
+            (
+                transport.inert_undeclared_constants_count(),
+                transport.root_constants_dropped_undeclared_count(),
+                transport.root_constants_applied_count(),
+            )
+        };
+        let before = reads();
+
+        // Declared: the gate declines, so the caller's resolution applies the
+        // write. Nothing is counted as undeclared or as an inert acceptance.
+        assert!(
+            !accept_inert_undeclared_constants(&transport, &declared, 1, 0, RootDomain::Graphics),
+            "a declared block is never accepted inertly"
+        );
+        assert_eq!(reads(), before, "a declared write changes no drop counter");
+
+        // Undeclared: the named inert acceptance, on both counters.
+        assert!(
+            accept_inert_undeclared_constants(&transport, &view_only, 2, 0, RootDomain::Graphics),
+            "a pipeline with no constants parameter cannot read the write"
+        );
+        assert_eq!(
+            transport.inert_undeclared_constants_count(),
+            before.0 + 1,
+            "the inert counter names the acceptance"
+        );
+        assert_eq!(
+            transport.root_constants_dropped_undeclared_count(),
+            before.1 + 1,
+            "the drop counter moves with the inert acceptance"
+        );
+        assert_eq!(
+            transport.root_constants_applied_count(),
+            before.2,
+            "an inert acceptance is not an application"
+        );
+
+        // The map-only identity is the same inert case: the map is not a
+        // declaration any shader can read.
+        assert!(accept_inert_undeclared_constants(
+            &transport,
+            &map_only,
+            3,
+            0,
+            RootDomain::Graphics
+        ));
+        assert_eq!(
+            transport.root_constants_dropped_undeclared_count(),
+            before.1 + 2,
+            "the map-only identity is counted as undeclared, not applied"
+        );
+        assert_eq!(transport.root_constants_applied_count(), before.2);
     }
 
     /// The bounded refusal summary names the first 16 declared slots and says
