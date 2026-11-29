@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::macos::draw_probe::PipelineProbe;
+use crate::macos::vertex_layout::stage_in_refusals;
 use crate::root_arguments::{PlanArgumentKind, RootParameterPlan};
 use crate::wire_v3::{
     CommandV3, DescriptorKind, IndexBufferBinding, IndexFormat, LoadOp, VertexBuffer,
@@ -1889,6 +1890,7 @@ pub fn reset() {
     WORK_DETAILS_ONLY.store(false, Ordering::Relaxed);
     with_log(|log| *log = TraceLog::default());
     reset_work_trace();
+    reset_stage_in();
 }
 
 /// One attachment the tracer may sample.
@@ -4108,6 +4110,118 @@ impl WorkTraceEvidence {
     }
 }
 
+/// Pipelines whose stage-in verdict the census publishes.
+///
+/// It is [`MAX_PIPELINE_CENSUS`]: a stage-in row is only ever published for a
+/// pipeline the census already retained, so the two bounds agree and a row can
+/// never describe a pipeline that is absent from the object.
+pub const MAX_STAGE_IN_PIPELINES: usize = MAX_PIPELINE_CENSUS;
+
+/// Hard cap on the serialised `stage_in` member.
+///
+/// [`MAX_STAGE_IN_PIPELINES`] rows of four short integers fit well inside it;
+/// [`PipelineCensus::stage_in_json`] trims at a row boundary and counts every
+/// trimmed row in `omitted` anyway, so the member is always one valid object
+/// under the cap.
+pub const MAX_STAGE_IN_JSON_BYTES: usize = 8 * 1024;
+
+/// One pipeline's stage-in verdict as telemetry publishes it.
+///
+/// Counts and a fixed word only: no semantic name, format name, path or shader
+/// byte reaches the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageInRow {
+    /// Host pipeline handle the verdict belongs to.
+    pub pipeline_id: u64,
+    /// The fixed verdict word
+    /// ([`crate::macos::vertex_layout::StageInVerdict::word`]).
+    pub verdict: &'static str,
+    /// Attributes the guest's layout installs.
+    pub attributes: u32,
+    /// Non-system elements the program's signature declares.
+    pub signature_attributes: u32,
+}
+
+impl StageInRow {
+    fn json_value(&self) -> String {
+        format!(
+            "{{\"pipeline_id\": {}, \"verdict\": \"{}\", \"attributes\": {}, \
+             \"signature_attributes\": {}}}",
+            self.pipeline_id, self.verdict, self.attributes, self.signature_attributes
+        )
+    }
+}
+
+/// The bounded per-pipeline stage-in ledger.
+#[derive(Default)]
+struct StageInLog {
+    rows: Vec<StageInRow>,
+    /// Verdicts for pipelines past [`MAX_STAGE_IN_PIPELINES`], counted not
+    /// retained.
+    omitted: u64,
+}
+
+static STAGE_IN_LOG: OnceLock<Mutex<StageInLog>> = OnceLock::new();
+
+fn stage_in_log() -> &'static Mutex<StageInLog> {
+    STAGE_IN_LOG.get_or_init(|| Mutex::new(StageInLog::default()))
+}
+
+/// Records one graphics pipeline's stage-in verdict, replacing an earlier one.
+///
+/// Always on and bounded to [`MAX_STAGE_IN_PIPELINES`] rows; it never allocates
+/// on a draw path (registration only) and never changes a registration
+/// decision.
+pub fn note_stage_in(
+    pipeline_id: u64,
+    verdict: crate::macos::vertex_layout::StageInVerdict,
+    attributes: u32,
+    signature_attributes: u32,
+) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let row = StageInRow {
+        pipeline_id,
+        verdict: verdict.word(),
+        attributes,
+        signature_attributes,
+    };
+    let mut log = stage_in_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(existing) = log
+        .rows
+        .iter_mut()
+        .find(|existing| existing.pipeline_id == pipeline_id)
+    {
+        *existing = row;
+        return;
+    }
+    if log.rows.len() >= MAX_STAGE_IN_PIPELINES {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(row);
+}
+
+/// One snapshot of the stage-in ledger and its omission count.
+fn stage_in_snapshot() -> (Vec<StageInRow>, u64) {
+    let log = stage_in_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    (log.rows.clone(), log.omitted)
+}
+
+/// Clears the stage-in ledger. Test-only seam, also used by [`reset`].
+#[doc(hidden)]
+pub fn reset_stage_in() {
+    let mut log = stage_in_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = StageInLog::default();
+}
+
 /// One pipeline's bounded census row.
 ///
 /// It names counts, the registered declared shape and (Cycle 27) the shared
@@ -4154,6 +4268,10 @@ pub struct PipelineCensusEntry {
     /// `visibility_armed: false` with `0/0` and `visibility_scope: "none"`
     /// rather than an invented measurement.
     pub probe: Option<PipelineProbe>,
+    /// Cycle 28B: the stage-in verdict this pipeline's registration decided,
+    /// or `None` when it was registered before the guard existed or from a
+    /// source the guard does not compare.
+    pub stage_in: Option<StageInRow>,
 }
 
 impl PipelineCensusEntry {
@@ -4272,6 +4390,12 @@ pub struct PipelineCensus {
     /// Work events whose pipeline did not fit [`MAX_PIPELINE_CENSUS`], plus rows
     /// trimmed by [`MAX_PIPELINE_CENSUS_JSON_BYTES`].
     pub omitted: u64,
+    /// Stage-in verdicts for pipelines past [`MAX_STAGE_IN_PIPELINES`], counted
+    /// not retained. Published inside the `stage_in` member as `stage_in_omitted`.
+    pub stage_in_omitted: u64,
+    /// Stage-in verdicts the ledger retained, whatever the pipeline later did.
+    /// Published inside the `stage_in` member as `registered`.
+    pub stage_in_registered: u64,
     /// Retained rows, sorted by `pipeline_id`.
     pub entries: Vec<PipelineCensusEntry>,
 }
@@ -4321,28 +4445,97 @@ impl PipelineCensus {
     ///
     /// Rows past [`MAX_PIPELINE_CENSUS_JSON_BYTES`] are trimmed from the end
     /// (the largest ids) and every trimmed row is added to `omitted`, so the
-    /// hard cap is never a silent loss.
+    /// hard cap is never a silent loss. The `stage_in` member is rebuilt from
+    /// the rows the same cut kept, so it can never describe a pipeline that the
+    /// object omits.
     pub fn json_value(&self) -> String {
-        let mut rows: Vec<String> = self
+        let retained: Vec<&PipelineCensusEntry> = self
             .entries
             .iter()
             .take(MAX_PIPELINE_CENSUS)
-            .map(PipelineCensusEntry::json_value)
             .collect();
+        let mut keep = retained.len();
         let mut omitted = self
             .omitted
-            .saturating_add(self.entries.len().saturating_sub(rows.len()) as u64);
+            .saturating_add(self.entries.len().saturating_sub(retained.len()) as u64);
         loop {
-            let body = rows.join(", ");
+            let body = retained[..keep]
+                .iter()
+                .map(|entry| entry.json_value())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let stage_in = self.stage_in_json(&retained[..keep]);
             let json = format!(
-                "{{\"observed\": {}, \"omitted\": {omitted}, \"pipelines\": [{body}]}}",
+                "{{\"observed\": {}, \"omitted\": {omitted}, \"pipelines\": [{body}], \
+                 \"stage_in\": {stage_in}}}",
                 self.observed
             );
-            if json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES || rows.is_empty() {
+            if json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES || keep == 0 {
                 return json;
             }
-            rows.pop();
+            keep -= 1;
             omitted = omitted.saturating_add(1);
+        }
+    }
+
+    /// The bounded `stage_in` member: totals plus one row per *drawing*
+    /// pipeline that carries a stage-in verdict.
+    ///
+    /// `entries` is exactly the rows [`Self::json_value`] kept, so the member's
+    /// rows are a subset of the census rows. `registered` and `refused` come
+    /// from the process counters, because a refused pipeline never gets a handle
+    /// and therefore no row: the boot still reads how many registrations the
+    /// guard decided and how many it refused.
+    fn stage_in_json(&self, entries: &[&PipelineCensusEntry]) -> String {
+        let rows: Vec<&StageInRow> = entries
+            .iter()
+            .filter(|entry| entry.draws.saturating_add(entry.draw_indexed) > 0 || entry.rt_sampled)
+            .filter_map(|entry| entry.stage_in.as_ref())
+            .collect();
+        let registered = self.stage_in_registered;
+        let mut keep = rows.len();
+        loop {
+            let mut matched = 0u64;
+            let mut order = 0u64;
+            let mut format = 0u64;
+            let mut component = 0u64;
+            let mut count = 0u64;
+            let mut unavailable = 0u64;
+            for row in &rows[..keep] {
+                use crate::macos::vertex_layout::{
+                    STAGE_IN_COMPONENT_MISMATCH, STAGE_IN_COUNT_MISMATCH,
+                    STAGE_IN_FORMAT_MISMATCH, STAGE_IN_MATCH, STAGE_IN_ORDER_MISMATCH,
+                    STAGE_IN_UNAVAILABLE,
+                };
+                match row.verdict {
+                    STAGE_IN_MATCH => matched = matched.saturating_add(1),
+                    STAGE_IN_ORDER_MISMATCH => order = order.saturating_add(1),
+                    STAGE_IN_FORMAT_MISMATCH => format = format.saturating_add(1),
+                    STAGE_IN_COMPONENT_MISMATCH => component = component.saturating_add(1),
+                    STAGE_IN_COUNT_MISMATCH => count = count.saturating_add(1),
+                    STAGE_IN_UNAVAILABLE => unavailable = unavailable.saturating_add(1),
+                    _ => {}
+                }
+            }
+            let body = rows[..keep]
+                .iter()
+                .map(|row| row.json_value())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let json = format!(
+                "{{\"registered\": {registered}, \"refused\": {}, \"rows\": {keep}, \
+                 \"omitted\": {}, \"match\": {matched}, \"order_mismatch\": {order}, \
+                 \"format_mismatch\": {format}, \"component_mismatch\": {component}, \
+                 \"count_mismatch\": {count}, \"unavailable\": {unavailable}, \
+                 \"pipelines\": [{body}]}}",
+                stage_in_refusals(),
+                self.stage_in_omitted
+                    .saturating_add((rows.len().saturating_sub(keep)) as u64),
+            );
+            if json.len() <= MAX_STAGE_IN_JSON_BYTES || keep == 0 {
+                return json;
+            }
+            keep -= 1;
         }
     }
 }
@@ -4589,6 +4782,8 @@ pub fn pipeline_census() -> PipelineCensus {
     // One snapshot of the shared probe, looked up per row: the census never
     // locks the probe once per pipeline and never builds a second registry.
     let probes = crate::macos::draw_probe::snapshot();
+    let (stage_in_rows, stage_in_omitted) = stage_in_snapshot();
+    let stage_in_registered = stage_in_rows.len() as u64;
     let mut entries: Vec<PipelineCensusEntry> = scanned
         .into_iter()
         .map(|(pipeline_id, delta)| {
@@ -4620,6 +4815,10 @@ pub fn pipeline_census() -> PipelineCensus {
                     .iter()
                     .find(|(id, _)| *id == pipeline_id)
                     .map(|(_, probe)| probe.clone()),
+                stage_in: stage_in_rows
+                    .iter()
+                    .find(|row| row.pipeline_id == pipeline_id)
+                    .copied(),
             }
         })
         .collect();
@@ -4627,6 +4826,8 @@ pub fn pipeline_census() -> PipelineCensus {
     PipelineCensus {
         observed,
         omitted,
+        stage_in_omitted,
+        stage_in_registered,
         entries,
     }
 }
@@ -9285,11 +9486,14 @@ mod pipeline_census_tests {
                 distinct_pixels_max: u32::MAX,
                 rt_sampled: true,
                 probe: None,
+                stage_in: None,
             })
             .collect();
         let oversized = PipelineCensus {
             observed: 100,
             omitted: 0,
+            stage_in_omitted: 0,
+            stage_in_registered: 0,
             entries,
         };
         let json = oversized.json_value();
@@ -9361,6 +9565,7 @@ mod draw_probe_publish_tests {
         reset_pipeline_census();
         reset_root_argument_census();
         reset_descriptor_table_refusal_census();
+        reset_stage_in();
     }
 
     /// A row noted through the shared contract appears in the evidence object
@@ -9527,6 +9732,130 @@ mod draw_probe_publish_tests {
 
         draw_probe::reset();
         reset_censuses();
+    }
+
+    /// The census publishes one bounded `stage_in` member: totals as integers,
+    /// and one row per *drawing* pipeline carrying its fixed verdict word and
+    /// the two attribute counts only.
+    #[test]
+    fn the_stage_in_member_is_bounded_counts_and_fixed_words() {
+        use crate::macos::vertex_layout::{
+            STAGE_IN_COUNT_MISMATCH, STAGE_IN_MATCH, STAGE_IN_ORDER_MISMATCH, StageInVerdict,
+        };
+
+        reset_censuses();
+        draw_probe::reset();
+        let refused_before = stage_in_refusals();
+        // Pipeline 4 draws, pipeline 5 draws, pipeline 6 had its only draw
+        // refused, so it keeps an entry but is not a drawing pipeline.
+        note_pipeline_work(&indexed_draw(4));
+        note_pipeline_work(&indexed_draw(5));
+        note_pipeline_work(&indexed_draw(6));
+        note_refused_pipeline_work(&indexed_draw(6));
+        note_stage_in(4, StageInVerdict::Match, 2, 2);
+        note_stage_in(5, StageInVerdict::OrderMismatch, 3, 3);
+        note_stage_in(6, StageInVerdict::CountMismatch, 1, 2);
+
+        let json = pipeline_census().json_value();
+        assert!(json.contains("\"stage_in\": {"), "{json}");
+        assert!(json.contains("\"registered\": 3"), "{json}");
+        assert!(
+            json.contains(&format!("\"refused\": {}", stage_in_refusals())),
+            "the refusal total is published even though a refused pipeline has no row: {json}"
+        );
+        // Two drawing pipelines carry rows; the non-drawing one is `registered`
+        // only, never a row.
+        assert!(json.contains("\"rows\": 2"), "{json}");
+        assert!(json.contains("\"match\": 1"), "{json}");
+        assert!(json.contains("\"order_mismatch\": 1"), "{json}");
+        assert!(json.contains("\"unavailable\": 0"), "{json}");
+        assert!(
+            json.contains(&format!("\"verdict\": \"{STAGE_IN_MATCH}\"")),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!("\"verdict\": \"{STAGE_IN_ORDER_MISMATCH}\"")),
+            "{json}"
+        );
+        assert!(
+            !json.contains(&format!("\"verdict\": \"{STAGE_IN_COUNT_MISMATCH}\"")),
+            "a pipeline that never drew publishes no row: {json}"
+        );
+        assert!(
+            json.contains(
+                "\"pipeline_id\": 4, \"verdict\": \"stage-in-match\", \"attributes\": 2, \
+                 \"signature_attributes\": 2"
+            ),
+            "{json}"
+        );
+        // The member is a substring of the census object and both stay valid.
+        assert!(
+            json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        assert_eq!(
+            json.matches('{').count(),
+            json.matches('}').count(),
+            "balanced braces"
+        );
+        assert_eq!(stage_in_refusals(), refused_before);
+        reset_censuses();
+        draw_probe::reset();
+    }
+
+    /// A stage-in verdict replaced for the same pipeline is published once, and
+    /// a ledger over its cap still publishes one valid, bounded member.
+    #[test]
+    fn the_stage_in_member_replaces_rows_and_stays_under_its_cap() {
+        use crate::macos::vertex_layout::StageInVerdict;
+
+        reset_censuses();
+        draw_probe::reset();
+        note_pipeline_work(&indexed_draw(11));
+        note_stage_in(11, StageInVerdict::OrderMismatch, 3, 3);
+        note_stage_in(11, StageInVerdict::Match, 3, 3);
+        let json = pipeline_census().json_value();
+        assert!(json.contains("\"registered\": 1"), "{json}");
+        assert!(json.contains("\"rows\": 1"), "{json}");
+        assert_eq!(
+            json.matches("\"verdict\": \"stage-in-match\"").count(),
+            1,
+            "the later verdict replaces the earlier one: {json}"
+        );
+
+        // Fill the ledger past its cap: the extra verdicts are counted.
+        reset_censuses();
+        for pipeline_id in 1..=(MAX_STAGE_IN_PIPELINES as u64 + 6) {
+            note_pipeline_work(&indexed_draw(pipeline_id));
+            note_stage_in(pipeline_id, StageInVerdict::Match, u32::MAX, u32::MAX);
+        }
+        let census = pipeline_census();
+        let json = census.json_value();
+        assert!(
+            json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        assert_eq!(
+            json.matches('{').count(),
+            json.matches('}').count(),
+            "balanced braces"
+        );
+        assert!(
+            census.stage_in_omitted > 0,
+            "a verdict past the ledger cap is counted, not dropped silently"
+        );
+        assert!(json.contains("\"stage_in\": {"), "{json}");
+        assert!(
+            json.contains(&format!(
+                "\"rows\": {}, \"omitted\": {}",
+                MAX_STAGE_IN_PIPELINES, census.stage_in_omitted
+            )),
+            "the stage-in row cap and its omission count are published: {json}"
+        );
+        reset_censuses();
+        draw_probe::reset();
     }
 
     /// A full probe (every row, every layout slot, every format) stays inside
