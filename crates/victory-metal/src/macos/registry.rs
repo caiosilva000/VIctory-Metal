@@ -3609,6 +3609,12 @@ pub struct PipelineEntry {
     reuse_count: u64,
     /// Compute `[numthreads(x,y,z)]` decoded from the pipeline's state chunk.
     compute_threadgroup: Option<[u32; 3]>,
+    /// `MTLRenderPipelineDescriptor.rasterSampleCount` this object was created
+    /// from, read back from the descriptor rather than assumed.
+    ///
+    /// `0` for compute pipelines, which have no rasterizer. A render pipeline
+    /// created without an explicit sample count reports Metal's default `1`.
+    raster_sample_count: u32,
 }
 
 impl PipelineEntry {
@@ -3646,6 +3652,16 @@ impl PipelineEntry {
     /// translated container's `PSV0` carried one.
     pub fn compute_threadgroup(&self) -> Option<[u32; 3]> {
         self.compute_threadgroup
+    }
+
+    /// `MTLRenderPipelineDescriptor.rasterSampleCount` the object was created
+    /// from; `0` for a compute pipeline.
+    ///
+    /// This is the sample count a render pass must offer for the pipeline to
+    /// rasterize at all. It is read from the descriptor that produced the
+    /// state, so a future descriptor change publishes its real value here.
+    pub fn raster_sample_count(&self) -> u32 {
+        self.raster_sample_count
     }
 
     /// Raw `MTLComputePipelineState`/`MTLRenderPipelineState` handle.
@@ -3853,16 +3869,27 @@ impl PipelineRegistry {
         }
 
         let _pool = AutoreleasePool::new();
-        let object = match stage {
+        let (object, raster_sample_count) = match stage {
             PipelineStage::Graphics => {
-                create_graphics_pso_stages(self.device.as_raw(), stages, &parsed_state)?
+                let built =
+                    create_graphics_pso_stages(self.device.as_raw(), stages, &parsed_state)?;
+                (built.object, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
-                create_mesh_pso_stages(self.device.as_raw(), stages, &parsed_state)?
+                let built = create_mesh_pso_stages(self.device.as_raw(), stages, &parsed_state)?;
+                (built.object, built.raster_sample_count)
             }
-            PipelineStage::Compute => create_compute_pso_stages(self.device.as_raw(), stages)?,
+            PipelineStage::Compute => (create_compute_pso_stages(self.device.as_raw(), stages)?, 0),
         };
-        Ok(self.insert_pipeline(key, stage, object, parsed_state, state, compute_threadgroup))
+        Ok(self.insert_pipeline(
+            key,
+            stage,
+            object,
+            parsed_state,
+            state,
+            compute_threadgroup,
+            raster_sample_count,
+        ))
     }
 
     fn register(
@@ -3889,17 +3916,31 @@ impl PipelineRegistry {
         }
 
         let _pool = AutoreleasePool::new();
-        let object = match stage {
-            PipelineStage::Compute => create_compute_pso(self.device.as_raw(), metallib, entry)?,
+        let (object, raster_sample_count) = match stage {
+            PipelineStage::Compute => (
+                create_compute_pso(self.device.as_raw(), metallib, entry)?,
+                0,
+            ),
             PipelineStage::Graphics => {
-                create_graphics_pso(self.device.as_raw(), metallib, entry, &parsed_state)?
+                let built =
+                    create_graphics_pso(self.device.as_raw(), metallib, entry, &parsed_state)?;
+                (built.object, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
-                create_mesh_pso(self.device.as_raw(), metallib, entry, &parsed_state)?
+                let built = create_mesh_pso(self.device.as_raw(), metallib, entry, &parsed_state)?;
+                (built.object, built.raster_sample_count)
             }
         };
 
-        Ok(self.insert_pipeline(key, stage, object, parsed_state, state, compute_threadgroup))
+        Ok(self.insert_pipeline(
+            key,
+            stage,
+            object,
+            parsed_state,
+            state,
+            compute_threadgroup,
+            raster_sample_count,
+        ))
     }
 
     /// Records one created object under its content key.
@@ -3911,6 +3952,7 @@ impl PipelineRegistry {
         parsed_state: PipelineState,
         state: &[u8],
         compute_threadgroup: Option<[u32; 3]>,
+        raster_sample_count: u32,
     ) -> PipelineId {
         let id = PipelineId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -3924,6 +3966,7 @@ impl PipelineRegistry {
             raw_state: state.to_vec(),
             reuse_count: 0,
             compute_threadgroup,
+            raster_sample_count,
         };
         self.by_id.insert(id.0, key.clone());
         self.pipelines.insert(key, entry);
@@ -4141,6 +4184,28 @@ fn build_compute_pso(
     })
 }
 
+/// One created pipeline object plus the raster sample count its descriptor
+/// declared.
+///
+/// The count is read from the same `MTLRenderPipelineDescriptor` the state was
+/// created from, so the published fact is what Metal was told, not a constant
+/// the registry assumes.
+struct CreatedPipeline {
+    object: ObjcObject,
+    raster_sample_count: u32,
+}
+
+/// Reads `rasterSampleCount` from a live render pipeline descriptor.
+///
+/// Metal's default is `1` when no value was set; reading the property returns
+/// the value the state is created with either way.
+fn descriptor_raster_sample_count(descriptor: objc::Id) -> u32 {
+    // SAFETY: `descriptor` is a live `MTLRenderPipelineDescriptor`/mesh
+    // descriptor; `rasterSampleCount` is a documented `NSUInteger` property.
+    let count = unsafe { objc::msg_send_usize_0(descriptor, objc::sel(c"rasterSampleCount")) };
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 /// Creates a compute pipeline from a per-stage library set.
 fn create_compute_pso_stages(
     device: objc::Id,
@@ -4156,7 +4221,7 @@ fn create_graphics_pso(
     metallib: &[u8],
     vertex_entry: &str,
     state: &PipelineState,
-) -> Result<ObjcObject, RegistryError> {
+) -> Result<CreatedPipeline, RegistryError> {
     let library = load_library(device, metallib, "graphics")?;
     let vertex = new_function(&library, vertex_entry, MTL_FUNCTION_TYPE_VERTEX)?;
     let fragment_entry = state
@@ -4183,7 +4248,7 @@ fn create_graphics_pso_stages(
     device: objc::Id,
     stages: &[StageLibrary<'_>],
     state: &PipelineState,
-) -> Result<ObjcObject, RegistryError> {
+) -> Result<CreatedPipeline, RegistryError> {
     let vertex_stage = stage_with_role(stages, FunctionRole::Vertex)?;
     let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
     let (_vertex_library, vertex) = stage_function(device, vertex_stage)?;
@@ -4206,7 +4271,7 @@ fn build_graphics_pso(
     vertex_entry: &str,
     fragment_entry: &str,
     state: &PipelineState,
-) -> Result<ObjcObject, RegistryError> {
+) -> Result<CreatedPipeline, RegistryError> {
     let descriptor_class = objc::class(c"MTLRenderPipelineDescriptor");
     if descriptor_class.is_null() {
         return Err(RegistryError::Unsupported(
@@ -4238,6 +4303,7 @@ fn build_graphics_pso(
         apply_vertex_descriptor(descriptor.as_raw(), layout)?;
     }
 
+    let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
     let mut raw = unsafe {
         objc::msg_send_id_err(
@@ -4269,11 +4335,15 @@ fn build_graphics_pso(
             )
         };
     }
-    ObjcObject::from_retained(raw).ok_or_else(|| {
+    let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
         RegistryError::Metal(MetalError::CompileFailed(format!(
             "graphics `{vertex_entry}` / `{fragment_entry}` pipeline: {message}"
         )))
+    })?;
+    Ok(CreatedPipeline {
+        object,
+        raster_sample_count,
     })
 }
 
@@ -4488,7 +4558,7 @@ fn create_mesh_pso(
     metallib: &[u8],
     mesh_entry: &str,
     state: &PipelineState,
-) -> Result<ObjcObject, RegistryError> {
+) -> Result<CreatedPipeline, RegistryError> {
     let library = load_library(device, metallib, "mesh")?;
     let mesh = new_function(&library, mesh_entry, MTL_FUNCTION_TYPE_MESH)?;
     let fragment_entry = state
@@ -4520,7 +4590,7 @@ fn create_mesh_pso_stages(
     device: objc::Id,
     stages: &[StageLibrary<'_>],
     state: &PipelineState,
-) -> Result<ObjcObject, RegistryError> {
+) -> Result<CreatedPipeline, RegistryError> {
     let mesh_stage = stage_with_role(stages, FunctionRole::Mesh)?;
     let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
     let (_mesh_library, mesh) = stage_function(device, mesh_stage)?;
@@ -4555,7 +4625,7 @@ fn build_mesh_pso(
     mesh_entry: &str,
     fragment_entry: &str,
     state: &PipelineState,
-) -> Result<ObjcObject, RegistryError> {
+) -> Result<CreatedPipeline, RegistryError> {
     let descriptor_class = objc::class(c"MTLMeshRenderPipelineDescriptor");
     if descriptor_class.is_null() {
         return Err(RegistryError::Unsupported(
@@ -4647,6 +4717,7 @@ fn build_mesh_pso(
     }
     set_attachment_formats(descriptor.as_raw(), state)?;
 
+    let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
     let raw = unsafe {
         objc::msg_send_id_err(
@@ -4656,11 +4727,15 @@ fn build_mesh_pso(
             &mut err,
         )
     };
-    ObjcObject::from_retained(raw).ok_or_else(|| {
+    let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
         RegistryError::Metal(MetalError::CompileFailed(format!(
             "mesh `{mesh_entry}` / `{fragment_entry}` pipeline: {message}"
         )))
+    })?;
+    Ok(CreatedPipeline {
+        object,
+        raster_sample_count,
     })
 }
 
@@ -6996,6 +7071,17 @@ fragment float4 fs_main() { return float4(1.0, 0.0, 0.0, 1.0); }
         assert_eq!(first, reused, "identical state shares one pipeline id");
         assert_eq!(registry.created_count(), 1);
         assert_eq!(registry.reuse_count(), 1);
+        // The sample count is read back from the descriptor that created the
+        // state, not assumed: a render pipeline with no explicit
+        // `rasterSampleCount` publishes Metal's default.
+        assert_eq!(
+            registry
+                .get(first)
+                .expect("the registered pipeline")
+                .raster_sample_count(),
+            1,
+            "the pipeline's descriptor raster sample count is published"
+        );
 
         let state_b = make_state(disabled);
         let key_b = PipelineKey::from_parts(&library, "vs_main", PipelineStage::Graphics, &state_b);
