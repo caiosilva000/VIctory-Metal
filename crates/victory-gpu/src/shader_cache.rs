@@ -20,13 +20,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, PositionRow, PositionSource, StaticSampler, UserData};
+use victory_shader::emit::{
+    HostShader, PositionRow, PositionSource, StaticSampler, StatsSource, StatsUnavailable,
+    TranslatedShader, TranslationStats, UserData,
+};
 use victory_shader::{HwStage, RootType};
 
-/// A cached translation: the host shader and the clip position's provenance
-/// the same lowering produced beside it (ADR-111). `None` for a program that
-/// exports no clip position.
-pub type CachedShader = (HostShader, Option<PositionRow>);
+/// A cached translation: the host shader, the clip position's provenance the
+/// same lowering produced beside it (ADR-111) and the translation's own
+/// statistics with the seam that produced them (task C32). The three come from
+/// one lowering, so a cache hit produces the same rows a miss does.
+pub type CachedShader = TranslatedShader;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -261,18 +265,24 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
 
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
+///
+/// A success is recorded with the pipeline census
+/// ([`crate::pipeline::census::remember_translation`]) by the artifact's own DXIL, so
+/// registration can publish the translation's rows without the console payload
+/// being parsed again (task C32) — on a hit as on a miss.
 pub fn host_shader(container: &[u8]) -> (Result<CachedShader, String>, bool) {
     let options = runtime_options();
-    let translate = |c: &[u8]| {
-        victory_shader::emit::translate_with_row(c, options)
-            .map(|(host, row)| (host, row))
-            .map_err(|e| e.to_string())
-    };
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_shader(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
-    match CACHE.get() {
+    let (translated, cached) = match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
+    };
+    if let Ok(shader) = &translated {
+        crate::pipeline::census::remember_translation(shader);
     }
+    (translated, cached)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -293,9 +303,10 @@ impl<F: Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync> Converter for T
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning of the
         // translation; the payload's own shape is versioned here, because
-        // version 2 appends the clip position's provenance record (ADR-111)
-        // and a version 1 entry would decode without it.
-        2
+        // version 2 appends the clip position's provenance record (ADR-111),
+        // version 3 the translation's own statistics and their seam (task
+        // C32), and an older entry would decode without them.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -360,7 +371,7 @@ fn cached(
     )
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 /// A container that does not translate: the reason follows.
 const REFUSED: &[u8; 4] = b"VSHE";
 const STAGES: [HwStage; 8] = [
@@ -398,13 +409,49 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
+/// The stage tags [`TranslationStats::stage`] uses, in [`STAGES`]' order: the
+/// same eight stages, so one index names either.
+const STATS_STAGES: [&str; 8] = ["ls", "hs", "es", "gs", "vs", "ps", "ms", "cs"];
+
+/// Every [`StatsUnavailable`] class, so the entry can carry one by index.
+const UNAVAILABLE: [StatsUnavailable; 5] = [
+    StatsUnavailable::NotAContainer,
+    StatsUnavailable::NotAVertexProgram,
+    StatsUnavailable::NoProgram,
+    StatsUnavailable::TranslationFailed,
+    StatsUnavailable::Undecodable,
+];
+
+/// The seam a row came from, as one word: `0` container, `1` program, `2` emit,
+/// `3 + n` the word probe at offset `n`.
+fn source_code(source: StatsSource) -> u32 {
+    match source {
+        StatsSource::Container => 0,
+        StatsSource::Program => 1,
+        StatsSource::Emit => 2,
+        StatsSource::ProgramAt(skipped) => 3 + skipped as u32,
+    }
+}
+
+fn source_from(code: u32) -> Option<StatsSource> {
+    Some(match code {
+        0 => StatsSource::Container,
+        1 => StatsSource::Program,
+        2 => StatsSource::Emit,
+        // The probe is bounded to eight words; anything past it is damage.
+        3..=11 => StatsSource::ProgramAt(code as usize - 3),
+        _ => return None,
+    })
+}
+
 /// Little-endian words and length-prefixed lists; a refusal is its
 /// reason's text.
 fn encode(translation: &Result<CachedShader, String>) -> Vec<u8> {
-    let (s, row) = match translation {
-        Ok((s, row)) => (s, *row),
+    let shader = match translation {
+        Ok(shader) => shader,
         Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
     };
+    let (s, row) = (&shader.host, shader.position_row);
     // Every field by name: a field added to `HostShader` must be added here
     // (and to `decode`).
     let HostShader {
@@ -489,6 +536,71 @@ fn encode(translation: &Result<CachedShader, String>) -> Vec<u8> {
     out.push(row.map_or(0, |row| row.fill_one));
     out.push(u8::from(row.is_some_and(|row| row.reads_vertex_id)));
     out.push(u8::from(row.is_some_and(|row| row.reads_stage_in)));
+    // Task C32: the translation's own numbers and the seam that produced them.
+    // Every field a published row states travels, so a hit states the row a
+    // miss does; the mnemonic breakdown (bounded to eight classes, printed by
+    // no row) is a census aid computed on a fresh translation only.
+    out.extend(source_code(shader.source).to_le_bytes());
+    match &shader.stats {
+        Ok(stats) => {
+            out.push(1);
+            let stage = stats
+                .stage
+                .and_then(|name| STATS_STAGES.iter().position(|&s| s == name))
+                .map_or(u32::MAX, |index| index as u32);
+            word(&mut out, stage);
+            for count in [
+                stats.instruction_count,
+                stats.unimplemented_op_count,
+                stats.zero_stub_reads,
+                stats.exp_pos0_count,
+                stats.exp_mrt0_count,
+                stats.reads_texture_count,
+                stats.reads_interp_count,
+                stats.reads_smem_count,
+            ] {
+                word(&mut out, count as u32);
+            }
+            out.push(
+                u8::from(stats.exp_pos0_compr)
+                    | u8::from(stats.exp_mrt0_compr) << 1
+                    | u8::from(stats.exp_pos0_done) << 2,
+            );
+            out.push(stats.exp_pos0_en_mask);
+            out.push(stats.exp_mrt0_en_mask);
+            word(&mut out, stats.reads_sgpr_mask);
+            out.push(stats.vertex_id_vgpr.unwrap_or(0xFF));
+            out.push(stats.instance_id_vgpr.unwrap_or(0xFF));
+            match &stats.clip_eval {
+                Some(eval) => {
+                    out.push(1);
+                    for position in eval {
+                        for value in position {
+                            word(&mut out, value.to_bits());
+                        }
+                    }
+                }
+                None => out.push(0),
+            }
+            match &stats.clip_eval_blocker {
+                Some(why) => {
+                    word(&mut out, why.len() as u32);
+                    out.extend_from_slice(why.as_bytes());
+                }
+                None => word(&mut out, 0),
+            }
+        }
+        Err(why) => {
+            out.push(0);
+            // Fail closed: a class not in the table is written as `0xff`,
+            // which `decode` rejects rather than reading as another class.
+            let class = UNAVAILABLE
+                .iter()
+                .position(|c| c == why)
+                .map_or(0xff, |index| index as u8);
+            out.push(class);
+        }
+    }
     out
 }
 
@@ -572,6 +684,83 @@ fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
         reads_vertex_id,
         reads_stage_in,
     });
+    // Task C32: the seam and the numbers, in the order `encode` writes them.
+    let source = source_from(r.word()?)?;
+    let stats = match *r.take(1)?.first()? {
+        0 => {
+            let class = *UNAVAILABLE.get(usize::from(*r.take(1)?.first()?))?;
+            Err(class)
+        }
+        1 => {
+            let stage = match r.word()? {
+                u32::MAX => None,
+                index => Some(*STATS_STAGES.get(index as usize)?),
+            };
+            let mut counts = [0u32; 8];
+            for count in &mut counts {
+                *count = r.word()?;
+            }
+            let [
+                instruction_count,
+                unimplemented_op_count,
+                zero_stub_reads,
+                exp_pos0_count,
+                exp_mrt0_count,
+                reads_texture_count,
+                reads_interp_count,
+                reads_smem_count,
+            ] = counts.map(|n| n as usize);
+            let flags = *r.take(1)?.first()?;
+            let exp_pos0_en_mask = *r.take(1)?.first()?;
+            let exp_mrt0_en_mask = *r.take(1)?.first()?;
+            let reads_sgpr_mask = r.word()?;
+            let vgpr = |byte: u8| (byte != 0xFF).then_some(byte);
+            let vertex_id_vgpr = vgpr(*r.take(1)?.first()?);
+            let instance_id_vgpr = vgpr(*r.take(1)?.first()?);
+            let clip_eval = match *r.take(1)?.first()? {
+                0 => None,
+                _ => {
+                    let mut eval = [[0f32; 4]; 3];
+                    for position in &mut eval {
+                        for value in position {
+                            *value = f32::from_bits(r.word()?);
+                        }
+                    }
+                    Some(eval)
+                }
+            };
+            let len = r.word()? as usize;
+            let clip_eval_blocker = match len {
+                0 => None,
+                len => Some(String::from_utf8(r.take(len)?.to_vec()).ok()?),
+            };
+            Ok(TranslationStats {
+                stage,
+                instruction_count,
+                unimplemented_op_count,
+                // Not stored: no row prints the classes, and the encoder is
+                // the only producer of entries.
+                unimplemented_mnemonics: Vec::new(),
+                zero_stub_reads,
+                exp_pos0_count,
+                exp_pos0_compr: flags & 1 != 0,
+                exp_pos0_en_mask,
+                exp_pos0_done: flags & 4 != 0,
+                exp_mrt0_count,
+                exp_mrt0_compr: flags & 2 != 0,
+                exp_mrt0_en_mask,
+                reads_texture_count,
+                reads_interp_count,
+                reads_smem_count,
+                vertex_id_vgpr,
+                instance_id_vgpr,
+                reads_sgpr_mask,
+                clip_eval,
+                clip_eval_blocker,
+            })
+        }
+        _ => return None,
+    };
     let host = HostShader {
         stage,
         dxil,
@@ -589,7 +778,12 @@ fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
     };
-    r.0.is_empty().then_some(Ok((host, row)))
+    r.0.is_empty().then_some(Ok(TranslatedShader {
+        host,
+        position_row: row,
+        source,
+        stats,
+    }))
 }
 
 #[cfg(test)]
@@ -637,6 +831,31 @@ mod tests {
         }
     }
 
+    /// A translated artifact whose statistics decode, as the emit path hands
+    /// one over (task C32), with an empty mnemonic list: no row prints the
+    /// classes, and the entry keeps every field a row does state.
+    fn translated() -> TranslatedShader {
+        TranslatedShader {
+            host: shader(),
+            position_row: None,
+            source: StatsSource::Emit,
+            stats: Ok(TranslationStats {
+                stage: Some("ps"),
+                instruction_count: 9,
+                unimplemented_op_count: 1,
+                zero_stub_reads: 2,
+                exp_mrt0_count: 1,
+                exp_mrt0_compr: true,
+                exp_mrt0_en_mask: 0b1111,
+                reads_texture_count: 3,
+                reads_interp_count: 1,
+                reads_smem_count: 2,
+                reads_sgpr_mask: 0b1010,
+                ..TranslationStats::default()
+            }),
+        }
+    }
+
     #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -646,22 +865,22 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok((shader(), None))
+            Ok(translated())
         };
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok((shader(), None)), false)
+            (Ok(translated()), false)
         );
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok((shader(), None)), true)
+            (Ok(translated()), true)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
         assert_eq!(
             cached(&cache, &[8; 32], container, translate).0,
-            Ok((shader(), None))
+            Ok(translated())
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
@@ -671,12 +890,12 @@ mod tests {
         }
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok((shader(), None)), false)
+            (Ok(translated()), false)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 3);
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok((shader(), None)), true)
+            (Ok(translated()), true)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
@@ -695,14 +914,16 @@ mod tests {
     /// ADR-111: the clip position's provenance travels inside the entry, so a
     /// cache hit publishes exactly the row the translation produced. Without
     /// this the row exists only on a cold cache and a warm boot loses it.
+    ///
+    /// Task C32: the translation's own statistics travel beside it, with the
+    /// seam that produced them, so a warm boot states the same row a cold one
+    /// does (clip-space corners included) instead of `unavailable`.
     #[test]
-    fn a_cached_translation_keeps_the_clip_position_row() {
+    fn a_cached_translation_keeps_the_clip_position_row_and_the_statistics() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let build = [9u8; 32];
         let container = b"a console container with a vertex program".as_slice();
-        let mut host = shader();
-        host.stage = HwStage::Vs;
         let row = PositionRow {
             sources: [
                 PositionSource::Program,
@@ -714,15 +935,44 @@ mod tests {
             reads_vertex_id: true,
             reads_stage_in: true,
         };
-        let translate = |_: &[u8]| Ok((host.clone(), Some(row)));
+        let mut host = shader();
+        host.stage = HwStage::Vs;
+        let shader = TranslatedShader {
+            host,
+            position_row: Some(row),
+            source: StatsSource::Emit,
+            stats: Ok(TranslationStats {
+                stage: Some("vs"),
+                instruction_count: 11,
+                unimplemented_op_count: 0,
+                zero_stub_reads: 0,
+                exp_pos0_count: 1,
+                exp_pos0_en_mask: 0b0111,
+                vertex_id_vgpr: Some(0),
+                clip_eval: Some([
+                    [-1.0, -1.0, 0.0, 1.0],
+                    [3.0, -1.0, 0.0, 1.0],
+                    [-1.0, 3.0, 0.0, 1.0],
+                ]),
+                ..TranslationStats::default()
+            }),
+        };
+        let translate = |_: &[u8]| Ok(shader.clone());
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok((host.clone(), Some(row))), false)
+            (Ok(shader.clone()), false)
+        );
+        let (hit, cached_hit) = cached(&cache, &build, container, translate);
+        assert!(cached_hit, "the second is a hit");
+        assert_eq!(
+            hit,
+            Ok(shader.clone()),
+            "a cache hit publishes the row and the numbers a miss does"
         );
         assert_eq!(
-            cached(&cache, &build, container, translate),
-            (Ok((host, Some(row))), true),
-            "a cache hit publishes the row a miss does"
+            hit.unwrap().stage_line(),
+            shader.stage_line(),
+            "the rendered row is identical"
         );
     }
 
@@ -738,11 +988,11 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok((shader(), None))
+            Ok(translated())
         };
         assert_eq!(
             cached(&cache, &[7; 32], b"a container", translate),
-            (Ok((shader(), None)), false)
+            (Ok(translated()), false)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
@@ -789,14 +1039,25 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&Ok((shader(), None)));
-        assert_eq!(decode(&bytes), Some(Ok((shader(), None))));
+        let bytes = encode(&Ok(translated()));
+        assert_eq!(decode(&bytes), Some(Ok(translated())));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    /// Task C32: a stage whose words did not decode keeps its named class
+    /// across the entry, so a warm cache never turns a refusal into counts.
+    #[test]
+    fn a_refused_stage_keeps_its_named_class_across_the_entry() {
+        let mut shader = translated();
+        shader.stats = Err(StatsUnavailable::Undecodable);
+        let bytes = encode(&Ok(shader.clone()));
+        assert_eq!(decode(&bytes), Some(Ok(shader.clone())));
+        assert!(shader.stage_line().contains("unavailable=undecodable"));
     }
 
     #[test]

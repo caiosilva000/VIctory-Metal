@@ -30,6 +30,32 @@
 //! three skipped words). No offset that decodes still refuses by name rather
 //! than fabricating a census.
 //!
+//! # The emit seam
+//!
+//! [`stage_translation_summary`] is a *reconstruction*: it parses bytes a caller
+//! still holds. The translation itself holds more than bytes — the decoded
+//! program, the IR it built, the root signature, the tracked resources and the
+//! raised stage data — so the number producing seam is the emitter
+//! ([`super::emit_shader`] / [`super::translate_shader`]). Those entry points
+//! compute a [`TranslationStats`] where the instructions are in memory
+//! ([`emitted_translation_stats`]) and attach it, with its [`StatsSource`], to
+//! the translated artifact ([`super::TranslatedShader`]), so no consumer parses
+//! the payload again. On that path `unavailable` is reachable for exactly one
+//! class: [`StatsUnavailable::Undecodable`], the words the decoder states no
+//! instruction for. A program the emitter lowered has decoded by definition, so
+//! the class is the fail-closed answer, never a fabricated zero.
+//!
+//! The container and word seams stay: a caller that only holds bytes (the
+//! stage-selection memo, a warm cache entry from before this seam) still gets a
+//! row, tagged `src=container`, `src=program` or `src=program+<n>`. A row
+//! rendered by the emitter is tagged `src=emit`. [`TranslationStats::stage_line`]
+//! is the stable rendering of one stage for a publication, and
+//! [`TranslationStats::summary_line`] the numeric part of it.
+//!
+//! The emit seam decodes the program's own patched words once, beside the
+//! lowering that already decoded them; that is a translation-time cost, never a
+//! per-draw one, and it buys a row nothing has to re-parse.
+//!
 //! # Where the numbers come from
 //!
 //! The instruction census is the decoder's (`gfx10::decode`: what the program
@@ -98,6 +124,14 @@ const MAX_MNEMONICS: usize = 8;
 
 /// The longest [`TranslationStats::summary_line`] may be.
 const MAX_SUMMARY: usize = 240;
+
+/// The longest [`TranslationStats::stage_line`] may be: the summary's bound, the
+/// longest stage prefix (`stage=vs `, nine bytes) and the longest seam tag
+/// (`src=program+8 `, fourteen).
+///
+/// A publication that composes more fields keeps its own bound
+/// (`victory-gpu`'s row renderer does); this is the producer's.
+pub const MAX_STAGE_LINE: usize = MAX_SUMMARY + 9 + 14;
 
 /// The most leading words the word intake will skip when offset 0 states no
 /// instruction: the guest's stage envelope may carry a length, a stage tag or a
@@ -201,6 +235,25 @@ impl TranslationStats {
         line.truncate(MAX_SUMMARY);
         line
     }
+
+    /// The stable, bounded rendering of one stage: `stage=vs src=emit ` then
+    /// [`Self::summary_line`], or just the `src=` tag when the stage is not
+    /// known (a word payload summarised without one).
+    ///
+    /// `source` is which seam produced the numbers ([`StatsSource`]), so a
+    /// reader can tell an emitter's row from one reconstructed out of the
+    /// payload's bytes. Never longer than [`MAX_STAGE_LINE`], never a newline,
+    /// never a path, an asset or a word of code.
+    pub fn stage_line(&self, source: StatsSource) -> String {
+        match self.stage {
+            Some(stage) => format!(
+                "stage={stage} src={} {}",
+                source.name(),
+                self.summary_line()
+            ),
+            None => format!("src={} {}", source.name(), self.summary_line()),
+        }
+    }
 }
 
 /// Why no summary could be stated for a container: a small, bounded,
@@ -226,6 +279,13 @@ pub enum StatsUnavailable {
     /// A program part was found, but a translation pass refused it: the IR or
     /// range build, the resource tracker, I/O raising, or the decode.
     TranslationFailed,
+    /// The emit path holds the program's own words, and the decoder states no
+    /// instruction for them: a payload that did not decode.
+    ///
+    /// Unreachable for a program this crate emitted — the lowering decodes it
+    /// before lowering it — so a row of this class is the fail-closed answer to
+    /// words nobody could read, never a zero census.
+    Undecodable,
 }
 
 impl StatsUnavailable {
@@ -236,6 +296,7 @@ impl StatsUnavailable {
             Self::NotAVertexProgram => "not_a_vertex_program",
             Self::NoProgram => "no_program",
             Self::TranslationFailed => "translation_failed",
+            Self::Undecodable => "undecodable",
         }
     }
 }
@@ -333,17 +394,25 @@ pub enum StatsSource {
     /// The same words answered after `skipped` leading envelope words (a
     /// length, a stage tag, a hash) were skipped, `1..=MAX_PROGRAM_WORD_OFFSET`.
     ProgramAt(usize),
+    /// The emitter computed the numbers where the decoded program is in memory
+    /// ([`emitted_translation_stats`]): the root signature, the tracked
+    /// resources and the raised stage data are its own, so its `zero=` counts
+    /// only reads the translation really leaves unbound. Attached to
+    /// [`super::TranslatedShader`] with the translation.
+    Emit,
 }
 
 impl StatsSource {
     /// The stable, bounded tag a publication prefixes its line with.
     ///
-    /// `container`, `program`, then `program+<n>` for the words the bounded
-    /// probe skipped; at most `program+8`, so the tag stays at most nine bytes.
+    /// `container`, `program`, `emit`, then `program+<n>` for the words the
+    /// bounded probe skipped; at most `program+8`, so the tag stays at most
+    /// nine bytes.
     pub fn name(self) -> &'static str {
         match self {
             Self::Container => "container",
             Self::Program => "program",
+            Self::Emit => "emit",
             Self::ProgramAt(skipped) if (1..=MAX_PROGRAM_WORD_OFFSET).contains(&skipped) => {
                 PROGRAM_OFFSET_TAGS[skipped - 1]
             }
@@ -575,8 +644,44 @@ static EMPTY: Program = Program {
     inputs: Vec::new(),
 };
 
+/// The summary the translation itself states, computed where the decoded
+/// program is in memory (task C32): the same [`collect`] the container path
+/// uses, over the program's own patched words, its IR, the raised stage data,
+/// the tracked resources and the root signature the emitter lowered.
+///
+/// This is the seam a consumer should prefer: no payload is parsed again, so a
+/// row exists for the words the guest hands the translator even when those
+/// bytes are not a container at all. The numbers agree with [`collect`]'s by
+/// construction; the only difference from [`program_translation_stats`] is that
+/// the layout, the tracked resources and the stage data are known, so `zero=`
+/// counts only the reads the translation really leaves unbound.
+///
+/// `Err` is [`StatsUnavailable::Undecodable`], the words no decoder states an
+/// instruction for. A program the emitter lowered has decoded already, so this
+/// is the fail-closed answer, never a zero census.
+pub(crate) fn emitted_translation_stats(
+    native: &NativeProgram,
+    p: &Program,
+    io: &io::Io,
+    res: &Resources,
+) -> Result<TranslationStats, StatsUnavailable> {
+    let code = native.patched_code();
+    let decoded = gfx10::decode(&code).map_err(|_| StatsUnavailable::Undecodable)?;
+    if decoded.is_empty() {
+        return Err(StatsUnavailable::Undecodable);
+    }
+    let ctx = Ctx {
+        layout: &native.layout,
+        res: Some(res),
+        io: Some(io),
+        stage: stage_name(native.stage),
+        wave64: native.wave64,
+    };
+    Ok(collect(&decoded, p, &ctx))
+}
+
 /// The stage tag the container's [`HwStage`] publishes.
-fn stage_name(stage: HwStage) -> &'static str {
+pub(crate) fn stage_name(stage: HwStage) -> &'static str {
     match stage {
         HwStage::Vs => "vs",
         HwStage::Ps => "ps",
@@ -1287,6 +1392,7 @@ fn fma(a: Ev, b: Ev, c: Ev) -> Ev {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::{StageIo, Usage};
 
     /// A VOP1 word: `op vdst, src0`.
     fn vop1(op: u16, vdst: u32, src0: u32) -> u32 {
@@ -1834,16 +1940,170 @@ mod tests {
         }
     }
 
-    /// A pixel program's row: its `mrt0` export facts and its read classes, so
-    /// a colour that never appears can name the export or the resource.
-    #[test]
-    fn a_pixel_program_reports_its_mrt0_export_and_its_reads() {
+    /// A pixel program with one of each read class a fragment row explains: an
+    /// interpolated input, an image and a formatted tbuffer read, an unbound
+    /// scalar read, and a compressed `mrt0` export.
+    fn pixel_program() -> Vec<u32> {
         let mut words = vec![VINTRP_P1]; // v_interp_p1_f32 v0, v0, attr0.x
         words.extend(IMAGE_SAMPLE); // image_sample v0, v0, s0, s4
         words.extend(TBUFFER_LOAD); // tbuffer_load_format_x v0, v0, s0, 0
         words.extend(S_LOAD_DWORD_0); // s_load_dword s0, s[0:1], 0
         words.extend(exp(0, 0b1111, true, true, [0, 0, 0, 0])); // exp mrt0, compr
         words.push(S_ENDPGM);
+        words
+    }
+
+    /// The passes the emitter runs before it lowers, over `words`: the program
+    /// record, its IR, the raised I/O and the tracked resources (task C32's
+    /// seam holds exactly these).
+    struct Pages {
+        native: NativeProgram,
+        p: Program,
+        io: io::Io,
+        res: Resources,
+    }
+
+    fn passes(words: &[u32], stage: HwStage) -> Pages {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let stage_io = match stage {
+            HwStage::Vs => StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            },
+            _ => StageIo::Ps {
+                // Attribute 0 in x, as a title's stage data lists it: the
+                // fixture's `v_interp_p1_f32` reads it.
+                inputs: vec![crate::native::PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b0001,
+                    attr: 0,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+        };
+        let native = NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 256,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: stage_io,
+            code,
+        };
+        let (p, st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)
+            .expect("the words build");
+        // A fixture's bare descriptor is one the tracker refuses to trace (no
+        // table, no root parameter holds it). The empty tracking is the honest
+        // answer there: nothing is bound, so every read of it is a zero stub.
+        let res =
+            resource::track(&p, &native.layout, native.stage, st.as_ref().ok()).unwrap_or_default();
+        let io = io::raise(&p, &native).expect("the stage data is raised");
+        Pages { native, p, io, res }
+    }
+
+    fn emitted(pages: &Pages) -> Result<TranslationStats, StatsUnavailable> {
+        emitted_translation_stats(&pages.native, &pages.p, &pages.io, &pages.res)
+    }
+
+    /// Task C32: the numbers are computed where the decoded program is in
+    /// memory, on the emit path, for both stages the graphics pipelines carry.
+    #[test]
+    fn the_emit_path_states_both_stages_from_its_own_decoded_program() {
+        let corners = [
+            [-1.0, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ];
+        let vs = emitted(&passes(&fullscreen_vs(), HwStage::Vs)).expect("the words decode");
+        assert_eq!(vs.stage, Some("vs"));
+        assert_eq!(vs.instruction_count, fullscreen_vs().len() - 1);
+        assert_eq!(vs.unimplemented_op_count, 0);
+        assert_eq!(
+            vs.zero_stub_reads, 0,
+            "nothing the vertex program reads is unbound"
+        );
+        assert_eq!(vs.exp_pos0_count, 1);
+        assert!(!vs.exp_pos0_compr);
+        assert_eq!(vs.exp_pos0_en_mask, 0b0111);
+        assert_eq!(vs.vertex_id_vgpr, Some(0));
+        assert_eq!(vs.clip_eval_blocker, None);
+        assert_eq!(vs.clip_eval, Some(corners));
+        assert_eq!(
+            vs.stage_line(StatsSource::Emit),
+            format!("stage=vs src=emit {}", vs.summary_line())
+        );
+
+        let words = pixel_program();
+        let ps = emitted(&passes(&words, HwStage::Ps)).expect("the words decode");
+        assert_eq!(ps.stage, Some("ps"));
+        assert_eq!(
+            ps.instruction_count, 6,
+            "four two-word instructions, two one-word"
+        );
+        assert_eq!(
+            ps.exp_pos0_count, 0,
+            "a fragment program exports no clip position"
+        );
+        assert_eq!(ps.clip_eval, None);
+        assert_eq!(ps.exp_mrt0_count, 1);
+        assert!(ps.exp_mrt0_compr);
+        assert_eq!(ps.exp_mrt0_en_mask, 0b1111);
+        assert_eq!(ps.reads_texture_count, 2, "one image, one tbuffer");
+        assert_eq!(ps.reads_interp_count, 1);
+        assert_eq!(ps.reads_smem_count, 1);
+        assert!(
+            ps.zero_stub_reads >= 1,
+            "the scalar read no root parameter holds"
+        );
+        assert_eq!(
+            ps.stage_line(StatsSource::Emit),
+            format!("stage=ps src=emit {}", ps.summary_line())
+        );
+    }
+
+    /// Task C32: the emit path's `unavailable` is reachable for words the
+    /// decoder states no instruction for, and for nothing else.
+    #[test]
+    fn words_no_encoding_states_are_the_named_undecodable_refusal() {
+        let decodable = passes(&fullscreen_vs(), HwStage::Vs);
+        let mut native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 256,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: [FILLER_WORD; 4]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
+        };
+        assert_eq!(
+            emitted_translation_stats(&native, &decodable.p, &decodable.io, &decodable.res),
+            Err(StatsUnavailable::Undecodable),
+            "the class names the seam rather than stating a zero census"
+        );
+        assert_eq!(StatsUnavailable::Undecodable.name(), "undecodable");
+        // An empty program is the same class: no instruction, no row.
+        native.code.clear();
+        assert_eq!(
+            emitted_translation_stats(&native, &decodable.p, &decodable.io, &decodable.res),
+            Err(StatsUnavailable::Undecodable)
+        );
+    }
+
+    /// A pixel program's row: its `mrt0` export facts and its read classes, so
+    /// a colour that never appears can name the export or the resource.
+    #[test]
+    fn a_pixel_program_reports_its_mrt0_export_and_its_reads() {
+        let words = pixel_program();
         let stats = program_translation_stats(&words, "ps");
         assert_eq!(stats.exp_mrt0_count, 1);
         assert!(stats.exp_mrt0_compr, "compr=1 is an fp16-packed colour");

@@ -219,8 +219,13 @@
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
-//! earlier stages already run). The root constants of each stage must
-//! cover [`HostShader::user_data_dwords`]. Stability: these types and the
+//! earlier stages already run). [`translate_shader`] and [`emit_shader`] are
+//! the same two with the translation's own statistics attached
+//! ([`TranslatedShader`], task C32): the numbers are computed where the decoded
+//! program is in memory, so no consumer parses the payload again and the vertex
+//! stage — the one that decides clip position — gets a row even when the bytes
+//! the guest hands over are not a container. The root constants of each stage
+//! must cover [`HostShader::user_data_dwords`]. Stability: these types and the
 //! binding scheme are what pipeline creation builds on; changes are
 //! announced.
 //! * **Signatures** as the console container has them (same semantics,
@@ -420,6 +425,67 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+}
+
+/// A translated stage and the numbers the translation itself produced: one
+/// lowering is the source of both, so a published row describes exactly the
+/// DXIL the host binds (task C32).
+///
+/// [`Self::host`] is what the pipeline is built from,
+/// [`Self::position_row`] the clip position's provenance and
+/// [`Self::stats`] the decoder's census, exports, read classes and — for a
+/// vertex program — the evaluated clip space
+/// ([`TranslationStats::clip_eval`]). [`Self::stage_line`] is the stable,
+/// bounded rendering a census publishes.
+///
+/// `stats` is `Err` only for words the decoder states no instruction for
+/// ([`StatsUnavailable::Undecodable`]); a program this crate translated decoded
+/// by definition, so a row is never fabricated for one that did not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranslatedShader {
+    /// The host shader: stage, DXIL, and the bindings the root signature is
+    /// built from.
+    pub host: HostShader,
+    /// The clip position's per-channel provenance of the same lowering
+    /// (ADR-111); `None` for a program that exports none.
+    pub position_row: Option<PositionRow>,
+    /// Which seam produced [`Self::stats`]: the emitter
+    /// ([`StatsSource::Emit`]) for a translation.
+    pub source: StatsSource,
+    /// The translation's own numbers, or the named refusal.
+    pub stats: Result<TranslationStats, StatsUnavailable>,
+}
+
+impl TranslatedShader {
+    /// The stage's short tag: `vs`, `ps`, `cs`, `ms`, `as`, `gs`, `hs`, `ds`,
+    /// `ls`, `es`. The artifact's own word, never a second mapping.
+    pub fn stage_word(&self) -> &'static str {
+        match &self.stats {
+            Ok(stats) => stats
+                .stage
+                .unwrap_or_else(|| stats::stage_name(self.host.stage)),
+            Err(_) => stats::stage_name(self.host.stage),
+        }
+    }
+
+    /// The stage's bounded row prefix: `stage=vs src=emit ` and
+    /// [`TranslationStats::summary_line`], or `stage=vs src=emit
+    /// unavailable=<class>` when the words did not decode.
+    ///
+    /// Never longer than [`stats::MAX_STAGE_LINE`], never a newline, never a
+    /// byte, a path or an asset. A publication adds its own fields (the bind
+    /// metadata of [`Self::host`]) under its own bound.
+    pub fn stage_line(&self) -> String {
+        match &self.stats {
+            Ok(stats) => stats.stage_line(self.source),
+            Err(why) => format!(
+                "stage={} src={} unavailable={}",
+                stats::stage_name(self.host.stage),
+                self.source.name(),
+                why.name()
+            ),
+        }
     }
 }
 
@@ -780,8 +846,23 @@ pub fn translate_with_row(
     container: &[u8],
     options: Options,
 ) -> Result<(HostShader, Option<PositionRow>), ShaderError> {
+    translate_shader(container, options)
+        .map(|translated| (translated.host, translated.position_row))
+}
+
+/// [`translate_with_row`] beside the translation's own statistics
+/// ([`TranslatedShader`], task C32): one lowering, so the numbers describe
+/// exactly the DXIL returned and no consumer parses the payload again.
+///
+/// This is the entry point a pipeline's census should use: the vertex stage —
+/// the one that decides clip position — gets rows for the words the guest
+/// hands over even when those bytes are not a container.
+pub fn translate_shader(
+    container: &[u8],
+    options: Options,
+) -> Result<TranslatedShader, ShaderError> {
     let prep = prepare(container)?;
-    emit_pruned_row(
+    emit_pruned_shader(
         &EmitInput {
             c: &prep.c,
             native: &prep.native,
@@ -911,7 +992,24 @@ pub fn emit_with_row(
     res: &resource::Resources,
     options: Options,
 ) -> Result<(HostShader, Option<PositionRow>), ShaderError> {
-    emit_pruned_row(
+    emit_shader(c, native, p, st, io, res, options)
+        .map(|translated| (translated.host, translated.position_row))
+}
+
+/// [`emit_with_row`] beside the translation's own statistics
+/// ([`TranslatedShader`], task C32): one lowering for the payload, the clip
+/// position's row and the numbers, so a published row describes exactly the
+/// DXIL returned.
+pub fn emit_shader(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Result<TranslatedShader, ShaderError> {
+    emit_pruned_shader(
         &EmitInput {
             c,
             native,
@@ -930,16 +1028,16 @@ fn emit_pruned(
     options: Options,
     keep: Option<&lower::KeptOutputs>,
 ) -> Result<HostShader, ShaderError> {
-    emit_pruned_row(input, options, keep).map(|(shader, _)| shader)
+    emit_pruned_shader(input, options, keep).map(|translated| translated.host)
 }
 
-/// [`emit_pruned`], with the clip position's provenance beside the translated
-/// payload ([`PositionRow`]).
-fn emit_pruned_row(
+/// [`emit_pruned`], with the clip position's provenance ([`PositionRow`]) and
+/// the translation's own statistics ([`TranslatedShader`]) beside the payload.
+fn emit_pruned_shader(
     input: &EmitInput<'_>,
     options: Options,
     keep: Option<&lower::KeptOutputs>,
-) -> Result<(HostShader, Option<PositionRow>), ShaderError> {
+) -> Result<TranslatedShader, ShaderError> {
     // ADR-025a: refuse an unsound host-width pair before any work, so no
     // path (translate, translate_linked, emit) reaches the lowering with it.
     // `lower_pruned` repeats the check for direct lowering.
@@ -1043,6 +1141,7 @@ fn emit_pruned_row(
         narrow_waves: options.narrow_waves,
         bvh_no_hit: options.bvh_no_hit,
     };
+    let mut emitted = None;
     let l = match lower::lower_pruned(&parts(st, res), keep) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
@@ -1050,13 +1149,19 @@ fn emit_pruned_row(
         Err(_) if !st.discards.is_empty() => {
             let st = structure::killing(p)?;
             let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            // The numbers describe the resources the lowering that succeeded
+            // used, not the first attempt's.
+            emitted = Some(stats::emitted_translation_stats(native, p, io, &res));
             lower::lower_pruned(&parts(&st, &res), keep)?
         }
         l => l?,
     };
+    // `Err` only for words the decoder states no instruction for; the lowering
+    // above decoded them, so this is the fail-closed branch, never a zero row.
+    let stats = emitted.unwrap_or_else(|| stats::emitted_translation_stats(native, p, io, res));
     let row = l.position_row();
-    Ok((
-        HostShader {
+    Ok(TranslatedShader {
+        host: HostShader {
             stage: native.stage,
             dxil: l.dxil,
             user_data: l.user_data,
@@ -1084,8 +1189,10 @@ fn emit_pruned_row(
             heap_writes: l.heap_writes,
             view_marks: l.view_marks,
         },
-        row,
-    ))
+        position_row: row,
+        source: StatsSource::Emit,
+        stats,
+    })
 }
 
 /// The clip position's per-channel provenance in a translated vertex
@@ -1104,7 +1211,7 @@ pub fn position_sources(
     if prep.native.stage != HwStage::Vs {
         return Ok(None);
     }
-    let (_, row) = emit_pruned_row(
+    let translated = emit_pruned_shader(
         &EmitInput {
             c: &prep.c,
             native: &prep.native,
@@ -1116,7 +1223,7 @@ pub fn position_sources(
         Options::default(),
         None,
     )?;
-    Ok(row.map(|row| row.sources))
+    Ok(translated.position_row.map(|row| row.sources))
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -3223,7 +3330,6 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn mesh_shaders_at_metals_output_limit_draw() {
-
         use super::host::{Draw, Host, Root};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
