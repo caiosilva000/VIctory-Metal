@@ -4529,6 +4529,329 @@ fn note_vmvd_layout(pipeline_id: u64, layout: &crate::macos::vertex_layout::Vert
     );
 }
 
+/// Hard cap on per-attribute extents one decode report retains.
+pub const MAX_PROBE_ATTRIBUTES: usize = 8;
+/// Hard cap on vertex indices one traced draw decodes.
+const PROBE_MAX_VERTICES: usize = 64;
+/// Hard cap on per-draw visibility rows the producer ledger retains.
+const MAX_PROBE_VISIBILITY_ROWS: usize = 256;
+
+/// A vertex window was readable, finite and decoded.
+pub const VERTEX_DECODE_OK: &str = "ok";
+/// The installed layout declares no attribute that can be a position.
+pub const VERTEX_DECODE_NO_POSITION: &str = "no_position";
+/// The draw reached no vertex index.
+pub const VERTEX_DECODE_NO_VERTICES: &str = "no_vertices";
+/// No vertex buffer was recorded for the attribute's slot.
+pub const VERTEX_DECODE_NO_BUFFER: &str = "no_buffer";
+/// The slot declared no stride and the wire binding carried none either.
+pub const VERTEX_DECODE_NO_STRIDE: &str = "no_stride";
+/// The slot's declared stride differs from the wire binding's stride.
+pub const VERTEX_DECODE_STRIDE_MISMATCH: &str = "stride_mismatch";
+/// A vertex window could not be read (storage mode, range or contents).
+pub const VERTEX_DECODE_UNREADABLE: &str = "unreadable";
+/// The decoded components were not finite.
+pub const VERTEX_DECODE_NON_FINITE: &str = "non_finite";
+
+/// One attribute's decoded numeric window.
+///
+/// `format` is the fixed `MTLVertexFormat` word the layout declares; `decoded`
+/// is the number of vertices whose components were readable and finite. When
+/// `reason` is not [`VERTEX_DECODE_OK`], `decoded` is zero and `min`/`max` carry
+/// no extent, so a caller never reads a fabricated value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeAttributeExtent {
+    /// `[[attribute(index)]]` the descriptor installs.
+    pub attribute_index: u8,
+    /// `setVertexBuffer:...atIndex:` slot the attribute reads.
+    pub buffer_index: u8,
+    /// Byte offset inside one vertex, as declared by the layout.
+    pub offset: u32,
+    /// Fixed `MTLVertexFormat` word.
+    pub format: &'static str,
+    /// Component count (1..=4).
+    pub components: u8,
+    /// Vertices decoded.
+    pub decoded: u32,
+    /// Per-component minimum; unused components are `0`.
+    pub min: [f32; 4],
+    /// Per-component maximum; unused components are `0`.
+    pub max: [f32; 4],
+    /// Why no extent is published, or [`VERTEX_DECODE_OK`].
+    pub reason: &'static str,
+}
+
+/// One traced indexed draw's decode through the installed descriptor.
+///
+/// The report is the producer side of the published vertex extent: it names
+/// the slot's declared stride, the wire binding's stride, and the fixed
+/// `stride_mismatch` flag, and it carries one bounded extent per attribute.
+/// [`draw_probe::note_vertex_bounds`] receives only the position extent, after
+/// the same decode, so the two can never disagree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeVertexDecode {
+    /// Wire pipeline handle the draw named.
+    pub pipeline_id: u64,
+    /// Position attribute index, when the layout declares one.
+    pub position_index: Option<u8>,
+    /// Stride the descriptor declares for the position slot.
+    pub declared_stride: u32,
+    /// Stride the wire `VertexBuffer` bound the same slot with.
+    pub wire_stride: u32,
+    /// Any decoded attribute saw two different strides for one slot.
+    pub stride_mismatch: bool,
+    /// Vertices the position extent decoded.
+    pub decoded: u32,
+    /// Position decode outcome, or the fixed reason it has no extent.
+    pub reason: &'static str,
+    /// Position minimum, finite when `decoded > 0`.
+    pub min: [f32; 3],
+    /// Position maximum, finite when `decoded > 0`.
+    pub max: [f32; 3],
+    /// Bounded per-attribute extents, in descriptor order.
+    pub attributes: Vec<ProbeAttributeExtent>,
+}
+
+/// One armed draw's hardware visibility count, in encode order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeDrawVisibility {
+    /// Wire pipeline handle the draw named.
+    pub pipeline_id: u64,
+    /// Samples that passed depth/stencil/cull/clip for this one draw.
+    pub samples_passed: u64,
+}
+
+fn vertex_decode_log() -> &'static Mutex<Vec<ProbeVertexDecode>> {
+    static LOG: Mutex<Vec<ProbeVertexDecode>> = Mutex::new(Vec::new());
+    &LOG
+}
+
+fn draw_visibility_log() -> &'static Mutex<Vec<ProbeDrawVisibility>> {
+    static LOG: Mutex<Vec<ProbeDrawVisibility>> = Mutex::new(Vec::new());
+    &LOG
+}
+
+/// Records the latest decode report for one pipeline.
+///
+/// The row replaces an older report for the same pipeline, so a long frame
+/// cannot grow the ledger; distinct pipelines are capped at the same bound the
+/// published probe uses.
+fn note_vertex_decode(report: ProbeVertexDecode) {
+    let mut rows = vertex_decode_log()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(row) = rows
+        .iter_mut()
+        .find(|row| row.pipeline_id == report.pipeline_id)
+    {
+        *row = report;
+        return;
+    }
+    if rows.len() >= crate::macos::draw_probe::MAX_PIPELINES {
+        return;
+    }
+    rows.push(report);
+    rows.sort_by_key(|row| row.pipeline_id);
+}
+
+/// Records one draw's own hardware visibility count.
+fn note_draw_visibility(pipeline_id: u64, samples_passed: u64) {
+    let mut rows = draw_visibility_log()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if rows.len() >= MAX_PROBE_VISIBILITY_ROWS {
+        // Keep the most recent half: a long boot cannot grow the ledger without
+        // a bound, and a reader always sees a contiguous tail of encode order.
+        rows.drain(..MAX_PROBE_VISIBILITY_ROWS / 2);
+    }
+    rows.push(ProbeDrawVisibility {
+        pipeline_id,
+        samples_passed,
+    });
+}
+
+/// The latest decode report a traced draw recorded for `pipeline_id`.
+pub fn vertex_decode(pipeline_id: u64) -> Option<ProbeVertexDecode> {
+    vertex_decode_log()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .find(|row| row.pipeline_id == pipeline_id)
+        .cloned()
+}
+
+/// The per-draw hardware visibility counts read for completed traced
+/// submissions, in encode order.
+pub fn draw_visibility() -> Vec<ProbeDrawVisibility> {
+    draw_visibility_log()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Clears every retained decode report (test-only).
+#[doc(hidden)]
+pub fn reset_vertex_decode() {
+    vertex_decode_log()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+/// Clears every retained per-draw visibility count (test-only).
+#[doc(hidden)]
+pub fn reset_draw_visibility() {
+    draw_visibility_log()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+/// Decodes one vertex component by its declared `VertexFormat`.
+///
+/// The format group, not the component width, chooses the interpretation, so a
+/// `uchar_norm4` colour is never read as four floats. `None` means the window
+/// is shorter than the declared component.
+fn decode_vertex_component(
+    format: crate::macos::vertex_layout::VertexFormat,
+    raw: &[u8],
+) -> Option<f32> {
+    let group = (format.code() - 1) / 4;
+    let size = usize::from(format.component_size());
+    if raw.len() < size {
+        return None;
+    }
+    Some(match group {
+        0 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        1 => half_to_f32(u16::from_le_bytes([raw[0], raw[1]])),
+        2 => f32::from(raw[0]),
+        3 => f32::from(raw[0] as i8),
+        4 => f32::from(raw[0]) / 255.0,
+        5 => (f32::from(raw[0] as i8) / 127.0).max(-1.0),
+        6 => f32::from(u16::from_le_bytes([raw[0], raw[1]])),
+        7 => f32::from(i16::from_le_bytes([raw[0], raw[1]])),
+        8 => f32::from(u16::from_le_bytes([raw[0], raw[1]])) / 65535.0,
+        9 => (f32::from(i16::from_le_bytes([raw[0], raw[1]])) / 32767.0).max(-1.0),
+        10 => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f32,
+        11 => i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f32,
+        _ => return None,
+    })
+}
+
+/// Whether an attribute format can carry a position.
+///
+/// `float3`/`float4`, `half3`/`half4` and the two-or-more-component
+/// `short_norm` family are the only layouts observed to carry clip-space
+/// geometry; a `uchar_norm4` colour is deliberately not a candidate, because
+/// decoding it as a position is exactly the nonsense Boot #50 published.
+fn is_position_format(format: crate::macos::vertex_layout::VertexFormat) -> bool {
+    let group = (format.code() - 1) / 4;
+    match group {
+        0 | 1 => format.components() >= 3,
+        9 => format.components() >= 2,
+        _ => false,
+    }
+}
+
+/// Decodes one attribute over the reached vertices with exactly one stride.
+///
+/// The declared slot stride is the only stride used; a wire binding with a
+/// different stride publishes [`VERTEX_DECODE_STRIDE_MISMATCH`] and no extent
+/// rather than mixing the two. The decode offset is buffer-relative: vertex
+/// zero starts at the wire binding's byte offset, plus the attribute's own
+/// offset inside the vertex.
+fn decode_attribute_extent(
+    attribute: crate::macos::vertex_layout::VertexAttribute,
+    declared_stride: u32,
+    bound: Option<&ProbeVertexBuffer>,
+    vertices: &[usize],
+) -> ProbeAttributeExtent {
+    let mut extent = ProbeAttributeExtent {
+        attribute_index: attribute.index,
+        buffer_index: attribute.buffer_index,
+        offset: attribute.offset,
+        format: vertex_format_word(attribute.format),
+        components: attribute.format.components(),
+        decoded: 0,
+        min: [0.0; 4],
+        max: [0.0; 4],
+        reason: VERTEX_DECODE_NO_BUFFER,
+    };
+    let Some(bound) = bound else {
+        return extent;
+    };
+    let wire = bound.stride;
+    let stride = if declared_stride == 0 {
+        wire
+    } else {
+        declared_stride
+    };
+    if declared_stride != 0 && declared_stride != wire {
+        extent.reason = VERTEX_DECODE_STRIDE_MISMATCH;
+        return extent;
+    }
+    if stride == 0 {
+        extent.reason = VERTEX_DECODE_NO_STRIDE;
+        return extent;
+    }
+    if vertices.is_empty() {
+        extent.reason = VERTEX_DECODE_NO_VERTICES;
+        return extent;
+    }
+    let components = usize::from(attribute.format.components());
+    let read_len = attribute.format.byte_size() as usize;
+    let mut min = [f32::INFINITY; 4];
+    let mut max = [f32::NEG_INFINITY; 4];
+    let mut decoded = 0u32;
+    for vertex in vertices {
+        let Some(at) = vertex
+            .checked_mul(stride as usize)
+            .and_then(|at| at.checked_add(bound.offset))
+            .and_then(|at| at.checked_add(attribute.offset as usize))
+        else {
+            extent.reason = VERTEX_DECODE_UNREADABLE;
+            return extent;
+        };
+        let Some(bytes) = copy_readable_bytes(bound.buffer, at, read_len) else {
+            extent.reason = VERTEX_DECODE_UNREADABLE;
+            return extent;
+        };
+        let mut xyz = [0.0f32; 4];
+        for (component, slot) in xyz.iter_mut().enumerate().take(components) {
+            let start = component * usize::from(attribute.format.component_size());
+            let Some(value) = decode_vertex_component(attribute.format, &bytes[start..]) else {
+                extent.reason = VERTEX_DECODE_UNREADABLE;
+                return extent;
+            };
+            *slot = value;
+        }
+        if !xyz.iter().take(components).all(|value| value.is_finite()) {
+            extent.reason = VERTEX_DECODE_NON_FINITE;
+            return extent;
+        }
+        for (axis, value) in xyz.iter().enumerate().take(components) {
+            min[axis] = min[axis].min(*value);
+            max[axis] = max[axis].max(*value);
+        }
+        decoded = decoded.saturating_add(1);
+    }
+    for axis in 0..4 {
+        if axis >= components {
+            min[axis] = 0.0;
+            max[axis] = 0.0;
+        }
+    }
+    extent.min = min;
+    extent.max = max;
+    extent.decoded = decoded;
+    extent.reason = if decoded > 0 {
+        VERTEX_DECODE_OK
+    } else {
+        VERTEX_DECODE_NO_VERTICES
+    };
+    extent
+}
+
 /// Records the numeric evidence one traced indexed draw can produce without the
 /// GPU: its index range, the vertex extent decoded through the installed
 /// `MTLVertexDescriptor`, its bound root views and its blend/cull/winding/
@@ -4557,9 +4880,9 @@ fn note_indexed_draw_probe(
         return;
     }
 
-    // Index range and the first sixteen vertex indices the draw reaches.
+    // Index range and the first bounded set of vertex indices the draw reaches.
     let width = index_type.stride();
-    let steps = index_count.min(16);
+    let steps = index_count.min(PROBE_MAX_VERTICES);
     let mut reached: Vec<u32> = Vec::with_capacity(steps);
     if let Some(bytes) = copy_readable_bytes(index_buffer, index_offset, steps * width) {
         let mut min = u32::MAX;
@@ -4573,7 +4896,7 @@ fn note_indexed_draw_probe(
             };
             min = min.min(index);
             max = max.max(index);
-            if reached.len() < 16 {
+            if reached.len() < PROBE_MAX_VERTICES {
                 reached.push(index);
             }
         }
@@ -4582,78 +4905,72 @@ fn note_indexed_draw_probe(
         }
     }
 
-    // Vertex extent through the installed descriptor: the first float attribute
-    // with at least two components is the position stream.
-    if let Some(layout) = layout.filter(|_| !reached.is_empty()) {
-        let position = layout.attributes().iter().find(|attribute| {
-            (28..=31).contains(&attribute.format.mtl_format()) && attribute.format.components() >= 2
-        });
-        if let Some(attribute) = position {
-            let stride = layout
+    // Vertex extent through the installed descriptor. Every attribute decodes
+    // by its declared `VertexFormat`, with exactly one stride per attribute:
+    // the slot's declared stride. A wire binding that disagrees publishes
+    // `stride_mismatch` and no extent instead of mixing the two strides, and an
+    // unreadable window publishes `decoded = 0` with a fixed reason word.
+    let absolute: Vec<usize> = reached
+        .iter()
+        .filter_map(|index| {
+            let vertex = base_vertex.saturating_add(*index as isize);
+            (vertex >= 0).then_some(vertex as usize)
+        })
+        .collect();
+    let mut report = ProbeVertexDecode {
+        pipeline_id,
+        position_index: None,
+        declared_stride: 0,
+        wire_stride: 0,
+        stride_mismatch: false,
+        decoded: 0,
+        reason: VERTEX_DECODE_NO_POSITION,
+        min: [0.0; 3],
+        max: [0.0; 3],
+        attributes: Vec::new(),
+    };
+    if let Some(layout) = layout {
+        for attribute in layout.attributes().iter().take(MAX_PROBE_ATTRIBUTES) {
+            let declared = layout
                 .slots()
                 .iter()
                 .find(|slot| slot.buffer_index == attribute.buffer_index)
                 .map_or(0, |slot| slot.stride);
-            if let Some(bound) = vertex_buffers
+            let bound = vertex_buffers
                 .iter()
-                .find(|bound| bound.slot == usize::from(attribute.buffer_index))
-                .filter(|bound| stride != 0 && bound.stride != 0)
-            {
-                let components = usize::from(attribute.format.components());
-                let component_bytes = usize::from(attribute.format.component_size());
-                let read_len = components * component_bytes;
-                let mut min = [f32::INFINITY; 3];
-                let mut max = [f32::NEG_INFINITY; 3];
-                let mut decoded = 0u32;
-                for index in &reached {
-                    let vertex = base_vertex.saturating_add(*index as isize);
-                    if vertex < 0 {
-                        continue;
-                    }
-                    let Some(at) = (vertex as usize)
-                        .checked_mul(stride as usize)
-                        .and_then(|at| at.checked_add(bound.offset))
-                        .and_then(|at| at.checked_add(attribute.offset as usize))
-                    else {
-                        continue;
-                    };
-                    let Some(bytes) = copy_readable_bytes(bound.buffer, at, read_len) else {
-                        break;
-                    };
-                    let mut xyz = [0.0f32; 3];
-                    for (component, slot) in xyz.iter_mut().enumerate().take(3) {
-                        if component >= components {
-                            break;
-                        }
-                        let start = component * component_bytes;
-                        let raw = &bytes[start..start + component_bytes];
-                        *slot = match component_bytes {
-                            4 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                            _ => half_to_f32(u16::from_le_bytes([raw[0], raw[1]])),
-                        };
-                    }
-                    if !xyz.iter().all(|value| value.is_finite()) {
-                        continue;
-                    }
-                    for axis in 0..3 {
-                        min[axis] = min[axis].min(xyz[axis]);
-                        max[axis] = max[axis].max(xyz[axis]);
-                    }
-                    decoded = decoded.saturating_add(1);
-                }
-                if decoded > 0 {
-                    draw_probe::note_vertex_bounds(
-                        pipeline_id,
-                        VertexBounds {
-                            min,
-                            max,
-                            vertices: decoded,
-                        },
-                    );
+                .find(|bound| bound.slot == usize::from(attribute.buffer_index));
+            let extent = decode_attribute_extent(*attribute, declared, bound, &absolute);
+            if extent.reason == VERTEX_DECODE_STRIDE_MISMATCH {
+                report.stride_mismatch = true;
+            }
+            if report.position_index.is_none() && is_position_format(attribute.format) {
+                report.position_index = Some(attribute.index);
+                report.declared_stride = declared;
+                report.wire_stride = bound.map_or(0, |bound| bound.stride);
+                report.decoded = extent.decoded;
+                report.reason = extent.reason;
+                if extent.reason == VERTEX_DECODE_OK && extent.decoded > 0 {
+                    report.min = [extent.min[0], extent.min[1], extent.min[2]];
+                    report.max = [extent.max[0], extent.max[1], extent.max[2]];
                 }
             }
+            report.attributes.push(extent);
         }
     }
+    if report.decoded > 0
+        && report.reason == VERTEX_DECODE_OK
+        && report.min.iter().chain(report.max.iter()).all(|value| value.is_finite())
+    {
+        draw_probe::note_vertex_bounds(
+            pipeline_id,
+            VertexBounds {
+                min: report.min,
+                max: report.max,
+                vertices: report.decoded,
+            },
+        );
+    }
+    note_vertex_decode(report);
 
     // Root buffer views this draw binds, and how many hold a non-zero byte.
     let mut bound_views = 0u32;
@@ -4847,6 +5164,10 @@ impl PendingVisibility {
                 for (slot, pipeline_id) in self.pipelines.iter().enumerate() {
                     let at = ptr.cast::<u8>().add(slot * 8);
                     let value = std::ptr::read_unaligned(at.cast::<u64>());
+                    // Keep this draw's own count for the per-draw row a
+                    // publisher can embed, then fold it into the pipeline
+                    // aggregate the published probe already carries.
+                    note_draw_visibility(*pipeline_id, value);
                     crate::macos::draw_probe::note_visibility(*pipeline_id, value);
                 }
             }
@@ -12765,8 +13086,8 @@ impl DirectMetalTransport {
         }
         stats.command_buffers = 1;
         let mut staged: Vec<ObjcObject> = Vec::new();
-        // One visibility buffer per submission, on the same pass the draw trace
-        // samples; every later drawn pass skips it.
+        // One visibility buffer per submission, on the first drawn pass that
+        // encodes an indexed draw; every later pass skips it.
         let mut visibility_available = visibility_wanted;
         let mut visibility_pending: Option<PendingVisibility> = None;
 
@@ -12934,7 +13255,6 @@ impl DirectMetalTransport {
                             mut ops,
                             draws,
                             attachment_class,
-                            trace_target,
                             ..
                         } = pass;
                         if draws > 0 {
@@ -12945,18 +13265,30 @@ impl DirectMetalTransport {
                                 cb, descriptor, &mut ops, stats, residency,
                             )?;
                         }
-                        // The draw tracer selects the first drawn pass whose
-                        // attachment it samples; attach the visibility counter
-                        // buffer to that same pass, before any encoder exists.
-                        let mut visibility = if visibility_available
+                        // The draw tracer arms the hardware visibility counter on
+                        // the first pass that actually encodes an indexed draw.
+                        // That pass need not be the pass the tracer samples: Boot
+                        // #50's first sampled pass was a `Draw`-only pass, so a
+                        // probe created only there encoded no slots and every
+                        // later indexed pass was skipped. Availability is consumed
+                        // only when a probe was really created, and the budget
+                        // stays one buffer per submission.
+                        let indexed_ops = ops
+                            .iter()
+                            .filter(|op| matches!(op, PreparedRenderOp::DrawIndexed { .. }))
+                            .count();
+                        let mut visibility = None;
+                        if visibility_available
                             && draws > 0
-                            && trace_target.is_some()
+                            && indexed_ops > 0
+                            && !ops.iter().any(PreparedRenderOp::is_indirect)
                         {
-                            visibility_available = false;
-                            VisibilityProbe::new(self.device_raw(), descriptor, &ops)
-                        } else {
-                            None
-                        };
+                            visibility =
+                                VisibilityProbe::new(self.device_raw(), descriptor, &ops);
+                            if visibility.is_some() {
+                                visibility_available = false;
+                            }
+                        }
                         if ops.iter().any(PreparedRenderOp::is_indirect) {
                             if let Some(probe) = visibility.take() {
                                 probe.release();
@@ -18886,5 +19218,161 @@ mod pass_target_snapshot_tests {
             matches!(oversized, Err(MetalError::NotSupported(_))),
             "a request above the byte budget is refused: {oversized:?}"
         );
+    }
+}
+
+/// CPU-only tests for the draw-probe vertex decoder.
+///
+/// Boot #50 published a `-2.29e38` extent because the decoder guessed a
+/// component width from the byte count instead of the declared
+/// `MTLVertexFormat`. These tests pin every supported format group to its own
+/// interpretation, and pin which formats may carry a position, so a regression
+/// cannot silently reintroduce a plausible-looking but wrong extent.
+#[cfg(test)]
+mod vertex_decode_tests {
+    use super::{
+        decode_vertex_component, is_position_format, vertex_format_word, VERTEX_DECODE_NO_BUFFER,
+        decode_attribute_extent,
+    };
+    use crate::macos::vertex_layout::{VertexAttribute, VertexFormat};
+
+    fn format(group: u8, components: u8) -> VertexFormat {
+        VertexFormat::with_components(group, components).expect("a supported format")
+    }
+
+    fn attribute(index: u8, format: VertexFormat, offset: u32, buffer_index: u8) -> VertexAttribute {
+        VertexAttribute {
+            index,
+            format,
+            offset,
+            buffer_index,
+            stride: 16,
+        }
+    }
+
+    #[test]
+    fn every_component_group_decodes_by_its_declared_format() {
+        // 1.0f32 and its half are both `1.0`; an 8-bit unorm `255` is also `1.0`.
+        let float = 1.0f32.to_le_bytes();
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::FLOAT, 1), &float),
+            Some(1.0)
+        );
+        let half = half_to_f32_bytes(1.0);
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::HALF, 1), &half),
+            Some(1.0)
+        );
+        // 0x80 is `128` as uchar and `-128` as char: the group, not the width,
+        // chooses the interpretation.
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::UINT8, 1), &[0x80]),
+            Some(128.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::SINT8, 1), &[0x80]),
+            Some(-128.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::UNORM8, 1), &[0x80]),
+            Some(128.0 / 255.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::SNORM8, 1), &[0x80]),
+            Some(-1.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::UNORM8, 1), &[0xFF]),
+            Some(1.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::UNORM16, 1), &[0xFF, 0xFF]),
+            Some(1.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::SNORM16, 1), &[0x00, 0x80]),
+            Some(-1.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::UINT16, 1), &[0x01, 0x00]),
+            Some(1.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::SINT16, 1), &[0xFF, 0xFF]),
+            Some(-1.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::UINT32, 1), &1u32.to_le_bytes()),
+            Some(1.0)
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::SINT32, 1), &(-2i32).to_le_bytes()),
+            Some(-2.0)
+        );
+    }
+
+    #[test]
+    fn a_short_component_window_decodes_nothing_rather_than_guessing() {
+        // Boot #50's stream was 16 bytes per vertex; a `float3` needs twelve.
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::FLOAT, 3), &[0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            decode_vertex_component(format(VertexFormat::HALF, 2), &[0x00]),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_three_or_four_component_float_or_half_is_a_position_candidate() {
+        for group in [VertexFormat::FLOAT, VertexFormat::HALF] {
+            assert!(!is_position_format(format(group, 1)));
+            assert!(!is_position_format(format(group, 2)));
+            assert!(is_position_format(format(group, 3)));
+            assert!(is_position_format(format(group, 4)));
+        }
+        // Boot #50 decoded a `uchar_norm4` colour and a `float2` as positions,
+        // which is exactly the nonsense the extent published.
+        assert!(!is_position_format(format(VertexFormat::UNORM8, 4)));
+        assert!(!is_position_format(format(VertexFormat::SINT16, 4)));
+        assert!(is_position_format(format(VertexFormat::SNORM16, 2)));
+    }
+
+    #[test]
+    fn the_published_format_word_names_the_declared_format() {
+        assert_eq!(vertex_format_word(format(VertexFormat::FLOAT, 3)), "float3");
+        assert_eq!(
+            vertex_format_word(format(VertexFormat::UNORM8, 4)),
+            "uchar_norm4"
+        );
+        assert_eq!(
+            vertex_format_word(format(VertexFormat::SNORM16, 2)),
+            "short_norm2"
+        );
+        assert_eq!(vertex_format_word(format(VertexFormat::HALF, 1)), "half");
+    }
+
+    #[test]
+    fn a_slot_without_a_buffer_publishes_no_extent() {
+        let extent = decode_attribute_extent(
+            attribute(0, format(VertexFormat::FLOAT, 3), 0, 0),
+            16,
+            None,
+            &[0, 1, 2],
+        );
+        assert_eq!(extent.decoded, 0);
+        assert_eq!(extent.reason, VERTEX_DECODE_NO_BUFFER);
+        assert_eq!(extent.min, [0.0; 4]);
+        assert_eq!(extent.max, [0.0; 4]);
+    }
+
+    /// The IEEE-754 binary16 encoding of `value`, for the decode assertions.
+    fn half_to_f32_bytes(value: f32) -> [u8; 2] {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mantissa = ((bits >> 13) & 0x3FF) as u16;
+        (sign | ((exponent as u16) << 10) | mantissa).to_le_bytes()
     }
 }
