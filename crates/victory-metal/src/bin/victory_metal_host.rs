@@ -581,6 +581,10 @@ struct Stats {
     /// ADR-084: root-constants writes accepted inertly because the bound
     /// pipeline declares no constants parameter at all.
     inert_undeclared_constants: u64,
+    /// Cycle 31B: every root-constants write, split into applied and dropped.
+    root_constants_writes: u64,
+    root_constants_applied: u64,
+    root_constants_dropped_undeclared: u64,
     /// ADR-085: descriptor-table sets accepted inertly because the bound
     /// pipeline declares no table parameter of the wire kind at all.
     inert_undeclared_table_kind: u64,
@@ -652,6 +656,9 @@ impl Default for Stats {
             abi_refusals: 0,
             plan_fallbacks: 0,
             inert_undeclared_constants: 0,
+            root_constants_writes: 0,
+            root_constants_applied: 0,
+            root_constants_dropped_undeclared: 0,
             inert_undeclared_table_kind: 0,
             descriptor_table_inert: 0,
             descriptor_table_stale: 0,
@@ -794,6 +801,10 @@ impl DaemonExecutor {
             stats.abi_refusals = self.transport.abi_refusal_count();
             stats.plan_fallbacks = self.transport.plan_fallback_count();
             stats.inert_undeclared_constants = self.transport.inert_undeclared_constants_count();
+            stats.root_constants_writes = self.transport.root_constants_writes_count();
+            stats.root_constants_applied = self.transport.root_constants_applied_count();
+            stats.root_constants_dropped_undeclared =
+                self.transport.root_constants_dropped_undeclared_count();
             stats.inert_undeclared_table_kind = self.transport.inert_undeclared_table_kind_count();
             stats.descriptor_table_inert = self.transport.descriptor_table_inert_acceptance_count();
             stats.descriptor_table_stale = self.transport.descriptor_table_stale_refusal_count();
@@ -1634,6 +1645,7 @@ fn render_output_json_for(
     rt_nonzero_bytes: u64,
     sampled_textures_zero: u64,
     verdict: &victory_metal::macos::trace::PipelineVerdict,
+    state_sample: &victory_metal::macos::trace::StateSampleVerdict,
     trace_enabled: bool,
 ) -> String {
     let (non_black_pixels, unique_luma_buckets, frame_crc) = probe.map_or((0, 0, 0), |probe| {
@@ -1655,6 +1667,7 @@ fn render_output_json_for(
             "\"non_black_pixels\": {}, ",
             "\"frame_probe_sampled\": {}, ",
             "\"draw_trace_enabled\": {}, ",
+            "{}, ",
             "{}",
             "}}"
         ),
@@ -1668,6 +1681,7 @@ fn render_output_json_for(
         probe.is_some(),
         trace_enabled,
         verdict.json_members(),
+        state_sample.json_members(),
     )
 }
 
@@ -1677,12 +1691,20 @@ fn render_output_json(stats: &Stats) -> String {
     let probe = victory_metal::macos::present::frame_probe_report();
     let trace = victory_metal::macos::trace::work_trace_evidence();
     let verdict = victory_metal::macos::trace::pipeline_census().verdict();
+    let state_trace = victory_metal::macos::render::state_trace::report();
+    let state_sample = victory_metal::macos::trace::StateSampleVerdict {
+        sampled_passes: state_trace.pass_sampled_passes,
+        sample_failures: state_trace.pass_sample_failures,
+        sample_skips: state_trace.pass_sample_skips,
+        skip_reason: state_trace.pass_sample_skip_reason,
+    };
     render_output_json_for(
         stats,
         probe.as_ref(),
         trace.rt_nonzero_bytes,
         trace.sampled_textures_zero,
         &verdict,
+        &state_sample,
         victory_metal::macos::trace::enabled(),
     )
 }
@@ -1777,6 +1799,12 @@ fn write_telemetry(
     // the bound vertex stream, and the fragment stage's own inputs. An
     // unmeasured field is `null` with a reason word, never a zero.
     let fragment_probe = victory_metal::macos::trace::fragment_probe_member();
+    // Cycle 31B: the per-pipeline encoder state of *every* draw kind (indexed
+    // and non-indexed, including rect-list expansion): compiled blend, the
+    // wire's declaration, the mismatch count, depth compare/write/load/store,
+    // depth-clip, viewport and scissor. One bounded row per pipeline, so `p2`
+    // and `p3` are a direct comparison.
+    let draw_state_probe = victory_metal::macos::trace::draw_state_probe_member();
     // Cycle 31: every drawing pipeline's last encoded draw as telemetry
     // members. The P3 worker's per-draw row already existed in the device but
     // no emitter published it; this is the one that does.
@@ -1895,6 +1923,9 @@ fn write_telemetry(
             "  \"abi_refusals\": {abi_refusals},\n",
             "  \"plan_fallbacks\": {plan_fallbacks},\n",
             "  \"inert_undeclared_constants\": {inert_undeclared_constants},\n",
+            "  \"root_constants_writes\": {root_constants_writes},\n",
+            "  \"root_constants_applied\": {root_constants_applied},\n",
+            "  \"root_constants_dropped_undeclared\": {root_constants_dropped_undeclared},\n",
             "  \"inert_undeclared_table_kind\": {inert_undeclared_table_kind},\n",
             "  \"render_output\": {render_output},\n",
             "  \"descriptor_table_refusal_census\": {descriptor_table_census},\n",
@@ -1902,6 +1933,7 @@ fn write_telemetry(
             "  \"pipeline_census\": {pipeline_census},\n",
             "  {draw_probe},\n",
             "  {fragment_probe},\n",
+            "  {draw_state_probe},\n",
             "  {dynamic_slot_bindings},\n",
             "  \"root_view_probe\": {root_view_probe},\n  {pipeline_pass_compatibility},\n",
             "  \"present_trace\": {present_trace},\n",
@@ -1997,6 +2029,9 @@ fn write_telemetry(
         abi_refusals = stats.abi_refusals,
         plan_fallbacks = stats.plan_fallbacks,
         inert_undeclared_constants = stats.inert_undeclared_constants,
+        root_constants_writes = stats.root_constants_writes,
+        root_constants_applied = stats.root_constants_applied,
+        root_constants_dropped_undeclared = stats.root_constants_dropped_undeclared,
         inert_undeclared_table_kind = stats.inert_undeclared_table_kind,
         pass_target_snapshots = PASS_TARGET_SNAPSHOTS.load(Ordering::Relaxed),
         pass_target_snapshot_bytes = PASS_TARGET_SNAPSHOT_BYTES.load(Ordering::Relaxed),
@@ -2007,6 +2042,7 @@ fn write_telemetry(
         snapshot_reasons = snapshot_reasons,
         pass_classes = pass_classes,
         render_output = render_output,
+        draw_state_probe = draw_state_probe,
         descriptor_table_census = descriptor_table_census,
         root_argument_census = root_argument_census,
         pipeline_census = pipeline_census,
@@ -2261,6 +2297,46 @@ fn run(args: Args) -> Result<(), String> {
         eprintln!("{}", report.log_line());
     }
 
+    // Cycle 31B: one bounded colour verdict line. It exists so nobody reads a
+    // zero `rt_nonzero_bytes_max` as a colour measurement when no attachment
+    // was actually sampled: `rt_sampled` and `rt_verdict` say which case a boot
+    // is in, `rt_max_pipeline` names the pipeline whose sampled target held the
+    // most non-zero bytes, and the pass-sample counters say whether a skip or a
+    // failure stood in for a measurement.
+    {
+        let verdict = victory_metal::macos::trace::pipeline_census().verdict();
+        let state_trace = victory_metal::macos::render::state_trace::report();
+        let sample = victory_metal::macos::trace::StateSampleVerdict {
+            sampled_passes: state_trace.pass_sampled_passes,
+            sample_failures: state_trace.pass_sample_failures,
+            sample_skips: state_trace.pass_sample_skips,
+            skip_reason: state_trace.pass_sample_skip_reason,
+        };
+        let report = victory_metal::macos::present::frame_probe_report();
+        let (non_black, frame_crc) = report
+            .as_ref()
+            .map_or((0, 0), |probe| (probe.non_black_pixels, probe.frame_crc));
+        eprintln!(
+            "victory-metal-host: frame_verdict rt_sampled={} rt_verdict={} \
+             rt_sampled_rows={} rt_max_pipeline={} rt_nonzero_bytes_max={} \
+             pass_sampled_passes={} pass_sample_failures={} pass_sample_skips={} \
+             pass_sample_skip_reason={} non_black_pixels={} frame_crc={:016x}",
+            verdict.rt_sampled(),
+            verdict.rt_verdict(),
+            verdict.rt_sampled_rows,
+            verdict
+                .rt_max_pipeline
+                .map_or_else(|| "-1".to_string(), |id| id.to_string()),
+            verdict.rt_nonzero_bytes_max,
+            sample.sampled_passes,
+            sample.sample_failures,
+            sample.sample_skips,
+            sample.skip_reason,
+            non_black,
+            frame_crc,
+        );
+    }
+
     // Cycle 22: one bounded refusal summary in host.log, so a boot digest can
     // read the count, the per-class map, the command family and the last named
     // reason without opening telemetry.json. The reason is already sanitized,
@@ -2366,6 +2442,9 @@ impl Clone for Stats {
             abi_refusals: self.abi_refusals,
             plan_fallbacks: self.plan_fallbacks,
             inert_undeclared_constants: self.inert_undeclared_constants,
+            root_constants_writes: self.root_constants_writes,
+            root_constants_applied: self.root_constants_applied,
+            root_constants_dropped_undeclared: self.root_constants_dropped_undeclared,
             inert_undeclared_table_kind: self.inert_undeclared_table_kind,
         }
     }
@@ -2809,6 +2888,9 @@ mod draw_trace_json_tests {
             "abi_refusals",
             "plan_fallbacks",
             "inert_undeclared_constants",
+            "root_constants_writes",
+            "root_constants_applied",
+            "root_constants_dropped_undeclared",
             "inert_undeclared_table_kind",
             "render_output",
             "descriptor_table_refusal_census",
@@ -2816,6 +2898,7 @@ mod draw_trace_json_tests {
             "pipeline_census",
             "draw_probe",
             "fragment_probe",
+            "draw_state_probe",
             "dynamic_slot_bindings",
             "root_view_probe",
             "pipeline_pass_compatibility",
@@ -2932,6 +3015,9 @@ mod cycle_24_telemetry_tests {
         let stats = Stats {
             inert_undeclared_constants: 587,
             inert_undeclared_table_kind: 3,
+            root_constants_writes: 990,
+            root_constants_applied: 0,
+            root_constants_dropped_undeclared: 990,
             ..Stats::default()
         };
         let json = read_telemetry("inert", &stats);
@@ -2943,6 +3029,9 @@ mod cycle_24_telemetry_tests {
         for expected in [
             "\"inert_undeclared_constants\": 587",
             "\"inert_undeclared_table_kind\": 3",
+            "\"root_constants_writes\": 990",
+            "\"root_constants_applied\": 0",
+            "\"root_constants_dropped_undeclared\": 990",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
@@ -2975,8 +3064,24 @@ mod cycle_24_telemetry_tests {
             visibility_armed_draws: 8_940,
             visibility_samples_passed: 0,
             rt_nonzero_bytes_max: 4_096,
+            rt_sampled_rows: 2,
+            rt_max_pipeline: Some(2),
         };
-        let json = render_output_json_for(&stats, Some(&report), 28671, 5, &verdict, true);
+        let state_sample = victory_metal::macos::trace::StateSampleVerdict {
+            sampled_passes: 6,
+            sample_failures: 0,
+            sample_skips: 1,
+            skip_reason: "msaa_dont_care_store",
+        };
+        let json = render_output_json_for(
+            &stats,
+            Some(&report),
+            28671,
+            5,
+            &verdict,
+            &state_sample,
+            true,
+        );
         println!("render_output={json}");
         assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
         assert_eq!(
@@ -2999,6 +3104,14 @@ mod cycle_24_telemetry_tests {
             "\"visibility_armed_draws\": 8940",
             "\"visibility_samples_passed\": 0",
             "\"rt_nonzero_bytes_max\": 4096",
+            "\"rt_sampled\": true",
+            "\"rt_sampled_rows\": 2",
+            "\"rt_max_pipeline\": 2",
+            "\"rt_verdict\": \"measured_nonzero\"",
+            "\"pass_sampled_passes\": 6",
+            "\"pass_sample_failures\": 0",
+            "\"pass_sample_skips\": 1",
+            "\"pass_sample_skip_reason\": \"msaa_dont_care_store\"",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
@@ -3006,6 +3119,10 @@ mod cycle_24_telemetry_tests {
 
     /// Without a sampled probe the six values are explicit zeros and the object
     /// says so; no sample is invented.
+    ///
+    /// Cycle 31B pins the combination this boot could not tell apart: a zero
+    /// `rt_nonzero_bytes_max` with no sampled row is `rt_verdict: "unmeasured"`,
+    /// never a measured zero.
     #[test]
     fn render_output_without_a_probe_publishes_flagged_zeros() {
         let json = render_output_json_for(
@@ -3014,6 +3131,7 @@ mod cycle_24_telemetry_tests {
             0,
             0,
             &victory_metal::macos::trace::PipelineVerdict::default(),
+            &victory_metal::macos::trace::StateSampleVerdict::default(),
             false,
         );
         for expected in [
@@ -3030,9 +3148,34 @@ mod cycle_24_telemetry_tests {
             "\"visibility_armed_draws\": 0",
             "\"visibility_samples_passed\": 0",
             "\"rt_nonzero_bytes_max\": 0",
+            "\"rt_sampled\": false",
+            "\"rt_sampled_rows\": 0",
+            "\"rt_max_pipeline\": null",
+            "\"rt_verdict\": \"unmeasured\"",
+            "\"pass_sampled_passes\": 0",
+            "\"pass_sample_failures\": 0",
+            "\"pass_sample_skips\": 0",
+            "\"pass_sample_skip_reason\": \"none\"",
         ] {
             assert!(json.contains(expected), "{expected} missing from {json}");
         }
+        // A measured zero is a different verdict from an unmeasured one.
+        let measured = victory_metal::macos::trace::PipelineVerdict {
+            rt_sampled_rows: 1,
+            rt_max_pipeline: Some(3),
+            ..victory_metal::macos::trace::PipelineVerdict::default()
+        };
+        let json = render_output_json_for(
+            &Stats::default(),
+            None,
+            0,
+            0,
+            &measured,
+            &victory_metal::macos::trace::StateSampleVerdict::default(),
+            false,
+        );
+        assert!(json.contains("\"rt_verdict\": \"measured_zero\""), "{json}");
+        assert!(json.contains("\"rt_sampled\": true"), "{json}");
     }
 
     /// `write_telemetry` emits `render_output` as a nested object at top level.
@@ -3215,7 +3358,7 @@ mod state_trace_json_tests {
     };
 
     /// Every key `state_trace` carries, in the emitted order.
-    const STATE_TRACE_KEYS: [&str; 45] = [
+    const STATE_TRACE_KEYS: [&str; 49] = [
         "enabled",
         "passes",
         "draws",
@@ -3259,6 +3402,10 @@ mod state_trace_json_tests {
         "pass_centre_nonzero",
         "pass_samples_pending",
         "pass_sample_failures",
+        "pass_sample_skips",
+        "pass_sample_skip_reason",
+        "pass_msaa_resolves",
+        "color_store_dont_care_sampled",
         "last_pass",
         "failure",
     ];
@@ -3354,6 +3501,10 @@ mod state_trace_json_tests {
             pass_centre_nonzero: 64,
             pass_samples_pending: 0,
             pass_sample_failures: 0,
+            pass_sample_skips: 1,
+            pass_sample_skip_reason: "color_store_dont_care",
+            pass_msaa_resolves: 1,
+            color_store_dont_care_sampled: 1,
             last_pass: Some(PassLine {
                 draws: 85,
                 color_attachments: 1,
