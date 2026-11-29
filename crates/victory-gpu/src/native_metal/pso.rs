@@ -70,6 +70,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::{Condvar, LazyLock, Mutex};
 
+use crate::native_metal::bindings::ConstantsSlot;
 #[cfg(windows)]
 use victory_metal::compiler_pool::PoolConfig;
 use victory_metal::compiler_pool::{
@@ -3407,6 +3408,7 @@ pub fn select_stage_program(
         // The vertex and pixel facts of the console payload are only in hand
         // here: both are read once, from the bytes the guest handed over.
         remember_translation(&program.dxil, raw, stage);
+        remember_stage_constants(&program, console_constants_layout(raw));
         note_stage_passed_through();
         return Ok(program);
     }
@@ -3428,8 +3430,247 @@ pub fn select_stage_program(
     // translated container, so the translation facts must be computed from
     // `raw` now and published once registration names the pipeline id.
     remember_translation(&program.dxil, raw, stage);
+    // The packed user-data positions are only in the console payload's own
+    // root table; the emitter's module no longer carries them.
+    remember_stage_constants(&program, console_constants_layout(raw));
     note_stage_translated_locally();
     Ok(program)
+}
+
+// --------------------------------------------------- title root constants
+//
+// A title's `Set*Root32BitConstant(s)` names a root-parameter index of *its*
+// root signature. The translated program reads those words at fixed dwords of
+// one packed user-data block, and only the console program's own root table
+// records where: a `Const` root parameter carries the block's first user-data
+// dword and how many dwords it spans. The container that reaches the converter
+// is the emitter's module, which carries no hardware root table, so the
+// mapping is read once from the raw console payload at selection time and kept
+// beside the program's content. [`crate::native_metal::bindings::constants_layout`]
+// is the decoder; this module only carries its answer to the list.
+
+/// The most title root-constant slots one [`DeclaredConstants`] row names.
+pub const MAX_DECLARED_CONSTANT_SLOTS: usize = 8;
+
+/// The most stage layouts kept for [`stage_constants_layout`].
+///
+/// A title reuses its shaders, so one entry per distinct translated container
+/// is enough for a whole boot; the bound keeps a pathological title from
+/// growing this table past a fixed size.
+pub const MAX_STAGE_CONSTANTS_LAYOUTS: usize = 4096;
+
+/// The title root-constant parameters a console container's root table
+/// declares, in title-slot order.
+///
+/// An empty table is an answer, not a guess: a pass-through module (a PC-style
+/// container with no hardware root table), a container without a `DXIL`/`ACCC`
+/// part, and a malformed payload all declare no translated slot. Callers must
+/// keep that distinct from "no layout was ever read" (see
+/// [`stage_constants_layout`]).
+pub fn console_constants_layout(container: &[u8]) -> Vec<ConstantsSlot> {
+    let Ok(parsed) = victory_shader::Container::parse(container) else {
+        return Vec::new();
+    };
+    let Some(part) = parsed
+        .part(victory_shader::FourCC::DXIL)
+        .or_else(|| parsed.part(victory_shader::FourCC::ACCC))
+    else {
+        return Vec::new();
+    };
+    match victory_shader::native_programs(part.data) {
+        Ok(programs) => crate::native_metal::bindings::constants_layout(&programs),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The layout of every stage container a pipeline selected, keyed by the
+/// container's content.
+///
+/// The list binds a pipeline by its object address and re-reads nothing; a
+/// stage's translated container identifies its own console payload, so the
+/// content hash is the key that cannot go stale between two different shaders.
+static STAGE_CONSTANTS_LAYOUTS: LazyLock<
+    Mutex<std::collections::HashMap<[u8; 32], Vec<ConstantsSlot>>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Key for [`STAGE_CONSTANTS_LAYOUTS`].
+fn stage_program_key(program: &StageProgram) -> [u8; 32] {
+    *blake3::hash(&program.dxil).as_bytes()
+}
+
+/// Keeps `layout` beside `program` for [`stage_constants_layout`].
+///
+/// The first selection of a given translated container wins, mirroring
+/// [`crate::native_metal::bindings::constants_layout`]'s "first definition
+/// wins" rule: the same bytes cannot silently acquire a second dword base. A
+/// disagreement is logged once (bounded) instead of replacing the answer.
+pub fn remember_stage_constants(program: &StageProgram, layout: Vec<ConstantsSlot>) {
+    let key = stage_program_key(program);
+    let mut known = STAGE_CONSTANTS_LAYOUTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = known.get(&key) {
+        if existing != &layout {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static DISAGREEMENTS: AtomicU32 = AtomicU32::new(0);
+            if DISAGREEMENTS.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    stage = program.stage.label(),
+                    "two console root tables translate to one container; the first layout is kept"
+                );
+            }
+        }
+        return;
+    }
+    if known.len() >= MAX_STAGE_CONSTANTS_LAYOUTS {
+        known.clear();
+    }
+    known.insert(key, layout);
+}
+
+/// The title root-constant layout of `program`, or an empty table when its
+/// console root table declares none.
+///
+/// A program selected by [`select_stage_program`] already carries its answer;
+/// one built elsewhere (a test, a caller with a prebuilt stage) is read from
+/// its own container, which is exactly the pass-through case.
+pub fn stage_constants_layout(program: &StageProgram) -> Vec<ConstantsSlot> {
+    let key = stage_program_key(program);
+    if let Some(known) = STAGE_CONSTANTS_LAYOUTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return known.clone();
+    }
+    let layout = console_constants_layout(&program.dxil);
+    remember_stage_constants(program, layout.clone());
+    layout
+}
+
+/// The guest's own answer for the most recently bound pipeline: how many
+/// translated constants parameters its stages declare, how many dwords their
+/// packed user-data block covers, and where each title slot's words start.
+///
+/// It exists because the host's converter reflection and the translator's own
+/// root signature can disagree: this row states what the *guest* declared, so
+/// a boot can tell "the guest declared nothing" from "the guest declared a
+/// block the host did not apply". One row, replaced on every pipeline bind, and
+/// at most [`MAX_DECLARED_CONSTANT_SLOTS`] slot entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredConstants {
+    /// Host pipeline id the layout was declared for.
+    pub pipeline_id: u64,
+    /// `graphics` or `compute`.
+    pub domain: &'static str,
+    /// Stages that declare a translated constants parameter (one each).
+    pub declared_constants: u32,
+    /// The widest translated user-data dword covered by a title slot.
+    pub declared_constant_dwords: u32,
+    /// `(title slot, first user-data dword)`, ascending, bounded.
+    pub slots: Vec<(u16, u32)>,
+}
+
+impl DeclaredConstants {
+    /// The row as one JSON object; the field names are stable telemetry names.
+    pub fn json(&self) -> String {
+        let slots: Vec<String> = self
+            .slots
+            .iter()
+            .map(|(slot, base)| format!("{{\"slot\":{slot},\"base\":{base}}}"))
+            .collect();
+        format!(
+            "{{\"pipeline_id\":{},\"domain\":\"{}\",\"declared_constants\":{},\
+             \"declared_constant_dwords\":{},\"slots\":[{}]}}",
+            self.pipeline_id,
+            self.domain,
+            self.declared_constants,
+            self.declared_constant_dwords,
+            slots.join(",")
+        )
+    }
+}
+
+/// The last [`DeclaredConstants`] row the guest recorded.
+static DECLARED_CONSTANTS: LazyLock<Mutex<Option<DeclaredConstants>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Rows already logged, so a title that rebinds one pipeline does not flood.
+static DECLARED_CONSTANTS_LOGGED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Records the title root-constant layout a pipeline declared on `domain`.
+///
+/// `stages` is one entry per stage: the translated constants parameters that
+/// stage reads. One line is logged when the row actually changes (a different
+/// pipeline or a different declaration), bounded to a fixed number of lines.
+pub fn note_declared_constants(
+    pipeline_id: u64,
+    domain: &'static str,
+    stages: &[Vec<ConstantsSlot>],
+) {
+    let mut declared_constants = 0u32;
+    let mut dwords = 0u32;
+    let mut slots: Vec<(u16, u32)> = Vec::new();
+    for stage in stages {
+        if stage.is_empty() {
+            continue;
+        }
+        declared_constants = declared_constants.saturating_add(1);
+        for entry in stage {
+            let end = entry.end().unwrap_or(u32::MAX);
+            dwords = dwords.max(end);
+            if slots.len() < MAX_DECLARED_CONSTANT_SLOTS
+                && !slots.contains(&(entry.slot, entry.base))
+            {
+                slots.push((entry.slot, entry.base));
+            }
+        }
+    }
+    slots.sort_unstable();
+    let row = DeclaredConstants {
+        pipeline_id,
+        domain,
+        declared_constants,
+        declared_constant_dwords: dwords,
+        slots,
+    };
+    let mut last = DECLARED_CONSTANTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if last.as_ref() == Some(&row) {
+        return;
+    }
+    if DECLARED_CONSTANTS_LOGGED
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        < 64
+    {
+        tracing::info!(
+            pipeline = pipeline_id,
+            domain,
+            declared_constants = row.declared_constants,
+            declared_constant_dwords = row.declared_constant_dwords,
+            slots = ?row.slots,
+            "title root constants declared"
+        );
+    }
+    *last = Some(row);
+}
+
+/// The most recently recorded [`DeclaredConstants`] row, if any.
+pub fn declared_constants_row() -> Option<DeclaredConstants> {
+    DECLARED_CONSTANTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Drops the recorded row (tests).
+#[doc(hidden)]
+pub fn reset_declared_constants() {
+    *DECLARED_CONSTANTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
 }
 
 /// The entry point named in every converted DXIL module this repository has
@@ -7360,5 +7601,197 @@ mod tests {
             1,
             "the pixel member is published once"
         );
+    }
+
+    // ------------------------------------------------ title root constants
+
+    /// A console stage container whose hardware root table declares one
+    /// `Const` root parameter: title slot 1, first user-data dword 4, two
+    /// dwords.
+    ///
+    /// Structural only: a container, an `XDAT` index holding one compressed
+    /// hardware record, and that record's root table. No title payload and no
+    /// shader code beyond a four-byte body.
+    fn console_constants_fixture() -> Vec<u8> {
+        console_constants_fixture_with_body(1)
+    }
+
+    /// [`console_constants_fixture`] with a distinct body byte, so two
+    /// containers share a root table but not a content hash.
+    fn console_constants_fixture_with_body(body: u8) -> Vec<u8> {
+        const XDAT_AT: usize = 0x18;
+        const KIND_NATIVE: u32 = 0x0d;
+        const XBCH_VERSION: u32 = 3;
+        const FSSM_VERSION: u32 = 0x101;
+        const FSSM_HEADER: usize = 0x10;
+        const SLOTS: [usize; 8] = [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60];
+        const SLOT_VS: usize = 0x28;
+        const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+        const RECORD_SIZE: u64 = 0x54;
+        const RECORD_REGS: usize = 0x50;
+        const RECORD_LAYOUT: usize = 0x28;
+        const RECORD_USED: usize = 0x30;
+        const RECORD_COUNTS: usize = 0x38;
+        const STAGE_DATA: usize = 0x200;
+
+        let mut payload = 6u64.to_le_bytes().to_vec();
+        payload.resize(SLOTS[7] + 8, 0);
+        for at in SLOTS {
+            payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        }
+        let record = payload.len() as u64;
+        payload[SLOT_VS..SLOT_VS + 8].copy_from_slice(&record.to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes()); // code offset, patched below
+        payload.extend_from_slice(&4u64.to_le_bytes()); // code bytes
+        payload.extend_from_slice(&[0; 4]); // flags low
+        payload.extend_from_slice(&0u32.to_le_bytes()); // flags high
+        payload.resize(record as usize + RECORD_REGS, 0);
+        payload.extend_from_slice(&28u32.to_le_bytes()); // VGPRs
+        let stage_data = payload.len();
+        payload.resize(stage_data + STAGE_DATA, 0);
+        let code_at = payload.len() as u64;
+        payload.extend_from_slice(&[body, 2, 3, 4]);
+        payload[record as usize..record as usize + 8].copy_from_slice(&code_at.to_le_bytes());
+
+        // The root table: {root type Constants, offset 0, sgprs 2,
+        // base register 0, user-data dword 4, title slot 1}.
+        let table = payload.len() as u64;
+        for word in [0u32, 0, 2, 0] {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        payload.extend_from_slice(&[4u8, 1, 0, 0]);
+        let rec = record as usize;
+        payload[rec + RECORD_LAYOUT..rec + RECORD_LAYOUT + 8]
+            .copy_from_slice(&table.to_le_bytes());
+        payload[rec + RECORD_USED..rec + RECORD_USED + 8].copy_from_slice(&table.to_le_bytes());
+        payload[rec + RECORD_COUNTS..rec + RECORD_COUNTS + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        payload[rec + RECORD_COUNTS + 4..rec + RECORD_COUNTS + 8]
+            .copy_from_slice(&0u32.to_le_bytes());
+
+        let unpacked = (FSSM_HEADER + payload.len()) as u64;
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+        let stream = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
+        let mut blob = b"XBCH".to_vec();
+        blob.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+        blob.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&unpacked.to_le_bytes());
+        blob.extend_from_slice(&stream);
+
+        let mut part = vec![0u8; XDAT_AT];
+        part[..4].copy_from_slice(&0x66u32.to_le_bytes());
+        part.extend_from_slice(b"XDAT");
+        part.extend_from_slice(&1u32.to_le_bytes());
+        part.extend_from_slice(&0x24u32.to_le_bytes());
+        let offset = (part.len() + 12) as u32;
+        part.extend_from_slice(&KIND_NATIVE.to_le_bytes());
+        part.extend_from_slice(&offset.to_le_bytes());
+        part.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        part.extend_from_slice(&blob);
+
+        // A minimal `DXBC` container around that part.
+        const HEADER: usize = 0x20;
+        let table = HEADER + 4;
+        let total = table + 8 + part.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0; 16]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(table as u32).to_le_bytes());
+        out.extend_from_slice(&victory_shader::FourCC::DXIL.0);
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        out.extend_from_slice(&part);
+        out
+    }
+
+    /// The console root table is the only place the packed user-data dwords of
+    /// a title root-constant parameter exist, and it is read from the container
+    /// the converter never sees.
+    #[test]
+    fn a_console_root_table_names_its_constants_parameter() {
+        let layout = console_constants_layout(&console_constants_fixture());
+        assert_eq!(
+            layout,
+            vec![ConstantsSlot::new(1, 4, 2)],
+            "title slot 1 fills user-data dwords 4..6"
+        );
+    }
+
+    /// A container without a hardware root table declares nothing: the answer
+    /// is an empty table, never a fabricated slot.
+    #[test]
+    fn a_module_without_a_root_table_declares_no_constants_slot() {
+        let container = {
+            let part = b"DXIL module bytes, no hardware record";
+            const HEADER: usize = 0x20;
+            let table = HEADER + 4;
+            let total = table + 8 + part.len();
+            let mut out = Vec::new();
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0; 16]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(table as u32).to_le_bytes());
+            out.extend_from_slice(&victory_shader::FourCC::DXIL.0);
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(part);
+            out
+        };
+        assert!(console_constants_layout(&container).is_empty());
+        assert!(console_constants_layout(b"not a container").is_empty());
+    }
+
+    /// The layout read from the console payload travels with the selected
+    /// program's content, and the declared row counts one constants parameter
+    /// per declaring stage with the widest dword covered.
+    #[test]
+    fn the_declared_row_carries_the_translated_dword_base() {
+        let program = StageProgram {
+            stage: PipelineStage::Vertex,
+            dxil: console_constants_fixture(),
+            entry: "main".to_owned(),
+        };
+        remember_stage_constants(&program, vec![ConstantsSlot::new(1, 4, 2)]);
+        assert_eq!(
+            stage_constants_layout(&program),
+            vec![ConstantsSlot::new(1, 4, 2)],
+            "the list reads the layout selected beside the program"
+        );
+        // A program whose container is read directly (the pass-through case)
+        // reaches the same answer from its own bytes.
+        let other = StageProgram {
+            stage: PipelineStage::Vertex,
+            dxil: console_constants_fixture_with_body(9),
+            entry: "main".to_owned(),
+        };
+        assert_eq!(stage_constants_layout(&other), vec![ConstantsSlot::new(1, 4, 2)]);
+
+        reset_declared_constants();
+        note_declared_constants(
+            7,
+            "graphics",
+            &[
+                vec![ConstantsSlot::new(1, 4, 2)],
+                vec![],
+                vec![ConstantsSlot::new(1, 4, 2)],
+            ],
+        );
+        let row = declared_constants_row().expect("a row is recorded");
+        assert_eq!(row.pipeline_id, 7);
+        assert_eq!(row.domain, "graphics");
+        assert_eq!(row.declared_constants, 2, "two stages declare a block");
+        assert_eq!(row.declared_constant_dwords, 6, "dwords 4..6");
+        assert_eq!(row.slots, vec![(1, 4)]);
+        let json = row.json();
+        assert!(json.contains("\"declared_constants\":2"), "{json}");
+        assert!(json.contains("\"slot\":1"), "{json}");
     }
 }

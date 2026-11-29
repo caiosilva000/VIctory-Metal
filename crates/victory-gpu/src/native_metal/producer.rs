@@ -195,6 +195,27 @@ impl ConstantsBlock {
     fn fits_wire(&self) -> bool {
         self.words.len() * 4 <= MAX_ROOT_CONSTANT_BYTES_V3
     }
+
+    /// Whether the placed slots tile `0..words.len()` with no gap.
+    ///
+    /// Only then is a whole-block write exactly the declared dwords: a gap is
+    /// a dword no title slot claims, and writing it as zero would overwrite
+    /// whatever another translated binding puts there.
+    fn tiles_from_zero(&self) -> bool {
+        let mut entries: Vec<&(u32, u32)> = self.entries.values().collect();
+        entries.sort_by_key(|(base, _)| *base);
+        let mut expect = 0u32;
+        for (base, dwords) in entries {
+            if *base != expect {
+                return false;
+            }
+            let Some(end) = base.checked_add(*dwords) else {
+                return false;
+            };
+            expect = end;
+        }
+        usize::try_from(expect).is_ok_and(|end| end == self.words.len())
+    }
 }
 
 /// The largest packed block this producer will build.
@@ -429,7 +450,106 @@ pub mod root_argument_census {
     }
 }
 
-// ------------------------------------------------------- root view content
+/// Guest-side counts for the title's 32-bit root-constant writes.
+///
+/// The host publishes `root_constants_writes`/`root_constants_applied`/
+/// `root_constants_dropped_undeclared`. These are the guest's own halves of the
+/// same invariant, so a boot can tell a write the guest never sent from one the
+/// host refused. A write is *applied* when the bound stage declared its title
+/// slot (so the packed block carries it) and *dropped undeclared* when the
+/// stage declared a constants layout that has no such slot: the latter is
+/// counted and named, never placed at a guessed dword.
+pub mod root_constants_census {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Writes the bound stage's declaration accepts into the packed block.
+    pub const APPLIED: usize = 0;
+    /// Writes the bound stage's declaration has no slot for.
+    pub const DROPPED_UNDECLARED: usize = 1;
+
+    /// The static counter names, in the order of the constants above.
+    pub const NAMES: [&str; 2] = [
+        "root_constants_applied",
+        "root_constants_dropped_undeclared",
+    ];
+
+    static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+
+    /// Counts one decision and logs the census at powers of two.
+    pub(crate) fn note(outcome: usize) -> u64 {
+        let count = COUNTS[outcome].fetch_add(1, Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::warn!(?count, counts = ?counts(), "root-constant write census");
+        }
+        count
+    }
+
+    /// The counters, in [`NAMES`] order.
+    pub fn counts() -> [u64; NAMES.len()] {
+        std::array::from_fn(|i| COUNTS[i].load(Relaxed))
+    }
+
+    /// Every write the guest classified: `applied + dropped_undeclared`.
+    ///
+    /// This is the guest's `root_constants_writes`, the same invariant the host
+    /// publishes.
+    pub fn writes() -> u64 {
+        let counts = counts();
+        counts.iter().sum()
+    }
+}
+
+/// The first finite 32-bit float values of the most recent accepted
+/// root-constant write (at most [`CENSUS_WORDS`]).
+///
+/// It answers "what shape does this title send" without a dump: only finite
+/// `f32`s, only the first few, and only the latest write, so a title that
+/// writes thousands of blocks cannot grow it.
+pub const CENSUS_WORDS: usize = 8;
+
+static LAST_CONSTANT_WORDS: std::sync::Mutex<(usize, [u32; CENSUS_WORDS])> =
+    std::sync::Mutex::new((0, [0; CENSUS_WORDS]));
+
+/// Records the leading finite floats of one accepted write.
+pub(crate) fn note_constant_words(values: &[u32]) {
+    let mut words = [0u32; CENSUS_WORDS];
+    let mut spoken = 0;
+    for &word in values {
+        if spoken == CENSUS_WORDS {
+            break;
+        }
+        if f32::from_bits(word).is_finite() {
+            words[spoken] = word;
+            spoken += 1;
+        }
+    }
+    *LAST_CONSTANT_WORDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = (spoken, words);
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let writes = WRITES.fetch_add(1, Relaxed) + 1;
+    if writes.is_power_of_two() {
+        tracing::info!(
+            writes,
+            words = ?last_constant_words(),
+            "title root-constant words (leading finite)"
+        );
+    }
+}
+
+/// The leading finite floats of the latest accepted write, as numbers.
+pub fn last_constant_words() -> Vec<f32> {
+    let (spoken, words) = *LAST_CONSTANT_WORDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    words[..spoken.min(CENSUS_WORDS)]
+        .iter()
+        .copied()
+        .map(f32::from_bits)
+        .collect()
+}
+
 //
 // Cycle 27 wave 27B. One root buffer view is bound on every probed indexed
 // draw and the host measured no non-zero byte in it. Two readings are possible
@@ -1328,6 +1448,13 @@ struct GraphicsState {
     /// Where each title root-constant parameter's words live in the stage's
     /// single `USER_DATA_SPACE` block (see [`ConstantsSlot`]).
     constants_layout: BTreeMap<u16, ConstantsSlot>,
+    /// Whether a bound pipeline stated this stage's root-constant layout.
+    ///
+    /// A stated layout (even an empty one) is authoritative: a title slot it
+    /// does not name is a named drop, never a fabricated dword. Without a
+    /// statement (a caller that only declared a block size) the older
+    /// ascending placement stays, so a pre-declaration caller keeps working.
+    constants_declared: bool,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
     /// Last `SetPixelShaderDepthOrder` value, kept for a consistent read.
@@ -1357,6 +1484,8 @@ struct ComputeState {
     /// Where each title root-constant parameter's words live in the stage's
     /// single `USER_DATA_SPACE` block (see [`ConstantsSlot`]).
     constants_layout: BTreeMap<u16, ConstantsSlot>,
+    /// Whether a bound pipeline stated this stage's root-constant layout.
+    constants_declared: bool,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
 }
@@ -1572,7 +1701,13 @@ impl MetalProducer {
             if block.words.is_empty() {
                 continue;
             }
-            let whole = block.fits_wire();
+            // The plan must describe exactly the command shape
+            // `constants_commands` emits: one whole-block write only when the
+            // declared slots tile `0..` with no gap, otherwise one entry per
+            // written slot at its own base. Taking `fits_wire()` alone would
+            // claim offset 0 for a block whose leading dwords belong to no
+            // title slot (a gap), which is not the dword the program reads.
+            let whole = block.fits_wire() && block.tiles_from_zero();
             for (&root_parameter, &(base, _dwords)) in &block.entries {
                 if contains(
                     &plan,
@@ -1680,8 +1815,10 @@ impl MetalProducer {
         });
         if graphics {
             self.graphics.constants_layout.clear();
+            self.graphics.constants_declared = true;
         } else {
             self.compute.constants_layout.clear();
+            self.compute.constants_declared = true;
         }
         for entry in layout {
             // D3D12 caps a root-constant parameter at 64 dwords; a declared
@@ -1849,20 +1986,31 @@ impl MetalProducer {
     /// The stage's packed `USER_DATA_SPACE` block.
     ///
     /// Every title slot's words sit at the dword the translated program reads
-    /// them from (a declared [`ConstantsSlot`]); a slot the bound pipeline did
-    /// not declare gets the next free dword range in ascending slot order, so
-    /// its words are carried (never suppressed) even though its exact dword
-    /// could not be proven. Dwords no title write covers stay zero.
+    /// them from (a declared [`ConstantsSlot`]). A stated layout is
+    /// authoritative: a slot it does not name is never placed, so no write
+    /// lands at a fabricated dword. Only a caller that never stated a layout
+    /// (the legacy block-size declaration) keeps the ascending placement, and
+    /// then only for the slots it actually declared. Dwords no title write
+    /// covers stay zero.
     fn constants_block(&self, stage: RootSignatureStage) -> ConstantsBlock {
         let graphics = stage == RootSignatureStage::Graphics;
         let (constants, layout) = self.constants_state(stage);
+        let declared = if graphics {
+            self.graphics.constants_declared
+        } else {
+            self.compute.constants_declared
+        };
         let mut block = ConstantsBlock::default();
         for entry in layout.values() {
             block.place(entry.slot, entry.base, entry.dwords);
         }
-        // Slots with a write or a declared block but no translated base: place
-        // them after everything already placed, in ascending slot order.
-        let mut others: BTreeSet<u16> = constants.keys().copied().collect();
+        // Slots with a declared block but no translated base: place them after
+        // everything already placed, in ascending slot order. Raw writes join
+        // only when the stage never stated a layout.
+        let mut others: BTreeSet<u16> = BTreeSet::new();
+        if !declared {
+            others.extend(constants.keys().copied());
+        }
         for &(is_graphics, slot, space) in self.root_constant_blocks.keys() {
             if is_graphics == graphics && space == USER_DATA_SPACE as u16 {
                 others.insert(slot);
@@ -1902,17 +2050,20 @@ impl MetalProducer {
 
     /// The wire commands that carry the stage's packed block.
     ///
-    /// A block that fits one `SetRootConstants` (256 bytes) is carried whole,
-    /// keyed by its lowest title slot, so the host writes the bound parameter
-    /// once. A larger block is carried as one command per title slot, each at
-    /// its own dword range; the host merges those at the plan entry's offset
-    /// and can never be clobbered by a later slot.
+    /// When the declared slots tile the block from dword 0 with no gap, the
+    /// whole block is one `SetRootConstants` keyed by its lowest title slot:
+    /// every dword of the parameter is then exactly what the title declared.
+    /// Otherwise each written slot is carried at its own declared dword range
+    /// (`base`, `base + dwords`), so a gap the title does not fill is never
+    /// zeroed and the plan entry's `offset` is the exact dword the reference
+    /// path writes. A declared-but-unwritten slot emits nothing: its plan
+    /// entry would have no bytes to describe.
     fn constants_commands(&self, stage: RootSignatureStage) -> Vec<RootConstantsV3> {
         let block = self.constants_block(stage);
         if block.words.is_empty() {
             return Vec::new();
         }
-        if block.fits_wire() {
+        if block.fits_wire() && block.tiles_from_zero() {
             let slot = *block
                 .entries
                 .keys()
@@ -1925,6 +2076,9 @@ impl MetalProducer {
         }
         let mut commands = Vec::new();
         for (&slot, &(base, dwords)) in &block.entries {
+            if self.written_constants(stage, slot) == 0 {
+                continue;
+            }
             let start = base as usize;
             let end = start.saturating_add(dwords as usize).min(block.words.len());
             if start >= end {
@@ -1952,6 +2106,58 @@ impl MetalProducer {
         }
         self.root_arguments.push(argument);
         Ok(())
+    }
+
+    /// Drops one constants write by name when the bound stage declared a
+    /// layout without this title slot.
+    ///
+    /// A stated layout is authoritative: the words have no provable dword in
+    /// the packed block, so they are counted (`root_constants_dropped_undeclared`)
+    /// and named once per `(stage, slot)` instead of being placed at a guessed
+    /// dword or written past the block. The call still succeeds, exactly as an
+    /// unread root argument does in D3D12; what the title cannot see is that no
+    /// shader will read it. Without a stated layout (a caller that only
+    /// declared a block size) the older placement keeps working, because then
+    /// nothing contradicts the write.
+    fn drop_undeclared_constants(
+        &self,
+        stage: RootSignatureStage,
+        slot: u16,
+        space: u16,
+    ) -> bool {
+        if space != USER_DATA_SPACE as u16 {
+            return false;
+        }
+        let (layout, declared) = if stage == RootSignatureStage::Graphics {
+            (&self.graphics.constants_layout, self.graphics.constants_declared)
+        } else {
+            (&self.compute.constants_layout, self.compute.constants_declared)
+        };
+        if !declared || layout.contains_key(&slot) {
+            return false;
+        }
+        root_constants_census::note(root_constants_census::DROPPED_UNDECLARED);
+        use std::sync::LazyLock;
+        // One named line per (stage, slot): a title that repeats the write on
+        // every draw must not fill the log.
+        static LOGGED: LazyLock<std::sync::Mutex<BTreeSet<(bool, u16)>>> =
+            LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+        let mut logged = LOGGED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if logged.len() < 64 && logged.insert((stage == RootSignatureStage::Graphics, slot)) {
+            tracing::warn!(
+                domain = if stage == RootSignatureStage::Graphics {
+                    "graphics"
+                } else {
+                    "compute"
+                },
+                slot,
+                reason = "no declared root-constant parameter for the title slot",
+                "root-constant write dropped undeclared"
+            );
+        }
+        true
     }
 
     fn check_declared_block(
@@ -2609,6 +2815,13 @@ impl MetalProducer {
                 OP_ROOT_CONSTANTS,
             )
         })?;
+        if self.drop_undeclared_constants(
+            RootSignatureStage::Graphics,
+            slot_u16,
+            space,
+        ) {
+            return Ok(());
+        }
         self.check_declared_block(
             RootSignatureStage::Graphics,
             slot_u16,
@@ -2621,7 +2834,12 @@ impl MetalProducer {
         self.dirty.constants.insert(slot_u16);
         let argument = RootArgument::constants(slot_u16, space, offset, values.len())
             .map_err(refuse_root_argument)?;
-        self.record_root_argument(argument)
+        self.record_root_argument(argument)?;
+        if space == USER_DATA_SPACE as u16 {
+            root_constants_census::note(root_constants_census::APPLIED);
+            note_constant_words(values);
+        }
+        Ok(())
     }
 
     /// `SetComputeRoot32BitConstants`: merges the words into the slot.
@@ -2656,6 +2874,9 @@ impl MetalProducer {
                 OP_ROOT_CONSTANTS,
             )
         })?;
+        if self.drop_undeclared_constants(RootSignatureStage::Compute, slot_u16, space) {
+            return Ok(());
+        }
         self.check_declared_block(
             RootSignatureStage::Compute,
             slot_u16,
@@ -2667,7 +2888,12 @@ impl MetalProducer {
         self.compute.constants.insert(slot_u16, merge);
         let argument = RootArgument::constants(slot_u16, space, offset, values.len())
             .map_err(refuse_root_argument)?;
-        self.record_root_argument(argument)
+        self.record_root_argument(argument)?;
+        if space == USER_DATA_SPACE as u16 {
+            root_constants_census::note(root_constants_census::APPLIED);
+            note_constant_words(values);
+        }
+        Ok(())
     }
 
     /// A compute root CBV/SRV/UAV (already resolved to an allocation).
@@ -8137,5 +8363,289 @@ mod tests {
                 .count(),
             MAX_ROOT_VIEW_OBSERVATIONS
         );
+    }
+
+    // ------------------------------------------------- title root constants
+
+    /// A graphics list with a render target and the fixed draw state, so a
+    /// draw flushes the recorded root-constant state.
+    fn drawable(list_id: u64) -> MetalProducer {
+        use crate::native_metal::producer::{RenderTarget, ResourceId};
+        use victory_metal::wire_v3::{LoadOp, PrimitiveTopology, StoreOp};
+
+        let target = RenderTarget {
+            resource: ResourceId::new(0x1000, 1).expect("target identity"),
+            mip_level: 0,
+            slice: 0,
+            load: LoadOp::Clear,
+            store: StoreOp::Store,
+            clear_color: [0.0; 4],
+        };
+        let mut producer = MetalProducer::new(list_id, 1).expect("producer");
+        producer
+            .set_render_targets(&[target], None)
+            .expect("render target");
+        producer
+            .set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)
+            .expect("viewport");
+        producer.set_scissor_edges(0, 0, 64, 64).expect("scissor");
+        producer
+            .set_topology(PrimitiveTopology::TriangleList)
+            .expect("topology");
+        producer
+    }
+
+    /// The title's slot 1 words land at the dword the translated program reads
+    /// them from, and the plan names the one translated constants parameter
+    /// `(USER_DATA_SPACE, register 0)` rather than the raw title slot.
+    #[test]
+    fn a_declared_title_slot_writes_at_the_translated_dword_base() {
+        let mut producer = drawable(61);
+        // The console root table: title slot 0 fills dwords 0..4, slot 1
+        // dwords 4..8. The translated stage reads one packed block.
+        producer.declare_root_constant_layout(
+            RootSignatureStage::Graphics,
+            &[ConstantsSlot::new(0, 0, 4), ConstantsSlot::new(1, 4, 4)],
+        );
+        producer.set_pipeline(0x900).expect("pipeline");
+        producer
+            .set_graphics_root_constants(1, &[0x3f80_0000, 0xc000_0000, 0x3f00_0000, 0xbf00_0000], 0)
+            .expect("slot 1 constants");
+        producer.draw(3, 1, 0, 0).expect("draw");
+
+        let command = producer
+            .commands()
+            .iter()
+            .find_map(|command| match command {
+                CommandV3::SetRootConstants(constants) => Some(constants.clone()),
+                _ => None,
+            })
+            .expect("the declared block reaches the wire");
+        let expected: Vec<u8> = [
+            0u32, 0, 0, 0, // slot 0's declared dwords, never written
+            0x3f80_0000,
+            0xc000_0000,
+            0x3f00_0000,
+            0xbf00_0000,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        assert_eq!(
+            command.bytes, expected,
+            "slot 1's words start at user-data dword 4, not at dword 0"
+        );
+
+        let plan = producer.plan_for_submission();
+        let entry = plan
+            .iter()
+            .find(|argument| {
+                argument.kind == RootArgumentKind::Constants && argument.root_parameter == 1
+            })
+            .expect("slot 1 has a plan entry");
+        assert_eq!(
+            (entry.space, entry.register),
+            (USER_DATA_SPACE as u16, 0),
+            "the plan names the translated block, not the title slot as a register"
+        );
+        assert_eq!(entry.offset, 0, "the command carries the whole block");
+        assert_eq!(entry.size, 32, "eight dwords");
+    }
+
+    /// A title slot the bound stage's declaration does not name is dropped by
+    /// name: no command carries its words, no plan entry is invented, and the
+    /// write census says `applied + dropped_undeclared` is exactly the number
+    /// of writes.
+    #[test]
+    fn an_undeclared_title_slot_is_dropped_by_name() {
+        let before = root_constants_census::counts();
+        let mut producer = drawable(62);
+        producer.declare_root_constant_layout(
+            RootSignatureStage::Graphics,
+            &[ConstantsSlot::new(0, 0, 4)],
+        );
+        producer.set_pipeline(0x901).expect("pipeline");
+        // Slot 2 has no declaration at all: the call succeeds (D3D12 accepts
+        // it), but no shader of the bound pipeline can read it.
+        producer
+            .set_graphics_root_constants(2, &[0x1111_1111, 0x2222_2222], 0)
+            .expect("an undeclared write still succeeds");
+        producer.draw(3, 1, 0, 0).expect("draw");
+
+        let after = root_constants_census::counts();
+        assert_eq!(
+            after[root_constants_census::APPLIED] - before[root_constants_census::APPLIED],
+            0,
+            "no declared slot was written"
+        );
+        assert_eq!(
+            after[root_constants_census::DROPPED_UNDECLARED]
+                - before[root_constants_census::DROPPED_UNDECLARED],
+            1,
+            "the undeclared write is counted by name"
+        );
+        assert_eq!(
+            (after[root_constants_census::APPLIED] + after[root_constants_census::DROPPED_UNDECLARED])
+                - (before[root_constants_census::APPLIED]
+                    + before[root_constants_census::DROPPED_UNDECLARED]),
+            1,
+            "writes == applied + dropped_undeclared"
+        );
+
+        assert!(
+            !producer.graphics.constants.contains_key(&2),
+            "the dropped words are not kept as a guessed slot"
+        );
+        let words: Vec<u8> = producer
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                CommandV3::SetRootConstants(constants) => Some(constants.bytes.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let needle: Vec<u8> = 0x1111_1111u32.to_le_bytes().to_vec();
+        assert!(
+            !words.windows(needle.len()).any(|window| window == needle),
+            "the dropped words never reach the wire"
+        );
+        let plan = producer.plan_for_submission();
+        assert!(
+            !plan.iter().any(|argument| {
+                argument.kind == RootArgumentKind::Constants && argument.root_parameter == 2
+            }),
+            "no plan entry is invented for the undeclared slot"
+        );
+    }
+
+    /// A stage that stated an empty layout declares no root-constant parameter:
+    /// a write there is still a named drop, not a fabricated dword 0.
+    #[test]
+    fn an_empty_stated_layout_drops_every_constants_write_by_name() {        let before = root_constants_census::counts();
+        let mut producer = MetalProducer::new(63, 1).expect("producer");
+        producer.declare_root_constant_layout(RootSignatureStage::Compute, &[]);
+        producer.set_compute_pipeline(0x702).expect("compute pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 8, 1])
+            .expect("threadgroup");
+        producer
+            .set_compute_root_constants(1, &[1, 2, 3, 4], 0)
+            .expect("the call succeeds");
+        producer.dispatch(1, 1, 1).expect("dispatch");
+        let after = root_constants_census::counts();
+        assert_eq!(
+            after[root_constants_census::DROPPED_UNDECLARED]
+                - before[root_constants_census::DROPPED_UNDECLARED],
+            1
+        );
+        assert!(
+            !producer
+                .commands()
+                .iter()
+                .any(|command| matches!(command, CommandV3::SetRootConstants(_))),
+            "nothing is packed for a signature that declares no block"
+        );
+    }
+
+    /// The guest's own invariant: every write the title makes is one of
+    /// `applied` or `dropped_undeclared`, on both stages.
+    #[test]
+    fn every_constants_write_is_applied_or_dropped_undeclared() {        let before = root_constants_census::counts();
+        let mut producer = MetalProducer::new(64, 1).expect("producer");
+        producer.declare_root_constant_layout(
+            RootSignatureStage::Graphics,
+            &[ConstantsSlot::new(0, 0, 2)],
+        );
+        producer.declare_root_constant_layout(RootSignatureStage::Compute, &[]);
+        producer.set_pipeline(0x902).expect("graphics pipeline");
+        producer.set_compute_pipeline(0x703).expect("compute pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 8, 1])
+            .expect("threadgroup");
+        // Four writes: two on a declared graphics slot, one undeclared
+        // graphics slot, one on a compute signature with no constants block.
+        producer
+            .set_graphics_root_constants(0, &[1, 2], 0)
+            .expect("declared graphics slot");
+        producer
+            .set_graphics_root_constants(0, &[3], 1)
+            .expect("declared graphics slot, partial");
+        producer
+            .set_graphics_root_constants(5, &[4, 5], 0)
+            .expect("undeclared graphics slot");
+        producer
+            .set_compute_root_constants(0, &[6], 0)
+            .expect("undeclared compute slot");
+        let after = root_constants_census::counts();
+        let applied =
+            after[root_constants_census::APPLIED] - before[root_constants_census::APPLIED];
+        let dropped = after[root_constants_census::DROPPED_UNDECLARED]
+            - before[root_constants_census::DROPPED_UNDECLARED];
+        assert_eq!(applied, 2, "two writes hit a declared slot");
+        assert_eq!(dropped, 2, "two writes hit no declaration");
+        assert_eq!(
+            applied + dropped,
+            4,
+            "writes == applied + dropped_undeclared"
+        );
+        assert_eq!(
+            root_constants_census::writes(),
+            root_constants_census::counts().iter().sum::<u64>(),
+            "the published writes are the sum of the two named counters"
+        );
+    }
+
+    /// A declared slot that does not start at dword 0 is carried at its own
+    /// dword range: the wire command holds only that slot's words, and the
+    /// plan entry's `offset` is the exact dword the reference path writes.
+    #[test]
+    fn a_declared_slot_above_dword_zero_is_carried_at_its_exact_offset() {
+        let mut producer = drawable(65);
+        // User-data dwords 0..8 belong to other root parameters of the
+        // console program; title slot 1 is dwords 8..10.
+        producer.declare_root_constant_layout(
+            RootSignatureStage::Graphics,
+            &[ConstantsSlot::new(1, 8, 2)],
+        );
+        producer.set_pipeline(0x903).expect("pipeline");
+        producer
+            .set_graphics_root_constants(1, &[0x3f80_0000, 0xbf80_0000], 0)
+            .expect("slot 1 constants");
+        producer.draw(3, 1, 0, 0).expect("draw");
+
+        let commands: Vec<_> = producer
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                CommandV3::SetRootConstants(constants) => Some(constants.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands.len(), 1, "one command for the one written slot");
+        assert_eq!(commands[0].slot, 1);
+        let expected: Vec<u8> = [0x3f80_0000u32, 0xbf80_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            commands[0].bytes, expected,
+            "the command carries dwords 8..10, not zero-filled dwords 0..8"
+        );
+
+        let plan = producer.plan_for_submission();
+        let entry = plan
+            .iter()
+            .find(|argument| {
+                argument.kind == RootArgumentKind::Constants && argument.root_parameter == 1
+            })
+            .expect("slot 1 has a plan entry");
+        assert_eq!(
+            (entry.space, entry.register),
+            (USER_DATA_SPACE as u16, 0),
+            "the identity is the translated block"
+        );
+        assert_eq!(entry.offset, 8, "the exact dword the program reads");
+        assert_eq!(entry.size, 8, "two dwords");
     }
 }

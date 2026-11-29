@@ -2860,6 +2860,44 @@ mod tests {
         );
     }
 
+    /// A root table whose only constants parameter is title slot 1 with a
+    /// non-zero first user-data dword yields exactly that slot, at that base:
+    /// the title's root-parameter index is the slot, never the dword.
+    #[test]
+    fn a_slot_one_constants_parameter_keeps_its_user_data_base() {
+        use victory_shader::native::{
+            ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo,
+        };
+
+        let program = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: Vec::new(),
+        };
+        let layout = constants_layout(&[program]);
+        assert_eq!(
+            layout,
+            vec![ConstantsSlot::new(1, 4, 2)],
+            "title slot 1 reads user-data dwords 4..6"
+        );
+        assert!(!layout.is_empty(), "the layout is not empty");
+        assert_eq!(layout[0].end(), Some(6));
+    }
+
     #[test]
     fn a_failed_later_descriptor_rolls_back_the_earlier_pins() {
         let resolver = FakeResolver::new();
