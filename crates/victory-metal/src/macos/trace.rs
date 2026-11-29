@@ -3016,12 +3016,16 @@ pub const MAX_PIPELINE_CENSUS_JSON_BYTES: usize = 32 * 1024;
 ///
 /// [`crate::macos::draw_probe`] already caps itself to
 /// [`crate::macos::draw_probe::MAX_PIPELINES`] rows with at most
-/// [`crate::macos::draw_probe::MAX_VMVD_SLOTS`] layouts and
-/// [`crate::macos::draw_probe::MAX_VMVD_FORMATS`] formats each, so a full probe
-/// fits well inside this bound. [`draw_probe_member`] keeps the member under the
-/// cap anyway, so a pathological format word can never grow the boot object
-/// without a bound.
-pub const MAX_DRAW_PROBE_JSON_BYTES: usize = 16 * 1024;
+/// [`crate::macos::draw_probe::MAX_VMVD_SLOTS`] layouts,
+/// [`crate::macos::draw_probe::MAX_VMVD_FORMATS`] formats and
+/// [`crate::macos::draw_probe::MAX_ARGBUF_SCAN_WORDS`] scanned words each, so a
+/// full probe fits well inside this bound. Cycle 30's per-row argument-buffer
+/// census and exact draw arguments took the maximal eight-row probe to 14,683
+/// bytes (measured by `a_full_probe_stays_under_its_hard_cap`), so the cap moves
+/// to 24 KiB: still a hard bound, still far below any object a boot writes, and
+/// still enforced by [`draw_probe_member`], which trims whole rows rather than
+/// bytes if a pathological format word ever breaks it.
+pub const MAX_DRAW_PROBE_JSON_BYTES: usize = 24 * 1024;
 
 /// Fixed `visibility_scope` word: the count belongs to one traced draw.
 pub const VISIBILITY_SCOPE_DRAW: &str = "draw";
@@ -11030,7 +11034,7 @@ mod draw_probe_publish_tests {
         // directly with two oversized rows.
         let row = format!(
             "{{\"pipeline\":1,\"blob\":\"{}{}\"}}",
-            "x".repeat(9000),
+            "x".repeat(14_000),
             "}]}"
         );
         let producer = format!("{DRAW_PROBE_PREFIX}{row},{row}]}}");

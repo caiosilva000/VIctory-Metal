@@ -18,6 +18,10 @@ use std::sync::Mutex;
 
 /// Hard cap on distinct pipelines published.
 pub const MAX_PIPELINES: usize = 8;
+/// Hard cap on the 4-byte words one stage's top-level argument buffer may
+/// publish. 256 words is 1 KiB, which covers every observed reflected layout
+/// while keeping the row small and the per-draw scan bounded.
+pub const MAX_ARGBUF_SCAN_WORDS: usize = 256;
 /// Hard cap on vertex-buffer slots summarised per pipeline.
 pub const MAX_VMVD_SLOTS: usize = 8;
 /// Hard cap on attribute formats summarised per pipeline.
@@ -150,6 +154,339 @@ pub struct DrawState {
     pub viewport_depth_max: f32,
 }
 
+/// One declared parameter slot of a stage's top-level argument buffer.
+///
+/// `offset`/`size` are the reflected byte placement the argument-buffer builder
+/// wrote at; `bound` is whether a guest binding filled it (`true`) or it kept
+/// the builder's zero default (`false`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArgBufSlot {
+    /// Byte offset of the parameter inside the argument buffer.
+    pub offset: u32,
+    /// Reflected byte size of the parameter.
+    pub size: u32,
+    /// Whether a guest binding filled this slot.
+    pub bound: bool,
+}
+
+/// Bounded word-level census of one stage's top-level argument buffer.
+///
+/// Every number is a count, a byte offset or a flag measured from the bytes the
+/// argument-buffer builder produced for that stage at encode time. No word value
+/// is ever published: only how many of them are non-zero, where the first and
+/// last are, and whether one of the 8-byte words equals a device address the
+/// same stage declares through `useResource(_:usage:stages:)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArgBufWords {
+    /// Length in bytes of the argument buffer actually set on the encoder.
+    /// `0` when the stage sets none.
+    pub total_bytes: u32,
+    /// 4-byte words the scan covered (the cap is [`MAX_ARGBUF_SCAN_WORDS`]).
+    pub scan_words: u32,
+    /// Scanned 4-byte words that were non-zero.
+    pub nonzero_u32_words: u32,
+    /// Scanned 8-byte aligned pairs that were non-zero.
+    pub nonzero_u64_words: u32,
+    /// Byte offset of the first non-zero scanned word, or `None`.
+    pub first_nonzero_offset: Option<u32>,
+    /// Byte offset of the last non-zero scanned word (inside the scan cap).
+    pub last_nonzero_offset: Option<u32>,
+    /// Scanned words that fall inside a slot a guest binding filled.
+    pub binding_words: u32,
+    /// Scanned words that fall inside a declared slot no guest binding filled.
+    pub zero_binding_words: u32,
+    /// Whether any scanned 8-byte word equals a non-zero device address of a
+    /// buffer view this stage also declares through `useResource`.
+    pub descriptor_pointer_nonzero: bool,
+    /// Buffer views the draw marks for this stage, whatever the usage bits.
+    pub use_resource_views: u32,
+    /// Of those, the views whose recorded usage includes `MTLResourceUsageRead`.
+    pub use_resource_read: u32,
+    /// Of those, the views whose recorded usage includes `MTLResourceUsageWrite`.
+    pub use_resource_write: u32,
+}
+
+impl ArgBufWords {
+    /// Merge another observation of the same pipeline.
+    ///
+    /// Every count keeps the maximum any single encode produced, the offset
+    /// pair widens to the extreme non-zero offsets seen, and the pointer flag
+    /// is OR-ed. A merged row therefore never claims a value no draw produced:
+    /// `argbuf_draws` on the row says how many encodes contributed.
+    fn merged(self, other: Self) -> Self {
+        Self {
+            total_bytes: self.total_bytes.max(other.total_bytes),
+            scan_words: self.scan_words.max(other.scan_words),
+            nonzero_u32_words: self.nonzero_u32_words.max(other.nonzero_u32_words),
+            nonzero_u64_words: self.nonzero_u64_words.max(other.nonzero_u64_words),
+            first_nonzero_offset: match (self.first_nonzero_offset, other.first_nonzero_offset) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, other) => other,
+            },
+            last_nonzero_offset: match (self.last_nonzero_offset, other.last_nonzero_offset) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, other) => other,
+            },
+            binding_words: self.binding_words.max(other.binding_words),
+            zero_binding_words: self.zero_binding_words.max(other.zero_binding_words),
+            descriptor_pointer_nonzero: self.descriptor_pointer_nonzero
+                || other.descriptor_pointer_nonzero,
+            use_resource_views: self.use_resource_views.max(other.use_resource_views),
+            use_resource_read: self.use_resource_read.max(other.use_resource_read),
+            use_resource_write: self.use_resource_write.max(other.use_resource_write),
+        }
+    }
+
+    /// The observation as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        let offset = |value: Option<u32>| {
+            value.map_or_else(|| "null".to_string(), |value| value.to_string())
+        };
+        format!(
+            "\"argbuf_total_bytes\":{},\"argbuf_scan_words\":{},\
+             \"argbuf_nonzero_u32_words\":{},\"argbuf_nonzero_u64_words\":{},\
+             \"argbuf_first_nonzero_offset\":{},\"argbuf_last_nonzero_offset\":{},\
+             \"argbuf_binding_words\":{},\"argbuf_zero_binding_words\":{},\
+             \"argbuf_descriptor_pointer_nonzero\":{},\
+             \"vertex_stage_use_resource_views\":{},\
+             \"vertex_stage_use_resource_read\":{},\
+             \"vertex_stage_use_resource_write\":{}",
+            self.total_bytes,
+            self.scan_words,
+            self.nonzero_u32_words,
+            self.nonzero_u64_words,
+            offset(self.first_nonzero_offset),
+            offset(self.last_nonzero_offset),
+            self.binding_words,
+            self.zero_binding_words,
+            self.descriptor_pointer_nonzero,
+            self.use_resource_views,
+            self.use_resource_read,
+            self.use_resource_write
+        )
+    }
+}
+
+/// Scans one stage's argument-buffer bytes into [`ArgBufWords`].
+///
+/// `slots` are the stage's reflected parameters, `view_addresses` the device
+/// addresses of the buffer views the same stage marks through `useResource`,
+/// and `use_read`/`use_write` count the views whose declared usage carries each
+/// bit. The scan never reads past [`MAX_ARGBUF_SCAN_WORDS`] words and never
+/// keeps a word value.
+pub fn scan_argbuf(
+    bytes: &[u8],
+    slots: &[ArgBufSlot],
+    view_addresses: &[u64],
+    use_views: u32,
+    use_read: u32,
+    use_write: u32,
+) -> ArgBufWords {
+    let total_bytes = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    let scanned = bytes.len().min(MAX_ARGBUF_SCAN_WORDS * 4);
+    let words = scanned / 4;
+    let mut result = ArgBufWords {
+        total_bytes,
+        scan_words: u32::try_from(words).unwrap_or(u32::MAX),
+        use_resource_views: use_views,
+        use_resource_read: use_read,
+        use_resource_write: use_write,
+        ..ArgBufWords::default()
+    };
+    // A non-zero address no view declares can never match, so an empty set
+    // simply leaves the flag clear instead of comparing against noise.
+    let addresses: Vec<u64> = view_addresses
+        .iter()
+        .copied()
+        .filter(|address| *address != 0)
+        .collect();
+    for index in 0..words {
+        let offset = index * 4;
+        let mut word = [0u8; 4];
+        word.copy_from_slice(&bytes[offset..offset + 4]);
+        let value = u32::from_le_bytes(word);
+        let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+        if value != 0 {
+            result.nonzero_u32_words = result.nonzero_u32_words.saturating_add(1);
+            result.first_nonzero_offset.get_or_insert(offset_u32);
+            result.last_nonzero_offset = Some(offset_u32);
+        }
+        let slot = slots.iter().find(|slot| {
+            offset_u32 >= slot.offset && offset_u32 < slot.offset.saturating_add(slot.size)
+        });
+        match slot {
+            Some(slot) if slot.bound => {
+                result.binding_words = result.binding_words.saturating_add(1);
+            }
+            Some(_) => {
+                result.zero_binding_words = result.zero_binding_words.saturating_add(1);
+            }
+            None => {}
+        }
+        if index % 2 == 0 && index + 1 < words {
+            let mut pair = [0u8; 8];
+            pair.copy_from_slice(&bytes[offset..offset + 8]);
+            let value = u64::from_le_bytes(pair);
+            if value != 0 {
+                result.nonzero_u64_words = result.nonzero_u64_words.saturating_add(1);
+                if addresses.contains(&value) {
+                    result.descriptor_pointer_nonzero = true;
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The exact arguments and state one draw of `pipeline` was encoded with.
+///
+/// Counts accumulate over the pipeline's draws; the argument and state fields
+/// describe the most recent one, so a boot reads "the last way this pipeline
+/// drew" and `draws` says how many encodes agree with it. Every word is a count,
+/// a fixed vocabulary word or a numeric state value: no payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawArgs {
+    /// Vertices (non-indexed) or indices (indexed) the call names.
+    pub vertex_count: u32,
+    /// Instances the call names.
+    pub instance_count: u32,
+    /// `start_vertex` / `start_index` of the call.
+    pub first_vertex: u32,
+    /// `start_instance` of the call.
+    pub base_instance: u32,
+    /// Wire topology word.
+    pub topology: &'static str,
+    /// Metal primitive-type word the topology mapped to.
+    pub primitive_type: &'static str,
+    /// Index element width word when the call is indexed.
+    pub index_type: Option<&'static str>,
+    /// Cull mode the draw ran under.
+    pub cull_mode: CullMode,
+    /// Front-face winding the draw ran under.
+    pub winding: Winding,
+    /// `MTLTriangleFillMode` word the draw ran under.
+    pub fill_mode: &'static str,
+    /// Whether the wire rasterizer enabled depth clipping.
+    pub depth_clip_enabled: bool,
+    /// `MTLDepthClipMode` word that applies to the encoder.
+    pub clip_depth_mode: &'static str,
+    /// Viewport `{origin_x, origin_y, width, height, znear, zfar}`, when set.
+    pub viewport: Option<[f64; 6]>,
+    /// Scissor `{x, y, width, height}`, when set.
+    pub scissor: Option<[u32; 4]>,
+    /// `MTLRenderPassDescriptor.renderTargetArrayLength` the host set. The
+    /// native path never sets it, so this is `0` and `array_length_set` says so.
+    pub render_target_array_length: u32,
+    /// Whether the host set `renderTargetArrayLength` at all.
+    pub array_length_set: bool,
+}
+
+impl Default for DrawArgs {
+    fn default() -> Self {
+        Self {
+            vertex_count: 0,
+            instance_count: 0,
+            first_vertex: 0,
+            base_instance: 0,
+            topology: "none",
+            primitive_type: "none",
+            index_type: None,
+            cull_mode: CullMode::None,
+            winding: Winding::Clockwise,
+            fill_mode: "none",
+            depth_clip_enabled: false,
+            clip_depth_mode: "unset",
+            viewport: None,
+            scissor: None,
+            render_target_array_length: 0,
+            array_length_set: false,
+        }
+    }
+}
+
+impl DrawArgs {
+    /// The arguments as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        let viewport = match self.viewport {
+            Some(viewport) => format!(
+                "{{\"origin_x\":{},\"origin_y\":{},\"width\":{},\"height\":{},\
+                 \"znear\":{},\"zfar\":{}}}",
+                float(viewport[0]),
+                float(viewport[1]),
+                float(viewport[2]),
+                float(viewport[3]),
+                float(viewport[4]),
+                float(viewport[5])
+            ),
+            None => "null".to_string(),
+        };
+        let scissor = match self.scissor {
+            Some(scissor) => format!(
+                "{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+                scissor[0], scissor[1], scissor[2], scissor[3]
+            ),
+            None => "null".to_string(),
+        };
+        format!(
+            "\"draw_args_known\":true,\"draw_args_last\":{{\"vertex_count\":{},\
+             \"instance_count\":{},\"first_vertex\":{},\"base_instance\":{},\
+             \"topology\":\"{}\",\"primitive_type\":\"{}\",\"index_type\":{},\
+             \"cull_mode\":\"{}\",\"front_facing_winding\":\"{}\",\
+             \"triangle_fill_mode\":\"{}\",\"depth_clip_enabled\":{},\
+             \"clip_depth_mode\":\"{}\",\"viewport\":{},\"scissor\":{},\
+             \"render_target_array_length\":{},\"render_target_array_length_set\":{},\
+             \"topology_is_triangle\":{},\"topology_is_point\":{},\
+             \"topology_is_line\":{},\"topology_is_patch\":false}}",
+            self.vertex_count,
+            self.instance_count,
+            self.first_vertex,
+            self.base_instance,
+            self.topology,
+            self.primitive_type,
+            self.index_type
+                .map_or_else(|| "null".to_string(), |word| format!("\"{word}\"")),
+            self.cull_mode.word(),
+            self.winding.word(),
+            self.fill_mode,
+            self.depth_clip_enabled,
+            self.clip_depth_mode,
+            viewport,
+            scissor,
+            self.render_target_array_length,
+            self.array_length_set,
+            self.topology_is_triangle(),
+            self.topology_is_point(),
+            self.topology_is_line()
+        )
+    }
+
+    /// Whether the encoded primitive type is a triangle list or strip.
+    pub fn topology_is_triangle(&self) -> bool {
+        matches!(self.primitive_type, "triangle" | "triangle_strip")
+    }
+
+    /// Whether the encoded primitive type is a point.
+    pub fn topology_is_point(&self) -> bool {
+        self.primitive_type == "point"
+    }
+
+    /// Whether the encoded primitive type is a line.
+    pub fn topology_is_line(&self) -> bool {
+        matches!(self.primitive_type, "line" | "line_strip")
+    }
+}
+
+/// JSON has no NaN or infinity for the viewport fields either.
+fn float(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.6}")
+    } else {
+        "null".to_string()
+    }
+}
+
 /// Decoded numeric extent of one vertex attribute of a traced draw.
 ///
 /// Every published number is a decode of the bytes the draw's own vertex
@@ -220,6 +557,23 @@ pub struct PipelineProbe {
     pub dynamic_stride_active: bool,
     /// Bounded per-attribute extents of the traced draw, in descriptor order.
     pub attribute_extents: Vec<AttributeExtents>,
+    /// Cycle 30: the vertex stage's own top-level argument-buffer census
+    /// (the `buffer(2)` words the stage's reflected parameters occupy).
+    /// `None` until a draw of this pipeline flushed its ABI once.
+    pub argbuf: Option<ArgBufWords>,
+    /// Cycle 30: how many encodes produced that argument-buffer observation.
+    pub argbuf_draws: u64,
+    /// Cycle 30: the exact arguments and raster state the pipeline's most
+    /// recent draw was encoded with, plus the cull-mode draw counts.
+    pub draw_args: Option<DrawArgs>,
+    /// Cycle 30: draws encoded with `cull_back`.
+    pub cull_back_draws: u64,
+    /// Cycle 30: draws encoded with `cull_front`.
+    pub cull_front_draws: u64,
+    /// Cycle 30: draws encoded with no culling.
+    pub cull_none_draws: u64,
+    /// Cycle 30: draws that contributed to the counters above.
+    pub draw_args_draws: u64,
 }
 
 impl PipelineProbe {
@@ -290,6 +644,20 @@ impl PipelineProbe {
         if !other.attribute_extents.is_empty() {
             self.attribute_extents.clone_from(&other.attribute_extents);
         }
+        if let Some(argbuf) = other.argbuf {
+            self.argbuf = Some(match self.argbuf {
+                None => argbuf,
+                Some(seen) => seen.merged(argbuf),
+            });
+        }
+        self.argbuf_draws = self.argbuf_draws.saturating_add(other.argbuf_draws);
+        if other.draw_args.is_some() {
+            self.draw_args = other.draw_args;
+        }
+        self.cull_back_draws = self.cull_back_draws.saturating_add(other.cull_back_draws);
+        self.cull_front_draws = self.cull_front_draws.saturating_add(other.cull_front_draws);
+        self.cull_none_draws = self.cull_none_draws.saturating_add(other.cull_none_draws);
+        self.draw_args_draws = self.draw_args_draws.saturating_add(other.draw_args_draws);
     }
 
     fn json_members(&self) -> String {
@@ -366,6 +734,43 @@ impl PipelineProbe {
         out.push_str(&format!(
             ",\"draw_vertices_total\":{},\"draw_instances_total\":{},\"vertexless_draws\":{}",
             self.draw_vertices_total, self.draw_instances_total, self.vertexless_draws
+        ));
+        // Cycle 30: the vertex stage's own run-time data. Appended last so
+        // `trace::probe_row_members` (a contiguous prefix of this row) keeps
+        // matching without a second edit.
+        match &self.argbuf {
+            Some(argbuf) => {
+                out.push(',');
+                out.push_str(&argbuf.json_members());
+            }
+            None => out.push_str(
+                ",\"argbuf_total_bytes\":null,\"argbuf_scan_words\":null,\
+                 \"argbuf_nonzero_u32_words\":null,\"argbuf_nonzero_u64_words\":null,\
+                 \"argbuf_first_nonzero_offset\":null,\"argbuf_last_nonzero_offset\":null,\
+                 \"argbuf_binding_words\":null,\"argbuf_zero_binding_words\":null,\
+                 \"argbuf_descriptor_pointer_nonzero\":null,\
+                 \"vertex_stage_use_resource_views\":null,\
+                 \"vertex_stage_use_resource_read\":null,\
+                 \"vertex_stage_use_resource_write\":null",
+            ),
+        }
+        out.push_str(&format!(",\"argbuf_draws\":{}", self.argbuf_draws));
+        match &self.draw_args {
+            Some(args) => {
+                out.push(',');
+                out.push_str(&args.json_members());
+            }
+            None => out.push_str(
+                ",\"draw_args_known\":false,\"draw_args_last\":null,\
+                 \"triangle_fill_mode\":null,\"clip_depth_mode\":null,\
+                 \"render_target_array_length\":null,\
+                 \"render_target_array_length_set\":false",
+            ),
+        }
+        out.push_str(&format!(
+            ",\"cull_back_draws\":{},\"cull_front_draws\":{},\"cull_none_draws\":{},\
+             \"draw_args_draws\":{}",
+            self.cull_back_draws, self.cull_front_draws, self.cull_none_draws, self.draw_args_draws
         ));
         out
     }
@@ -554,6 +959,38 @@ pub fn note_effective_wire_stride(pipeline_id: u64, stride: Option<u32>, dynamic
 pub fn note_attribute_extents(pipeline_id: u64, mut extents: Vec<AttributeExtents>) {
     extents.truncate(MAX_ATTRIBUTE_EXTENTS);
     with_row(pipeline_id, |row| row.attribute_extents = extents);
+}
+
+/// Records one encode's vertex-stage argument-buffer census for a pipeline.
+///
+/// Repeated calls merge by maximum (see [`ArgBufWords::merged`]) and count in
+/// `argbuf_draws`, so a long frame can neither grow the row nor make one draw's
+/// numbers look like another's.
+pub fn note_vertex_argbuf(pipeline_id: u64, words: ArgBufWords) {
+    with_row(pipeline_id, |row| {
+        row.argbuf = Some(match row.argbuf {
+            None => words,
+            Some(seen) => seen.merged(words),
+        });
+        row.argbuf_draws = row.argbuf_draws.saturating_add(1);
+    });
+}
+
+/// Records the exact arguments and raster state of one encoded draw.
+///
+/// The argument and state fields describe the most recent call; the cull-mode
+/// counters accumulate, so "how many draws of this pipeline were culled" is a
+/// count and never a guess.
+pub fn note_draw_args(pipeline_id: u64, args: DrawArgs) {
+    with_row(pipeline_id, |row| {
+        match args.cull_mode {
+            CullMode::Back => row.cull_back_draws = row.cull_back_draws.saturating_add(1),
+            CullMode::Front => row.cull_front_draws = row.cull_front_draws.saturating_add(1),
+            CullMode::None => row.cull_none_draws = row.cull_none_draws.saturating_add(1),
+        }
+        row.draw_args = Some(args);
+        row.draw_args_draws = row.draw_args_draws.saturating_add(1);
+    });
 }
 
 /// The published row for one pipeline, if it was seen.
@@ -956,5 +1393,196 @@ mod tests {
             "{json}"
         );
         assert!(json.contains("\"finite\":true,\"vertices\":3"), "{json}");
+    }
+
+    #[test]
+    fn the_vertex_argument_buffer_words_are_counted_and_classified() {
+        // 4 declared 8-byte slots; the guest filled slots 0 and 2.
+        let slots = [
+            ArgBufSlot {
+                offset: 0,
+                size: 8,
+                bound: true,
+            },
+            ArgBufSlot {
+                offset: 8,
+                size: 8,
+                bound: false,
+            },
+            ArgBufSlot {
+                offset: 16,
+                size: 8,
+                bound: true,
+            },
+            ArgBufSlot {
+                offset: 24,
+                size: 8,
+                bound: false,
+            },
+        ];
+        // Slot 0 carries a small constant, slot 2 a device address.
+        let mut bytes = vec![0u8; 32];
+        bytes[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        let address = 0x0000_7f00_1234_5000u64;
+        bytes[16..24].copy_from_slice(&address.to_le_bytes());
+        let words = scan_argbuf(&bytes, &slots, &[address], 1, 1, 1);
+        assert_eq!(words.total_bytes, 32);
+        assert_eq!(words.scan_words, 8);
+        assert_eq!(words.nonzero_u32_words, 3, "1.0f32 + two address words");
+        assert_eq!(words.nonzero_u64_words, 2);
+        assert_eq!(words.first_nonzero_offset, Some(0));
+        assert_eq!(words.last_nonzero_offset, Some(20));
+        assert_eq!(words.binding_words, 4, "two bound slots of two words");
+        assert_eq!(words.zero_binding_words, 4);
+        assert!(
+            words.descriptor_pointer_nonzero,
+            "the address a declared view names is recognised"
+        );
+        assert_eq!(words.use_resource_views, 1);
+        assert_eq!(words.use_resource_read, 1);
+        assert_eq!(words.use_resource_write, 1);
+
+        // The same bytes with no declared view address: the word is non-zero
+        // but is not attributed to a declared pointer.
+        let unowned = scan_argbuf(&bytes, &slots, &[], 1, 1, 1);
+        assert!(!unowned.descriptor_pointer_nonzero);
+        assert_eq!(unowned.nonzero_u32_words, 3, "the word count is unchanged");
+    }
+
+    #[test]
+    fn an_all_zero_argument_buffer_publishes_zero_words() {
+        let slots = [ArgBufSlot {
+            offset: 0,
+            size: 16,
+            bound: false,
+        }];
+        let words = scan_argbuf(&[0u8; 16], &slots, &[0x1000], 0, 0, 0);
+        assert_eq!(words.total_bytes, 16);
+        assert_eq!(words.nonzero_u32_words, 0);
+        assert_eq!(words.nonzero_u64_words, 0);
+        assert_eq!(words.first_nonzero_offset, None);
+        assert_eq!(words.last_nonzero_offset, None);
+        assert_eq!(words.binding_words, 0);
+        assert_eq!(words.zero_binding_words, 4);
+        assert!(!words.descriptor_pointer_nonzero);
+    }
+
+    #[test]
+    fn the_argument_buffer_scan_is_capped_and_publishes_its_cap() {
+        let slots = [ArgBufSlot {
+            offset: 0,
+            size: (MAX_ARGBUF_SCAN_WORDS as u32) * 8,
+            bound: true,
+        }];
+        let bytes = vec![0xFFu8; MAX_ARGBUF_SCAN_WORDS * 8];
+        let words = scan_argbuf(&bytes, &slots, &[], 0, 0, 0);
+        assert_eq!(words.total_bytes as usize, MAX_ARGBUF_SCAN_WORDS * 8);
+        assert_eq!(words.scan_words as usize, MAX_ARGBUF_SCAN_WORDS);
+        assert_eq!(words.nonzero_u32_words as usize, MAX_ARGBUF_SCAN_WORDS);
+        assert_eq!(words.binding_words as usize, MAX_ARGBUF_SCAN_WORDS);
+        assert_eq!(words.last_nonzero_offset, Some((MAX_ARGBUF_SCAN_WORDS as u32 - 1) * 4));
+    }
+
+    #[test]
+    fn the_argument_buffer_row_merges_by_maximum_and_counts_encodes() {
+        reset();
+        note_vertex_argbuf(
+            1,
+            ArgBufWords {
+                total_bytes: 8,
+                scan_words: 2,
+                nonzero_u32_words: 0,
+                ..ArgBufWords::default()
+            },
+        );
+        note_vertex_argbuf(
+            1,
+            ArgBufWords {
+                total_bytes: 8,
+                scan_words: 2,
+                nonzero_u32_words: 2,
+                nonzero_u64_words: 1,
+                first_nonzero_offset: Some(0),
+                last_nonzero_offset: Some(4),
+                descriptor_pointer_nonzero: true,
+                use_resource_views: 1,
+                use_resource_read: 1,
+                ..ArgBufWords::default()
+            },
+        );
+        let row = pipeline(1).expect("row");
+        let argbuf = row.argbuf.expect("argbuf");
+        assert_eq!(row.argbuf_draws, 2);
+        assert_eq!(argbuf.nonzero_u32_words, 2, "the maximum is kept");
+        assert!(argbuf.descriptor_pointer_nonzero);
+        let json = json_fields();
+        assert!(json.contains("\"argbuf_total_bytes\":8,\"argbuf_scan_words\":2"), "{json}");
+        assert!(json.contains("\"argbuf_nonzero_u32_words\":2"), "{json}");
+        assert!(json.contains("\"argbuf_first_nonzero_offset\":0"), "{json}");
+        assert!(json.contains("\"argbuf_descriptor_pointer_nonzero\":true"), "{json}");
+        assert!(json.contains("\"vertex_stage_use_resource_views\":1"), "{json}");
+        assert!(json.contains("\"argbuf_draws\":2"), "{json}");
+
+        // A pipeline with no observation publishes explicit nulls, never a
+        // fabricated zero.
+        reset();
+        note_visibility(2, 0);
+        let json = json_fields();
+        assert!(json.contains("\"argbuf_total_bytes\":null"), "{json}");
+        assert!(json.contains("\"argbuf_draws\":0"), "{json}");
+        assert!(json.contains("\"draw_args_last\":null"), "{json}");
+    }
+
+    #[test]
+    fn draw_arguments_and_cull_counts_are_published() {
+        reset();
+        let state = DrawArgs {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            base_instance: 0,
+            topology: "triangle_list",
+            primitive_type: "triangle",
+            index_type: None,
+            cull_mode: CullMode::Back,
+            winding: Winding::CounterClockwise,
+            fill_mode: "fill",
+            depth_clip_enabled: true,
+            clip_depth_mode: "clip",
+            viewport: Some([0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0]),
+            scissor: Some([0, 0, 3840, 2160]),
+            render_target_array_length: 0,
+            array_length_set: false,
+        };
+        note_draw_args(1, state);
+        note_draw_args(1, state);
+        note_draw_args(
+            1,
+            DrawArgs {
+                cull_mode: CullMode::None,
+                ..state
+            },
+        );
+        let row = pipeline(1).expect("row");
+        assert_eq!(row.draw_args_draws, 3);
+        assert_eq!(row.cull_back_draws, 2);
+        assert_eq!(row.cull_none_draws, 1);
+        assert_eq!(row.cull_front_draws, 0);
+        let json = json_fields();
+        assert!(json.contains("\"draw_args_known\":true"), "{json}");
+        assert!(json.contains("\"vertex_count\":3,\"instance_count\":1,\"first_vertex\":0,\"base_instance\":0"), "{json}");
+        assert!(json.contains("\"topology\":\"triangle_list\",\"primitive_type\":\"triangle\""), "{json}");
+        assert!(json.contains("\"cull_mode\":\"none\",\"front_facing_winding\":\"counter_clockwise\""), "{json}");
+        assert!(
+            json.contains("\"viewport\":{\"origin_x\":0.000000,\"origin_y\":0.000000,\"width\":3840.000000,\"height\":2160.000000,\"znear\":0.000000,\"zfar\":1.000000}"),
+            "{json}"
+        );
+        assert!(json.contains("\"scissor\":{\"x\":0,\"y\":0,\"width\":3840,\"height\":2160}"), "{json}");
+        assert!(json.contains("\"topology_is_triangle\":true"), "{json}");
+        assert!(json.contains("\"topology_is_patch\":false"), "{json}");
+        assert!(json.contains("\"render_target_array_length\":0"), "{json}");
+        assert!(json.contains("\"cull_back_draws\":2,\"cull_front_draws\":0,\"cull_none_draws\":1"), "{json}");
+        // The last draw's state is the one published.
+        assert!(json.contains("\"cull_mode\":\"none\""), "{json}");
     }
 }
