@@ -22,6 +22,8 @@ pub const MAX_PIPELINES: usize = 8;
 pub const MAX_VMVD_SLOTS: usize = 8;
 /// Hard cap on attribute formats summarised per pipeline.
 pub const MAX_VMVD_FORMATS: usize = 16;
+/// Hard cap on per-attribute extents published per pipeline.
+pub const MAX_ATTRIBUTE_EXTENTS: usize = 8;
 
 /// How a vertex-buffer slot advances.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,6 +150,29 @@ pub struct DrawState {
     pub viewport_depth_max: f32,
 }
 
+/// Decoded numeric extent of one vertex attribute of a traced draw.
+///
+/// Every published number is a decode of the bytes the draw's own vertex
+/// binding names, through the attribute's declared `MTLVertexFormat`. A decode
+/// that could not be read or was not finite publishes `vertices = 0` and
+/// `finite = false`; it never panics and never carries a fabricated extent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttributeExtents {
+    /// `[[attribute(index)]]` the descriptor installs.
+    pub attribute: u32,
+    /// Component count (1..=4).
+    pub components: u8,
+    /// Per-component minimum; unused components are `0`.
+    pub min: [f32; 4],
+    /// Per-component maximum; unused components are `0`.
+    pub max: [f32; 4],
+    /// Whether every decoded component was finite and at least one vertex
+    /// decoded.
+    pub finite: bool,
+    /// Vertices decoded.
+    pub vertices: u32,
+}
+
 /// Everything published for one pipeline id.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PipelineProbe {
@@ -179,6 +204,14 @@ pub struct PipelineProbe {
     pub stride_bound: Option<u32>,
     /// Non-zero bytes in the probed window of the bound root view.
     pub root_view_nonzero_bytes: Option<u32>,
+    /// Vertex stride the traced draw actually bound for the slot its position
+    /// attribute reads.
+    pub effective_wire_stride: Option<u32>,
+    /// Whether that slot was bound with
+    /// `setVertexBuffer:offset:attributeStride:atIndex:`.
+    pub dynamic_stride_active: bool,
+    /// Bounded per-attribute extents of the traced draw, in descriptor order.
+    pub attribute_extents: Vec<AttributeExtents>,
 }
 
 impl PipelineProbe {
@@ -235,6 +268,13 @@ impl PipelineProbe {
                     .map_or(count, |seen| seen.max(count)),
             );
         }
+        if other.effective_wire_stride.is_some() {
+            self.effective_wire_stride = other.effective_wire_stride;
+            self.dynamic_stride_active = other.dynamic_stride_active;
+        }
+        if !other.attribute_extents.is_empty() {
+            self.attribute_extents.clone_from(&other.attribute_extents);
+        }
     }
 
     fn json_members(&self) -> String {
@@ -290,8 +330,43 @@ impl PipelineProbe {
                 num(state.viewport_depth_max)
             ));
         }
+        out.push_str(&format!(
+            ",\"effective_wire_stride\":{},\"dynamic_stride_active\":{}",
+            self.effective_wire_stride
+                .map_or("null".to_string(), |stride| stride.to_string()),
+            self.dynamic_stride_active
+        ));
+        out.push_str(",\"attribute_extents\":[");
+        let extents: Vec<String> = self
+            .attribute_extents
+            .iter()
+            .take(MAX_ATTRIBUTE_EXTENTS)
+            .map(attribute_extents_json)
+            .collect();
+        out.push_str(&extents.join(","));
+        out.push(']');
         out
     }
+}
+
+/// One `AttributeExtents` row as JSON. Never emits `NaN` or an infinity.
+fn attribute_extents_json(extent: &AttributeExtents) -> String {
+    format!(
+        "{{\"attribute\":{},\"components\":{},\"min\":[{},{},{},{}],\
+         \"max\":[{},{},{},{}],\"finite\":{},\"vertices\":{}}}",
+        extent.attribute,
+        extent.components,
+        num(extent.min[0]),
+        num(extent.min[1]),
+        num(extent.min[2]),
+        num(extent.min[3]),
+        num(extent.max[0]),
+        num(extent.max[1]),
+        num(extent.max[2]),
+        num(extent.max[3]),
+        extent.finite,
+        extent.vertices
+    )
 }
 
 fn vmvd_json(vmvd: &VmvdSummary) -> String {
@@ -422,6 +497,24 @@ pub fn note_root_view_prefix(pipeline_id: u64, nonzero_bytes: u32) {
                 .map_or(nonzero_bytes, |seen| seen.max(nonzero_bytes)),
         );
     });
+}
+
+/// Records the vertex stride a traced draw bound for its position slot and
+/// whether that slot used the dynamic-stride selector.
+pub fn note_effective_wire_stride(pipeline_id: u64, stride: Option<u32>, dynamic: bool) {
+    with_row(pipeline_id, |row| {
+        row.effective_wire_stride = stride;
+        row.dynamic_stride_active = dynamic && stride.is_some();
+    });
+}
+
+/// Records the bounded per-attribute extents of one traced draw.
+///
+/// The collection is truncated to [`MAX_ATTRIBUTE_EXTENTS`] here, so a caller
+/// cannot publish an unbounded row.
+pub fn note_attribute_extents(pipeline_id: u64, mut extents: Vec<AttributeExtents>) {
+    extents.truncate(MAX_ATTRIBUTE_EXTENTS);
+    with_row(pipeline_id, |row| row.attribute_extents = extents);
 }
 
 /// The published row for one pipeline, if it was seen.
@@ -657,5 +750,84 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(ids, sorted);
         assert_eq!(json_value().matches("\"pipeline\":").count(), MAX_PIPELINES);
+    }
+
+    #[test]
+    fn the_effective_wire_stride_and_dynamic_flag_are_published() {
+        reset();
+        note_visibility(6, 4);
+        // A pipeline with no traced draw publishes the members explicitly.
+        assert!(
+            json_fields().contains("\"effective_wire_stride\":null,\"dynamic_stride_active\":false"),
+            "{}",
+            json_fields()
+        );
+        note_effective_wire_stride(6, Some(16), true);
+        let row = pipeline(6).expect("row");
+        assert_eq!(row.effective_wire_stride, Some(16));
+        assert!(row.dynamic_stride_active);
+        let json = json_fields();
+        assert!(
+            json.contains("\"effective_wire_stride\":16,\"dynamic_stride_active\":true"),
+            "{json}"
+        );
+        // A fixed stride is published as a number with the flag clear.
+        note_effective_wire_stride(6, Some(24), false);
+        assert!(
+            json_fields().contains("\"effective_wire_stride\":24,\"dynamic_stride_active\":false"),
+            "{}",
+            json_fields()
+        );
+    }
+
+    #[test]
+    fn attribute_extents_are_published_bounded_and_never_break_the_object() {
+        reset();
+        note_visibility(6, 4);
+        let extents: Vec<AttributeExtents> = (0..(MAX_ATTRIBUTE_EXTENTS as u32 + 4))
+            .map(|attribute| AttributeExtents {
+                attribute,
+                components: 2,
+                min: [f32::NAN, -1.5, 0.0, 0.0],
+                max: [f32::INFINITY, 1.5, 0.0, 0.0],
+                finite: false,
+                vertices: 0,
+            })
+            .collect();
+        note_attribute_extents(6, extents);
+        let row = pipeline(6).expect("row");
+        assert_eq!(row.attribute_extents.len(), MAX_ATTRIBUTE_EXTENTS);
+        let json = json_fields();
+        assert!(json.contains("\"attribute_extents\":[{\"attribute\":0,"), "{json}");
+        assert!(json.contains("\"finite\":false,\"vertices\":0"), "{json}");
+        assert!(
+            json.contains("\"min\":[null,-1.500000,0.000000,0.000000]"),
+            "{json}"
+        );
+        assert!(!json.contains("NaN") && !json.contains("inf"), "{json}");
+        assert_eq!(
+            json.matches("{\"attribute\":").count(),
+            MAX_ATTRIBUTE_EXTENTS,
+            "the collection is capped"
+        );
+
+        // A finite decode publishes its extent and the flag.
+        note_attribute_extents(
+            6,
+            vec![AttributeExtents {
+                attribute: 12,
+                components: 2,
+                min: [0.25, -1.0, 0.0, 0.0],
+                max: [1.0, 1.0, 0.0, 0.0],
+                finite: true,
+                vertices: 3,
+            }],
+        );
+        let json = json_fields();
+        assert!(
+            json.contains("\"min\":[0.250000,-1.000000,0.000000,0.000000]"),
+            "{json}"
+        );
+        assert!(json.contains("\"finite\":true,\"vertices\":3"), "{json}");
     }
 }

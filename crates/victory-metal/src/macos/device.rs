@@ -394,8 +394,24 @@ fn pipeline_thread_limit(pso: &ObjcObject) -> u64 {
         .max(1) as u64
 }
 
-/// One resolved vertex-buffer binding `(MTLBuffer, byte offset, vertex slot)`.
-type BoundVertex = (objc::Id, usize, usize);
+/// One resolved vertex-buffer binding the render encoder still has to bind.
+///
+/// It carries the wire `StrideInBytes` as well as the buffer and slot, because
+/// a pipeline that installed `MTLBufferLayoutStrideDynamic` must bind with
+/// `setVertexBuffer:offset:attributeStride:atIndex:` and the stride is only
+/// known at the draw that set it. A legacy path that carries no wire stride
+/// leaves it `0` and binds with `setVertexBuffer:offset:atIndex:`.
+#[derive(Clone, Copy)]
+struct BoundVertex {
+    /// Live `MTLBuffer`.
+    buffer: objc::Id,
+    /// Byte offset of vertex zero inside `buffer`.
+    offset: usize,
+    /// Metal vertex buffer index.
+    slot: usize,
+    /// Wire `StrideInBytes`.
+    stride: u32,
+}
 
 /// One validated indexed draw, fully resolved before any command buffer exists.
 struct PreparedDrawIndexed {
@@ -404,15 +420,16 @@ struct PreparedDrawIndexed {
     index_offset: usize,
     base_vertex: isize,
     /// Bindings from wire slots `1..`; `bindings[1]` is vertex slot 0.
-    vertex_bindings: Vec<BoundVertex>,
+    vertex_bindings: Vec<BoundRange>,
 }
 
-/// One validated non-indexed draw, fully resolved before any command buffer.
+/// One validated non-indexed draw, fully resolved before any command buffer
+/// exists.
 struct PreparedDraw {
     vertex_count: usize,
     vertex_start: usize,
     /// Wire binding `i` binds vertex slot `i`.
-    vertex_bindings: Vec<BoundVertex>,
+    vertex_bindings: Vec<BoundRange>,
 }
 
 /// A validated graphics operation, ready to encode.
@@ -420,7 +437,7 @@ enum PreparedGraphicsOp {
     /// Inline vertex-stage constants at `slot`.
     RootConstants { slot: usize, bytes: Vec<u8> },
     /// One explicit vertex-buffer binding (from a `DescriptorTable`).
-    BindVertex(BoundVertex),
+    BindVertex(BoundRange),
     /// Indexed draw; binds its vertex buffers, then draws.
     DrawIndexed(PreparedDrawIndexed),
     /// Non-indexed draw.
@@ -2649,7 +2666,7 @@ impl DirectMetalTransport {
                                 "indexed draw index offset overflows usize",
                             ))?;
 
-                    let vertex_bindings: Vec<BoundVertex> = resolved[1..]
+                    let vertex_bindings: Vec<BoundRange> = resolved[1..]
                         .iter()
                         .enumerate()
                         .map(|(index, (buffer, offset, _slot))| (*buffer, *offset, index))
@@ -2690,7 +2707,7 @@ impl DirectMetalTransport {
                     else {
                         return Ok(reply(ReplyStatus::UnknownHandle));
                     };
-                    let vertex_bindings: Vec<BoundVertex> = resolved
+                    let vertex_bindings: Vec<BoundRange> = resolved
                         .iter()
                         .enumerate()
                         .map(|(index, (buffer, offset, _slot))| (*buffer, *offset, index))
@@ -4264,6 +4281,10 @@ enum PreparedRenderOp {
         /// Wire pipeline handle selected by this op, for per-pipeline RT
         /// attribution. `0` only on a path that does not know it.
         pipeline_id: u64,
+        /// Vertex-buffer indices whose descriptor installs
+        /// `MTLBufferLayoutStrideDynamic`. A binding on one of them must be
+        /// encoded with `setVertexBuffer:offset:attributeStride:atIndex:`.
+        dynamic_slots: Vec<u8>,
     },
     /// Binds a depth/stencil state built from a wire `SetDepthStencilState`.
     /// The id is owned by the device's [`DepthStencilCache`].
@@ -4490,6 +4511,65 @@ fn copy_readable_bytes(buffer: objc::Id, offset: usize, len: usize) -> Option<Ve
         }
         Some(std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), len).to_vec())
     }
+}
+
+/// Which vertex-buffer selector one binding must use at encode time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VertexBindingSelector {
+    /// `setVertexBuffer:offset:atIndex:`: the descriptor installs the stride.
+    Fixed,
+    /// `setVertexBuffer:offset:attributeStride:atIndex:`: the draw supplies it.
+    AttributeStride,
+}
+
+/// Decides how one vertex binding is encoded.
+///
+/// A slot the pipeline installed as dynamic must be bound with the wire stride
+/// the draw set, so a binding that carries no stride at all (a legacy path that
+/// never had one) is refused by its fixed word instead of bound with `0`.
+fn vertex_binding_selector(
+    dynamic: bool,
+    wire_stride: u32,
+) -> Result<VertexBindingSelector, &'static str> {
+    match (dynamic, wire_stride) {
+        (true, 0) => Err(crate::macos::vertex_layout::VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT),
+        (true, _) => Ok(VertexBindingSelector::AttributeStride),
+        (false, _) => Ok(VertexBindingSelector::Fixed),
+    }
+}
+
+/// Refuses a draw whose bound streams cannot satisfy a dynamic vertex slot.
+///
+/// A pipeline that installed `MTLBufferLayoutStrideDynamic` has no stride in its
+/// descriptor, so Metal will not notice a draw that binds a stream narrower than
+/// an attribute needs: it fetches `offset + size` bytes from every element and
+/// reads into the next one. This guard is that refusal.
+///
+/// Only a dynamic slot is examined. A fixed slot keeps the behaviour it has had
+/// since the guard existed: the descriptor's stride is the one Metal fetches
+/// with, the draw path does not refuse it, and the probe reports the
+/// disagreement (`stride_mismatch`) for the boot telemetry to see.
+fn check_dynamic_bound_strides(
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    bound: &[ProbeVertexBuffer],
+) -> Result<(), MetalError> {
+    let Some(layout) = layout else {
+        return Ok(());
+    };
+    if !layout.has_dynamic_slots() {
+        return Ok(());
+    }
+    let strides: Vec<(u8, u32)> = bound
+        .iter()
+        .filter_map(|binding| {
+            u8::try_from(binding.slot)
+                .ok()
+                .map(|slot| (slot, binding.stride))
+        })
+        .collect();
+    layout
+        .check_bound_strides(&strides)
+        .map_err(MetalError::from)
 }
 
 /// The fixed telemetry word for one `MTLVertexFormat`.
@@ -4776,14 +4856,17 @@ fn decode_vertex_component(
 
 /// Whether an attribute format can carry a position.
 ///
-/// `float3`/`float4`, `half3`/`half4` and the two-or-more-component
-/// `short_norm` family are the only layouts observed to carry clip-space
-/// geometry; a `uchar_norm4` colour is deliberately not a candidate, because
-/// decoding it as a position is exactly the nonsense Boot #50 published.
+/// `float`/`half` with at least two components and the two-or-more-component
+/// `short_norm` family are the layouts observed to carry clip-space geometry. A
+/// two-component position is legitimate — the measured indexed pipelines declare
+/// `R32G32_FLOAT` at offset 8 — so it is decoded as `(x, y, 0, 1)` instead of
+/// being declared "no geometry". A `uchar_norm4` colour is deliberately not a
+/// candidate: decoding it as a position is exactly the nonsense Boot #50
+/// published.
 fn is_position_format(format: crate::macos::vertex_layout::VertexFormat) -> bool {
     let group = (format.code() - 1) / 4;
     match group {
-        0 | 1 => format.components() >= 3,
+        0 | 1 => format.components() >= 2,
         9 => format.components() >= 2,
         _ => false,
     }
@@ -4791,11 +4874,16 @@ fn is_position_format(format: crate::macos::vertex_layout::VertexFormat) -> bool
 
 /// Decodes one attribute over the reached vertices with exactly one stride.
 ///
-/// The declared slot stride is the only stride used; a wire binding with a
-/// different stride publishes [`VERTEX_DECODE_STRIDE_MISMATCH`] and no extent
-/// rather than mixing the two. The decode offset is buffer-relative: vertex
-/// zero starts at the wire binding's byte offset, plus the attribute's own
-/// offset inside the vertex.
+/// `declared_stride` is the stride the descriptor installs, or `0` for a dynamic
+/// slot: the decode then uses the wire binding's stride, which is the one the
+/// draw actually fetched with. A fixed slot whose wire binding disagrees
+/// publishes [`VERTEX_DECODE_STRIDE_MISMATCH`] and no extent rather than mixing
+/// the two. The decode offset is buffer-relative: vertex zero starts at the wire
+/// binding's byte offset, plus the attribute's own offset inside the vertex.
+///
+/// A component count below three is decoded as the leading components of
+/// `(x, y, 0, 1)`: the unused axes stay `0` in `min`/`max`, so a two-component
+/// `float2` position publishes its real x/y extent instead of "no geometry".
 fn decode_attribute_extent(
     attribute: crate::macos::vertex_layout::VertexAttribute,
     declared_stride: u32,
@@ -4965,13 +5053,24 @@ fn note_indexed_draw_probe(
         max: [0.0; 3],
         attributes: Vec::new(),
     };
+    // The position attribute's buffer and whether that slot is dynamic, so the
+    // published row can say which stride the draw really fetched with.
+    let mut position_slot: Option<(u8, bool)> = None;
     if let Some(layout) = layout {
         for attribute in layout.attributes().iter().take(MAX_PROBE_ATTRIBUTES) {
-            let declared = layout
-                .slots()
-                .iter()
-                .find(|slot| slot.buffer_index == attribute.buffer_index)
-                .map_or(0, |slot| slot.stride);
+            // A dynamic slot installs no stride at all, so the stride the draw
+            // bound is the only authoritative pitch for that attribute. Passing
+            // `0` here makes the decode use exactly that value.
+            let dynamic = layout.is_dynamic_slot(attribute.buffer_index);
+            let declared = if dynamic {
+                0
+            } else {
+                layout
+                    .slots()
+                    .iter()
+                    .find(|slot| slot.buffer_index == attribute.buffer_index)
+                    .map_or(0, |slot| slot.stride)
+            };
             let bound = vertex_buffers
                 .iter()
                 .find(|bound| bound.slot == usize::from(attribute.buffer_index));
@@ -4989,6 +5088,7 @@ fn note_indexed_draw_probe(
                     report.min = [extent.min[0], extent.min[1], extent.min[2]];
                     report.max = [extent.max[0], extent.max[1], extent.max[2]];
                 }
+                position_slot = Some((attribute.buffer_index, dynamic));
             }
             report.attributes.push(extent);
         }
@@ -5009,6 +5109,35 @@ fn note_indexed_draw_probe(
     if report.stride_mismatch {
         draw_probe::note_stride_mismatch(pipeline_id, report.declared_stride, report.wire_stride);
     }
+    // The wire stride this draw really fetched with, and whether its position
+    // slot was bound through the dynamic-stride selector. Both are numbers the
+    // boot telemetry needs to separate "descriptor stride is wrong" from "the
+    // vertex stage saw no geometry".
+    let dynamic_position = position_slot.is_some_and(|(_, dynamic)| dynamic);
+    let effective_wire_stride = report
+        .position_index
+        .is_some()
+        .then_some(report.wire_stride)
+        .filter(|stride| *stride > 0);
+    draw_probe::note_effective_wire_stride(pipeline_id, effective_wire_stride, dynamic_position);
+    draw_probe::note_attribute_extents(
+        pipeline_id,
+        report
+            .attributes
+            .iter()
+            .take(draw_probe::MAX_ATTRIBUTE_EXTENTS)
+            .map(|extent| draw_probe::AttributeExtents {
+                attribute: u32::from(extent.attribute_index),
+                components: extent.components,
+                min: extent.min,
+                max: extent.max,
+                // Only a decode that read at least one vertex and found every
+                // component finite is published as finite.
+                finite: extent.reason == VERTEX_DECODE_OK && extent.decoded > 0,
+                vertices: extent.decoded,
+            })
+            .collect(),
+    );
     note_vertex_decode(report);
 
     // Root buffer views this draw binds, and how many hold a non-zero byte in
@@ -10624,6 +10753,10 @@ fn build_render_ops(
     // producer can publish the vertex descriptor, the decoded vertex extent,
     // the index range and the blend/cull/winding/viewport it was drawn under.
     let mut probe_layout: Option<crate::macos::vertex_layout::VertexLayout> = None;
+    // The descriptor the selected pipeline installs, recorded whether or not
+    // the probe is armed. A dynamic slot's stride must be proved against the
+    // stream each draw binds, and that check cannot be optional.
+    let mut active_layout: Option<crate::macos::vertex_layout::VertexLayout> = None;
     let mut probe_vertex_buffers: Vec<ProbeVertexBuffer> = Vec::new();
     let mut probe_rasterizer = state::METAL_DEFAULT_RASTERIZER;
     let mut probe_blend: Option<crate::wire_v3::BlendState> = None;
@@ -10642,6 +10775,7 @@ fn build_render_ops(
                 let mut depth_state = None;
                 let mut carried_rasterizer: Option<RasterizerState> = None;
                 let state_raw;
+                active_layout = None;
                 if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
                     if graphics.color_formats() != color_formats {
                         return Err(MetalError::InvalidArg(
@@ -10682,6 +10816,17 @@ fn build_render_ops(
                     }
                     selected_blend = Some(None);
                     state_raw = entry.raw();
+                    // A dynamic slot's stride is proved against the streams
+                    // each draw binds, so that layout is retained even when the
+                    // probe is off. A fixed layout needs nothing here: its
+                    // descriptor stride is the one Metal fetches with, and the
+                    // per-pipeline-bind path stays allocation-free.
+                    active_layout = entry
+                        .state()
+                        .vertex_layout
+                        .as_ref()
+                        .filter(|layout| layout.has_dynamic_slots())
+                        .cloned();
                     // Opt-in draw probe: the installed `MTLVertexDescriptor`
                     // and the pipeline-baked blend state this draw uses.
                     if trace::enabled() {
@@ -10709,6 +10854,10 @@ fn build_render_ops(
                     state: state_raw,
                     depth_state,
                     pipeline_id: pipeline.pipeline_id,
+                    dynamic_slots: active_layout
+                        .as_ref()
+                        .map(|layout| layout.dynamic_buffers().to_vec())
+                        .unwrap_or_default(),
                 });
                 // The carried rasterizer applies after the pipeline bind and
                 // before the draw. A pipeline without one emits no op: the
@@ -10724,6 +10873,7 @@ fn build_render_ops(
                 let mut depth_state = None;
                 let mut carried_rasterizer: Option<RasterizerState> = None;
                 let state_raw;
+                active_layout = None;
                 if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
                     if graphics.color_formats() != color_formats {
                         return Err(MetalError::InvalidArg(
@@ -10764,6 +10914,17 @@ fn build_render_ops(
                     }
                     selected_blend = Some(None);
                     state_raw = entry.raw();
+                    // A dynamic slot's stride is proved against the streams
+                    // each draw binds, so that layout is retained even when the
+                    // probe is off. A fixed layout needs nothing here: its
+                    // descriptor stride is the one Metal fetches with, and the
+                    // per-pipeline-bind path stays allocation-free.
+                    active_layout = entry
+                        .state()
+                        .vertex_layout
+                        .as_ref()
+                        .filter(|layout| layout.has_dynamic_slots())
+                        .cloned();
                     // Opt-in draw probe: the installed `MTLVertexDescriptor`
                     // and the pipeline-baked blend state this draw uses.
                     if trace::enabled() {
@@ -10791,6 +10952,10 @@ fn build_render_ops(
                     state: state_raw,
                     depth_state,
                     pipeline_id: pipeline.pipeline_id,
+                    dynamic_slots: active_layout
+                        .as_ref()
+                        .map(|layout| layout.dynamic_buffers().to_vec())
+                        .unwrap_or_default(),
                 });
                 // The carried rasterizer applies after the pipeline bind and
                 // before the draw. A pipeline without one emits no op: the
@@ -10805,6 +10970,9 @@ fn build_render_ops(
             CommandV3::SetMeshPipeline(pipeline) => {
                 let mut depth_state = None;
                 let state_raw;
+                // A mesh pipeline draws from its own buffers, never from a
+                // guest vertex descriptor.
+                active_layout = None;
                 if let Some(mesh) = state.mesh_pipelines.get(&pipeline.pipeline_id) {
                     if mesh.color_formats() != color_formats {
                         return Err(MetalError::InvalidArg(
@@ -10831,6 +10999,17 @@ fn build_render_ops(
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     selected_blend = Some(None);
                     state_raw = entry.raw();
+                    // A dynamic slot's stride is proved against the streams
+                    // each draw binds, so that layout is retained even when the
+                    // probe is off. A fixed layout needs nothing here: its
+                    // descriptor stride is the one Metal fetches with, and the
+                    // per-pipeline-bind path stays allocation-free.
+                    active_layout = entry
+                        .state()
+                        .vertex_layout
+                        .as_ref()
+                        .filter(|layout| layout.has_dynamic_slots())
+                        .cloned();
                     // Opt-in draw probe: the installed `MTLVertexDescriptor`
                     // and the pipeline-baked blend state this draw uses.
                     if trace::enabled() {
@@ -10858,6 +11037,10 @@ fn build_render_ops(
                     state: state_raw,
                     depth_state,
                     pipeline_id: pipeline.pipeline_id,
+                    dynamic_slots: active_layout
+                        .as_ref()
+                        .map(|layout| layout.dynamic_buffers().to_vec())
+                        .unwrap_or_default(),
                 });
                 current_pipeline = true;
                 mesh_pipeline = Some(pipeline.pipeline_id);
@@ -10967,23 +11150,30 @@ fn build_render_ops(
                         let slot = usize::from(set.start_slot)
                             .checked_add(offset)
                             .ok_or(MetalError::InvalidArg("vertex buffer slot overflows usize"))?;
-                        Ok((raw, byte_offset, slot))
+                        Ok(BoundVertex {
+                            buffer: raw,
+                            offset: byte_offset,
+                            slot,
+                            // The draw's own `StrideInBytes`: the authoritative
+                            // pitch for a pipeline that installed a dynamic
+                            // stride, and the value the contract guard checks.
+                            stride: buffer.stride,
+                        })
                     })
                     .collect::<Result<Vec<_>, PrepareAbort>>()?;
                 // ADR-065: a rect-list draw reads its corners from slot 0.
                 if set.start_slot == 0 {
                     rect_position = bindings
                         .first()
-                        .map(|(raw, byte_offset, _)| (*raw, *byte_offset, set.buffers[0].stride));
+                        .map(|binding| (binding.buffer, binding.offset, set.buffers[0].stride));
                 }
                 probe_vertex_buffers = bindings
                     .iter()
-                    .zip(&set.buffers)
-                    .map(|((raw, byte_offset, slot), wire)| ProbeVertexBuffer {
-                        buffer: *raw,
-                        offset: *byte_offset,
-                        slot: *slot,
-                        stride: wire.stride,
+                    .map(|binding| ProbeVertexBuffer {
+                        buffer: binding.buffer,
+                        offset: binding.offset,
+                        slot: binding.slot,
+                        stride: binding.stride,
                     })
                     .collect();
                 ops.push(PreparedRenderOp::VertexBuffers(bindings));
@@ -11150,12 +11340,26 @@ fn build_render_ops(
                         )
                         .into());
                     }
-                    ops.push(PreparedRenderOp::VertexBuffers(resolve_binding_slots(
-                        state,
-                        allocations,
-                        &buffer_table_bindings(table)?,
-                        usize::from(table.base_register),
-                    )?));
+                    ops.push(PreparedRenderOp::VertexBuffers(
+                        resolve_binding_slots(
+                            state,
+                            allocations,
+                            &buffer_table_bindings(table)?,
+                            usize::from(table.base_register),
+                        )?
+                        .into_iter()
+                        .map(|(buffer, offset, slot)| BoundVertex {
+                            buffer,
+                            offset,
+                            slot,
+                            // A descriptor-table binding carries no
+                            // `StrideInBytes`; a converted pipeline that
+                            // installs a dynamic stride is refused at draw
+                            // time rather than bound with a guessed pitch.
+                            stride: 0,
+                        })
+                        .collect(),
+                    ));
                 }
             }
             CommandV3::SetRootBufferView(view) => {
@@ -11221,11 +11425,13 @@ fn build_render_ops(
                         usage: MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
                     });
                 } else {
-                    ops.push(PreparedRenderOp::VertexBuffers(vec![(
+                    ops.push(PreparedRenderOp::VertexBuffers(vec![BoundVertex {
                         buffer,
                         offset,
-                        usize::from(view.slot),
-                    )]));
+                        slot: usize::from(view.slot),
+                        // A root buffer view carries no `StrideInBytes`.
+                        stride: 0,
+                    }]));
                 }
             }
             CommandV3::ResourceBarrier(barrier) => {
@@ -11301,6 +11507,10 @@ fn build_render_ops(
                     )
                     .into());
                 }
+                // A dynamic vertex stride is decided here, not at pipeline
+                // creation: prove the streams this draw binds can hold every
+                // attribute the descriptor routes through them.
+                check_dynamic_bound_strides(active_layout.as_ref(), &probe_vertex_buffers)?;
                 if draw.vertex_count == 0 || draw.instance_count == 0 {
                     return Err(MetalError::InvalidArg(
                         "draw vertex and instance counts must be nonzero",
@@ -11348,6 +11558,10 @@ fn build_render_ops(
                     )
                     .into());
                 }
+                // A dynamic vertex stride is decided here, not at pipeline
+                // creation: prove the streams this draw binds can hold every
+                // attribute the descriptor routes through them.
+                check_dynamic_bound_strides(active_layout.as_ref(), &probe_vertex_buffers)?;
                 if draw.vertex_count_per_instance == 0 || draw.instance_count == 0 {
                     return Err(MetalError::InvalidArg(
                         "draw vertex and instance counts must be nonzero",
@@ -11400,6 +11614,10 @@ fn build_render_ops(
                     )
                     .into());
                 }
+                // A dynamic vertex stride is decided here, not at pipeline
+                // creation: prove the streams this draw binds can hold every
+                // attribute the descriptor routes through them.
+                check_dynamic_bound_strides(active_layout.as_ref(), &probe_vertex_buffers)?;
                 if draw.instance_count == 0 {
                     return Err(
                         MetalError::InvalidArg("draw instance count must be nonzero").into(),
@@ -11469,6 +11687,10 @@ fn build_render_ops(
                     )
                     .into());
                 }
+                // A dynamic vertex stride is decided here, not at pipeline
+                // creation: prove the streams this draw binds can hold every
+                // attribute the descriptor routes through them.
+                check_dynamic_bound_strides(active_layout.as_ref(), &probe_vertex_buffers)?;
                 if draw.instance_count == 0 {
                     return Err(
                         MetalError::InvalidArg("draw instance count must be nonzero").into(),
@@ -11533,6 +11755,10 @@ fn build_render_ops(
                     )
                     .into());
                 }
+                // A dynamic vertex stride is decided here, not at pipeline
+                // creation: prove the streams this draw binds can hold every
+                // attribute the descriptor routes through them.
+                check_dynamic_bound_strides(active_layout.as_ref(), &probe_vertex_buffers)?;
                 let arguments = resolve_indirect_arguments(
                     state,
                     allocations,
@@ -11578,6 +11804,10 @@ fn build_render_ops(
                     )
                     .into());
                 }
+                // A dynamic vertex stride is decided here, not at pipeline
+                // creation: prove the streams this draw binds can hold every
+                // attribute the descriptor routes through them.
+                check_dynamic_bound_strides(active_layout.as_ref(), &probe_vertex_buffers)?;
                 let (index_buffer, index_offset, index_type) =
                     prepare_indirect_indexed_draw(&index_binding)?;
                 let arguments = resolve_indirect_arguments(
@@ -13375,13 +13605,19 @@ impl DirectMetalTransport {
                         if let Some(residency) = residency {
                             residency.use_resources(encoder.raw_encoder());
                         }
+                        // The slots the pipeline bound by this point installed
+                        // `MTLBufferLayoutStrideDynamic`: their draw must bind
+                        // through `setVertexBuffer:offset:attributeStride:atIndex:`.
+                        let mut dynamic_slots: Vec<u8> = Vec::new();
                         for op in &ops {
                             match op {
                                 PreparedRenderOp::Pipeline {
                                     state,
                                     depth_state,
                                     pipeline_id,
+                                    dynamic_slots: pipeline_dynamic,
                                 } => {
+                                    dynamic_slots.clone_from(pipeline_dynamic);
                                     encoder.set_pipeline_state(
                                         *state,
                                         depth_state.as_ref().map(DepthState::raw),
@@ -13420,10 +13656,34 @@ impl DirectMetalTransport {
                                     encoder.set_scissor_rect(*scissor)?;
                                 }
                                 PreparedRenderOp::VertexBuffers(bindings) => {
-                                    for (buffer, offset, slot) in bindings {
-                                        // SAFETY: registry-held buffer, validated range.
-                                        unsafe {
-                                            encoder.set_vertex_buffer(*buffer, *offset, *slot)?;
+                                    for binding in bindings {
+                                        // SAFETY: registry-held buffer, validated
+                                        // range; a dynamic slot's stride is the wire
+                                        // stride the draw bound with it.
+                                        match vertex_binding_selector(
+                                            u8::try_from(binding.slot).is_ok_and(|slot| {
+                                                dynamic_slots.contains(&slot)
+                                            }),
+                                            binding.stride,
+                                        ) {
+                                            Ok(VertexBindingSelector::AttributeStride) => unsafe {
+                                                encoder.set_vertex_buffer_attribute_stride(
+                                                    binding.buffer,
+                                                    binding.offset,
+                                                    binding.stride as usize,
+                                                    binding.slot,
+                                                )?
+                                            },
+                                            Ok(VertexBindingSelector::Fixed) => unsafe {
+                                                encoder.set_vertex_buffer(
+                                                    binding.buffer,
+                                                    binding.offset,
+                                                    binding.slot,
+                                                )?
+                                            },
+                                            Err(reason) => {
+                                                return Err(MetalError::InvalidArg(reason));
+                                            }
                                         }
                                     }
                                 }
@@ -14702,13 +14962,18 @@ fn encode_indirect_render_segment(
         );
     }
 
+    // The slots the pipeline bound so far installed a dynamic stride; their
+    // draw must bind through the attribute-stride selector.
+    let mut dynamic_slots: Vec<u8> = Vec::new();
     for op in ops {
         match op {
             PreparedRenderOp::Pipeline {
                 state,
                 depth_state,
                 pipeline_id: _,
+                dynamic_slots: pipeline_dynamic,
             } => {
+                dynamic_slots.clone_from(pipeline_dynamic);
                 // The indirect path bypasses `RenderEncoder::set_pipeline_state`
                 // but consumes the same prepared op: `depth_state` is already
                 // the wire state built by `build_render_ops`, and `None` means
@@ -14788,9 +15053,33 @@ fn encode_indirect_render_segment(
                 }
             }
             PreparedRenderOp::VertexBuffers(bindings) => {
-                for (buffer, offset, slot) in bindings {
-                    // SAFETY: registry-held buffer, validated range.
-                    unsafe { msg_send_set_vertex_buffer(enc, *buffer, *offset, *slot) };
+                for binding in bindings {
+                    // SAFETY: registry-held buffer, validated range. A dynamic
+                    // slot is bound with the wire stride the draw supplied.
+                    match vertex_binding_selector(
+                        u8::try_from(binding.slot)
+                            .is_ok_and(|slot| dynamic_slots.contains(&slot)),
+                        binding.stride,
+                    ) {
+                        Ok(VertexBindingSelector::AttributeStride) => unsafe {
+                            msg_send_set_vertex_buffer_attribute_stride(
+                                enc,
+                                binding.buffer,
+                                binding.offset,
+                                binding.stride as usize,
+                                binding.slot,
+                            )
+                        },
+                        Ok(VertexBindingSelector::Fixed) => unsafe {
+                            msg_send_set_vertex_buffer(
+                                enc,
+                                binding.buffer,
+                                binding.offset,
+                                binding.slot,
+                            )
+                        },
+                        Err(reason) => return Err(MetalError::InvalidArg(reason)),
+                    }
                 }
             }
             PreparedRenderOp::VertexBytes { slot, bytes } => {
@@ -14973,6 +15262,36 @@ unsafe fn msg_send_set_vertex_buffer(enc: objc::Id, buffer: objc::Id, offset: us
             objc::sel(c"setVertexBuffer:offset:atIndex:"),
             buffer,
             offset,
+            index,
+        )
+    }
+}
+
+/// `-[MTLRenderCommandEncoder setVertexBuffer:offset:attributeStride:atIndex:]`.
+///
+/// This is the selector a pipeline whose `MTLVertexBufferLayoutDescriptor`
+/// installed `MTLBufferLayoutStrideDynamic` requires: `stride` is the wire
+/// `StrideInBytes` of this binding, so element `n` is fetched at
+/// `base + n * stride` instead of a pitch fixed at pipeline creation.
+unsafe fn msg_send_set_vertex_buffer_attribute_stride(
+    enc: objc::Id,
+    buffer: objc::Id,
+    offset: usize,
+    stride: usize,
+    index: usize,
+) {
+    type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize, usize);
+    // SAFETY: Caller supplies a live render encoder and a registry-held buffer.
+    let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
+    // SAFETY: `send` matches the selector's documented argument layout: the
+    // buffer, then three `NSUInteger` arguments.
+    unsafe {
+        send(
+            enc,
+            objc::sel(c"setVertexBuffer:offset:attributeStride:atIndex:"),
+            buffer,
+            offset,
+            stride,
             index,
         )
     }
@@ -19287,8 +19606,9 @@ mod pass_target_snapshot_tests {
 #[cfg(test)]
 mod vertex_decode_tests {
     use super::{
-        decode_vertex_component, is_position_format, vertex_format_word, VERTEX_DECODE_NO_BUFFER,
-        decode_attribute_extent,
+        check_dynamic_bound_strides, decode_attribute_extent, decode_vertex_component,
+        is_position_format, vertex_binding_selector, vertex_format_word, ProbeVertexBuffer,
+        VertexBindingSelector, VERTEX_DECODE_NO_BUFFER,
     };
     use crate::macos::vertex_layout::{VertexAttribute, VertexFormat};
 
@@ -19381,18 +19701,138 @@ mod vertex_decode_tests {
     }
 
     #[test]
-    fn only_a_three_or_four_component_float_or_half_is_a_position_candidate() {
+    fn a_two_component_float_is_a_two_dimensional_position() {
         for group in [VertexFormat::FLOAT, VertexFormat::HALF] {
-            assert!(!is_position_format(format(group, 1)));
-            assert!(!is_position_format(format(group, 2)));
+            assert!(
+                !is_position_format(format(group, 1)),
+                "a single component cannot carry a position"
+            );
+            // The measured indexed pipelines declare `R32G32_FLOAT` at offset
+            // 8: a 2D position, decoded as `(x, y, 0, 1)`, not "no geometry".
+            assert!(is_position_format(format(group, 2)));
             assert!(is_position_format(format(group, 3)));
             assert!(is_position_format(format(group, 4)));
         }
-        // Boot #50 decoded a `uchar_norm4` colour and a `float2` as positions,
-        // which is exactly the nonsense the extent published.
+        // Boot #50 decoded a `uchar_norm4` colour as a position, which is
+        // exactly the nonsense the extent published.
         assert!(!is_position_format(format(VertexFormat::UNORM8, 4)));
         assert!(!is_position_format(format(VertexFormat::SINT16, 4)));
         assert!(is_position_format(format(VertexFormat::SNORM16, 2)));
+    }
+
+    #[test]
+    fn a_short_position_pads_to_z_zero_and_w_one() {
+        // A `float2` extent publishes x and y and leaves z/w unused (zero);
+        // clip-space w is supplied by the vertex program, never decoded from a
+        // two-component attribute.
+        let extent = decode_attribute_extent(
+            attribute(11, format(VertexFormat::FLOAT, 2), 8, 0),
+            0,
+            None,
+            &[0, 1],
+        );
+        assert_eq!(extent.components, 2);
+        assert_eq!(extent.min[2], 0.0);
+        assert_eq!(extent.max[3], 0.0);
+    }
+
+    #[test]
+    fn the_encode_selector_follows_the_installed_dynamic_stride() {
+        // A fixed slot keeps the plain selector whatever the wire sent.
+        assert_eq!(
+            vertex_binding_selector(false, 24),
+            Ok(VertexBindingSelector::Fixed)
+        );
+        assert_eq!(
+            vertex_binding_selector(false, 0),
+            Ok(VertexBindingSelector::Fixed)
+        );
+        // A dynamic slot binds the wire stride with the attribute-stride
+        // selector, and refuses a binding that carries none.
+        assert_eq!(
+            vertex_binding_selector(true, 16),
+            Ok(VertexBindingSelector::AttributeStride)
+        );
+        assert_eq!(
+            vertex_binding_selector(true, 0),
+            Err(crate::macos::vertex_layout::VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT)
+        );
+    }
+
+    #[test]
+    fn a_draw_is_checked_only_when_the_pipeline_installs_a_dynamic_stride() {
+        use crate::macos::vertex_layout::{
+            VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE, VERTEX_LAYOUT_MAGIC, VERTEX_LAYOUT_VERSION_3,
+            VertexLayout,
+        };
+        let unorm8x4 =
+            VertexFormat::with_components(VertexFormat::UNORM8, 4).expect("unorm8x4");
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).expect("float2");
+        // A version 3 chunk: `uchar_norm4` at 0 and `float2` at 8, dynamic.
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
+        chunk.push(VERTEX_LAYOUT_VERSION_3);
+        chunk.push(2);
+        for (index, format, offset) in [(11u8, unorm8x4, 0u32), (12, float2, 8)] {
+            chunk.push(index);
+            chunk.push(format.code());
+            chunk.extend_from_slice(&offset.to_le_bytes());
+            chunk.push(0);
+            chunk.extend_from_slice(&0u32.to_le_bytes());
+        }
+        chunk.push(1);
+        chunk.push(0);
+        chunk.extend_from_slice(&0u32.to_le_bytes());
+        chunk.push(0);
+        chunk.extend_from_slice(&1u32.to_le_bytes());
+        let dynamic = VertexLayout::decode(&chunk).expect("the v3 chunk decodes");
+        assert!(dynamic.has_dynamic_slots());
+
+        let binding = |stride: u32| ProbeVertexBuffer {
+            buffer: std::ptr::null_mut(),
+            offset: 0,
+            slot: 0,
+            stride,
+        };
+        // A stream that holds the `float2` at 8 through 16 passes, both widths
+        // the guest may bind; a narrower one is refused by the fixed word.
+        assert!(
+            check_dynamic_bound_strides(Some(&dynamic), &[binding(16)]).is_ok()
+        );
+        assert!(
+            check_dynamic_bound_strides(Some(&dynamic), &[binding(24)]).is_ok()
+        );
+        let refusal = check_dynamic_bound_strides(Some(&dynamic), &[binding(12)]).unwrap_err();
+        match refusal {
+            crate::transport::MetalError::InvalidArg(word) => {
+                assert_eq!(word, VERTEX_INPUT_ATTRIBUTE_PAST_BOUND_STRIDE)
+            }
+            other => panic!("a refusal must reach the wire as its fixed word: {other}"),
+        }
+        assert!(check_dynamic_bound_strides(Some(&dynamic), &[]).is_err());
+
+        // A fixed layout is not checked here: its descriptor stride is the one
+        // Metal fetches with, and the historical draw path accepts it.
+        let fixed = VertexLayout::from_attributes_and_slots(
+            vec![VertexAttribute {
+                index: 11,
+                format: float2,
+                offset: 0,
+                buffer_index: 0,
+                stride: 24,
+            }],
+            vec![crate::macos::vertex_layout::VertexSlot {
+                buffer_index: 0,
+                stride: 24,
+                step_function: crate::macos::vertex_layout::VertexStepFunction::PerVertex,
+                step_rate: 1,
+            }],
+        )
+        .expect("a fixed layout");
+        assert!(
+            check_dynamic_bound_strides(Some(&fixed), &[binding(16)]).is_ok()
+        );
+        assert!(check_dynamic_bound_strides(None, &[binding(16)]).is_ok());
     }
 
     #[test]

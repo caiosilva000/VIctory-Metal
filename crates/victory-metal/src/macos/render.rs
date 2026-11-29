@@ -1991,6 +1991,55 @@ impl<'a> RenderEncoder<'a> {
         self.bind_buffer(buffer, offset, index, BufferStage::Vertex)
     }
 
+    /// Binds an `MTLBuffer` for the vertex stage with a draw-time attribute
+    /// stride.
+    ///
+    /// `stride` is used only by a pipeline whose `MTLVertexBufferLayoutDescriptor`
+    /// installed `MTLBufferLayoutStrideDynamic`; it is the wire `StrideInBytes`
+    /// of this binding, so the vertex function fetches element `n` at
+    /// `base + n * stride`.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must be a live `id<MTLBuffer>` whose backing storage stays valid
+    /// until the pass's command buffer completes.
+    pub unsafe fn set_vertex_buffer_attribute_stride(
+        &mut self,
+        buffer: *mut c_void,
+        offset: usize,
+        stride: usize,
+        index: usize,
+    ) -> Result<(), MetalError> {
+        if buffer.is_null() {
+            return Err(MetalError::InvalidArg("render buffer is nil"));
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(MetalError::InvalidArg(
+                "render buffer offset must be 4-byte aligned",
+            ));
+        }
+        if stride == 0 {
+            return Err(MetalError::InvalidArg(
+                "dynamic vertex attribute stride must be nonzero",
+            ));
+        }
+        self.ensure_encoder()?;
+        // SAFETY: `self.enc` is a live render encoder, `buffer` is a caller-
+        // provided live `MTLBuffer` (non-null, per the check above), and the
+        // offset/stride/index match the selector's `NSUInteger` arguments.
+        unsafe {
+            msg_send_void_buffer_stride(
+                self.enc,
+                objc::sel(c"setVertexBuffer:offset:attributeStride:atIndex:"),
+                buffer,
+                offset,
+                stride,
+                index,
+            )
+        };
+        Ok(())
+    }
+
     /// Binds an `MTLBuffer` for the fragment stage at `index`.
     ///
     /// # Safety
@@ -4414,6 +4463,23 @@ unsafe fn msg_send_void_buffer(
     let f: Fn = unsafe { mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
     // SAFETY: `f` matches the selector's documented argument layout.
     unsafe { f(target, s, buffer, offset, index) }
+}
+
+/// `setVertexBuffer:offset:attributeStride:atIndex:`: three `NSUInteger`
+/// arguments after the buffer.
+unsafe fn msg_send_void_buffer_stride(
+    target: objc::Id,
+    s: objc::Sel,
+    buffer: objc::Id,
+    offset: usize,
+    stride: usize,
+    index: usize,
+) {
+    type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize, usize);
+    // SAFETY: Caller supplies a valid receiver/selector and a live `MTLBuffer`.
+    let f: Fn = unsafe { mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+    // SAFETY: `f` matches the selector's documented argument layout.
+    unsafe { f(target, s, buffer, offset, stride, index) }
 }
 
 unsafe fn msg_send_void_bytes(
