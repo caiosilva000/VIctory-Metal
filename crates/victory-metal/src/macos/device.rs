@@ -739,13 +739,14 @@ fn publish_completion(
     status: usize,
     detail: Option<String>,
 ) {
-    let failure = {
+    let (failure, counters) = {
         let Ok(mut state) = state.lock() else {
             return;
         };
         if state.stall_publication {
             return;
         }
+        let counters = state.visibility.remove(&fence);
         let failure = if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
             let (kind, index) = state
                 .contexts
@@ -760,8 +761,13 @@ fn publish_completion(
             None
         };
         state.note_completion(fence, status == MTL_COMMAND_BUFFER_STATUS_COMPLETED);
-        failure
+        (failure, counters)
     };
+    // The counters are read here, after the GPU finished this command buffer, so
+    // no submission pays a synchronous wait for them (ADR-103).
+    if let Some(counters) = counters {
+        counters.publish();
+    }
     // Log outside the state lock: a tracing subscriber must never be able to
     // re-enter the completion bookkeeping.
     if let Some(failure) = failure {
@@ -899,6 +905,9 @@ struct AsyncSubmitState {
     watermark: CompletionWatermark,
     /// Retained committed command buffers, keyed by fence, until they complete.
     held: HashMap<u64, ObjcObject>,
+    /// Visibility counters a submission armed, keyed by fence, read and
+    /// released by the completion handler once that command buffer completes.
+    visibility: HashMap<u64, PendingVisibility>,
     /// Command family and first command index of every committed buffer.
     ///
     /// Metal reports a fault for the whole command buffer, so this is the only
@@ -931,6 +940,7 @@ impl AsyncSubmitState {
             watermark: CompletionWatermark::new(),
             held: HashMap::new(),
             contexts: HashMap::new(),
+            visibility: HashMap::new(),
             last_failure: None,
             retire: RetireQueue::with_capacity(retire_capacity),
             staged: HashMap::new(),
@@ -959,6 +969,11 @@ impl AsyncSubmitState {
     }
 
     /// Tracks one freshly committed command buffer.
+    /// Keeps a submission's armed counters until its completion handler runs.
+    fn attach_visibility(&mut self, fence: u64, pending: PendingVisibility) {
+        self.visibility.insert(fence, pending);
+    }
+
     fn note_commit(&mut self, fence: u64, command_buffer: ObjcObject, site: (&'static str, usize)) {
         self.watermark.push(fence);
         self.held.insert(fence, command_buffer);
@@ -2057,6 +2072,7 @@ impl DirectMetalTransport {
         sequence: u32,
         site: (&'static str, usize),
         trace_wait: bool,
+        visibility: Option<PendingVisibility>,
     ) -> Result<(), MetalError> {
         self.await_slot()?;
         let state_ptr = Arc::as_ptr(&self.async_submit);
@@ -2084,6 +2100,9 @@ impl DirectMetalTransport {
         {
             let mut state = self.lock_async()?;
             state.note_commit(fence, command_buffer, site);
+            if let Some(visibility) = visibility {
+                state.attach_visibility(fence, visibility);
+            }
         }
         let block = CompletionBlock {
             // SAFETY: `_NSConcreteStackBlock` is the libclosure class object; its
@@ -5151,8 +5170,12 @@ impl VisibilityProbe {
 
     /// Hands the armed counters to the post-completion reader.
     fn into_pending(mut self) -> PendingVisibility {
+        // SAFETY: `self.buffer` was retained by `new` and ownership moves here;
+        // `release` is never called on this value again.
+        let buffer = ObjcObject::from_retained(self.buffer).expect("a retained buffer");
+        self.buffer = std::ptr::null_mut();
         PendingVisibility {
-            buffer: self.buffer,
+            buffer,
             pipelines: std::mem::take(&mut self.pipelines),
         }
     }
@@ -5160,8 +5183,8 @@ impl VisibilityProbe {
 
 /// A visibility-counter buffer waiting for its command buffer to complete.
 struct PendingVisibility {
-    /// `MTLBuffer` of `pipelines.len() * 8` shared bytes; +1 retained.
-    buffer: objc::Id,
+    /// `MTLBuffer` of `pipelines.len() * 8` shared bytes; owns the +1 retain.
+    buffer: ObjcObject,
     /// Wire pipeline handle per slot, in slot order.
     pipelines: Vec<u64>,
 }
@@ -5170,14 +5193,12 @@ impl PendingVisibility {
     /// Reads every slot after completion and records it through the shared
     /// draw-probe contract, then releases the buffer.
     fn publish(self) {
-        if self.buffer.is_null() {
-            return;
-        }
+        let buffer = self.buffer.as_raw();
         // SAFETY: the command buffer that counts into `buffer` completed before
-        // this call (`commit_async` waited), so the shared contents are stable;
-        // the buffer holds `pipelines.len() * 8` bytes.
+        // this call (the completion handler runs the publish), so the shared
+        // contents are stable; the buffer holds `pipelines.len() * 8` bytes.
         unsafe {
-            let ptr = objc::msg_send_ptr_0(self.buffer, objc::sel(c"contents"));
+            let ptr = objc::msg_send_ptr_0(buffer, objc::sel(c"contents"));
             if !ptr.is_null() {
                 for (slot, pipeline_id) in self.pipelines.iter().enumerate() {
                     let at = ptr.cast::<u8>().add(slot * 8);
@@ -5189,8 +5210,8 @@ impl PendingVisibility {
                     crate::macos::draw_probe::note_visibility(*pipeline_id, value);
                 }
             }
-            objc::msg_send_void_0(self.buffer, objc::sel(c"release"));
         }
+        // `self.buffer`'s `Drop` is the single release of the +1 retain.
     }
 }
 
@@ -13016,11 +13037,16 @@ impl DirectMetalTransport {
         self.sync_residency(&mut state)?;
         // Encoding errors (including a null encoder) are reported before any
         // commit, so nothing is published for a rejected submission.
+        // The visibility counter must not depend on which pass the draw tracer
+        // samples: Boot #50 and #51 were both armed zero times because the one
+        // sampled submission carried no indexed draw. With the draw trace on,
+        // every submission may arm its own bounded buffer instead.
+        let visibility_wanted = crate::macos::trace::enabled();
         let (encoded, visibility) = match self.encode_v3_segments(
             prepared,
             &mut stats,
             state.residency.as_ref(),
-            trace_sample.is_some(),
+            visibility_wanted,
         ) {
             Ok(encoded) => encoded,
             Err(error) => {
@@ -13047,22 +13073,17 @@ impl DirectMetalTransport {
             .map(segment_failure_site)
             .unwrap_or(("command buffer", 0));
         let trace_wait = trace_sample.is_some() || !texture_samples.is_empty();
-        if let Err(error) = self.commit_async(encoded, submission.sequence, site, trace_wait) {
-            if let Some(visibility) = visibility {
-                // SAFETY: the buffer was retained by the probe and the
-                // submission never ran, so nothing else will read it.
-                unsafe { objc::msg_send_void_0(visibility.buffer, objc::sel(c"release")) };
-            }
+        if let Err(error) = self.commit_async(
+            encoded,
+            submission.sequence,
+            site,
+            trace_wait,
+            visibility,
+        ) {
             return Err(error);
         }
         if let Some(target) = trace_sample {
             self.trace_sample_target(&target);
-        }
-        // The visibility counters live in the same command buffer as the RT
-        // sample above, whose completion `commit_async` already waited for; the
-        // read adds no second wait.
-        if let Some(visibility) = visibility {
-            visibility.publish();
         }
         if !texture_samples.is_empty() {
             crate::macos::trace::note_texture_submission();

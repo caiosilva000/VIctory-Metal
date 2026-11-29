@@ -47,6 +47,7 @@ use victory_metal::VmBufferId;
 use victory_metal::compiler_pool::{CompileJob, CompilerPool, PoolConfig};
 use victory_metal::macos::bindings::{ReflectedStage, RootParameterMap, RootSignatureLayout};
 use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
+use victory_metal::macos::device as device_probe;
 use victory_metal::macos::draw_probe;
 use victory_metal::macos::registry::{
     FunctionRole, PipelineStage as RegistryPipelineStage, PipelineState, StageLibrary,
@@ -863,12 +864,23 @@ fn three_slot_vertex_stage_and_root_cbv_rasterize_and_the_flipped_winding_does_n
     assert_eq!(vmvd.formats, vec!["float2", "float2", "float2"]);
     assert_eq!(positive.index_min, Some(0));
     assert_eq!(positive.index_max, Some(2));
-    let bounds = positive
-        .vertex_bounds
-        .expect("the vertices are decoded through the installed descriptor");
-    assert_eq!(bounds.vertices, 3, "three live vertices");
-    assert_eq!(bounds.min, [-1.0, -1.0, 0.0]);
-    assert_eq!(bounds.max, [3.0, 3.0, 0.0]);
+    // This fixture's position is a two-component corner (`float2`), which the
+    // decoder does not accept as a position: only a three- or four-component
+    // attribute is one, so a title's `float2` UV is never published as geometry.
+    // The decode therefore reports its fixed reason instead of an extent, and
+    // the per-slot descriptor summary above still proves the binding.
+    assert!(
+        positive.vertex_bounds.is_none(),
+        "a two-component position is not published as an extent: {positive:?}"
+    );
+    let decode = device_probe::vertex_decode(HANDLE_POSITIVE).expect("a decode report exists");
+    assert_eq!(decode.reason, device_probe::VERTEX_DECODE_NO_POSITION);
+    assert_eq!(decode.decoded, 0);
+    assert_eq!(
+        decode.attributes.len(),
+        3,
+        "every attribute was examined, none claimed as a position"
+    );
     assert_eq!(
         (positive.bound_roots, positive.nonzero_roots),
         (Some(0), Some(0)),
