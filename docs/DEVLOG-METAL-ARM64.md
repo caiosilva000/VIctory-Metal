@@ -3828,3 +3828,120 @@ runs, 0 temp leftovers, 0 surviving processes.
 Boots used the existing human-authorized local launcher configuration. No
 external asset was added, nothing was pushed, and this record names no
 proprietary binary, package or path.
+
+## 31.1 Cycle 31 — every dynamic slot carries its stride, the fragment stage becomes measurable, and the zero is finally attributed
+
+Cycle 31 attacked the three blockers Cycle 30 left: `p3`'s zero beside `p2`'s
+full coverage, `p2`'s colour, and the vertex diagnostic's intake. Two boots were
+taken (`#62`, `#63`), four Wave 31A tasks and four Wave 31B tasks were
+integrated, and the campaign's central number — `rt_nonzero_bytes_max` — stopped
+being an unexplained constant.
+
+## 31.2 The stride is per slot, not slot zero
+
+Cycle 30 supplied the draw-time `attributeStride` only for dynamic slot 0
+(ADR-117). Every plain `setVertexBuffer:offset:atIndex:` reachable with a
+dynamic-stride layout was a silent fetch collapse. The draw path now resolves a
+stride per bound slot, refuses by name when a dynamic-indexed slot is bound
+without one, and the count `dynamic_slots_bound_without_stride` is published: it
+reads **0** in Boot #63 while `p2` still passes 568 x 8,294,400 samples.
+
+The M4 Max proof is three cases on one pipeline object with two dynamic slots:
+a rect list `4096/4096` covered with exact `rgba=[255,0,0,255]`, an indexed
+triangle list with the same result, and a deliberate collapse control at
+`0/4096` so the two covering cases are not vacuous.
+
+Yet `p3` still passes zero. Its row now says why it is not a stride defect:
+`p3`'s rect-list corners are published as `[[0,0],[0,2160],[3840,2160],[3840,0]]`
+— **pixel-space** — while `p2`'s are `[[-1,1],[-1,-1],[1,-1],[1,1]]`, clip
+space. The two pipelines agree on every slot, stride and topology and disagree
+on the space of the attribute they hand the vertex stage (ADR-124).
+
+## 31.3 The pixel stage decodes; the vertex stage still does not
+
+The intake now reports both stages. The pixel half works on every live
+pipeline, from the container path:
+
+```text
+ps pipeline=1 inst=14 mask=15 compr=0 interp=4  tex=0
+ps pipeline=2 inst=28 mask=15 compr=0 interp=8  tex=0  zero_stub=1
+ps pipeline=3 inst=39 mask=15 compr=0 interp=12 tex=1
+```
+
+That retired the export path as a colour suspect (ADR-123): `p2`'s fragment
+program writes `SV_Target0` into all four channels. The vertex half still
+refuses `not_a_container` on all five pipelines, and a bounded leading-word
+probe (offsets `1..=8`, accepting only a decode with a non-zero instruction
+count) did not reach a program either, so the live vertex envelope is neither a
+container nor the console word stream starting inside its first eight words.
+The instrument is honest about that; the offset it publishes never lies
+(`src=program+<n>`), and it never fabricates a row.
+
+## 31.4 The argument buffer is a descriptor, and 966 constants are dropped
+
+The read-only audit traced the 24-byte vertex argument buffer end to end: it is
+one converter buffer descriptor `{device_address, 0, 0}`, so eight written bytes
+plus sixteen reserved zeros is the intended shape, and `buffer(2)` is both
+written and read at index 2. `p6`'s `DrawIndexed` shape (format, stride,
+`start_index`, `base_vertex`, count, rect-list refusal) is faithful on every
+axis asked. `p1`'s draw arguments exclude count, pointer, cull and fill.
+
+What is not faithful is the constant path: the title writes **966**
+`SetGraphicsRoot32BitConstants` words into a slot the witness declares as a
+view, and every one of them is accepted inertly because no converted pipeline
+declares a constants parameter. Cycle 31 made that countable rather than silent:
+`root_constants_writes=966`, `root_constants_applied=0`,
+`root_constants_dropped_undeclared=966` (ADR-126).
+
+## 31.5 The zero is measured — over 128 bytes
+
+Cycle 31 gave the frame probe a subresource-correct sample (level, slice,
+sample count; multisample storage is never read in place but resolved to a 1x
+scratch), named skip words, a store-action ledger and an explicit verdict. The
+result is the most useful negative of the campaign:
+
+| | #61 `8833a2b7` | #62 `22b2f481` | #63 `58e31d66` |
+|---|---|---|---|
+| frames / presenting | 2,776 | 2,915 / 537 | 2,717 / 570 |
+| `p1` armed → passed | 582 → 0 | 536 → 0 | 569 → 0 |
+| `p2` armed → passed | 581 → 4,819,046,400 | 535 → 4,437,504,000 | 568 → **4,711,219,200** |
+| `p3` armed → passed | 581 → 0 | 535 → 0 | 568 → 0 |
+| `p5` armed → passed | 2 → 0 | 2 → 0 | 2 → 0 |
+| `p6` armed → passed | 8,830 → 0 | 7,984 → 0 | 8,614 → 0 |
+| `rt_sampled` / `rt_verdict` | — | — | **true / measured_zero** |
+| `pass_sampled_passes` / `pass_sample_bytes` | — | 6 / 128 | 6 / 128 |
+| `rt_nonzero_bytes_max` | 0 | 0 | 0 |
+| `non_black_pixels`, `luma`, `frame_crc` | 0, 1, 0 | 0, 1, 0 | 0, 1, 0 |
+| `root_constants_applied` / `dropped` | — | 0 / 990 | **0 / 966** |
+
+`measured_zero` is now accompanied by its extent: six sampled passes, 128 bytes
+each, one distinct value. So the frame-level colour verdict is a measurement of
+a 128-byte window, not of the 8,294,400-sample target `p2` covers. The next
+cycle must widen that window (or sample a stated tile set) before "colour is
+lost" is stated again (ADR-125). What is no longer in doubt: `p2`'s coverage is
+real, `p2`'s export is real, and the remaining geometry zeros line up with a
+constant-fed transform (`p3`, `p5`, `p6`) and a corner space the host does not
+yet distinguish (`p3`).
+
+## 31.6 The draw state is published per pipeline
+
+A bounded `draw_state_probe` now covers the non-indexed paths too, one row per
+pipeline: draws, indexed/rect counts, compiled blend (factors, ops, write mask),
+declared blend, `blend_mismatch_draws`, depth compare/write/load/store,
+`depth_clip_enabled`, viewport and scissor. Boot #63 reads `p2` and `p3` as
+directly comparable for the first time: same viewport, same scissor, same
+`depth_clip_enabled=true`, `p2` blend disabled, `p3` blend `one`/`1-src_alpha`,
+`p3` with no depth attachment bound (`reason=no_depth_state`), and zero blend
+mismatches on all five pipelines.
+
+## 31.7 Regression and hygiene
+
+Every build, cross-target check, CPU suite and hardware suite, `git diff
+--check` and the two-run pre-boot gate, serialized on the M4 Max with a hard
+60 s process-group guard on every GPU binary, no outer lock on the self-locking
+suite and zero `PARTIAL` lock skips: **64/64 steps exit 0**, gate PASS both
+runs, 0 temp leftovers, 0 surviving processes, SSD 110 GB free.
+
+Boots used the existing human-authorized local launcher configuration. No
+external asset was added, nothing was pushed, and this record names no
+proprietary binary, package, path or asset.
