@@ -24,6 +24,23 @@ const POSITION_ONLY: [u32; 3] = [0xF800_08CF, 0x0706_0504, 0xBF81_0000];
 /// registers the fetch shader never filled.
 const POSITION_FROM_V8: [u32; 3] = [0xF800_08CF, 0x0B0A_0908, 0xBF81_0000];
 
+/// `v_mov_b32 v4..v7, v0` (the vertex id) then `exp pos0, v4, v5, v6, v7
+/// done` and `s_endpgm`: the vertexless fullscreen shape, whose only input is
+/// the vertex id.
+const VERTEX_ID_POSITION: [u32; 7] = [
+    0x7E08_0300, // v_mov_b32 v4, v0
+    0x7E0A_0300, // v_mov_b32 v5, v0
+    0x7E0C_0300, // v_mov_b32 v6, v0
+    0x7E0E_0300, // v_mov_b32 v7, v0
+    0xF800_08CF, // exp pos0, v4, v5, v6, v7 done
+    0x0706_0504,
+    0xBF81_0000, // s_endpgm
+];
+
+/// `exp pos0, v4, v5, v6 done` then `s_endpgm`: the export enables no fourth
+/// channel, so the store writes none.
+const POSITION_WITHOUT_W: [u32; 3] = [0xF800_08C7, 0x0006_0504, 0xBF81_0000];
+
 /// One signature element of `float` channels, `cols` of them from channel 0.
 fn element(name: &str, kind: u8, row: u32, cols: u8) -> SigElement {
     SigElement {
@@ -251,6 +268,116 @@ fn a_position_channel_nothing_supplies_is_refused_by_name() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
+}
+
+#[test]
+fn a_vertexless_program_computing_its_position_from_the_vertex_id_declares_no_stage_in() {
+    // No fetch records and no signature: the vertexless fullscreen shape. The
+    // program's only input is the vertex id, and its position is four
+    // registers it computes from it, so every channel is the program's own
+    // and a receiver can tell this apart from a fetched position (ADR-111).
+    let row = lower_vertex(Vec::new(), Vec::new(), &VERTEX_ID_POSITION, 8)
+        .expect("a vertexless program exporting a position lowers")
+        .position_row()
+        .expect("the program exports a clip position");
+    assert_eq!(
+        row.sources,
+        [Program; 4],
+        "every channel is the program's own"
+    );
+    assert_eq!(row.fill_one, 0, "no channel is an input assembler fill");
+    assert!(row.reads_vertex_id, "the program reads the vertex id");
+    assert!(!row.reads_stage_in, "it declares no stage-in");
+}
+
+#[test]
+fn a_reduced_stage_in_position_row_reports_the_input_assemblers_fills() {
+    // R32G32_FLOAT: the format supplies x and y, so D3D fills z with `0.0`
+    // and the clip position's fourth channel with `1.0`.
+    let row = lower_position(
+        vec![position_record(0b0011)],
+        element("POSITION", 0, 0, 4),
+        Vec::new(),
+    )
+    .expect("a two-component position lowers")
+    .position_row()
+    .expect("the program exports a clip position");
+    assert_eq!(row.sources, [Program, Program, Default, Default]);
+    assert_eq!(row.fill_one, 0b1000, "only w is the assembler's 1.0 fill");
+    assert!(row.reads_stage_in);
+    assert!(!row.reads_vertex_id);
+
+    // R32_FLOAT: y joins the fills, z and w keep theirs.
+    let row = lower_position(
+        vec![position_record(0b0001)],
+        element("POSITION", 0, 0, 4),
+        Vec::new(),
+    )
+    .expect("a one-component position lowers")
+    .position_row()
+    .expect("the program exports a clip position");
+    assert_eq!(row.sources, [Program, Default, Default, Default]);
+    assert_eq!(row.fill_one, 0b1000, "only w is the assembler's 1.0 fill");
+}
+
+#[test]
+fn a_generic_reduced_row_fills_the_fourth_channel_with_zero() {
+    // The same shape, but the format feeds an attribute that is not the
+    // position: D3D fills `1.0` only for the clip position's fourth channel,
+    // so here the fill is `0.0` and the row says so.
+    let row = lower_position(
+        vec![record(Usage::Generic, 0, 0b0011, 4)],
+        element("POSITION", 0, 0, 4),
+        Vec::new(),
+    )
+    .expect("a two-component attribute exported as the position lowers")
+    .position_row()
+    .expect("the program exports a clip position");
+    assert_eq!(row.sources, [Program, Program, Default, Default]);
+    assert_eq!(row.fill_one, 0, "a generic attribute's fill is 0.0");
+}
+
+#[test]
+fn a_position_export_that_enables_no_fourth_channel_leaves_w_unwritten() {
+    // `exp pos0, v4, v5, v6 done`: the fourth channel is not enabled, so the
+    // store writes no w at all. The row says so (`unsourced`) instead of
+    // inventing the zero a leftover register read would produce, and nothing
+    // is refused: the console export leaves it unenabled too.
+    let lowered = lower_vertex(
+        vec![position_record(0b1111)],
+        vec![element("POSITION", 0, 0, 4)],
+        &POSITION_WITHOUT_W,
+        8,
+    )
+    .expect("an export with no fourth channel lowers");
+    assert_eq!(
+        lowered.position_sources,
+        Some([Program, Program, Program, PositionSource::Unsourced])
+    );
+    assert_eq!(lowered.position_fill_one, 0, "no channel is a fill");
+    assert_eq!(stored(&lowered, 3), None, "no store writes w");
+    for col in 0..3 {
+        assert_eq!(stored(&lowered, col), Some(None), "channel {col} is stored");
+    }
+}
+
+#[test]
+fn a_container_without_a_position_returns_no_row_beside_the_same_payload() {
+    // The public entry point beside `translate`: a compute program exports no
+    // clip position, so it carries no row, and the payload is the same bytes
+    // the existing entry point produces.
+    let code = [0x00, 0x00, 0x81, 0xBF]; // s_endpgm
+    let part = crate::native::tests::fspx(&code, 0, [64, 1, 1], false, &[]);
+    let container = crate::dxbc::build(&[(crate::FourCC::ACCC, &part)]);
+    let (shader, row) = super::translate_with_row(&container, super::Options::default())
+        .expect("a compute program translates");
+    assert_eq!(row, None, "no program here exports a clip position");
+    let plain = super::translate(&container).expect("a compute program translates");
+    assert_eq!(shader.dxil, plain.dxil, "the payload is unchanged");
+    assert_eq!(
+        super::position_sources(&container).expect("the container translates"),
+        None
+    );
 }
 
 #[test]

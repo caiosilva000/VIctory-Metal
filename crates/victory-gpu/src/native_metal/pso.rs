@@ -1448,6 +1448,272 @@ fn push_stencil_face(out: &mut Vec<u8>, face: &StencilFaceState) {
     out.push(face.write_mask);
 }
 
+/// Bytes a `VMPP` tail takes: magic, version, flags, the four channel tags
+/// and the written mask (ADR-111).
+pub const POSITION_TAIL_BYTES: usize = 11;
+
+/// The magic a `VMPP` tail starts with.
+pub const POSITION_TAIL_MAGIC: [u8; 4] = *b"VMPP";
+
+/// The one `VMPP` version this encoder writes and this reader reads. Any
+/// other value is a named refusal ([`PositionTailError::Version`]), never a
+/// guess.
+pub const POSITION_TAIL_VERSION: u8 = 1;
+
+/// Flag bit 0: the vertex program exports a clip position at all.
+const POSITION_FLAG_EXPORTED: u8 = 1 << 0;
+/// Flag bit 1: it reads a root CBV.
+const POSITION_FLAG_ROOT_CBV: u8 = 1 << 1;
+/// Flag bit 2: it reads title memory at a computed address (the page table).
+const POSITION_FLAG_MEMORY_SPACE: u8 = 1 << 2;
+/// Flag bit 3: it declares a fetched (`ISG1`) attribute.
+const POSITION_FLAG_STAGE_IN: u8 = 1 << 3;
+/// Flag bit 4: it reads the vertex id (the vertexless draws' input).
+const POSITION_FLAG_VERTEX_ID: u8 = 1 << 4;
+/// Flag bit 5: one of the four channel tags is [`PositionTag::Unsourced`].
+const POSITION_FLAG_UNSOURCED: u8 = 1 << 5;
+
+/// One channel's provenance tag, numbered as the `VMPP` contract does
+/// (ADR-111).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionTag {
+    /// The program computes the channel, or its stage-in element supplies it.
+    Program,
+    /// The fetched format supplies no value: the input assembler fills `0.0`.
+    DefaultZero,
+    /// The input assembler fills `1.0` (the clip position's fourth channel).
+    DefaultOne,
+    /// Nothing supplies it and no fill applies.
+    Unsourced,
+    /// The program exports no clip position: legal only beside a clear
+    /// `pos0_exported`, and then on all four channels.
+    Absent,
+}
+
+impl PositionTag {
+    /// The tag's wire value.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Program => 0,
+            Self::DefaultZero => 1,
+            Self::DefaultOne => 2,
+            Self::Unsourced => 3,
+            Self::Absent => 4,
+        }
+    }
+
+    /// The tag a wire value names, or `None` for a value the contract does
+    /// not define.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Program,
+            1 => Self::DefaultZero,
+            2 => Self::DefaultOne,
+            3 => Self::Unsourced,
+            4 => Self::Absent,
+            _ => return None,
+        })
+    }
+}
+
+/// The clip position provenance one vertex translation states, in the shape
+/// the `VMPP` tail carries it (ADR-111): enum tags and booleans only, no
+/// name, path, asset or dump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionTail {
+    /// The tags of the clip position's x, y, z and w channels.
+    pub channels: [PositionTag; 4],
+    /// Bit n: the translated program itself computes channel n (the tag is
+    /// [`PositionTag::Program`], whether the value is computed or its
+    /// stage-in element supplies it).
+    pub written_mask: u8,
+    /// The vertex program exports a clip position.
+    pub pos0_exported: bool,
+    /// It reads a root CBV.
+    pub reads_root_cbv: bool,
+    /// It reads title memory at a computed address (the page table).
+    pub reads_memory_space: bool,
+    /// It declares a fetched (`ISG1`) attribute: the input assembler supplies
+    /// its vertices.
+    pub reads_stage_in: bool,
+    /// It reads the vertex id, which a vertexless draw supplies in place of
+    /// stage-in.
+    pub reads_vertex_id: bool,
+    /// Any of the four tags is [`PositionTag::Unsourced`].
+    pub any_unsourced: bool,
+}
+
+impl PositionTail {
+    /// The tail of one translation: `row` is the provenance that translation
+    /// produced beside `host`, so every value is the producer's own
+    /// statement about the program (ADR-111). Nothing here is read back out
+    /// of the DXIL, and the two facts the row does not carry (root CBV and
+    /// title memory) come from the same translation's `HostShader`. A row
+    /// exists only for a program that exports a clip position, so
+    /// `pos0_exported` is set.
+    pub fn of(
+        row: &victory_shader::emit::PositionRow,
+        host: &victory_shader::emit::HostShader,
+    ) -> Self {
+        use victory_shader::emit::PositionSource;
+        let channels: [PositionTag; 4] = std::array::from_fn(|ch| match row.sources[ch] {
+            PositionSource::Program => PositionTag::Program,
+            PositionSource::Default if row.fill_one >> ch & 1 != 0 => PositionTag::DefaultOne,
+            PositionSource::Default => PositionTag::DefaultZero,
+            PositionSource::Unsourced => PositionTag::Unsourced,
+        });
+        let written_mask = channels.iter().enumerate().fold(0u8, |mask, (ch, tag)| {
+            mask | u8::from(*tag == PositionTag::Program) << ch
+        });
+        Self {
+            channels,
+            written_mask,
+            pos0_exported: true,
+            reads_root_cbv: !host.root_cbvs.is_empty(),
+            reads_memory_space: host.memory,
+            reads_stage_in: row.reads_stage_in,
+            reads_vertex_id: row.reads_vertex_id,
+            any_unsourced: channels.contains(&PositionTag::Unsourced),
+        }
+    }
+
+    /// The chunk's flags byte. Bits 6 and 7 are reserved: written `0` and
+    /// ignored by readers.
+    pub fn flags(self) -> u8 {
+        let facts = [
+            (self.pos0_exported, POSITION_FLAG_EXPORTED),
+            (self.reads_root_cbv, POSITION_FLAG_ROOT_CBV),
+            (self.reads_memory_space, POSITION_FLAG_MEMORY_SPACE),
+            (self.reads_stage_in, POSITION_FLAG_STAGE_IN),
+            (self.reads_vertex_id, POSITION_FLAG_VERTEX_ID),
+            (self.any_unsourced, POSITION_FLAG_UNSOURCED),
+        ];
+        facts
+            .into_iter()
+            .fold(0, |flags, (set, bit)| flags | u8::from(set) << bit.trailing_zeros())
+    }
+
+    /// The chunk's eleven bytes.
+    pub fn encode(self) -> [u8; POSITION_TAIL_BYTES] {
+        let mut out = [0; POSITION_TAIL_BYTES];
+        out[..4].copy_from_slice(&POSITION_TAIL_MAGIC);
+        out[4] = POSITION_TAIL_VERSION;
+        out[5] = self.flags();
+        for (channel, tag) in self.channels.iter().enumerate() {
+            out[6 + channel] = tag.code();
+        }
+        out[10] = self.written_mask;
+        out
+    }
+
+    /// The tail `bytes` holds (exactly one chunk), or the refusal naming why
+    /// it is not one.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PositionTailError> {
+        use PositionTailError as E;
+        if bytes.len() != POSITION_TAIL_BYTES {
+            return Err(E::Length(bytes.len()));
+        }
+        if bytes[..4] != POSITION_TAIL_MAGIC {
+            return Err(E::Magic);
+        }
+        let version = bytes[4];
+        if version != POSITION_TAIL_VERSION {
+            return Err(E::Version(version));
+        }
+        let flags = bytes[5];
+        let mut channels = [PositionTag::Program; 4];
+        for (channel, tag) in channels.iter_mut().enumerate() {
+            let code = bytes[6 + channel];
+            *tag = PositionTag::from_code(code).ok_or(E::Tag(code))?;
+        }
+        // `absent` is legal only on a program that exports no position, and
+        // then on every channel: anything else is refused rather than read as
+        // a position no program computed.
+        let exported = flags & POSITION_FLAG_EXPORTED != 0;
+        let absent = channels.iter().filter(|tag| **tag == PositionTag::Absent).count();
+        if (exported && absent > 0) || (!exported && absent != 4) {
+            return Err(E::Absent);
+        }
+        Ok(Self {
+            channels,
+            written_mask: bytes[10],
+            pos0_exported: exported,
+            reads_root_cbv: flags & POSITION_FLAG_ROOT_CBV != 0,
+            reads_memory_space: flags & POSITION_FLAG_MEMORY_SPACE != 0,
+            reads_stage_in: flags & POSITION_FLAG_STAGE_IN != 0,
+            reads_vertex_id: flags & POSITION_FLAG_VERTEX_ID != 0,
+            any_unsourced: flags & POSITION_FLAG_UNSOURCED != 0,
+        })
+    }
+}
+
+/// Why a `VMPP` chunk could not be read: a named refusal, never a guess
+/// (ADR-111).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionTailError {
+    /// The chunk is not [`POSITION_TAIL_BYTES`] long.
+    Length(usize),
+    /// Its first four bytes are not the `VMPP` magic.
+    Magic,
+    /// A version this reader does not read.
+    Version(u8),
+    /// A channel tag the contract does not define.
+    Tag(u8),
+    /// The `absent` tag beside an exported position, or not on every channel.
+    Absent,
+}
+
+impl std::fmt::Display for PositionTailError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Length(bytes) => write!(
+                f,
+                "the position chunk is {bytes} bytes, not {POSITION_TAIL_BYTES}"
+            ),
+            Self::Magic => f.write_str("the position chunk's magic is not VMPP"),
+            Self::Version(version) => write!(
+                f,
+                "the position chunk's version is {version}; this reader reads version \
+                 {POSITION_TAIL_VERSION}"
+            ),
+            Self::Tag(tag) => write!(
+                f,
+                "position channel tag {tag} is not a tag the VMPP contract defines"
+            ),
+            Self::Absent => {
+                f.write_str("the position chunk marks an absent position beside an exported one")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PositionTailError {}
+
+/// Appends the position tail to a pipeline state blob.
+///
+/// The caller appends it to the whole blob, after everything else: the guest
+/// input layout (ADR-061) follows the `VPS2` body, so the tail is written
+/// after that chunk and stays the blob's last section.
+pub fn push_position_tail(out: &mut Vec<u8>, tail: PositionTail) {
+    out.extend_from_slice(&tail.encode());
+}
+
+/// The position tail at the end of `blob`, or `None` for a blob that carries
+/// none (a compute or mesh state, or a vertex program that exports no clip
+/// position).
+///
+/// Trailing bytes that are not a `VMPP` chunk are left to the blob's own
+/// parser, which refuses what it always refused.
+pub fn position_tail(blob: &[u8]) -> Result<Option<PositionTail>, PositionTailError> {
+    let Some(tail) = blob.len().checked_sub(POSITION_TAIL_BYTES).map(|at| &blob[at..]) else {
+        return Ok(None);
+    };
+    if tail[..4] != POSITION_TAIL_MAGIC {
+        return Ok(None);
+    }
+    PositionTail::decode(tail).map(Some)
+}
+
 /// Canonical DXGI -> (PSO code, depth/stencil) rows for the guest (Windows)
 /// build, where `victory-metal`'s macOS-only registry module is not compiled.
 ///
@@ -3526,6 +3792,234 @@ mod tests {
         let mesh = encode_mesh_state(&[DEFAULT_COLOR_FORMAT], "main");
         assert_eq!(&mesh[..4], b"VPS1");
         assert_eq!(mesh[4], 1, "mesh stage code");
+    }
+
+    /// A `VMPP` tail (ADR-111) is exactly eleven bytes of enum tags and
+    /// booleans, and it round-trips the per-channel tags, the flags and the
+    /// written mask the translation stated.
+    #[test]
+    fn a_position_tail_round_trips_every_tag_and_flag() {
+        let tail = PositionTail {
+            channels: [
+                PositionTag::Program,
+                PositionTag::Program,
+                PositionTag::DefaultZero,
+                PositionTag::DefaultOne,
+            ],
+            written_mask: 0b0011,
+            pos0_exported: true,
+            reads_root_cbv: true,
+            reads_memory_space: false,
+            reads_stage_in: true,
+            reads_vertex_id: false,
+            any_unsourced: false,
+        };
+        let chunk = tail.encode();
+        assert_eq!(chunk.len(), POSITION_TAIL_BYTES);
+        assert_eq!(&chunk[..4], b"VMPP");
+        assert_eq!(chunk[4], 1, "version");
+        assert_eq!(chunk[5], 0b0000_1011, "exported, root CBV, stage-in");
+        assert_eq!(&chunk[6..10], &[0, 0, 1, 2], "x y z w tags");
+        assert_eq!(chunk[10], 0b0011, "written mask");
+        assert_eq!(PositionTail::decode(&chunk), Ok(tail));
+
+        // An unsourced row sets its own flag and keeps the `absent` tag out.
+        let unsourced = PositionTail {
+            channels: [
+                PositionTag::Program,
+                PositionTag::Program,
+                PositionTag::Unsourced,
+                PositionTag::Unsourced,
+            ],
+            written_mask: 0b0011,
+            pos0_exported: true,
+            reads_root_cbv: false,
+            reads_memory_space: true,
+            reads_stage_in: false,
+            reads_vertex_id: true,
+            any_unsourced: true,
+        };
+        let chunk = unsourced.encode();
+        assert_eq!(chunk[5], 0b0011_0101, "exported, memory, vertex id, unsourced");
+        assert_eq!(PositionTail::decode(&chunk), Ok(unsourced));
+    }
+
+    /// The producer bridge: the row one translation produced becomes the
+    /// tail the blob carries, with the flags the same translation states.
+    #[test]
+    fn a_translated_row_becomes_the_tail_the_blob_carries() {
+        use victory_shader::emit::{HostShader, PositionRow, PositionSource};
+        let host = HostShader {
+            stage: victory_shader::HwStage::Vs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![0],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: false,
+            heap_writes: false,
+            view_marks: false,
+        };
+        // A two-component stage-in position: the format supplies x and y,
+        // D3D fills z with 0.0 and w with 1.0.
+        let row = PositionRow {
+            sources: [
+                PositionSource::Program,
+                PositionSource::Program,
+                PositionSource::Default,
+                PositionSource::Default,
+            ],
+            fill_one: 0b1000,
+            reads_vertex_id: false,
+            reads_stage_in: true,
+        };
+        let tail = PositionTail::of(&row, &host);
+        assert_eq!(
+            tail.channels,
+            [
+                PositionTag::Program,
+                PositionTag::Program,
+                PositionTag::DefaultZero,
+                PositionTag::DefaultOne
+            ]
+        );
+        assert_eq!(tail.written_mask, 0b0011);
+        assert!(tail.pos0_exported && tail.reads_root_cbv && tail.reads_stage_in);
+        assert!(!tail.reads_memory_space && !tail.reads_vertex_id && !tail.any_unsourced);
+        let mut blob = encode_graphics_state(&[DEFAULT_COLOR_FORMAT], "main");
+        push_position_tail(&mut blob, tail);
+        assert_eq!(position_tail(&blob), Ok(Some(tail)));
+
+        // The vertexless fullscreen shape: the program reads the vertex id,
+        // declares no stage-in, and its fourth channel is its own.
+        let row = PositionRow {
+            sources: [PositionSource::Program; 4],
+            fill_one: 0,
+            reads_vertex_id: true,
+            reads_stage_in: false,
+        };
+        let tail = PositionTail::of(&row, &host);
+        assert_eq!(tail.written_mask, 0b1111);
+        assert!(tail.reads_vertex_id && !tail.reads_stage_in);
+        assert_eq!(tail.flags(), 0b0001_0011, "exported, root CBV, vertex id");
+        // A channel nothing supplies is stated, never invented.
+        let row = PositionRow {
+            sources: [
+                PositionSource::Program,
+                PositionSource::Program,
+                PositionSource::Unsourced,
+                PositionSource::Unsourced,
+            ],
+            fill_one: 0,
+            reads_vertex_id: false,
+            reads_stage_in: true,
+        };
+        let tail = PositionTail::of(&row, &host);
+        assert!(tail.any_unsourced);
+        assert_eq!(tail.written_mask, 0b0011);
+    }
+
+    /// A blob with no tail keeps today's bytes and decodes as "no row", not
+    /// as an error.
+    #[test]
+    fn a_blob_without_a_position_tail_carries_no_row() {
+        let blob = encode_graphics_state_with_render(
+            &[DEFAULT_COLOR_FORMAT],
+            "main",
+            Some(3),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            position_tail(&blob),
+            Ok(None),
+            "a `VPS2` body carries no position row"
+        );
+        let mut with_tail = blob.clone();
+        push_position_tail(
+            &mut with_tail,
+            PositionTail {
+                channels: [PositionTag::Program; 4],
+                written_mask: 0b1111,
+                pos0_exported: true,
+                reads_root_cbv: false,
+                reads_memory_space: false,
+                reads_stage_in: false,
+                reads_vertex_id: true,
+                any_unsourced: false,
+            },
+        );
+        assert_eq!(
+            &with_tail[..blob.len()],
+            &blob[..],
+            "appending the tail leaves the body byte-identical"
+        );
+        assert_eq!(with_tail.len(), blob.len() + POSITION_TAIL_BYTES);
+        assert_eq!(
+            position_tail(&with_tail).map(|tail| tail.is_some()),
+            Ok(true),
+            "the tail is reachable from the blob alone"
+        );
+        // A shorter blob than one chunk is no tail, not a truncated one.
+        assert_eq!(position_tail(&blob[..4]), Ok(None));
+    }
+
+    /// An unknown version is a named refusal, never a guess, and so are the
+    /// other ways a chunk can disagree with the contract.
+    #[test]
+    fn an_unknown_position_tail_version_is_a_named_refusal() {
+        let tail = PositionTail {
+            channels: [PositionTag::Program; 4],
+            written_mask: 0b1111,
+            pos0_exported: true,
+            reads_root_cbv: false,
+            reads_memory_space: false,
+            reads_stage_in: false,
+            reads_vertex_id: false,
+            any_unsourced: false,
+        };
+        let mut chunk = tail.encode();
+        chunk[4] = 2;
+        let error = PositionTail::decode(&chunk).expect_err("version 2 is not read");
+        assert_eq!(error, PositionTailError::Version(2));
+        assert!(
+            error.to_string().contains("version is 2"),
+            "the refusal names the version: {error}"
+        );
+        let mut blob = encode_graphics_state(&[DEFAULT_COLOR_FORMAT], "main");
+        blob.extend_from_slice(&chunk);
+        assert_eq!(position_tail(&blob), Err(PositionTailError::Version(2)));
+
+        let mut wrong_length = tail.encode().to_vec();
+        wrong_length.pop();
+        assert_eq!(
+            PositionTail::decode(&wrong_length),
+            Err(PositionTailError::Length(POSITION_TAIL_BYTES - 1))
+        );
+        let mut bad_tag = tail.encode();
+        bad_tag[8] = 5;
+        assert_eq!(
+            PositionTail::decode(&bad_tag),
+            Err(PositionTailError::Tag(5))
+        );
+        // `absent` beside an exported position is refused.
+        let mut absent = tail.encode();
+        absent[9] = PositionTag::Absent.code();
+        assert_eq!(
+            PositionTail::decode(&absent),
+            Err(PositionTailError::Absent)
+        );
+        // A chunk whose magic is not `VMPP` is not found as a tail at all.
+        let mut other_magic = tail.encode();
+        other_magic[..4].copy_from_slice(b"VMVD");
+        assert_eq!(PositionTail::decode(&other_magic), Err(PositionTailError::Magic));
     }
 
     /// R32_UINT/R32_SINT colour attachments encode the registry codes the host
