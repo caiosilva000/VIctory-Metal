@@ -205,6 +205,239 @@ pub(crate) struct Translated {
     pub(crate) position_row: Option<victory_shader::emit::PositionRow>,
 }
 
+/// The translation census (task C32): what each translated stage states about
+/// itself, recorded where the artifact is made and read where a pipeline is
+/// registered.
+///
+/// Written by [`crate::shader_cache::host_shader`] (one record per DXIL
+/// artifact, never per draw) and read by the pipeline census at registration
+/// ([`translation_stats_line`]). Nothing here parses a console payload a
+/// second time: the numbers, the seam and the bind metadata are the artifact's
+/// own fields.
+#[allow(dead_code)] // recorded on the Windows path; read by registration (task C32)
+pub(crate) mod census {
+    use super::*;
+
+    /// The bind metadata a stage's row states: the `HostShader` fields the root
+    /// signature is built from, so "did this stage declare user-data dwords at
+    /// all?" is answered from the same artifact as the counts.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct BindFacts {
+        /// [`victory_shader::emit::HostShader::user_data_dwords`].
+        pub(crate) user_data_dwords: u32,
+        /// Root parameter indices the stage reads as CBVs.
+        pub(crate) root_cbvs: Vec<u8>,
+        /// The same for root SRVs.
+        pub(crate) root_srvs: Vec<u8>,
+        /// The same for root UAVs.
+        pub(crate) root_uavs: Vec<u8>,
+        /// Whether the stage reads title memory at computed addresses.
+        pub(crate) memory: bool,
+        /// Whether it writes there.
+        pub(crate) memory_writes: bool,
+    }
+
+    /// One stage's translation facts: the numbers the emitter computed, the seam
+    /// that produced them, and the bind metadata of the same artifact.
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) struct StageTranslation {
+        /// The stage's short tag (`vs`, `ps`, ...), from the artifact.
+        pub(crate) stage: &'static str,
+        /// Which seam produced [`Self::stats`] (`emit` for a translation).
+        pub(crate) source: victory_shader::emit::StatsSource,
+        /// The numbers, or the named class that refused them.
+        pub(crate) stats:
+            Result<victory_shader::emit::TranslationStats, victory_shader::emit::StatsUnavailable>,
+        /// The bindings the root signature is built from.
+        pub(crate) bind: BindFacts,
+    }
+
+    impl StageTranslation {
+        /// The facts of a translated stage, read from the artifact itself: no
+        /// second parse, no second lowering.
+        pub(crate) fn of(shader: &victory_shader::emit::TranslatedShader) -> Self {
+            StageTranslation {
+                stage: shader.stage_word(),
+                source: shader.source,
+                stats: shader.stats.clone(),
+                bind: BindFacts {
+                    user_data_dwords: shader.host.user_data_dwords(),
+                    root_cbvs: shader.host.root_cbvs.clone(),
+                    root_srvs: shader.host.root_srvs.clone(),
+                    root_uavs: shader.host.root_uavs.clone(),
+                    memory: shader.host.memory,
+                    memory_writes: shader.host.memory_writes,
+                },
+            }
+        }
+    }
+
+    /// Most translated stages whose facts are remembered: one per distinct DXIL
+    /// artifact, a pipeline's stages included. Past it the oldest is dropped, so the
+    /// ledger is bounded and a miss is a missing row, never a wrong one.
+    const MAX_REMEMBERED_TRANSLATIONS: usize = 64;
+
+    /// The remembered [`StageTranslation`]s, by the BLAKE3 of the artifact's DXIL.
+    static TRANSLATIONS: Mutex<Vec<([u8; 32], StageTranslation)>> = Mutex::new(Vec::new());
+
+    /// Records a translated stage's facts by its DXIL, replacing an earlier record
+    /// of the same artifact.
+    ///
+    /// Called exactly where a translation is made or read back
+    /// ([`crate::shader_cache::host_shader`]): once per artifact, never per draw.
+    pub(crate) fn remember_translation(shader: &victory_shader::emit::TranslatedShader) {
+        let key = *blake3::hash(&shader.host.dxil).as_bytes();
+        let facts = StageTranslation::of(shader);
+        let mut known = TRANSLATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = known.iter_mut().find(|(known, _)| *known == key) {
+            entry.1 = facts;
+            return;
+        }
+        if known.len() == MAX_REMEMBERED_TRANSLATIONS {
+            known.remove(0);
+        }
+        known.push((key, facts));
+    }
+
+    /// The facts recorded for the artifact with `dxil`'s bytes, if it is still
+    /// remembered.
+    pub(crate) fn translation_of(dxil: &[u8]) -> Option<StageTranslation> {
+        let key = blake3::hash(dxil);
+        TRANSLATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|(known, _)| *known == *key.as_bytes())
+            .map(|(_, facts)| facts.clone())
+    }
+
+    /// Byte budget of a pipeline's rendered translation rows: the same 2048 bytes
+    /// `native_metal::pso`'s `pipeline_vs_translation_stats` and
+    /// `pipeline_ps_translation_stats` members keep (keep the two in step). Whole
+    /// rows are kept while they fit; the rest are counted in `omitted=`.
+    pub(crate) const MAX_TRANSLATION_STATS_BYTES: usize = 2048;
+
+    /// Most slot indices a row prints per binding list; the rest are counted.
+    const MAX_RENDERED_SLOTS: usize = 8;
+
+    /// A binding list as a row prints it: `-` for none, `0,3` for two, and
+    /// `0,1,2,3,4,5,6,7+n` when more than [`MAX_RENDERED_SLOTS`] were recorded.
+    fn slots(indices: &[u8]) -> String {
+        use std::fmt::Write;
+        if indices.is_empty() {
+            return "-".to_string();
+        }
+        let mut out = String::new();
+        for (n, index) in indices.iter().take(MAX_RENDERED_SLOTS).enumerate() {
+            if n > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{index}");
+        }
+        if indices.len() > MAX_RENDERED_SLOTS {
+            let _ = write!(out, "+{}", indices.len() - MAX_RENDERED_SLOTS);
+        }
+        out
+    }
+
+    /// One stage's row: the stage and seam, the translation's own numbers
+    /// (`stage=vs src=emit inst=...`), the fragment read classes, and the bind
+    /// metadata the root signature is built from.
+    ///
+    /// Bounded (a few hundred bytes), one line, counts and flags only: never a
+    /// byte, a path, an asset or a title identifier. A stage whose words did not
+    /// decode prints its named class instead of counts.
+    pub(crate) fn stage_translation_row(pipeline_id: u64, stage: &StageTranslation) -> String {
+        let head = match &stage.stats {
+            Ok(stats) => format!(
+                "{} mrt0={} mrt0_compr={} mrt0_mask={} tex={} interp={} smem={}",
+                stats.stage_line(stage.source),
+                stats.exp_mrt0_count,
+                u8::from(stats.exp_mrt0_compr),
+                stats.exp_mrt0_en_mask,
+                stats.reads_texture_count,
+                stats.reads_interp_count,
+                stats.reads_smem_count,
+            ),
+            Err(why) => format!(
+                "stage={} src={} unavailable={}",
+                stage.stage,
+                stage.source.name(),
+                why.name()
+            ),
+        };
+        format!(
+            "pipeline={pipeline_id} {head} user_data_dwords={} root_cbvs={} root_srvs={} \
+             root_uavs={} memory={} memory_writes={}",
+            stage.bind.user_data_dwords,
+            slots(&stage.bind.root_cbvs),
+            slots(&stage.bind.root_srvs),
+            slots(&stage.bind.root_uavs),
+            u8::from(stage.bind.memory),
+            u8::from(stage.bind.memory_writes),
+        )
+    }
+
+    /// The longest omission suffix: ` omitted=` and twenty digits.
+    const MAX_OMITTED: usize = 29;
+
+    /// A pipeline's rows under `budget`: whole rows while they fit, the rest
+    /// counted in `omitted=`.
+    ///
+    /// The omission suffix is reserved from the budget while rows are kept, so
+    /// the rendered line is never longer than `budget`. A budget too small for
+    /// even the suffix truncates the retained rows to make room for it: the
+    /// omission is always stated.
+    pub(crate) fn render_translation_stats(
+        pipeline_id: u64,
+        stages: &[StageTranslation],
+        budget: usize,
+    ) -> String {
+        let mut out = String::new();
+        let mut omitted = 0u64;
+        for stage in stages {
+            let row = stage_translation_row(pipeline_id, stage);
+            let needed = row.len() + usize::from(!out.is_empty());
+            if out.len() + needed + MAX_OMITTED > budget {
+                omitted += 1;
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&row);
+        }
+        if omitted > 0 {
+            use std::fmt::Write;
+            let mut suffix = String::new();
+            let _ = write!(suffix, " omitted={omitted}");
+            if out.len() + suffix.len() > budget {
+                out.truncate(budget.saturating_sub(suffix.len()));
+            }
+            out.push_str(&suffix);
+        }
+        out
+    }
+
+    /// One registered pipeline's vertex and pixel rows, from the artifacts' own
+    /// DXIL: `None` when no stage's translation is remembered (nothing to state,
+    /// rather than a row invented from a payload).
+    ///
+    /// `dxils` are the stage programs' DXIL bytes in registration order; each is
+    /// looked up in the ledger [`remember_translation`] fills. The result is one
+    /// bounded line under [`MAX_TRANSLATION_STATS_BYTES`].
+    pub(crate) fn translation_stats_line(pipeline_id: u64, dxils: &[&[u8]]) -> Option<String> {
+        let stages: Vec<StageTranslation> = dxils
+            .iter()
+            .filter_map(|dxil| translation_of(dxil))
+            .collect();
+        (!stages.is_empty())
+            .then(|| render_translation_stats(pipeline_id, &stages, MAX_TRANSLATION_STATS_BYTES))
+    }
+}
+
 #[cfg(windows)]
 impl Shader {
     /// The translation, made on first use (or taken from the cache); a
@@ -324,9 +557,9 @@ fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
             false,
         );
     }
-    let (host, cached) = crate::shader_cache::host_shader(container);
+    let (translated, cached) = crate::shader_cache::host_shader(container);
     (
-        host.and_then(|(host, row)| with_resources(container, host, row)),
+        translated.and_then(|shader| with_resources(container, shader)),
         cached,
     )
 }
@@ -334,8 +567,7 @@ fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
 #[cfg(windows)]
 fn with_resources(
     container: &[u8],
-    host: victory_shader::emit::HostShader,
-    position_row: Option<victory_shader::emit::PositionRow>,
+    translated: victory_shader::emit::TranslatedShader,
 ) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -353,10 +585,13 @@ fn with_resources(
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    // The statistics and the bind metadata were recorded beside the artifact by
+    // `shader_cache::host_shader`, keyed by this DXIL (task C32); nothing here
+    // re-parses the console payload for them.
     Ok(Translated {
-        host,
+        host: translated.host,
         used,
-        position_row,
+        position_row: translated.position_row,
     })
 }
 
@@ -1587,6 +1822,210 @@ mod tests {
         assert!(!idle_without_rays(with_name, false));
         assert!(idle_without_rays(with_name, true));
         assert!(!idle_without_rays(other, true));
+    }
+
+    /// The fields a translated stage states (task C32), built here from the
+    /// producer's own `TranslationStats` so the renderer is what is under test.
+    fn stage(
+        stage: &'static str,
+        stats: victory_shader::emit::TranslationStats,
+        bind: census::BindFacts,
+    ) -> census::StageTranslation {
+        census::StageTranslation {
+            stage,
+            source: victory_shader::emit::StatsSource::Emit,
+            stats: Ok(stats),
+            bind,
+        }
+    }
+
+    fn vertex_facts() -> census::StageTranslation {
+        stage(
+            "vs",
+            victory_shader::emit::TranslationStats {
+                stage: Some("vs"),
+                instruction_count: 11,
+                zero_stub_reads: 0,
+                exp_pos0_count: 1,
+                exp_pos0_en_mask: 0b0111,
+                vertex_id_vgpr: Some(0),
+                clip_eval: Some([
+                    [-1.0, -1.0, 0.0, 1.0],
+                    [3.0, -1.0, 0.0, 1.0],
+                    [-1.0, 3.0, 0.0, 1.0],
+                ]),
+                ..victory_shader::emit::TranslationStats::default()
+            },
+            census::BindFacts {
+                user_data_dwords: 8,
+                root_cbvs: vec![1, 2],
+                root_srvs: vec![0],
+                root_uavs: Vec::new(),
+                memory: true,
+                memory_writes: false,
+            },
+        )
+    }
+
+    fn pixel_facts() -> census::StageTranslation {
+        stage(
+            "ps",
+            victory_shader::emit::TranslationStats {
+                stage: Some("ps"),
+                instruction_count: 6,
+                exp_mrt0_count: 1,
+                exp_mrt0_compr: true,
+                exp_mrt0_en_mask: 0b1111,
+                reads_texture_count: 2,
+                reads_interp_count: 1,
+                reads_smem_count: 1,
+                ..victory_shader::emit::TranslationStats::default()
+            },
+            census::BindFacts {
+                user_data_dwords: 0,
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: vec![4],
+                memory: false,
+                memory_writes: true,
+            },
+        )
+    }
+
+    /// Task C32: one registered pipeline's line states every field the census
+    /// needs for a vertex and a pixel row — the stage, the seam, the counts, the
+    /// evaluated clip space and the bind metadata — under the byte budget the
+    /// `pso` members keep, one line.
+    #[test]
+    fn a_pipeline_row_states_every_field_for_both_stages() {
+        let line = census::render_translation_stats(
+            7,
+            &[vertex_facts(), pixel_facts()],
+            census::MAX_TRANSLATION_STATS_BYTES,
+        );
+        assert!(
+            line.len() <= census::MAX_TRANSLATION_STATS_BYTES,
+            "{} bytes",
+            line.len()
+        );
+        assert!(!line.contains('\n'), "one line: {line}");
+        for field in [
+            "pipeline=7",
+            "stage=vs",
+            "src=emit",
+            "inst=11",
+            "mask=7",
+            "clip=eval",
+            "stage=ps",
+            "mrt0=1",
+            "mrt0_compr=1",
+            "tex=2",
+            "user_data_dwords=8",
+            "root_cbvs=1,2",
+            "root_srvs=0",
+            "root_uavs=-",
+            "memory=1",
+            "memory_writes=0",
+            "user_data_dwords=0",
+            "root_uavs=4",
+            "memory_writes=1",
+        ] {
+            assert!(line.contains(field), "missing {field}: {line}");
+        }
+        // Two rows: the vertex one first, as a pipeline registers them.
+        let vs = line.find("stage=vs").expect("a vertex row");
+        let ps = line.find("stage=ps").expect("a pixel row");
+        assert!(vs < ps, "{line}");
+    }
+
+    /// Task C32: a row that does not fit the budget is counted, not truncated
+    /// silently, and the line never grows past the budget it is given.
+    #[test]
+    fn rows_past_the_budget_are_counted_as_omitted() {
+        let line = census::render_translation_stats(7, &[vertex_facts(), pixel_facts()], 300);
+        assert!(line.len() <= 300, "{} bytes: {line}", line.len());
+        assert!(line.contains("omitted=1"), "{line}");
+        assert!(
+            line.contains("stage=vs"),
+            "the row that fits is kept: {line}"
+        );
+        assert!(
+            !line.contains("stage=ps"),
+            "the row that does not is out: {line}"
+        );
+
+        // A budget too small for either row still states the omission.
+        let tiny = census::render_translation_stats(7, &[vertex_facts(), pixel_facts()], 12);
+        assert!(tiny.len() <= 12, "{tiny}");
+        assert!(tiny.contains("omitted=2"), "{tiny}");
+    }
+
+    /// Task C32: a stage whose words did not decode prints its named class, and
+    /// its bind metadata, instead of counts.
+    #[test]
+    fn a_refused_stage_row_names_its_class() {
+        let mut facts = vertex_facts();
+        facts.stats = Err(victory_shader::emit::StatsUnavailable::Undecodable);
+        let line =
+            census::render_translation_stats(7, &[facts], census::MAX_TRANSLATION_STATS_BYTES);
+        assert!(
+            line.contains("stage=vs src=emit unavailable=undecodable"),
+            "{line}"
+        );
+        assert!(!line.contains("inst="), "no fabricated census: {line}");
+        assert!(line.contains("user_data_dwords=8"), "{line}");
+    }
+
+    /// Task C32: registration reads the rows from the artifact's own DXIL, and
+    /// says nothing when no translation was recorded.
+    #[test]
+    fn the_ledger_answers_by_the_artifacts_own_dxil() {
+        assert_eq!(census::translation_stats_line(7, &[]), None);
+        assert_eq!(
+            census::translation_stats_line(7, &[b"never translated"]),
+            None,
+            "no record, no row: never one invented from a payload"
+        );
+
+        let mut translated = victory_shader::emit::TranslatedShader {
+            host: victory_shader::emit::HostShader {
+                stage: victory_shader::HwStage::Vs,
+                dxil: b"a DXIL artifact of this test's own".to_vec(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: vec![2],
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_srv_bytes: Vec::new(),
+                memory: false,
+                memory_writes: false,
+                view_addresses: false,
+                heap: false,
+                heap_writes: false,
+                view_marks: false,
+            },
+            position_row: None,
+            source: victory_shader::emit::StatsSource::Emit,
+            stats: Ok(victory_shader::emit::program_translation_stats(
+                &[0xBF81_0000],
+                "vs",
+            )),
+        };
+        census::remember_translation(&translated);
+        let line = census::translation_stats_line(7, &[&translated.host.dxil])
+            .expect("the artifact's facts are remembered");
+        assert!(line.contains("pipeline=7"), "{line}");
+        assert!(line.contains("stage=vs src=emit"), "{line}");
+        assert!(line.contains("root_cbvs=2"), "{line}");
+        assert!(line.contains("user_data_dwords=0"), "{line}");
+
+        // A later record of the same artifact replaces the earlier one.
+        translated.stats = Err(victory_shader::emit::StatsUnavailable::Undecodable);
+        census::remember_translation(&translated);
+        let line =
+            census::translation_stats_line(7, &[&translated.host.dxil]).expect("still remembered");
+        assert!(line.contains("unavailable=undecodable"), "{line}");
     }
 }
 
