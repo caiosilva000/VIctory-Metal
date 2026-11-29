@@ -3707,3 +3707,124 @@ every Cycle 29 wave worker `target/` pruned; worktree clean; annotated local tag
 `cycle-29` on `integrate/metal-arm64`; no pushes. Boots used the existing
 human-authorized local launcher configuration; no external asset was added, and
 this record names no proprietary binary, package or path.
+## 30.1 Cycle 30 — the vertex stage's own data, a rect-list zero, and coverage without colour
+
+Cycle 29 excluded every host rasterizer input and left one question: what does
+the live vertex program compute and what does it read. Cycle 30 built the
+instrument, and the instrument changed the picture twice.
+
+## 30.2 The vertex argument buffer is not the geometry pipelines' zero
+
+A bounded per-pipeline census of the vertex stage's own top-level argument
+buffer, published at encode time beside the draw arguments, was measured on
+Boot #60a:
+
+| pipeline | armed | passed | argbuf bytes | non-zero u32 words | vertex `useResource` views | `cull_back` draws | topology |
+|---|---|---|---|---|---|---|---|
+| p1 | 582 | 0 | 24 | 2 | 1 | 0 | triangle_list |
+| p2 | 581 | 0 | **8** | **0** | **0** | **581** | rect_list |
+| p3 | 581 | 0 | 24 | 2 | 1 | 0 | rect_list |
+| p5 | 2 | 0 | 24 | 2 | 1 | 0 | triangle_list |
+| p6 | 8,848 | 0 | 24 | 2 | 1 | 0 | triangle_list |
+
+`p1` binds nothing in the guest's descriptor sense, but its argument buffer is
+not empty and its descriptor pointer is non-zero. The all-zero argument buffer
+belongs to `p2` alone, and `p2` is also the only pipeline culling back on every
+draw. The 607 `cull_back` draws Cycle 29 could not attribute are therefore
+`p2`'s.
+
+## 30.3 A rect list rebound its dynamic vertex slot and collapsed every fetch
+
+The rect-list expansion rebound the guest's dynamic vertex slot with the plain
+setter, so every corner fetched element 0. Measured on the M4 Max, 64×64:
+
+```text
+cull verdict: rect_list on a dynamic-stride descriptor: pre-change bind covered 0/4096 samples=0;
+              with the stride supplied covered 2048/2048
+cull verdict: vertex ids: 4 invocations per rect (0,1,2,3; indices [0,1,2,0,2,3])
+```
+
+The expansion now supplies the draw-time attribute stride, and a rect list the
+host cannot honour (instanced, indexed, indirect, unbound) is a named, counted
+refusal instead of a silent drop or a triangle substitution (ADR-117).
+
+Culling itself was measured across twelve cases and is faithful: `cull_back`
+with `front=counter_clockwise` zeroes a screen-clockwise triangle and
+`cull_none` always covers, so the guest's front-face state is honoured and
+unchanged (ADR-118).
+
+## 30.4 The translator's own silent zeros
+
+A read-only audit of the vertex lowering found two ways a clip position can
+become zero without a refusal, and both are now closed (ADR-120):
+
+- an unwritten, unloaded VGPR became a literal `0` and was refused only if that
+  exact value reached the position, so one `v_mov`, `v_and_b32`, `v_bfe`,
+  `v_cndmask` or `s_cselect` laundered it into "program". The provenance now
+  follows moves, bit operations, selects, all-leftover phis and the arithmetic
+  identity, and reports such a channel `unsourced`.
+- a `pos0` export naming three channels against a three-column element left `w`
+  at its zero initialiser, which clips every vertex. A vertex program that
+  exports `pos0` now always emits four columns, with `w = 1.0`.
+
+Measured on the M4 Max:
+
+```text
+case=7 samples=4096 pixels=4096/4096 channels=[program,program,unsourced,program] any_unsourced=true
+case=8 samples=4096 pixels=4096/4096
+```
+
+The audit also excluded the classic console suspects by reading the code:
+`s_getpc_b64` and PC-relative code-table loads are implemented and bake the
+table into the module, `SV_VertexID` is `v0` read as `u32`, and a compressed
+`exp pos0` is a named refusal that cannot arm a pipeline.
+
+## 30.5 The diagnostic, and its last mile
+
+A numeric, asset-free `TranslationStats` and a clip-space evaluator now exist and
+are published once per compiled graphics pipeline. They report `inst`,
+`unimpl`, `zero`, `exp0`, `compr`, `mask`, `sgpr`, `vid` and — for a pure
+`SV_VertexID` program — the exact `(x, y, z, w)` for `vid = 0, 1, 2`. On a
+synthetic full-screen fixture the evaluator returns exactly
+`(-1,-1,0,1)`, `(3,-1,0,1)`, `(-1,3,0,1)`.
+
+For the live pipelines it publishes `unavailable`, and after the reason class
+was added, `reason=not_a_container` for all five. The guest hands the translator
+a stage envelope this crate's container parser does not accept, so the container
+path never sees a program; the program-word fallback did not reach either. The
+live clip position is therefore still unmeasured — that is Cycle 31's second
+item, and it is a parsing gap, not a geometry verdict.
+
+## 30.6 Boot #61: the first non-zero coverage of the campaign
+
+| | #59 `6e122446` | #60 `1f51e39f` | #61 `8833a2b7` |
+|---|---|---|---|
+| frames | 608 | 2,915 | 2,776 |
+| `p1` armed → passed | 608 → 0 | 608 → 0 | 582 → 0 |
+| `p2` armed → passed | 607 → 0 | 607 → 0 | **581 → 4,819,046,400** |
+| `p3` armed → passed | 607 → 0 | 607 → 0 | 581 → 0 |
+| `p5` / `p6` armed → passed | 2 / 9,386 → 0 | 2 / 9,352 → 0 | 2 / 8,830 → 0 |
+| `rt_nonzero_bytes_max` | 0 | 0 | **0** |
+| `non_black_pixels`, `unique_luma_buckets` | 0, 1 | 0, 1 | 0, 1 |
+| `frame_crc` | 0 | 0 | 0 |
+
+581 draws × 8,294,400 samples = 4,819,046,400 exactly: every `p2` draw now
+covers the whole 3,840×2,160 target. The gate is still not met, and the
+remaining shape of the problem has changed: coverage now exists while the
+attachment stays at zero bytes, so the colour link is independent of the
+geometry link (ADR-121). `p3` still passes nothing although it shares `p2`'s
+published stride-0 slot and draws the same rect lists; the expansion supplies
+the stride only for dynamic slot 0 (`device.rs:5747`), so the slot `p3` uses is
+the next thing to look at.
+
+## 30.7 Regression and hygiene
+
+Every build, cross-target check, CPU suite and hardware suite, `git diff --check`
+and the two-run pre-boot gate, serialized on the M4 Max with a hard 60 s
+process-group guard on every GPU binary, no outer lock on the self-locking
+suites and zero `PARTIAL` lock skips: **62/62 steps exit 0**, gate PASS both
+runs, 0 temp leftovers, 0 surviving processes.
+
+Boots used the existing human-authorized local launcher configuration. No
+external asset was added, nothing was pushed, and this record names no
+proprietary binary, package or path.
