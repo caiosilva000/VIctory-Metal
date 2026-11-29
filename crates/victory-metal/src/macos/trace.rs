@@ -7390,8 +7390,18 @@ pub const FRAGMENT_SOURCE_EXTENTS: &str = "attribute_extents";
 /// Fixed source word: the value is this probe's own decode of a bounded window
 /// of the bound vertex stream.
 pub const FRAGMENT_SOURCE_VERTEX_WINDOW: &str = "decoded_window";
+/// Fixed source word: the value is the scan of the fragment stage's own
+/// `buffer(2)` window.
+pub const FRAGMENT_SOURCE_ARGBUF: &str = "fragment_argument_buffer";
 /// Fixed source word: no producer measured the value yet.
 pub const FRAGMENT_SOURCE_NOT_WIRED: &str = "not_wired";
+
+/// Fixed word: the encoder state the declared-blend producer checked.
+///
+/// `SetBlendState` is the only wire command that declares blend factors; a row
+/// without a declaration names this state so "the guest never set it" is never
+/// read as "the producer looked somewhere else".
+pub const FRAGMENT_DECLARED_CHECKED: &str = "SetBlendState";
 
 /// Fixed reason word: the value is a measurement.
 pub const FRAGMENT_REASON_NONE: &str = "none";
@@ -7403,6 +7413,9 @@ pub const FRAGMENT_REASON_NO_WIRE_BLEND: &str = "no_wire_blend_state";
 /// descriptor was built with (the encode-time probe publishes only its
 /// enable flag and write mask).
 pub const FRAGMENT_REASON_NO_COMPILED_BLEND: &str = "no_compiled_blend_producer";
+/// Fixed reason word: the pipeline's own state was read and carries no
+/// per-attachment blend state at all, so it was compiled with blending off.
+pub const FRAGMENT_REASON_NO_PIPELINE_BLEND: &str = "no_blend_state_in_pipeline";
 /// Fixed reason word: no host ledger retained a row for this pipeline.
 pub const FRAGMENT_REASON_NO_PIPELINE_ROW: &str = "no_pipeline_row";
 /// Fixed reason word: the pipeline's descriptor rows name no colour format.
@@ -7421,6 +7434,23 @@ pub const FRAGMENT_REASON_NO_VERTEX_WINDOW: &str = "no_vertex_window";
 pub const FRAGMENT_REASON_SHORT_WINDOW: &str = "short_window";
 /// Fixed reason word: the fragment stage's own inputs have no producer yet.
 pub const FRAGMENT_REASON_NO_STAGE_PRODUCER: &str = "no_fragment_stage_producer";
+/// Fixed reason word: the stage declares no root parameter at all, so the host
+/// binds no `buffer(2)` for it (an explicit zero, not an unmeasured value).
+pub const FRAGMENT_REASON_NO_DECLARED_PARAMETER: &str = "no_declared_parameter";
+/// Fixed reason word: the pixel program's translation summary is produced by
+/// the native-Metal PSO path (`victory-gpu`), which this host does not read; no
+/// pixel-program fact (write mask, stage-in/texture/constant reads) is stated
+/// here rather than invented from the argument buffer.
+pub const FRAGMENT_REASON_NO_PIXEL_SUMMARY: &str = "no_pixel_summary_producer";
+/// Fixed reason word: the colour/position/UV attributes do not share one
+/// vertex slot, so one element stride cannot decode them together.
+pub const FRAGMENT_REASON_CROSS_SLOT: &str = "cross_slot_attributes";
+/// Fixed reason word: no vertex buffer is bound to the colour attribute's slot.
+pub const FRAGMENT_REASON_NO_BUFFER: &str = "no_buffer";
+/// Fixed reason word: the colour slot's draw-time stride is zero.
+pub const FRAGMENT_REASON_NO_STRIDE: &str = "no_stride";
+/// Fixed reason word: the bound vertex window could not be read.
+pub const FRAGMENT_REASON_UNREADABLE: &str = "unreadable";
 
 /// The colour blend/output state one draw was encoded with.
 ///
@@ -7700,32 +7730,100 @@ pub fn decode_vertex_window(
     window
 }
 
-/// The fragment stage's own inputs, as a producer measures them.
+/// The fragment stage's own `buffer(2)` window as one scan measures it.
 ///
-/// Every field is a count, a mask or a flag read from the stage's argument
-/// buffer and its translated program; no word value or byte is retained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FragmentStageInputs {
+/// Every field is a count read from the bytes the host is about to upload; no
+/// word value is retained. `source` names the seam and `reason` is
+/// [`FRAGMENT_REASON_NONE`] exactly when the scan ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentArgBufInputs {
     /// Non-zero 4-byte words in the stage's `buffer(2)` window.
-    pub argbuf_nonzero_words: u32,
+    pub nonzero_words: u32,
     /// Words that window scan covered.
-    pub argbuf_scan_words: u32,
+    pub scan_words: u32,
     /// Bytes the argument buffer occupied.
-    pub argbuf_total_bytes: u32,
-    /// Textures the stage bound.
+    pub total_bytes: u32,
+    /// Texture/`SRV` descriptor tables the stage's layout declares.
     pub textures: u32,
-    /// Samplers the stage bound.
+    /// Sampler descriptor tables the stage's layout declares.
     pub samplers: u32,
-    /// `SV_Target0` write mask of the pixel program (`0` = writes nothing).
-    pub written_mask: u8,
-    /// Whether the program reads an interpolated `stage_in` value.
-    pub reads_stage_in: bool,
-    /// Whether the program samples a texture.
-    pub reads_texture: bool,
-    /// Whether the program reads a constant buffer.
-    pub reads_constant_buffer: bool,
     /// What measured these values.
     pub source: &'static str,
+    /// Fixed reason word: [`FRAGMENT_REASON_NONE`] when the scan ran.
+    pub reason: &'static str,
+}
+
+impl Default for FragmentArgBufInputs {
+    fn default() -> Self {
+        Self {
+            nonzero_words: 0,
+            scan_words: 0,
+            total_bytes: 0,
+            textures: 0,
+            samplers: 0,
+            source: FRAGMENT_SOURCE_NOT_WIRED,
+            reason: FRAGMENT_REASON_NO_STAGE_PRODUCER,
+        }
+    }
+}
+
+/// The fragment stage's own inputs, as a producer measures them.
+///
+/// The argument buffer and the pixel program are separate links, so they are
+/// separate fields: a boot whose stage scan ran but whose pixel summary is
+/// unreachable publishes the scan's numbers and the summary's named reason
+/// together, never one number standing in for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentStageInputs {
+    /// The stage's own `buffer(2)` scan, when a producer measured it.
+    pub argbuf: Option<FragmentArgBufInputs>,
+    /// `SV_Target0` write mask of the pixel program, when a producer stated it.
+    pub written_mask: Option<u8>,
+    /// Whether the pixel program writes `SV_Target0` (`written_mask != 0`).
+    pub writes_target0: Option<bool>,
+    /// Whether the program reads an interpolated `stage_in` value.
+    pub reads_stage_in: Option<bool>,
+    /// Whether the program samples a texture.
+    pub reads_texture: Option<bool>,
+    /// Whether the program reads a constant buffer.
+    pub reads_constant_buffer: Option<bool>,
+    /// Fixed reason word for the absent argument buffer.
+    pub argbuf_reason: &'static str,
+    /// Fixed reason word for the absent pixel-program facts.
+    pub program_reason: &'static str,
+}
+
+impl Default for FragmentStageInputs {
+    fn default() -> Self {
+        Self {
+            argbuf: None,
+            written_mask: None,
+            writes_target0: None,
+            reads_stage_in: None,
+            reads_texture: None,
+            reads_constant_buffer: None,
+            // A default row measured nothing, and its reasons say so; an empty
+            // word would look like an unset field rather than a named seam.
+            argbuf_reason: FRAGMENT_REASON_NO_STAGE_PRODUCER,
+            program_reason: FRAGMENT_REASON_NO_PIXEL_SUMMARY,
+        }
+    }
+}
+
+impl FragmentStageInputs {
+    /// A stage whose `buffer(2)` scan ran and whose pixel program is unstated.
+    ///
+    /// The one constructor the device-side producer uses: the scan is a
+    /// measurement of the bytes the host uploads, the pixel program's own facts
+    /// live in a producer this host cannot reach, and the reason names it.
+    pub fn from_argbuf(argbuf: FragmentArgBufInputs) -> Self {
+        Self {
+            argbuf: Some(argbuf),
+            argbuf_reason: argbuf.reason,
+            program_reason: FRAGMENT_REASON_NO_PIXEL_SUMMARY,
+            ..Self::default()
+        }
+    }
 }
 
 /// One row of the fragment probe: one drawing pipeline.
@@ -7737,6 +7835,10 @@ pub struct FragmentProbeRow {
     /// built with, when a producer noted it. This is the compiled side of the
     /// comparison and the only place its factors are published.
     pub compiled_blend: Option<FragmentBlendFactors>,
+    /// Fixed reason word when a producer read the pipeline's own state and it
+    /// carries no attachment blend state at all (blending compiled off). A
+    /// measurement of absence, never a substitute for one.
+    pub compiled_blend_absent: Option<&'static str>,
     /// The two facts the encode-time draw probe republishes when no compiled
     /// state was noted: `(blend_enabled, MTLColorWriteMask)` of the state the
     /// draw encoded with. Its factors are never published from here, because
@@ -7761,6 +7863,7 @@ pub struct FragmentProbeRow {
 struct FragmentProbeSlot {
     pipeline_id: u64,
     encoded_blend: Option<FragmentBlendFactors>,
+    encoded_blend_absent: Option<&'static str>,
     declared_blend: Option<FragmentBlendFactors>,
     declared_draws: u64,
     declared_conflict: bool,
@@ -7861,6 +7964,51 @@ pub fn note_fragment_vertex_window(
     });
 }
 
+/// Records that one draw could not hand the probe a vertex window, and why.
+///
+/// The stride the decode would have used is published when it is known (`0` is
+/// `null`), so a row can distinguish "the slot has no draw-time stride" from
+/// "the producer never reached the stream". `reason` is one of the fixed
+/// `FRAGMENT_REASON_*` words and names the seam that stopped the decode.
+pub fn note_fragment_vertex_window_absent(
+    pipeline_id: u64,
+    stride: u32,
+    reason: &'static str,
+) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let window = FragmentVertexWindow {
+        offsets: VertexAttributeOffsets {
+            stride,
+            ..VertexAttributeOffsets::default()
+        },
+        source: FRAGMENT_SOURCE_NOT_WIRED,
+        reason,
+        ..FragmentVertexWindow::default()
+    };
+    let mut log = fragment_probe_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = log
+        .rows
+        .iter_mut()
+        .find(|slot| slot.pipeline_id == pipeline_id)
+    {
+        slot.vertex = Some(window);
+        return;
+    }
+    if log.rows.len() >= MAX_FRAGMENT_PROBE_ROWS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(FragmentProbeSlot {
+        pipeline_id,
+        vertex: Some(window),
+        ..FragmentProbeSlot::default()
+    });
+}
+
 /// Records the blend/output state one pipeline's descriptor was actually built
 /// with.
 ///
@@ -7894,6 +8042,38 @@ pub fn note_pipeline_blend(pipeline_id: u64, state: &crate::wire_v3::BlendState)
     log.rows.push(FragmentProbeSlot {
         pipeline_id,
         encoded_blend: Some(factors),
+        ..FragmentProbeSlot::default()
+    });
+}
+
+/// Records that a pipeline was read and carries no attachment blend state.
+///
+/// A graphics pipeline keyed on an encode state that names no blend attachment
+/// was compiled with blending off; that is a measurement, and the row publishes
+/// the reason word instead of `no_encoded_state` so "the state was read and
+/// says none" is never confused with "no producer looked".
+pub fn note_pipeline_blend_absent(pipeline_id: u64, reason: &'static str) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let mut log = fragment_probe_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = log
+        .rows
+        .iter_mut()
+        .find(|slot| slot.pipeline_id == pipeline_id)
+    {
+        slot.encoded_blend_absent = Some(reason);
+        return;
+    }
+    if log.rows.len() >= MAX_FRAGMENT_PROBE_ROWS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(FragmentProbeSlot {
+        pipeline_id,
+        encoded_blend_absent: Some(reason),
         ..FragmentProbeSlot::default()
     });
 }
@@ -7982,14 +8162,25 @@ fn fragment_blend_members(row: &FragmentProbeRow) -> String {
             "null".to_string(),
             "null".to_string(),
             "null".to_string(),
-            FRAGMENT_REASON_NO_COMPILED_BLEND,
+            row.compiled_blend_absent
+                .unwrap_or(FRAGMENT_REASON_NO_COMPILED_BLEND),
         ),
     };
     let known = enabled != "null";
     let encoded_reason = if known {
         FRAGMENT_REASON_NONE
     } else {
-        FRAGMENT_REASON_NO_ENCODED_STATE
+        // A pipeline whose own state was read and carries no blend state says
+        // so; only a row nobody reached keeps `no_encoded_state`.
+        row.compiled_blend_absent
+            .unwrap_or(FRAGMENT_REASON_NO_ENCODED_STATE)
+    };
+    // Both sides of the comparison are measurements: the state the pipeline was
+    // compiled with and the guest's declaration. A row can only mark a mismatch
+    // when both exist; `null` says one side is unmeasured.
+    let mismatch = match (row.compiled_blend, row.declared_blend) {
+        (Some(compiled), Some(declared)) => Some(compiled != declared),
+        _ => None,
     };
     let declared_enabled = match row.declared_blend {
         Some(state) => state.enabled.to_string(),
@@ -7998,7 +8189,7 @@ fn fragment_blend_members(row: &FragmentProbeRow) -> String {
     format!(
         "\"blend\": {{\"known\": {}, \"enabled\": {}, \"mask_mtl\": {}, \
          \"factors\": {}, \"factors_reason\": \"{}\", \
-         \"source\": \"{}\", \"reason\": \"{}\"}}, \
+         \"source\": \"{}\", \"reason\": \"{}\", \"mismatch\": {}}}, \
          \"declared_blend\": {}",
         known,
         enabled,
@@ -8007,13 +8198,14 @@ fn fragment_blend_members(row: &FragmentProbeRow) -> String {
         factors_reason,
         FRAGMENT_SOURCE_ENCODED,
         encoded_reason,
+        mismatch.map_or_else(|| "null".to_string(), |mismatch| mismatch.to_string()),
         match row.declared_blend {
             Some(state) => format!(
                 "{{\"known\": true, \"enabled\": {declared_enabled}, \
                  \"src_rgb\": \"{}\", \"dst_rgb\": \"{}\", \"rgb_op\": \"{}\", \
                  \"src_alpha\": \"{}\", \"dst_alpha\": \"{}\", \"alpha_op\": \"{}\", \
                  \"write_mask\": {}, \"draws\": {}, \"conflict\": {}, \
-                 \"source\": \"{}\", \"reason\": \"{}\"}}",
+                 \"source\": \"{}\", \"checked\": \"{}\", \"reason\": \"{}\"}}",
                 state.src_rgb,
                 state.dst_rgb,
                 state.rgb_op,
@@ -8024,6 +8216,7 @@ fn fragment_blend_members(row: &FragmentProbeRow) -> String {
                 row.declared_draws,
                 row.declared_conflict,
                 FRAGMENT_SOURCE_WIRE,
+                FRAGMENT_DECLARED_CHECKED,
                 FRAGMENT_REASON_NONE,
             ),
             None => format!(
@@ -8031,8 +8224,11 @@ fn fragment_blend_members(row: &FragmentProbeRow) -> String {
                  \"dst_rgb\": null, \"rgb_op\": null, \"src_alpha\": null, \
                  \"dst_alpha\": null, \"alpha_op\": null, \"write_mask\": null, \
                  \"draws\": {}, \"conflict\": false, \"source\": \"{}\", \
-                 \"reason\": \"{}\"}}",
-                row.declared_draws, FRAGMENT_SOURCE_WIRE, FRAGMENT_REASON_NO_WIRE_BLEND,
+                 \"checked\": \"{}\", \"reason\": \"{}\"}}",
+                row.declared_draws,
+                FRAGMENT_SOURCE_WIRE,
+                FRAGMENT_DECLARED_CHECKED,
+                FRAGMENT_REASON_NO_WIRE_BLEND,
             ),
         }
     )
@@ -8112,6 +8308,19 @@ fn fragment_vertex_members(
             FRAGMENT_SOURCE_EXTENTS,
             FRAGMENT_REASON_NONE,
         ),
+        // A producer reached the stream and the decode produced nothing: the
+        // exact reason it recorded is republished, so an absent window is never
+        // read as a zero extent.
+        (None, None) if window.is_some() => {
+            let window = window.expect("guarded by is_some");
+            (
+                "null".to_string(),
+                "null".to_string(),
+                "0".to_string(),
+                window.source,
+                window.reason,
+            )
+        }
         (None, None) => (
             "null".to_string(),
             "null".to_string(),
@@ -8142,14 +8351,16 @@ fn fragment_vertex_members(
             "none"
         });
     let stride = window
-        .map(|window| window.offsets.stride.to_string())
+        .map(|window| window.offsets.stride)
+        .filter(|stride| *stride > 0)
+        .map(|stride| stride.to_string())
         .or_else(|| {
             probe
                 .and_then(|probe| probe.effective_wire_stride)
                 .map(|stride| stride.to_string())
         });
-    let samples = match window {
-        Some(window) => format!(
+    let samples = match (decoded, window) {
+        (Some(window), _) => format!(
             "{{\"vertices\": {}, \"finite\": {}, \
              \"color\": {}, \"position\": {}, \"uv\": {}, \
              \"source\": \"{}\", \"reason\": \"{}\"}}",
@@ -8161,7 +8372,16 @@ fn fragment_vertex_members(
             window.source,
             window.reason,
         ),
-        None => format!(
+        // A producer reached the stream but decoded no vertex: the matrices stay
+        // `null` so four zeros can never be read as a measured black, and the
+        // recorded reason is republished.
+        (None, Some(window)) => format!(
+            "{{\"vertices\": 0, \"finite\": false, \
+             \"color\": null, \"position\": null, \"uv\": null, \
+             \"source\": \"{}\", \"reason\": \"{}\"}}",
+            window.source, window.reason,
+        ),
+        (None, None) => format!(
             "{{\"vertices\": 0, \"finite\": false, \
              \"color\": null, \"position\": null, \"uv\": null, \
              \"source\": \"{}\", \"reason\": \"{}\"}}",
@@ -8186,36 +8406,76 @@ fn fragment_vertex_members(
 }
 
 /// One row's fragment-stage object.
+///
+/// The argument buffer and the pixel program are published separately: the
+/// scan of the bytes the host uploads is a measurement, while the program's own
+/// write/read facts come from a producer this host may not reach. An absent
+/// pair of numbers keeps its named reason instead of a zero.
 fn fragment_stage_members(stage: Option<FragmentStageInputs>) -> String {
+    let flag = |value: Option<bool>| {
+        value.map_or_else(|| "null".to_string(), |value| value.to_string())
+    };
     match stage {
-        Some(stage) => format!(
-            "\"fragment\": {{\"argbuf_nonzero_words\": {}, \
-             \"argbuf_scan_words\": {}, \
-             \"argbuf_total_bytes\": {}, \"textures\": {}, \"samplers\": {}, \
-             \"written_mask\": {}, \"writes_target0\": {}, \
-             \"reads_stage_in\": {}, \"reads_texture\": {}, \
-             \"reads_constant_buffer\": {}, \"source\": \"{}\", \"reason\": \"{}\"}}",
-            stage.argbuf_nonzero_words,
-            stage.argbuf_scan_words,
-            stage.argbuf_total_bytes,
-            stage.textures,
-            stage.samplers,
-            stage.written_mask,
-            stage.written_mask != 0,
-            stage.reads_stage_in,
-            stage.reads_texture,
-            stage.reads_constant_buffer,
-            stage.source,
-            FRAGMENT_REASON_NONE,
-        ),
+        Some(stage) => {
+            let (nonzero, scan, total, textures, samplers, source, argbuf_reason) =
+                match stage.argbuf {
+                    Some(argbuf) => (
+                        argbuf.nonzero_words.to_string(),
+                        argbuf.scan_words.to_string(),
+                        argbuf.total_bytes.to_string(),
+                        argbuf.textures.to_string(),
+                        argbuf.samplers.to_string(),
+                        argbuf.source,
+                        argbuf.reason,
+                    ),
+                    None => (
+                        "null".to_string(),
+                        "null".to_string(),
+                        "null".to_string(),
+                        "null".to_string(),
+                        "null".to_string(),
+                        FRAGMENT_SOURCE_NOT_WIRED,
+                        stage.argbuf_reason,
+                    ),
+                };
+            format!(
+                "\"fragment\": {{\"argbuf_nonzero_words\": {}, \
+                 \"argbuf_scan_words\": {}, \"argbuf_total_bytes\": {}, \
+                 \"textures\": {}, \"samplers\": {}, \
+                 \"written_mask\": {}, \"writes_target0\": {}, \
+                 \"reads_stage_in\": {}, \"reads_texture\": {}, \
+                 \"reads_constant_buffer\": {}, \"source\": \"{}\", \"reason\": \"{}\", \
+                 \"argbuf_reason\": \"{}\", \"program_reason\": \"{}\"}}",
+                nonzero,
+                scan,
+                total,
+                textures,
+                samplers,
+                stage
+                    .written_mask
+                    .map_or_else(|| "null".to_string(), |mask| mask.to_string()),
+                flag(stage.writes_target0),
+                flag(stage.reads_stage_in),
+                flag(stage.reads_texture),
+                flag(stage.reads_constant_buffer),
+                source,
+                argbuf_reason,
+                argbuf_reason,
+                stage.program_reason,
+            )
+        }
         None => format!(
             "\"fragment\": {{\"argbuf_nonzero_words\": null, \
              \"argbuf_scan_words\": null, \"argbuf_total_bytes\": null, \
              \"textures\": null, \"samplers\": null, \"written_mask\": null, \
              \"writes_target0\": null, \"reads_stage_in\": null, \
              \"reads_texture\": null, \"reads_constant_buffer\": null, \
-             \"source\": \"{}\", \"reason\": \"{}\"}}",
-            FRAGMENT_SOURCE_NOT_WIRED, FRAGMENT_REASON_NO_STAGE_PRODUCER,
+             \"source\": \"{}\", \"reason\": \"{}\", \
+             \"argbuf_reason\": \"{}\", \"program_reason\": \"{}\"}}",
+            FRAGMENT_SOURCE_NOT_WIRED,
+            FRAGMENT_REASON_NO_STAGE_PRODUCER,
+            FRAGMENT_REASON_NO_STAGE_PRODUCER,
+            FRAGMENT_REASON_NO_STAGE_PRODUCER,
         ),
     }
 }
@@ -8338,9 +8598,15 @@ fn fragment_row_line(row: &FragmentProbeRow) -> String {
         .unwrap_or_else(|| "null".to_string());
     let (argbuf_words, textures, writes_target) = match row.stage {
         Some(stage) => (
-            stage.argbuf_nonzero_words.to_string(),
-            stage.textures.to_string(),
-            u8::from(stage.written_mask != 0).to_string(),
+            stage
+                .argbuf
+                .map_or_else(|| "null".to_string(), |argbuf| argbuf.nonzero_words.to_string()),
+            stage
+                .argbuf
+                .map_or_else(|| "null".to_string(), |argbuf| argbuf.textures.to_string()),
+            stage
+                .writes_target0
+                .map_or_else(|| "null".to_string(), |writes| u8::from(writes).to_string()),
         ),
         None => ("null".to_string(), "null".to_string(), "null".to_string()),
     };
@@ -8382,6 +8648,7 @@ pub fn fragment_probe_member() -> String {
                 .map(|slot| FragmentProbeSlot {
                     pipeline_id: slot.pipeline_id,
                     encoded_blend: slot.encoded_blend,
+                    encoded_blend_absent: slot.encoded_blend_absent,
                     declared_blend: slot.declared_blend,
                     declared_draws: slot.declared_draws,
                     declared_conflict: slot.declared_conflict,
@@ -8407,6 +8674,7 @@ pub fn fragment_probe_member() -> String {
             FragmentProbeRow {
                 pipeline_id: *id,
                 compiled_blend: None,
+                compiled_blend_absent: None,
                 encoded_state: None,
                 declared_blend: slot.and_then(|slot| slot.declared_blend),
                 declared_draws: slot.map_or(0, |slot| slot.declared_draws),
@@ -8431,6 +8699,10 @@ pub fn fragment_probe_member() -> String {
                 .find(|slot| slot.pipeline_id == row.pipeline_id)
                 .and_then(|slot| slot.encoded_blend);
             if row.compiled_blend.is_none() {
+                row.compiled_blend_absent = slots
+                    .iter()
+                    .find(|slot| slot.pipeline_id == row.pipeline_id)
+                    .and_then(|slot| slot.encoded_blend_absent);
                 let probe = probes.iter().find(|(id, _)| *id == row.pipeline_id);
                 row.encoded_state = probe
                     .and_then(|(_, probe)| probe.state)
@@ -12786,6 +13058,172 @@ mod draw_probe_publish_tests {
         reset_fragment_probe();
         draw_probe::reset();
         crate::macos::device::reset_pipeline_pass_compatibility();
+        reset_censuses();
+    }
+
+    /// The compiled and declared states are two measurements, so the row marks
+    /// a disagreement between them and leaves the flag `null` while one side is
+    /// unmeasured.
+    #[test]
+    fn the_compiled_and_declared_states_are_compared() {
+        use crate::wire_v3::{BlendAttachment, BlendFactor, BlendOperation, BlendState};
+        reset_censuses();
+        draw_probe::reset();
+        reset_fragment_probe();
+        let compiled = BlendState {
+            independent_blend: false,
+            alpha_to_coverage: false,
+            attachments: vec![BlendAttachment {
+                enable: true,
+                src_color: BlendFactor::SrcAlpha,
+                dst_color: BlendFactor::InvSrcAlpha,
+                color_op: BlendOperation::Add,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::Zero,
+                alpha_op: BlendOperation::Add,
+                write_mask: 0x0F,
+            }],
+        };
+        let declared = |enabled: bool, mask: u8| FragmentBlendFactors {
+            enabled,
+            src_rgb: "one",
+            dst_rgb: "zero",
+            write_mask: mask,
+            ..FragmentBlendFactors::default()
+        };
+
+        // Only the compiled side: no comparison is possible yet.
+        note_pipeline_blend(2, &compiled);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"factors_reason\": \"none\""), "{row}");
+        assert!(row.contains("\"mismatch\": null"), "{row}");
+        assert!(row.contains("\"checked\": \"SetBlendState\""), "{row}");
+
+        // A declaration that disagrees with the compiled state is a mismatch.
+        note_declared_blend(2, declared(false, 0x0F), 7);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"mismatch\": true"), "{row}");
+
+        // The same factors on both sides: measured and equal.
+        note_declared_blend(
+            2,
+            FragmentBlendFactors {
+                enabled: true,
+                src_rgb: "src_alpha",
+                dst_rgb: "inv_src_alpha",
+                ..FragmentBlendFactors::default()
+            },
+            1,
+        );
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"mismatch\": false"), "{row}");
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// A pipeline whose own state was read and carries no blend attachment is a
+    /// measurement of absence: the row names it instead of `no_encoded_state`.
+    #[test]
+    fn a_pipeline_without_a_blend_state_names_the_measurement() {
+        reset_censuses();
+        draw_probe::reset();
+        reset_fragment_probe();
+        note_pipeline_blend_absent(2, FRAGMENT_REASON_NO_PIPELINE_BLEND);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"known\": false"), "{row}");
+        assert!(
+            row.contains("\"reason\": \"no_blend_state_in_pipeline\""),
+            "{row}"
+        );
+        assert!(
+            row.contains("\"factors_reason\": \"no_blend_state_in_pipeline\""),
+            "{row}"
+        );
+        assert!(row.contains("\"mismatch\": null"), "{row}");
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// An absent vertex window publishes the stride the decode would have used
+    /// and the exact reason, never four zeros dressed as a measurement.
+    #[test]
+    fn an_absent_vertex_window_names_its_reason_and_stride() {
+        reset_censuses();
+        draw_probe::reset();
+        reset_fragment_probe();
+        note_fragment_vertex_window_absent(2, 24, FRAGMENT_REASON_UNREADABLE);
+        let member = fragment_probe_member();
+        assert_structural_json(&member);
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"stride\": 24"), "{row}");
+        assert!(row.contains("\"color_min\": null"), "{row}");
+        assert!(row.contains("\"color_max\": null"), "{row}");
+        assert!(row.contains("\"color_reason\": \"unreadable\""), "{row}");
+        assert!(
+            row.contains(
+                "\"samples\": {\"vertices\": 0, \"finite\": false, \"color\": null, \
+                 \"position\": null, \"uv\": null, \"source\": \"not_wired\", \
+                 \"reason\": \"unreadable\"}"
+            ),
+            "{row}"
+        );
+        // No stride means no stride: the member is `null`, not `0`.
+        note_fragment_vertex_window_absent(3, 0, FRAGMENT_REASON_NO_STRIDE);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 3);
+        assert!(row.contains("\"stride\": null"), "{row}");
+        assert!(row.contains("\"reason\": \"no_stride\""), "{row}");
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// The fragment stage's own argument buffer is a measurement beside the
+    /// pixel program's named absence: the numbers are the scan's, and every
+    /// program fact stays `null` with the seam that refused it.
+    #[test]
+    fn the_fragment_argument_buffer_is_published_beside_a_named_pixel_reason() {
+        reset_censuses();
+        draw_probe::reset();
+        reset_fragment_probe();
+        note_fragment_stage_inputs(
+            2,
+            FragmentStageInputs::from_argbuf(FragmentArgBufInputs {
+                nonzero_words: 3,
+                scan_words: 6,
+                total_bytes: 24,
+                textures: 1,
+                samplers: 1,
+                source: FRAGMENT_SOURCE_ARGBUF,
+                reason: FRAGMENT_REASON_NONE,
+            }),
+        );
+        let member = fragment_probe_member();
+        assert_structural_json(&member);
+        let row = census_row(&member, 2);
+        for expected in [
+            "\"argbuf_nonzero_words\": 3",
+            "\"argbuf_scan_words\": 6",
+            "\"argbuf_total_bytes\": 24",
+            "\"textures\": 1",
+            "\"samplers\": 1",
+            "\"written_mask\": null",
+            "\"writes_target0\": null",
+            "\"reads_stage_in\": null",
+            "\"source\": \"fragment_argument_buffer\"",
+            "\"reason\": \"none\"",
+            "\"program_reason\": \"no_pixel_summary_producer\"",
+        ] {
+            assert!(row.contains(expected), "{expected} missing from {row}");
+        }
+        reset_fragment_probe();
+        draw_probe::reset();
         reset_censuses();
     }
 

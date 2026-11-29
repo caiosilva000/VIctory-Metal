@@ -4759,6 +4759,136 @@ fn vertex_format_word(format: crate::macos::vertex_layout::VertexFormat) -> &'st
     }
 }
 
+/// `MTLVertexFormatUChar4Normalized`: the colour attribute the probe decodes.
+const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED: usize = 9;
+/// `MTLVertexFormatFloat3`.
+const MTL_VERTEX_FORMAT_FLOAT3: usize = 30;
+/// `MTLVertexFormatFloat2`.
+const MTL_VERTEX_FORMAT_FLOAT2: usize = 29;
+
+/// The colour slot and attribute offsets the fragment probe's decode needs.
+///
+/// Pure classification of one installed `MTLVertexDescriptor`: it finds the
+/// `uchar_norm4` colour, the `float3` position and the `float2` UV, and refuses
+/// with the exact reason word when one is missing or when they do not share one
+/// slot (one element stride decodes one element layout). The stride is left `0`;
+/// the caller resolves it against the draw's own binding.
+fn fragment_vertex_offsets(
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+) -> Result<(u8, trace::VertexAttributeOffsets), &'static str> {
+    let Some(layout) = layout else {
+        return Err(trace::FRAGMENT_REASON_NO_LAYOUT);
+    };
+    let attributes = layout.attributes();
+    let color = attributes
+        .iter()
+        .find(|attribute| attribute.format.mtl_format() == MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED)
+        .ok_or(trace::FRAGMENT_REASON_NO_COLOUR_ATTRIBUTE)?;
+    let position = attributes
+        .iter()
+        .find(|attribute| attribute.format.mtl_format() == MTL_VERTEX_FORMAT_FLOAT3)
+        .ok_or(trace::FRAGMENT_REASON_NO_LAYOUT)?;
+    let uv = attributes
+        .iter()
+        .find(|attribute| attribute.format.mtl_format() == MTL_VERTEX_FORMAT_FLOAT2)
+        .ok_or(trace::FRAGMENT_REASON_NO_LAYOUT)?;
+    if position.buffer_index != color.buffer_index || uv.buffer_index != color.buffer_index {
+        return Err(trace::FRAGMENT_REASON_CROSS_SLOT);
+    }
+    Ok((
+        color.buffer_index,
+        trace::VertexAttributeOffsets {
+            stride: 0,
+            color: Some(color.offset),
+            position: Some(position.offset),
+            uv: Some(uv.offset),
+        },
+    ))
+}
+
+/// Publishes the fragment probe's decode of one draw's first vertex window.
+///
+/// `first_vertex` is the buffer-relative element the draw's first primitive
+/// reads. The decode uses exactly one stride: the slot's installed stride for a
+/// fixed slot, and the draw-time wire stride for a dynamic one (the pitch Metal
+/// actually fetches with). When any link is missing, the row gets the named
+/// reason instead of four invented zeros:
+///
+/// * `no_buffer` — no vertex buffer is bound to the colour slot,
+/// * `no_stride` — that slot's draw-time stride is zero,
+/// * `no_colour_attribute` — the installed descriptor declares no `uchar_norm4`,
+/// * `cross_slot_attributes` — colour/position/UV live in different slots,
+/// * `no_attribute_layout` — one of the three is not the format the decode reads,
+/// * `unreadable` — the bounded window is not CPU-readable.
+///
+/// Only numbers derived from those bytes are retained; the bytes themselves are
+/// dropped before anything is published.
+fn note_fragment_vertex_probe(
+    pipeline_id: u64,
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    vertex_buffers: &[ProbeVertexBuffer],
+    first_vertex: usize,
+) {
+    if !trace::enabled() || pipeline_id == 0 {
+        return;
+    }
+    let (color_slot, mut offsets) = match fragment_vertex_offsets(layout) {
+        Ok(found) => found,
+        Err(reason) => {
+            trace::note_fragment_vertex_window_absent(pipeline_id, 0, reason);
+            return;
+        }
+    };
+    let layout = layout.expect("a classified layout is present");
+    let Some(bound) = vertex_buffers
+        .iter()
+        .find(|bound| bound.slot == usize::from(color_slot))
+    else {
+        trace::note_fragment_vertex_window_absent(
+            pipeline_id,
+            0,
+            trace::FRAGMENT_REASON_NO_BUFFER,
+        );
+        return;
+    };
+    // A dynamic slot installs no stride; the draw's own binding is the only
+    // authoritative pitch. A fixed slot's installed stride is what Metal
+    // fetches with.
+    let stride = if layout.is_dynamic_slot(color_slot) {
+        bound.stride
+    } else {
+        layout
+            .slots()
+            .iter()
+            .find(|slot| slot.buffer_index == color_slot)
+            .map_or(0, |slot| slot.stride)
+    };
+    if stride == 0 {
+        trace::note_fragment_vertex_window_absent(
+            pipeline_id,
+            0,
+            trace::FRAGMENT_REASON_NO_STRIDE,
+        );
+        return;
+    }
+    offsets.stride = stride;
+    let window = (stride as usize).checked_mul(trace::FRAGMENT_PROBE_VERTEX_SAMPLES);
+    let start = first_vertex
+        .checked_mul(stride as usize)
+        .and_then(|at| at.checked_add(bound.offset));
+    let bytes = window
+        .zip(start)
+        .and_then(|(window, start)| copy_readable_bytes(bound.buffer, start, window));
+    match bytes {
+        Some(bytes) => trace::note_fragment_vertex_window(pipeline_id, &bytes, &offsets),
+        None => trace::note_fragment_vertex_window_absent(
+            pipeline_id,
+            stride,
+            trace::FRAGMENT_REASON_UNREADABLE,
+        ),
+    }
+}
+
 /// Records the `MTLVertexDescriptor` a pipeline installs, through the shared
 /// numeric draw-probe contract.
 fn note_vmvd_layout(pipeline_id: u64, layout: &crate::macos::vertex_layout::VertexLayout) {
@@ -5199,6 +5329,15 @@ fn note_indexed_draw_probe(
             (vertex >= 0).then_some(vertex as usize)
         })
         .collect();
+    // Cycle 31: the fragment probe reads the same bound stream the extent
+    // decode reads, so the fourth link of the colour chain ("the vertices are
+    // literally black" versus "colour is lost later") is measured here too.
+    note_fragment_vertex_probe(
+        pipeline_id,
+        layout,
+        vertex_buffers,
+        absolute.first().copied().unwrap_or(0),
+    );
     let mut report = ProbeVertexDecode {
         pipeline_id,
         position_index: None,
@@ -10097,6 +10236,24 @@ fn settle_fragment_source_drops(
     summary.fragment_source_drop_reason = reason;
 }
 
+/// The fragment stage's inputs when no argument buffer could be scanned.
+///
+/// `reason` names why (`no_declared_parameter` for a stage that sets nothing,
+/// `unreadable` for a scan that could not run). The numbers are an explicit
+/// zero only for the first case; every other reason leaves the same zeros but
+/// the row's `argbuf_reason` says they are not a measurement.
+fn fragment_stage_inputs_unmeasured(
+    reason: &'static str,
+) -> crate::macos::trace::FragmentStageInputs {
+    crate::macos::trace::FragmentStageInputs::from_argbuf(
+        crate::macos::trace::FragmentArgBufInputs {
+            source: crate::macos::trace::FRAGMENT_SOURCE_ARGBUF,
+            reason,
+            ..crate::macos::trace::FragmentArgBufInputs::default()
+        },
+    )
+}
+
 fn flush_abi(
     transport: &DirectMetalTransport,
     state: &mut DeviceState,
@@ -10108,6 +10265,7 @@ fn flush_abi(
         Vec<(ShaderStage, usize, Vec<u8>)>,
         crate::macos::trace::AbiBindingSummary,
         Option<crate::macos::draw_probe::ArgBufWords>,
+        Option<crate::macos::trace::FragmentStageInputs>,
     ),
     PrepareAbort,
 > {
@@ -10121,6 +10279,11 @@ fn flush_abi(
     // path keeps its allocations.
     let trace_on = crate::macos::trace::enabled();
     let mut argbuf: Option<crate::macos::draw_probe::ArgBufWords> = None;
+    // Cycle 31: the peer scan of the fragment stage's own `buffer(2)`, published
+    // as `fragment_probe.fragment.argbuf_*`. `None` means the pipeline has no
+    // fragment stage at all; a stage that declares nothing publishes an explicit
+    // zero with a named reason.
+    let mut fragment_stage: Option<crate::macos::trace::FragmentStageInputs> = None;
     let mut summary = crate::macos::trace::AbiBindingSummary::default();
     // Declared shape and inert state are per draw even when the flush skips
     // allocating anything, so gate G5/G11 is observable on an empty layout.
@@ -10151,7 +10314,17 @@ fn flush_abi(
         {
             argbuf = Some(crate::macos::draw_probe::ArgBufWords::default());
         }
-        return Ok((buffers, bytes_ops, summary, argbuf));
+        // The same for the fragment stage, with the reason word that says the
+        // zeros are "this stage declares nothing", not "nobody looked".
+        if stages
+            .iter()
+            .any(|(stage, _)| *stage == ShaderStage::Fragment)
+        {
+            fragment_stage = Some(fragment_stage_inputs_unmeasured(
+                crate::macos::trace::FRAGMENT_REASON_NO_DECLARED_PARAMETER,
+            ));
+        }
+        return Ok((buffers, bytes_ops, summary, argbuf, fragment_stage));
     }
 
     // ADR-055: build the live page table once for this flush. A stage that
@@ -10588,6 +10761,73 @@ fn flush_abi(
                 u32::try_from(write).unwrap_or(u32::MAX),
             ));
         }
+        // Cycle 31: the peer scan for the fragment stage. The same bytes, the
+        // same bounded word scan and the same beginning-of-flush snapshot the
+        // vertex row uses, so the two rows are directly comparable. The counts
+        // of descriptor tables the layout declares tell a boot whether a stage
+        // that writes nothing had a texture to read at all.
+        if *stage == ShaderStage::Fragment && trace_on {
+            let slots: Vec<crate::macos::draw_probe::ArgBufSlot> = layout
+                .parameters()
+                .iter()
+                .enumerate()
+                .map(|(index, parameter)| crate::macos::draw_probe::ArgBufSlot {
+                    offset: u32::try_from(parameter.argument_offset()).unwrap_or(u32::MAX),
+                    size: u32::try_from(parameter.size()).unwrap_or(u32::MAX),
+                    bound: bound_per_stage[stage_index][index],
+                })
+                .collect();
+            let read = resources
+                .iter()
+                .filter(|(_, usage)| usage & MTL_RESOURCE_USAGE_READ != 0)
+                .count();
+            let write = resources
+                .iter()
+                .filter(|(_, usage)| usage & MTL_RESOURCE_USAGE_WRITE != 0)
+                .count();
+            let words = crate::macos::draw_probe::scan_argbuf(
+                builder.bytes(),
+                &slots,
+                &view_addresses,
+                u32::try_from(resources.len()).unwrap_or(u32::MAX),
+                u32::try_from(read).unwrap_or(u32::MAX),
+                u32::try_from(write).unwrap_or(u32::MAX),
+            );
+            let mut textures = 0u32;
+            let mut samplers = 0u32;
+            for parameter in layout.parameters() {
+                if let RootParameterKind::DescriptorTable(kind) = parameter.kind() {
+                    match kind {
+                        DescriptorTableKind::Texture
+                        | DescriptorTableKind::ShaderResourceView => {
+                            textures = textures.saturating_add(1);
+                        }
+                        DescriptorTableKind::Sampler => {
+                            samplers = samplers.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fragment_stage = Some(crate::macos::trace::FragmentStageInputs::from_argbuf(
+                crate::macos::trace::FragmentArgBufInputs {
+                    nonzero_words: words.nonzero_u32_words,
+                    scan_words: words.scan_words,
+                    total_bytes: words.total_bytes,
+                    textures,
+                    samplers,
+                    source: crate::macos::trace::FRAGMENT_SOURCE_ARGBUF,
+                    // A stage that declares nothing sets no `buffer(2)`; the
+                    // scan's zeros are then the shape of its layout, not a
+                    // window of argument-buffer words.
+                    reason: if layout.parameters().is_empty() {
+                        crate::macos::trace::FRAGMENT_REASON_NO_DECLARED_PARAMETER
+                    } else {
+                        crate::macos::trace::FRAGMENT_REASON_NONE
+                    },
+                },
+            ));
+        }
         let mut heap = None;
         let mut title_owned = Vec::new();
         if title_parameters > 0 {
@@ -10625,7 +10865,7 @@ fn flush_abi(
     }
     let bound = summary.fragment_texture_sources_bound;
     settle_fragment_source_drops(&mut summary, pending, bound);
-    Ok((buffers, bytes_ops, summary, argbuf))
+    Ok((buffers, bytes_ops, summary, argbuf, fragment_stage))
 }
 
 /// ADR-069: describes one bound fragment texture for the draw trace.
@@ -10832,7 +11072,8 @@ fn flush_render_abi(
     let stages = abi_render_stages(abi, mesh_family);
     // `flush_abi` keeps the ADR-058/ADR-060 empty-pending shortcut, but now
     // also fills the per-stage declared/inert counts before it takes it.
-    let (buffers, bytes_ops, summary, argbuf) = flush_abi(transport, state, &stages, pending)?;
+    let (buffers, bytes_ops, summary, argbuf, fragment_stage) =
+        flush_abi(transport, state, &stages, pending)?;
     for buffer in buffers {
         ops.push(PreparedRenderOp::ArgumentBuffer(buffer));
     }
@@ -10847,6 +11088,12 @@ fn flush_render_abi(
             && let Some(words) = argbuf
         {
             crate::macos::draw_probe::note_vertex_argbuf(pipeline_id, words);
+        }
+        // Cycle 31: the fragment stage's own `buffer(2)` scan, same rule.
+        if pipeline_id != 0
+            && let Some(stage) = fragment_stage
+        {
+            crate::macos::trace::note_fragment_stage_inputs(pipeline_id, stage);
         }
     }
     Ok(summary)
@@ -10871,7 +11118,7 @@ fn flush_compute_abi(
         .into_iter()
         .map(|(stage, layout)| (stage, layout.clone()))
         .collect();
-    let (buffers, bytes_ops, summary, _) = flush_abi(transport, state, &stages, pending)?;
+    let (buffers, bytes_ops, summary, _, _) = flush_abi(transport, state, &stages, pending)?;
     for buffer in buffers {
         ops.push(PreparedComputeOp::ArgumentBuffer(buffer));
     }
@@ -12154,6 +12401,17 @@ fn build_render_ops(
                         PipelineBlend::Legacy(graphics.blend_state()),
                     )?;
                     selected_blend = Some(graphics.blend_state().cloned());
+                    // Cycle 31: the state this pipeline was compiled with is
+                    // the only place its blend factors exist; the fragment
+                    // probe publishes it as the compiled side of the comparison.
+                    if let Some(blend) = graphics.blend_state() {
+                        trace::note_pipeline_blend(pipeline.pipeline_id, blend);
+                    } else {
+                        trace::note_pipeline_blend_absent(
+                            pipeline.pipeline_id,
+                            trace::FRAGMENT_REASON_NO_PIPELINE_BLEND,
+                        );
+                    }
                     state_raw = graphics.state_raw();
                     if !depth_overridden {
                         depth_state = graphics.depth_state_raw().map(DepthState::Borrowed);
@@ -12193,6 +12451,17 @@ fn build_render_ops(
                         probe_rasterizer = raster;
                     }
                     selected_blend = Some(None);
+                    // Cycle 31: a content-hashed pipeline bakes the attachment
+                    // blend state into its key, so `entry.state().blend` is
+                    // exactly what `MTLRenderPipelineState` compiled in.
+                    if let Some(blend) = entry.state().blend.as_ref() {
+                        trace::note_pipeline_blend(pipeline.pipeline_id, blend);
+                    } else {
+                        trace::note_pipeline_blend_absent(
+                            pipeline.pipeline_id,
+                            trace::FRAGMENT_REASON_NO_PIPELINE_BLEND,
+                        );
+                    }
                     state_raw = entry.raw();
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
@@ -12279,6 +12548,17 @@ fn build_render_ops(
                         PipelineBlend::Legacy(graphics.blend_state()),
                     )?;
                     selected_blend = Some(graphics.blend_state().cloned());
+                    // Cycle 31: the state this pipeline was compiled with is
+                    // the only place its blend factors exist; the fragment
+                    // probe publishes it as the compiled side of the comparison.
+                    if let Some(blend) = graphics.blend_state() {
+                        trace::note_pipeline_blend(pipeline.pipeline_id, blend);
+                    } else {
+                        trace::note_pipeline_blend_absent(
+                            pipeline.pipeline_id,
+                            trace::FRAGMENT_REASON_NO_PIPELINE_BLEND,
+                        );
+                    }
                     state_raw = graphics.state_raw();
                     if !depth_overridden {
                         depth_state = graphics.depth_state_raw().map(DepthState::Borrowed);
@@ -12318,6 +12598,17 @@ fn build_render_ops(
                         probe_rasterizer = raster;
                     }
                     selected_blend = Some(None);
+                    // Cycle 31: a content-hashed pipeline bakes the attachment
+                    // blend state into its key, so `entry.state().blend` is
+                    // exactly what `MTLRenderPipelineState` compiled in.
+                    if let Some(blend) = entry.state().blend.as_ref() {
+                        trace::note_pipeline_blend(pipeline.pipeline_id, blend);
+                    } else {
+                        trace::note_pipeline_blend_absent(
+                            pipeline.pipeline_id,
+                            trace::FRAGMENT_REASON_NO_PIPELINE_BLEND,
+                        );
+                    }
                     state_raw = entry.raw();
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
@@ -12984,6 +13275,12 @@ fn build_render_ops(
                     draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
                 );
                 note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
+                note_fragment_vertex_probe(
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    draw.start_vertex as usize,
+                );
                 note_draw_arguments(
                     current_pipeline_id,
                     draw.vertex_count,
@@ -13060,6 +13357,12 @@ fn build_render_ops(
                     draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
                 );
                 note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
+                note_fragment_vertex_probe(
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    draw.start_vertex as usize,
+                );
                 note_draw_arguments(
                     current_pipeline_id,
                     draw.vertex_count_per_instance,
@@ -21764,6 +22067,138 @@ mod vertex_decode_tests {
         let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
         let mantissa = ((bits >> 13) & 0x3FF) as u16;
         (sign | ((exponent as u16) << 10) | mantissa).to_le_bytes()
+    }
+}
+
+#[cfg(test)]
+mod fragment_vertex_probe_tests {
+    use super::{ProbeVertexBuffer, fragment_vertex_offsets, note_fragment_vertex_probe};
+    use crate::macos::vertex_layout::{VertexAttribute, VertexFormat};
+
+    fn format(group: u8, components: u8) -> VertexFormat {
+        VertexFormat::with_components(group, components).expect("a supported format")
+    }
+
+    fn attribute(index: u8, format: VertexFormat, offset: u32, buffer_index: u8) -> VertexAttribute {
+        VertexAttribute {
+            index,
+            format,
+            offset,
+            buffer_index,
+            stride: 24,
+        }
+    }
+
+    /// The colour/position/UV triple the probe decodes, all in slot 0.
+    fn probe_layout() -> crate::macos::vertex_layout::VertexLayout {
+        crate::macos::vertex_layout::VertexLayout::from_attributes(vec![
+            attribute(0, format(VertexFormat::FLOAT, 3), 0, 0),
+            attribute(1, format(VertexFormat::UNORM8, 4), 12, 0),
+            attribute(2, format(VertexFormat::FLOAT, 2), 16, 0),
+        ])
+        .expect("one 24-byte element")
+    }
+
+    /// The classify step names the colour slot and the three offsets; it leaves
+    /// the stride to the draw, which is the only side that knows a dynamic
+    /// slot's pitch.
+    #[test]
+    fn the_probe_classifies_the_colour_position_and_uv_offsets() {
+        let layout = probe_layout();
+        let (slot, offsets) = fragment_vertex_offsets(Some(&layout)).expect("a complete layout");
+        assert_eq!(slot, 0);
+        assert_eq!(offsets.stride, 0, "the draw supplies the stride");
+        assert_eq!(offsets.color, Some(12));
+        assert_eq!(offsets.position, Some(0));
+        assert_eq!(offsets.uv, Some(16));
+    }
+
+    /// Every absent link is a named refusal, never a fabricated layout: a
+    /// pipeline with no descriptor, no `uchar_norm4`, no `float3`/`float2` pair
+    /// or attributes split across slots all say exactly which one is missing.
+    #[test]
+    fn every_missing_link_names_its_reason() {
+        assert_eq!(
+            fragment_vertex_offsets(None),
+            Err(crate::macos::trace::FRAGMENT_REASON_NO_LAYOUT)
+        );
+
+        let no_colour = crate::macos::vertex_layout::VertexLayout::from_attributes(vec![
+            attribute(0, format(VertexFormat::FLOAT, 3), 0, 0),
+            attribute(2, format(VertexFormat::FLOAT, 2), 12, 0),
+        ])
+        .expect("position and UV only");
+        assert_eq!(
+            fragment_vertex_offsets(Some(&no_colour)),
+            Err(crate::macos::trace::FRAGMENT_REASON_NO_COLOUR_ATTRIBUTE)
+        );
+
+        // A `half2` position is not the `float3` the decode reads.
+        let half_position = crate::macos::vertex_layout::VertexLayout::from_attributes(vec![
+            attribute(0, format(VertexFormat::HALF, 2), 0, 0),
+            attribute(1, format(VertexFormat::UNORM8, 4), 4, 0),
+            attribute(2, format(VertexFormat::FLOAT, 2), 8, 0),
+        ])
+        .expect("a half2 position");
+        assert_eq!(
+            fragment_vertex_offsets(Some(&half_position)),
+            Err(crate::macos::trace::FRAGMENT_REASON_NO_LAYOUT)
+        );
+
+        // UV in another slot: one element stride cannot decode both.
+        let cross_slot = crate::macos::vertex_layout::VertexLayout::from_attributes(vec![
+            attribute(0, format(VertexFormat::FLOAT, 3), 0, 0),
+            attribute(1, format(VertexFormat::UNORM8, 4), 12, 0),
+            attribute(2, format(VertexFormat::FLOAT, 2), 0, 1),
+        ])
+        .expect("two slots");
+        assert_eq!(
+            fragment_vertex_offsets(Some(&cross_slot)),
+            Err(crate::macos::trace::FRAGMENT_REASON_CROSS_SLOT)
+        );
+    }
+
+    /// The fragment stage's explicit-zero row says why the numbers are zero:
+    /// a stage that declares nothing is a measurement, and the pixel program
+    /// still names the producer that refused it.
+    #[test]
+    fn an_unmeasured_fragment_stage_keeps_a_named_reason() {
+        let stage = super::fragment_stage_inputs_unmeasured(
+            crate::macos::trace::FRAGMENT_REASON_NO_DECLARED_PARAMETER,
+        );
+        let argbuf = stage.argbuf.expect("an explicit zero row");
+        assert_eq!(argbuf.total_bytes, 0);
+        assert_eq!(argbuf.scan_words, 0);
+        assert_eq!(argbuf.reason, "no_declared_parameter");
+        assert_eq!(stage.written_mask, None);
+        assert_eq!(
+            stage.program_reason,
+            crate::macos::trace::FRAGMENT_REASON_NO_PIXEL_SUMMARY
+        );
+    }
+
+    /// The per-draw producer is gated by the draw trace: an unarmed host never
+    /// creates a fragment-probe row from a draw, so a normal boot pays nothing.
+    /// (When the trace is armed the decode needs a live `MTLBuffer`, which the
+    /// CPU-only suite cannot create.)
+    #[test]
+    fn an_unarmed_trace_never_publishes_a_vertex_window() {
+        if crate::macos::trace::enabled() {
+            return;
+        }
+        crate::macos::trace::reset_fragment_probe();
+        let layout = probe_layout();
+        let binding = ProbeVertexBuffer {
+            buffer: std::ptr::null_mut(),
+            offset: 0,
+            slot: 0,
+            stride: 24,
+        };
+        note_fragment_vertex_probe(2, Some(&layout), &[binding], 0);
+        assert_eq!(
+            crate::macos::trace::fragment_probe_member(),
+            "\"fragment_probe\": {\"rows\": 0, \"omitted\": 0, \"pipelines\": []}"
+        );
     }
 }
 
