@@ -638,8 +638,9 @@ impl FirstRefusal {
 
 /// The longest summary the vertex-translation row repeats. The producer's
 /// [`victory_shader::emit::TranslationStats::summary_line`] is already at most
-/// 240 characters; this is the publication's own bound.
-const MAX_VS_TRANSLATION_SUMMARY: usize = 240;
+/// 240 characters and its `src=` tag at most 14, so this is the publication's
+/// own bound for the composed line.
+const MAX_VS_TRANSLATION_SUMMARY: usize = 256;
 
 /// Most per-pipeline vertex-translation rows the census retains.
 const MAX_VS_TRANSLATION_STATS: usize = 16;
@@ -658,28 +659,44 @@ const MAX_VS_TRANSLATION_MEMO: usize = 64;
 /// shape the census already uses for clip-position provenance: the host
 /// pipeline id first, then the translated program's own numbers.
 ///
-/// The summary is [`victory_shader::emit::TranslationStats::summary_line`] —
-/// `inst=`, `unimpl=`, `zero=`, `exp0=`, `compr=`, `mask=`, `vid=`, `iid=`,
-/// `sgpr=` and `clip=` counts and public ISA mnemonic classes only. No byte,
-/// path, asset or title identifier can appear in it.
+/// The summary is [`victory_shader::emit::vertex_translation_summary`] — the
+/// producer's `inst=`, `unimpl=`, `zero=`, `exp0=`, `compr=`, `mask=`, `vid=`,
+/// `iid=`, `sgpr=` and `clip=` counts and public ISA mnemonic classes only,
+/// prefixed with `src=container` or `src=program` to say which path produced
+/// them. No byte, path, asset or title identifier can appear in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VsTranslationStatsRow {
     /// Host pipeline handle the row belongs to.
     pub pipeline_id: u64,
-    /// The translated vertex program's bounded summary, or `None` for the
-    /// named refusal `vs_translation_stats=unavailable`.
+    /// The translated vertex program's bounded summary, or `None` when the
+    /// diagnostics could not state one.
     pub summary: Option<String>,
+    /// Why `summary` is `None`: the producer's
+    /// [`victory_shader::emit::StatsUnavailable`] class name
+    /// (`not_a_container`, `not_a_vertex_program`, `no_program`,
+    /// `translation_failed`). `None` exactly when `summary` is `Some`.
+    pub unavailable: Option<&'static str>,
 }
 
 impl VsTranslationStatsRow {
-    /// The row's fixed JSON shape: `pipeline_id` then `summary` (or `null`).
+    /// The row's fixed JSON shape: `pipeline_id` then `summary`, and — when the
+    /// summary could not be stated — the named refusal class beside the `null`.
     fn json(&self) -> String {
-        match &self.summary {
-            Some(summary) => format!(
+        match (&self.summary, self.unavailable) {
+            (Some(summary), _) => format!(
                 "{{\"pipeline_id\": {}, \"summary\": \"{summary}\"}}",
                 self.pipeline_id
             ),
-            None => format!("{{\"pipeline_id\": {}, \"summary\": null}}", self.pipeline_id),
+            (None, Some(reason)) => format!(
+                "{{\"pipeline_id\": {}, \"summary\": null, \"unavailable\": \"{reason}\"}}",
+                self.pipeline_id
+            ),
+            // Never published: a row without a summary always carries the
+            // class that refused it. A named class still beats a bare null.
+            (None, None) => format!(
+                "{{\"pipeline_id\": {}, \"summary\": null, \"unavailable\": \"not_stated\"}}",
+                self.pipeline_id
+            ),
         }
     }
 }
@@ -700,31 +717,59 @@ static VS_TRANSLATION_STATS: Mutex<VsTranslationStatsLog> = Mutex::new(VsTransla
     unavailable: 0,
 });
 
+/// The vertex summary stage selection computed for one console container, or
+/// the named class of the seam that refused it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct VsTranslationOutcome {
+    /// The producer's bounded line, prefixed `src=container` or `src=program`.
+    summary: Option<String>,
+    /// [`victory_shader::emit::StatsUnavailable`]'s name when `summary` is
+    /// `None`.
+    unavailable: Option<&'static str>,
+}
+
+impl VsTranslationOutcome {
+    /// The outcome of one container: the producer classifies both paths.
+    fn of(container: &[u8]) -> Self {
+        match victory_shader::emit::vertex_translation_summary(container) {
+            Ok(summary) => VsTranslationOutcome {
+                summary: Some(summary),
+                unavailable: None,
+            },
+            Err(reason) => VsTranslationOutcome {
+                summary: None,
+                unavailable: Some(reason.name()),
+            },
+        }
+    }
+}
+
 /// Publishes one vertex translation summary under `pipeline_id`.
 ///
 /// Replaces an earlier row for the same pipeline, so a retried registration
 /// (or a second translation of the same container) never duplicates output.
-/// A `None` summary is the counted, named `vs_translation_stats=unavailable`
-/// refusal. At most one bounded log line is written per changed row, so this
-/// is never a per-draw line.
-fn publish_vs_translation_stats(pipeline_id: u64, summary: Option<String>) {
+/// A row without a summary is the counted `vs_translation_stats=unavailable`
+/// refusal, and its log line names the reason class. At most one bounded log
+/// line is written per changed row, so this is never a per-draw line.
+fn publish_vs_translation_stats(pipeline_id: u64, outcome: VsTranslationOutcome) {
     if pipeline_id == 0 {
         return;
     }
-    let summary = summary.map(|mut line| {
+    let summary = outcome.summary.map(|mut line| {
         line.truncate(MAX_VS_TRANSLATION_SUMMARY);
         line
     });
     let row = VsTranslationStatsRow {
         pipeline_id,
         summary: summary.clone(),
+        unavailable: outcome.unavailable,
     };
     {
         let mut log = VS_TRANSLATION_STATS
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(existing) = log.rows.iter_mut().find(|row| row.pipeline_id == pipeline_id) {
-            if existing.summary == row.summary {
+            if *existing == row {
                 return;
             }
             *existing = row;
@@ -737,14 +782,15 @@ fn publish_vs_translation_stats(pipeline_id: u64, summary: Option<String>) {
             log.unavailable = log.unavailable.saturating_add(1);
         }
     }
-    match &summary {
-        Some(line) => tracing::info!(
+    match (&summary, outcome.unavailable) {
+        (Some(line), _) => tracing::info!(
             target: "victory_pso_census",
             "vs_translation_stats pipeline={pipeline_id} {line}"
         ),
-        None => tracing::info!(
+        (None, reason) => tracing::info!(
             target: "victory_pso_census",
-            "vs_translation_stats=unavailable pipeline={pipeline_id}"
+            "vs_translation_stats=unavailable pipeline={pipeline_id} reason={}",
+            reason.unwrap_or("not_stated")
         ),
     }
 }
@@ -753,41 +799,34 @@ fn publish_vs_translation_stats(pipeline_id: u64, summary: Option<String>) {
 /// console container it was selected from.
 ///
 /// This is the public seam: one call per compiled pipeline, from a container
-/// kept at translation time (never from a draw path). `Err`/`None` from
-/// [`victory_shader::emit::translation_stats`] is published as the named,
-/// counted refusal rather than silence.
+/// kept at translation time (never from a draw path). A container neither path
+/// can summarise is published as the named, counted refusal rather than
+/// silence.
 pub fn note_vs_translation_stats(pipeline_id: u64, container: &[u8]) {
-    let summary = match victory_shader::emit::translation_stats(container) {
-        Ok(Some(stats)) => Some(stats.summary_line()),
-        _ => None,
-    };
-    publish_vs_translation_stats(pipeline_id, summary);
+    publish_vs_translation_stats(pipeline_id, VsTranslationOutcome::of(container));
 }
 
 /// The vertex summary a stage selection saw, keyed by the container handed to
 /// the converter: the raw console container is only in hand before the stage
 /// program is selected, and the pipeline id only exists after registration.
-static VS_TRANSLATION_MEMO: Mutex<Vec<([u8; 32], Option<String>)>> = Mutex::new(Vec::new());
+static VS_TRANSLATION_MEMO: Mutex<Vec<([u8; 32], VsTranslationOutcome)>> = Mutex::new(Vec::new());
 
 /// Records the summary of the console container `selected` was chosen from.
 #[cfg(any(windows, test))]
 fn remember_vs_translation(selected: &[u8], console: &[u8]) {
     let key = *blake3::hash(selected).as_bytes();
-    let summary = match victory_shader::emit::translation_stats(console) {
-        Ok(Some(stats)) => Some(stats.summary_line()),
-        _ => None,
-    };
+    let outcome = VsTranslationOutcome::of(console);
     let mut memo = VS_TRANSLATION_MEMO
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if let Some(entry) = memo.iter_mut().find(|(known, _)| *known == key) {
-        entry.1 = summary;
+        entry.1 = outcome;
         return;
     }
     if memo.len() >= MAX_VS_TRANSLATION_MEMO {
         memo.remove(0);
     }
-    memo.push((key, summary));
+    memo.push((key, outcome));
 }
 
 /// The no-op form for builds that never register a native pipeline.
@@ -796,14 +835,14 @@ fn remember_vs_translation(_selected: &[u8], _console: &[u8]) {}
 
 /// The remembered summary for `selected`, if stage selection saw it.
 #[cfg(any(windows, test))]
-fn remembered_vs_translation(selected: &[u8]) -> Option<Option<String>> {
+fn remembered_vs_translation(selected: &[u8]) -> Option<VsTranslationOutcome> {
     let key = *blake3::hash(selected).as_bytes();
     VS_TRANSLATION_MEMO
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
         .find(|(known, _)| *known == key)
-        .map(|(_, summary)| summary.clone())
+        .map(|(_, outcome)| outcome.clone())
 }
 
 /// Publishes the vertex stage's summary once a graphics registration has an
@@ -819,13 +858,9 @@ fn record_vs_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
     else {
         return;
     };
-    let summary = remembered_vs_translation(&vertex.dxil).unwrap_or_else(|| {
-        match victory_shader::emit::translation_stats(&vertex.dxil) {
-            Ok(Some(stats)) => Some(stats.summary_line()),
-            _ => None,
-        }
-    });
-    publish_vs_translation_stats(pipeline_id, summary);
+    let outcome = remembered_vs_translation(&vertex.dxil)
+        .unwrap_or_else(|| VsTranslationOutcome::of(&vertex.dxil));
+    publish_vs_translation_stats(pipeline_id, outcome);
 }
 
 /// One point-in-time view of the pipeline-attempt census.
@@ -856,8 +891,8 @@ pub struct PipelineCensusSnapshot {
     /// The first refusal of the session, if any.
     pub first_refusal: Option<FirstRefusal>,
     /// Per-pipeline vertex translation summaries, sorted by pipeline id:
-    /// `pipeline_id` plus [`victory_shader::emit::TranslationStats::summary_line`]
-    /// (or `None` for the named refusal).
+    /// `pipeline_id` plus the producer's bounded summary line (or `null` and
+    /// the named refusal class).
     pub vs_translation_stats: Vec<VsTranslationStatsRow>,
     /// Publications that could not state a vertex translation summary.
     pub vs_translation_stats_unavailable: u64,
@@ -6540,6 +6575,11 @@ mod tests {
         assert!(summary.len() <= MAX_VS_TRANSLATION_SUMMARY, "{summary}");
         assert!(!summary.contains('\n'), "{summary}");
         assert!(!summary.contains('/'), "{summary}");
+        assert!(
+            summary.starts_with("src=container "),
+            "the container path produced it: {summary}"
+        );
+        assert_eq!(row.unavailable, None);
         assert_eq!(first.vs_translation_stats_unavailable, 0);
 
         let fields = first.fields();
@@ -6570,7 +6610,8 @@ mod tests {
     }
 
     /// A vertex container the translation diagnostics refuse is a named,
-    /// counted `vs_translation_stats=unavailable` row, never silence.
+    /// counted `vs_translation_stats=unavailable` row, never silence and never
+    /// a bare `null`.
     #[test]
     fn a_vertex_container_without_diagnostics_is_a_counted_refusal() {
         reset_census();
@@ -6580,15 +6621,51 @@ mod tests {
         assert_eq!(census.vs_translation_stats.len(), 1);
         assert_eq!(census.vs_translation_stats[0].pipeline_id, 9);
         assert_eq!(census.vs_translation_stats[0].summary, None);
+        assert_eq!(
+            census.vs_translation_stats[0].unavailable,
+            Some("not_a_container"),
+            "the row names the seam that refused"
+        );
         let fields = census.fields();
         assert!(
             fields.contains(
-                "pipeline_vs_translation_stats=[{\"pipeline_id\": 9, \"summary\": null}]"
+                "pipeline_vs_translation_stats=[{\"pipeline_id\": 9, \"summary\": null, \
+                 \"unavailable\": \"not_a_container\"}]"
             ),
             "{fields}"
         );
         assert!(
             fields.contains("pipeline_vs_translation_stats_unavailable=1"),
+            "{fields}"
+        );
+    }
+
+    /// The live fallback shape: a registered container that is a PC DXIL
+    /// module (no console program) is a named `no_program` row, not a bare
+    /// `null`. This is the path `record_vs_translation_stats` takes when stage
+    /// selection's memo missed and the translated container is all it has.
+    #[test]
+    fn a_pc_container_row_names_the_no_program_seam() {
+        reset_census();
+        let bitcode = vec![0x42; REAL_DXIL_BITCODE_FLOOR as usize];
+        let pc = dxbc_container(&[(
+            victory_shader::FourCC::DXIL,
+            &dxil_part_with_bitcode(1, 6, 0, &bitcode),
+        )]);
+        let program = StageProgram {
+            stage: PipelineStage::Vertex,
+            dxil: pc,
+            entry: "main".to_string(),
+        };
+        record_vs_translation_stats(11, std::slice::from_ref(&program));
+        let census = census();
+        let row = &census.vs_translation_stats[0];
+        assert_eq!(row.pipeline_id, 11);
+        assert_eq!(row.summary, None);
+        assert_eq!(row.unavailable, Some("no_program"));
+        let fields = census.fields();
+        assert!(
+            fields.contains("\"summary\": null, \"unavailable\": \"no_program\""),
             "{fields}"
         );
     }
