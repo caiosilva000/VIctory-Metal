@@ -638,8 +638,8 @@ impl FirstRefusal {
 
 /// The longest summary the vertex-translation row repeats. The producer's
 /// [`victory_shader::emit::TranslationStats::summary_line`] is already at most
-/// 240 characters and its `src=` tag at most 14, so this is the publication's
-/// own bound for the composed line.
+/// 240 characters and its `src=` tag at most 14 (`src=program+8 `), so this is
+/// the publication's own bound for the composed line.
 const MAX_VS_TRANSLATION_SUMMARY: usize = 256;
 
 /// Most per-pipeline vertex-translation rows the census retains.
@@ -671,8 +671,10 @@ const MAX_STAGE_TRANSLATION_MEMO: usize = 64;
 /// The summary is [`victory_shader::emit::stage_translation_summary`] over the
 /// vertex stage — the producer's `inst=`, `unimpl=`, `zero=`, `exp0=`,
 /// `compr=`, `mask=`, `vid=`, `iid=`, `sgpr=` and `clip=` counts and public ISA
-/// mnemonic classes only, prefixed with `src=container` or `src=program` to say
-/// which path produced them. [`Self::clip`] is the evaluated clip-space
+/// mnemonic classes only, prefixed with `src=container`, `src=program`, or
+/// `src=program+<n>` when the bounded probe skipped `n` envelope words before
+/// the code to say which path produced them. [`Self::clip`] is the evaluated
+/// clip-space
 /// `(x, y, z, w)` for `vid = 0, 1, 2` when the program is a pure
 /// `SV_VertexID` one. No byte, path, asset or title identifier can appear in
 /// the row.
@@ -885,7 +887,9 @@ static PS_TRANSLATION_STATS: Mutex<PsTranslationStatsLog> = Mutex::new(PsTransla
 /// named class of the seam that refused it.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct VsTranslationOutcome {
-    /// The producer's bounded line, prefixed `src=container` or `src=program`.
+    /// The producer's bounded line, prefixed `src=container`, `src=program`, or
+    /// `src=program+<n>` when the producer's bounded probe skipped `n` leading
+    /// envelope words.
     summary: Option<String>,
     /// The evaluated clip-space `(x, y, z, w)` for `vid = 0, 1, 2`, when the
     /// intake stated one.
@@ -7177,6 +7181,61 @@ mod tests {
         assert_eq!(refused.clip, None, "no position is invented");
         assert_eq!(refused.unavailable, Some("not_a_container"));
         assert_eq!(census().vs_translation_stats_unavailable, 1);
+    }
+
+    /// [`vertex_id_payload`] behind `leading` envelope words (a length, a stage
+    /// tag or a hash before the code), little-endian: the shape Boot #62's
+    /// refusal implies on the live path. Synthetic numbers only.
+    fn prefixed_vertex_id_payload(leading: usize) -> Vec<u8> {
+        let mut payload = vec![0xFFu8; 4 * leading];
+        payload.extend(vertex_id_payload());
+        payload
+    }
+
+    /// The live intake with a leading prefix: the producer's bounded probe
+    /// finds the program, so the row names the offset it skipped and publishes
+    /// `p1`'s evaluated corners from the words it found. Past the cap the row
+    /// stays the named, counted `not_a_container` refusal.
+    #[test]
+    fn a_prefixed_vertex_envelope_publishes_the_offset_and_the_corners() {
+        reset_census();
+        note_vs_translation_stats(21, &prefixed_vertex_id_payload(2));
+        let first = census();
+        let row = first
+            .vs_translation_stats
+            .iter()
+            .find(|row| row.pipeline_id == 21)
+            .expect("the prefixed pipeline has a row");
+        assert_eq!(row.unavailable, None, "the probe stated a summary");
+        let summary = row.summary.as_deref().expect("a summary");
+        assert!(
+            summary.starts_with("src=program+2 "),
+            "the tag names the words the probe skipped: {summary}"
+        );
+        assert_eq!(
+            row.clip,
+            Some([
+                [-1.0, -1.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0]
+            ]),
+            "the live words publish the corners, not only the word eval"
+        );
+        assert_eq!(first.vs_translation_stats_unavailable, 0);
+
+        // Nine leading words is past the eight-word cap: the class stays named
+        // and the row stays null, never a fabricated census.
+        note_vs_translation_stats(22, &prefixed_vertex_id_payload(9));
+        let after = census();
+        let refused = after
+            .vs_translation_stats
+            .iter()
+            .find(|row| row.pipeline_id == 22)
+            .expect("the refused pipeline has a row");
+        assert_eq!(refused.summary, None);
+        assert_eq!(refused.clip, None);
+        assert_eq!(refused.unavailable, Some("not_a_container"));
+        assert_eq!(after.vs_translation_stats_unavailable, 1);
     }
 
     /// The pixel row: one per pipeline, with the fragment program's own `ps_`
