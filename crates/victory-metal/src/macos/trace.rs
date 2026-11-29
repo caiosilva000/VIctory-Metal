@@ -4837,6 +4837,10 @@ pub struct PipelineCensusEntry {
     pub distinct_pixels_max: u32,
     /// Whether `rt_nonzero_bytes_max`/`distinct_pixels_max` are real samples.
     pub rt_sampled: bool,
+    /// Cycle 32: the colour verdict of the sampled attachment, when it could be
+    /// classified. `None` publishes `rt_pixels_known: false` with `null` pixel
+    /// fields: an unmeasured pixel count is never a measured zero.
+    pub rt_color: Option<RtColorVerdict>,
     /// Cycle 27: the shared numeric draw-probe row the producer recorded for
     /// this pipeline, read through
     /// [`crate::macos::draw_probe::pipeline`]. `None` when the producer noted no
@@ -4893,7 +4897,7 @@ impl PipelineCensusEntry {
              \"inert_table_reasons\": {{{reasons}}}, \"inert_constants\": {}, \
              \"declared_tables\": {}, \"declared_constants\": {}, \
              \"rt_nonzero_bytes_max\": {}, \"distinct_pixels_max\": {}, \
-             \"rt_sampled\": {}, {probe}}}",
+             \"rt_sampled\": {}, {}, {probe}}}",
             self.pipeline_id,
             self.draws,
             self.draw_indexed,
@@ -4907,7 +4911,11 @@ impl PipelineCensusEntry {
                 .map_or_else(|| "null".to_string(), |value| value.to_string()),
             self.rt_nonzero_bytes_max,
             self.distinct_pixels_max,
-            self.rt_sampled
+            self.rt_sampled,
+            self.rt_color.map_or_else(
+                || RtColorVerdict::null_members().to_string(),
+                |color| color.json_members()
+            )
         )
     }
 }
@@ -4942,6 +4950,12 @@ pub struct PipelineVerdict {
     /// bytes (ties broken by distinct pixels, then by the lower pipeline id).
     /// `None` when no pipeline was sampled.
     pub rt_max_pipeline: Option<u64>,
+    /// Cycle 32: the colour verdict of [`Self::rt_max_pipeline`]'s sample.
+    ///
+    /// `None` means that row carries no pixel verdict; the JSON then publishes
+    /// `rt_pixels_known: false` with `null` pixel members beside
+    /// `rt_verdict`, so "sampled but not classified" is never a measured zero.
+    pub rt_color: Option<RtColorVerdict>,
 }
 
 impl PipelineVerdict {
@@ -4973,7 +4987,7 @@ impl PipelineVerdict {
              \"visibility_armed_draws\": {}, \"visibility_samples_passed\": {}, \
              \"rt_nonzero_bytes_max\": {}, \"rt_sampled\": {}, \
              \"rt_sampled_rows\": {}, \"rt_max_pipeline\": {}, \
-             \"rt_verdict\": \"{}\"",
+             \"rt_verdict\": \"{}\", {}",
             self.drawing_pipelines,
             self.drawing_pipelines_armed,
             self.visibility_armed_draws,
@@ -4983,7 +4997,11 @@ impl PipelineVerdict {
             self.rt_sampled_rows,
             self.rt_max_pipeline
                 .map_or_else(|| "null".to_string(), |id| id.to_string()),
-            self.rt_verdict()
+            self.rt_verdict(),
+            self.rt_color.map_or_else(
+                || RtColorVerdict::null_members().to_string(),
+                |color| color.json_members()
+            )
         )
     }
 }
@@ -5094,6 +5112,7 @@ impl PipelineCensus {
         // deterministic, and an all-zero boot still names the pipeline whose
         // target the probe actually read.
         let mut best: Option<(u64, u32, u64)> = None;
+        let mut best_color: Option<RtColorVerdict> = None;
         for entry in self.entries.iter().take(MAX_PIPELINE_CENSUS) {
             let (armed_draws, samples) = entry.probe.as_ref().map_or((0, 0), |probe| {
                 (probe.visibility_draws, probe.visibility_samples_passed)
@@ -5123,6 +5142,7 @@ impl PipelineCensus {
                 };
                 if replace {
                     best = Some(candidate);
+                    best_color = entry.rt_color;
                 }
             }
             if entry.draws.saturating_add(entry.draw_indexed) > 0 || entry.rt_sampled {
@@ -5134,6 +5154,7 @@ impl PipelineCensus {
             }
         }
         verdict.rt_max_pipeline = best.map(|(_, _, id)| id);
+        verdict.rt_color = best_color;
         verdict
     }
 
@@ -5401,6 +5422,67 @@ struct PipelineRtSample {
     pipeline_id: u64,
     nonzero_bytes_max: u64,
     distinct_pixels_max: u32,
+    /// Cycle 32: the colour verdict of the sampled attachment, when the sample
+    /// could be classified. `None` when only the byte counts were recorded (the
+    /// older ledger entry point, or a non-RGBA8 format), so a row never
+    /// publishes an unmeasured pixel count as a measured zero.
+    color: Option<RtColorVerdict>,
+}
+
+/// Cycle 32: the colour verdict of one sampled render target.
+///
+/// Every field is measured from the sampled grid with the swapchain probe's
+/// classifier ([`crate::macos::present::analyze_pixels`]), so "luma bucket" has
+/// one definition in the crate. Colours are canonical RGBA whichever byte order
+/// the attachment stores, and no shader bytes, path or asset name is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtColorVerdict {
+    /// Sampled texels.
+    pub pixels: u32,
+    /// Sampled texels with at least one non-zero byte.
+    pub nonzero_pixels: u32,
+    /// Distinct colour classes (black plus one per content luma bucket).
+    pub unique_luma_buckets: u32,
+    /// Per-channel minimum, canonical RGBA.
+    pub min_rgba: [u8; 4],
+    /// Per-channel maximum, canonical RGBA.
+    pub max_rgba: [u8; 4],
+    /// Per-channel integer mean, canonical RGBA.
+    pub mean_rgba: [u8; 4],
+}
+
+impl RtColorVerdict {
+    /// The verdict as JSON members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        format!(
+            "\"rt_pixels_known\": true, \"rt_sample_pixels\": {}, \
+             \"rt_nonzero_pixels\": {}, \"rt_unique_luma_buckets\": {}, \
+             \"rt_min_rgba\": [{}, {}, {}, {}], \"rt_max_rgba\": [{}, {}, {}, {}], \
+             \"rt_mean_rgba\": [{}, {}, {}, {}]",
+            self.pixels,
+            self.nonzero_pixels,
+            self.unique_luma_buckets,
+            self.min_rgba[0],
+            self.min_rgba[1],
+            self.min_rgba[2],
+            self.min_rgba[3],
+            self.max_rgba[0],
+            self.max_rgba[1],
+            self.max_rgba[2],
+            self.max_rgba[3],
+            self.mean_rgba[0],
+            self.mean_rgba[1],
+            self.mean_rgba[2],
+            self.mean_rgba[3]
+        )
+    }
+
+    /// The absent-verdict members: every pixel field is `null`, never `0`.
+    pub fn null_members() -> &'static str {
+        "\"rt_pixels_known\": false, \"rt_sample_pixels\": null, \
+         \"rt_nonzero_pixels\": null, \"rt_unique_luma_buckets\": null, \
+         \"rt_min_rgba\": null, \"rt_max_rgba\": null, \"rt_mean_rgba\": null"
+    }
 }
 
 impl PipelineCensusLog {
@@ -5438,9 +5520,17 @@ impl PipelineCensusLog {
     /// Folds one post-draw RT sample into the bounded per-pipeline ledger.
     ///
     /// The ledger keeps a cumulative maximum, so several samples of one
-    /// pipeline can never lower the reported maximum. No heap allocation: the
+    /// pipeline can never lower the reported maximum. The colour verdict is
+    /// the newest one that could be classified (a later byte-only sample does
+    /// not erase an earlier measured colour verdict). No heap allocation: the
     /// row store is a fixed array.
-    fn note_rt_sample(&mut self, pipeline_id: u64, nonzero_bytes: u64, distinct_pixels: u32) {
+    fn note_rt_sample(
+        &mut self,
+        pipeline_id: u64,
+        nonzero_bytes: u64,
+        distinct_pixels: u32,
+        color: Option<RtColorVerdict>,
+    ) {
         if pipeline_id == 0 {
             return;
         }
@@ -5451,6 +5541,9 @@ impl PipelineCensusLog {
             if sample.pipeline_id == pipeline_id {
                 sample.nonzero_bytes_max = sample.nonzero_bytes_max.max(nonzero_bytes);
                 sample.distinct_pixels_max = sample.distinct_pixels_max.max(distinct_pixels);
+                if color.is_some() {
+                    sample.color = color;
+                }
                 return;
             }
         }
@@ -5462,6 +5555,7 @@ impl PipelineCensusLog {
             pipeline_id,
             nonzero_bytes_max: nonzero_bytes,
             distinct_pixels_max: distinct_pixels,
+            color,
         });
         self.rt_sample_count += 1;
     }
@@ -5504,13 +5598,29 @@ pub fn note_refused_pipeline_work(commands: &[CommandV3]) {
 /// composition-only trace never sampled. It never changes a draw and never
 /// allocates on the encode path: the row store is a fixed array.
 pub fn note_pipeline_rt_sample(pipeline_id: u64, nonzero_bytes: u64, distinct_pixels: u32) {
+    note_pipeline_rt_sample_color(pipeline_id, nonzero_bytes, distinct_pixels, None);
+}
+
+/// Records one post-draw RT sample together with its colour verdict.
+///
+/// Cycle 32: the bytes-only entry point above answers "is the attachment
+/// non-zero"; this one also answers "what colour, how many pixels and how many
+/// luma classes". A caller that has no pixel verdict passes `None`, and the
+/// census row then publishes `rt_pixels_known: false` with `null` pixel fields
+/// instead of an unmeasured zero.
+pub fn note_pipeline_rt_sample_color(
+    pipeline_id: u64,
+    nonzero_bytes: u64,
+    distinct_pixels: u32,
+    color: Option<RtColorVerdict>,
+) {
     if pipeline_id == 0 {
         return;
     }
     let mut log = pipeline_census_log()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    log.note_rt_sample(pipeline_id, nonzero_bytes, distinct_pixels);
+    log.note_rt_sample(pipeline_id, nonzero_bytes, distinct_pixels, color);
 }
 
 fn apply_pipeline_work(commands: &[CommandV3], subtract: bool) {
@@ -5638,6 +5748,7 @@ pub fn pipeline_census() -> PipelineCensus {
                 rt_nonzero_bytes_max: rt.map_or(0, |sample| sample.nonzero_bytes_max),
                 distinct_pixels_max: rt.map_or(0, |sample| sample.distinct_pixels_max),
                 rt_sampled: rt.is_some(),
+                rt_color: rt.and_then(|sample| sample.color),
                 probe: probes
                     .iter()
                     .find(|(id, _)| *id == pipeline_id)
@@ -12299,6 +12410,14 @@ mod pipeline_census_tests {
                 rt_nonzero_bytes_max: u64::MAX,
                 distinct_pixels_max: u32::MAX,
                 rt_sampled: true,
+                rt_color: Some(RtColorVerdict {
+                    pixels: u32::MAX,
+                    nonzero_pixels: u32::MAX,
+                    unique_luma_buckets: u32::MAX,
+                    min_rgba: [u8::MAX; 4],
+                    max_rgba: [u8::MAX; 4],
+                    mean_rgba: [u8::MAX; 4],
+                }),
                 probe: None,
                 stage_in: None,
             })
@@ -13345,6 +13464,12 @@ mod draw_probe_publish_tests {
 
     /// The aggregate publishes the one number per verdict question and stays
     /// bounded and asset-free.
+    ///
+    /// Cycle 32: the sampled pipeline's colour verdict is folded in beside the
+    /// byte maximum, so one member answers "did the target get pixels" and "what
+    /// colour". A row with no colour verdict publishes `null` pixel members (see
+    /// `a_byte_only_sample_publishes_null_pixel_members`); here every sampled
+    /// row carries one.
     #[test]
     fn the_verdict_aggregate_folds_the_retained_rows() {
         reset_censuses();
@@ -13354,7 +13479,19 @@ mod draw_probe_publish_tests {
         note_pipeline_work(&drawing_commands(2));
         draw_probe::note_visibility(6, 0);
         draw_probe::note_visibility(5, 3);
-        note_pipeline_rt_sample(6, 4_096, 64);
+        note_pipeline_rt_sample_color(
+            6,
+            4_096,
+            64,
+            Some(RtColorVerdict {
+                pixels: 4_096,
+                nonzero_pixels: 64,
+                unique_luma_buckets: 2,
+                min_rgba: [0, 0, 0, 255],
+                max_rgba: [255, 0, 0, 255],
+                mean_rgba: [4, 0, 0, 255],
+            }),
+        );
         note_pipeline_rt_sample(5, 2_048, 32);
         let fields = pipeline_verdict_fields();
         for expected in [
@@ -13363,15 +13500,42 @@ mod draw_probe_publish_tests {
             "\"visibility_armed_draws\": 2",
             "\"visibility_samples_passed\": 3",
             "\"rt_nonzero_bytes_max\": 4096",
+            "\"rt_max_pipeline\": 6",
+            "\"rt_pixels_known\": true",
+            "\"rt_sample_pixels\": 4096",
+            "\"rt_nonzero_pixels\": 64",
+            "\"rt_unique_luma_buckets\": 2",
+            "\"rt_min_rgba\": [0, 0, 0, 255]",
+            "\"rt_max_rgba\": [255, 0, 0, 255]",
+            "\"rt_mean_rgba\": [4, 0, 0, 255]",
         ] {
             assert!(
                 fields.contains(expected),
                 "{expected} missing from {fields}"
             );
         }
-        assert!(fields.len() < 512, "{} bytes", fields.len());
+        assert!(fields.len() < 768, "{} bytes", fields.len());
         assert!(!fields.contains("null"), "{fields}");
         draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// A sampled row with no pixel verdict publishes `null` pixel members and
+    /// `rt_pixels_known: false`: a bytes-only sample is never a measured zero
+    /// pixel count.
+    #[test]
+    fn a_byte_only_sample_publishes_null_pixel_members() {
+        reset_censuses();
+        note_pipeline_work(&drawing_commands(3));
+        note_pipeline_rt_sample(3, 128, 1);
+        let fields = pipeline_verdict_fields();
+        assert!(fields.contains("\"rt_pixels_known\": false"), "{fields}");
+        assert!(fields.contains("\"rt_sample_pixels\": null"), "{fields}");
+        assert!(
+            fields.contains("\"rt_unique_luma_buckets\": null"),
+            "{fields}"
+        );
+        assert!(fields.contains("\"rt_nonzero_bytes_max\": 128"), "{fields}");
         reset_censuses();
     }
 
