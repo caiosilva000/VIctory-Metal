@@ -146,6 +146,26 @@
 //! before the draw. [`refuse_vertex_slot_collision`] names that contradiction
 //! with the fixed word `vertex-input-slot-collides-argument-buffer` and counts
 //! every refusal it returns in [`vertex_slot_collision_refusals`].
+//!
+//! # The stage-in guard
+//!
+//! Two sources describe the *order* of one draw's vertex inputs, and they are
+//! allowed to disagree: D3D12 matches an input-layout element to a shader input
+//! by semantic, so a title's `D3D12_INPUT_ELEMENT_DESC` order need not be the
+//! shader's declaration order. The converter, however, numbers Metal attributes
+//! by `ISG1` signature row (`11 + row`, system values included), while the
+//! guest's `VMVD` chunk numbers them by declaration order. When the two orders
+//! differ the host would feed the wrong stream into every stage-in slot while
+//! every stride and offset check still passed.
+//!
+//! [`signature_elements`] parses the vertex stage's signature into counts and
+//! register classes only (a semantic name is read to locate the rows and never
+//! retained), [`StageInComparison::compare`] decides one bounded verdict per
+//! index, and [`StageInComparison::refusal_word`] names the pipelines that must
+//! not install the guest's descriptor. Only [`StageInVerdict::Match`] installs
+//! it; every other verdict is refused with its fixed word by
+//! [`count_stage_in_refusal`], so the pipeline is never installed with a
+//! descriptor the program cannot read.
 
 use victory_shader::{Container, FourCC};
 
@@ -327,6 +347,29 @@ impl VertexFormat {
     /// Bytes one vertex attribute occupies.
     pub const fn byte_size(self) -> u32 {
         self.components() as u32 * self.component_size() as u32
+    }
+
+    /// The D3D register component class this storage format delivers.
+    ///
+    /// The `ISG1` signature names the register class only, so this is what a
+    /// guest format can be compared against: every normalized and every
+    /// 16-bit float format is fetched into a `float` register.
+    pub const fn register_class(self) -> RegisterComponentClass {
+        const CLASSES: [RegisterComponentClass; 12] = [
+            RegisterComponentClass::Float, // float32
+            RegisterComponentClass::Float, // half
+            RegisterComponentClass::Uint,  // uint8
+            RegisterComponentClass::Sint,  // sint8
+            RegisterComponentClass::Float, // unorm8
+            RegisterComponentClass::Float, // snorm8
+            RegisterComponentClass::Uint,  // uint16
+            RegisterComponentClass::Sint,  // sint16
+            RegisterComponentClass::Float, // unorm16
+            RegisterComponentClass::Float, // snorm16
+            RegisterComponentClass::Uint,  // uint32
+            RegisterComponentClass::Sint,  // sint32
+        ];
+        CLASSES[((self.0 - 1) / 4) as usize]
     }
 
     /// The `MTLVertexFormat` value this format maps to.
@@ -1254,6 +1297,431 @@ impl VertexLayout {
         }];
         Self::from_attributes_and_slots(attributes, slots)
     }
+}
+
+/// The D3D register component class a vertex input delivers to the shader.
+///
+/// D3D12 matches an input-layout element to a shader input by *semantic* and by
+/// register compatibility, not by storage type: an `R8G8B8A8_UNORM` element, an
+/// `R16G16_FLOAT` element and an `R32G32B32A32_FLOAT` element all arrive in a
+/// `float` register. The `ISG1` signature names only that register class, so it
+/// is the only class the guest's `VMVD` format and the program's signature can
+/// be compared on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegisterComponentClass {
+    /// A `uint` register (`UINT8`, `UINT16`, `UINT32` storage).
+    Uint,
+    /// An `int` register (`SINT8`, `SINT16`, `SINT32` storage).
+    Sint,
+    /// A `float` register (`FLOAT32`, `HALF`, `UNORM*`, `SNORM*` storage).
+    Float,
+}
+
+/// One `ISG1` input-signature row, parsed for comparison only.
+///
+/// The row's semantic name is deliberately not retained: the comparison needs
+/// the register class, the component count and whether the row is a system
+/// value, and nothing else. No name ever leaves this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignatureElement {
+    /// The D3D register component class of the row.
+    pub class: RegisterComponentClass,
+    /// How many components the row's component mask names (1..=4).
+    pub components: u8,
+    /// Whether the row is a system value, which the draw supplies and no
+    /// vertex buffer fetches.
+    pub system_value: bool,
+}
+
+/// Fixed word: the guest layout and the program's signature agree at every
+/// index the program reads.
+pub const STAGE_IN_MATCH: &str = "stage-in-match";
+/// Fixed word: the guest's declaration order is not the program's signature
+/// order.
+pub const STAGE_IN_ORDER_MISMATCH: &str = "stage-in-order-mismatch";
+/// Fixed word: an index's guest format class is not the signature's register
+/// class.
+pub const STAGE_IN_FORMAT_MISMATCH: &str = "stage-in-format-mismatch";
+/// Fixed word: an index's guest component count is not the signature's mask.
+pub const STAGE_IN_COMPONENT_MISMATCH: &str = "stage-in-component-mismatch";
+/// Fixed word: the guest layout and the signature describe a different number
+/// of attributes, so at least one index has no counterpart.
+pub const STAGE_IN_COUNT_MISMATCH: &str = "stage-in-count-mismatch";
+/// Fixed word: the container carries no input signature this host can compare,
+/// so the pipeline's descriptor could not be proven either way.
+pub const STAGE_IN_UNAVAILABLE: &str = "stage-in-unavailable";
+
+/// One index's stage-in comparison outcome.
+///
+/// `word` is the fixed vocabulary a boot reads; it never contains a semantic
+/// name, format name or asset identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageInIndexVerdict {
+    /// The index agrees on presence and on register class and component count.
+    Match,
+    /// The index agrees on presence and component count but not on class.
+    FormatClassMismatch,
+    /// The index agrees on presence and class but not on component count.
+    ComponentCountMismatch,
+    /// The index's pair is the transposed pair of another index: the guest
+    /// declared the same elements in a different order.
+    OrderMismatch,
+    /// One side has an element at this index and the other has none (or the
+    /// signature's row is a system value, which no vertex buffer feeds).
+    CountMismatch,
+}
+
+impl StageInIndexVerdict {
+    /// The fixed per-index word.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Match => "match",
+            Self::FormatClassMismatch => "format-class-mismatch",
+            Self::ComponentCountMismatch => "component-count-mismatch",
+            Self::OrderMismatch => "order-mismatch",
+            Self::CountMismatch => "count-mismatch",
+        }
+    }
+}
+
+/// One graphics pipeline's stage-in verdict.
+///
+/// The worst per-index class decides the pipeline: a count disagreement first,
+/// then an order disagreement, then a class disagreement, then a component
+/// count disagreement. Only [`Self::Match`] installs a descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageInVerdict {
+    /// Every index the program reads agrees with the guest layout.
+    Match,
+    /// The two sources describe the same elements in a different order.
+    OrderMismatch,
+    /// An index's register class disagrees.
+    FormatClassMismatch,
+    /// An index's component count disagrees.
+    ComponentCountMismatch,
+    /// The two sources do not describe the same set of indices.
+    CountMismatch,
+    /// There is no signature to compare (not a DXBC container, or no `ISG1`).
+    Unavailable,
+}
+
+impl StageInVerdict {
+    /// The fixed pipeline word this verdict publishes.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Match => STAGE_IN_MATCH,
+            Self::OrderMismatch => STAGE_IN_ORDER_MISMATCH,
+            Self::FormatClassMismatch => STAGE_IN_FORMAT_MISMATCH,
+            Self::ComponentCountMismatch => STAGE_IN_COMPONENT_MISMATCH,
+            Self::CountMismatch => STAGE_IN_COUNT_MISMATCH,
+            Self::Unavailable => STAGE_IN_UNAVAILABLE,
+        }
+    }
+
+    /// Whether a descriptor built from the guest layout can be installed.
+    pub const fn is_match(self) -> bool {
+        matches!(self, Self::Match)
+    }
+
+    /// Whether there was no signature to compare at all.
+    pub const fn is_unavailable(self) -> bool {
+        matches!(self, Self::Unavailable)
+    }
+}
+
+/// The parsed stage-in facts of one graphics pipeline.
+///
+/// The comparison is what turns two orders that are *allowed* to differ (D3D12
+/// matches input elements by semantic, the converter numbers Metal attributes by
+/// signature order) into a decided, published fact. It carries counts and fixed
+/// words only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageInComparison {
+    verdict: StageInVerdict,
+    guest_attributes: u32,
+    signature_attributes: u32,
+    unused_guest_attributes: u32,
+    indices: Vec<StageInIndexVerdict>,
+}
+
+impl StageInComparison {
+    /// Compares a decoded guest layout against the vertex stage's signature.
+    ///
+    /// A guest attribute whose index the program never reads — a declaration
+    /// tail past the last signature row — is harmless and counts as a match, so
+    /// a title that declares more elements than the shader consumes is not
+    /// refused. A guest attribute that lands on a system-value row is *not*
+    /// harmless: the two sources then number the same stream differently, which
+    /// is exactly the shift that feeds the wrong stream to every slot.
+    pub fn compare(guest: &VertexLayout, signature: &[SignatureElement]) -> Self {
+        let signature_attributes = signature
+            .iter()
+            .filter(|element| !element.system_value)
+            .count() as u32;
+        let last_guest_row = guest
+            .attributes()
+            .iter()
+            .map(|attribute| {
+                attribute
+                    .index
+                    .saturating_sub(CONVERTER_ATTRIBUTE_BASE)
+                    .saturating_add(1)
+            })
+            .max()
+            .unwrap_or(0);
+        let rows = signature.len().max(usize::from(last_guest_row));
+
+        let mut indices = Vec::with_capacity(rows.min(MAX_VERTEX_ATTRIBUTES));
+        let mut unused = 0u32;
+        for row in 0..rows {
+            let Ok(offset) = u8::try_from(row) else {
+                // Rows past Metal's last attribute index cannot be installed;
+                // one such row is a count disagreement, never an extra slot.
+                indices.push(StageInIndexVerdict::CountMismatch);
+                continue;
+            };
+            let index = CONVERTER_ATTRIBUTE_BASE.saturating_add(offset);
+            let element = signature.get(row);
+            let attribute = guest
+                .attributes()
+                .iter()
+                .find(|attribute| attribute.index == index);
+            let verdict = match (element, attribute) {
+                (Some(element), present) if element.system_value => {
+                    // A system value is supplied by the draw. A guest element
+                    // at the same index means the two sources number the same
+                    // stream differently, which is a count disagreement.
+                    if present.is_some() {
+                        StageInIndexVerdict::CountMismatch
+                    } else {
+                        StageInIndexVerdict::Match
+                    }
+                }
+                (Some(element), Some(attribute)) => {
+                    let class_ok = attribute.format.register_class() == element.class;
+                    let count_ok = attribute.format.components() == element.components;
+                    if class_ok && count_ok {
+                        StageInIndexVerdict::Match
+                    } else if is_transposed(guest, signature, row, attribute, element) {
+                        StageInIndexVerdict::OrderMismatch
+                    } else if class_ok {
+                        StageInIndexVerdict::ComponentCountMismatch
+                    } else {
+                        StageInIndexVerdict::FormatClassMismatch
+                    }
+                }
+                (Some(_), None) => StageInIndexVerdict::CountMismatch,
+                (None, Some(_)) => {
+                    // The program reads no attribute at this index: the
+                    // descriptor may install the guest's element and the draw
+                    // simply never fetches it.
+                    unused = unused.saturating_add(1);
+                    StageInIndexVerdict::Match
+                }
+                (None, None) => continue,
+            };
+            indices.push(verdict);
+        }
+
+        Self {
+            verdict: worst_verdict(&indices),
+            guest_attributes: guest.attributes().len() as u32,
+            signature_attributes,
+            unused_guest_attributes: unused,
+            indices,
+        }
+    }
+
+    /// The verdict of a pipeline whose stage could not be parsed at all.
+    pub fn unavailable(guest: &VertexLayout) -> Self {
+        Self {
+            verdict: StageInVerdict::Unavailable,
+            guest_attributes: guest.attributes().len() as u32,
+            signature_attributes: 0,
+            unused_guest_attributes: 0,
+            indices: Vec::new(),
+        }
+    }
+
+    /// The pipeline's verdict.
+    pub const fn verdict(&self) -> StageInVerdict {
+        self.verdict
+    }
+
+    /// Attributes the guest's layout installs.
+    pub const fn guest_attributes(&self) -> u32 {
+        self.guest_attributes
+    }
+
+    /// Non-system elements the program's signature declares.
+    pub const fn signature_attributes(&self) -> u32 {
+        self.signature_attributes
+    }
+
+    /// Guest attributes whose index the program never reads.
+    pub const fn unused_guest_attributes(&self) -> u32 {
+        self.unused_guest_attributes
+    }
+
+    /// The per-index classes, in attribute-index order.
+    pub fn index_verdicts(&self) -> &[StageInIndexVerdict] {
+        &self.indices
+    }
+
+    /// Whether the guest-derived descriptor may be installed.
+    pub const fn is_match(&self) -> bool {
+        self.verdict.is_match()
+    }
+
+    /// The fixed refusal word when the pipeline must be refused, or `None`.
+    ///
+    /// An unavailable signature is not a refusal: there was nothing to compare,
+    /// and the descriptor still comes from the guest's own layout. The caller
+    /// publishes the word so the boot can tell "not compared" from "compared
+    /// and matched".
+    pub const fn refusal_word(&self) -> Option<&'static str> {
+        match self.verdict {
+            StageInVerdict::Match | StageInVerdict::Unavailable => None,
+            other => Some(other.word()),
+        }
+    }
+}
+
+/// Whether `row`'s guest/signature pair is the transpose of another row's.
+///
+/// A swap of two elements is the shape a title with a different declaration
+/// order produces, and it is named as such instead of as a format defect.
+fn is_transposed(
+    guest: &VertexLayout,
+    signature: &[SignatureElement],
+    row: usize,
+    attribute: &VertexAttribute,
+    element: &SignatureElement,
+) -> bool {
+    signature.iter().enumerate().any(|(other_row, other)| {
+        if other_row == row
+            || other.system_value
+            || other.class != attribute.format.register_class()
+            || other.components != attribute.format.components()
+        {
+            return false;
+        }
+        let Ok(other_offset) = u8::try_from(other_row) else {
+            return false;
+        };
+        let other_index = CONVERTER_ATTRIBUTE_BASE.saturating_add(other_offset);
+        guest.attributes().iter().any(|candidate| {
+            candidate.index == other_index
+                && candidate.format.register_class() == element.class
+                && candidate.format.components() == element.components
+        })
+    })
+}
+
+/// The worst per-index class of one comparison.
+fn worst_verdict(indices: &[StageInIndexVerdict]) -> StageInVerdict {
+    let mut worst = StageInVerdict::Match;
+    let mut rank = 0u8;
+    for verdict in indices {
+        let (class, order) = match verdict {
+            StageInIndexVerdict::Match => (StageInVerdict::Match, 0),
+            StageInIndexVerdict::ComponentCountMismatch => {
+                (StageInVerdict::ComponentCountMismatch, 1)
+            }
+            StageInIndexVerdict::FormatClassMismatch => (StageInVerdict::FormatClassMismatch, 2),
+            StageInIndexVerdict::OrderMismatch => (StageInVerdict::OrderMismatch, 3),
+            StageInIndexVerdict::CountMismatch => (StageInVerdict::CountMismatch, 4),
+        };
+        if order > rank {
+            rank = order;
+            worst = class;
+        }
+    }
+    worst
+}
+
+/// Parses the vertex stage's input signature into comparable rows.
+///
+/// Returns `None` when the payload is not a DXBC container, or the container
+/// carries no `ISG1` part: there is then no signature to compare, which the
+/// caller publishes as [`STAGE_IN_UNAVAILABLE`] rather than as an invented
+/// match. A malformed signature is an explicit error.
+///
+/// Every row is returned, system values included, because the converter numbers
+/// Metal attributes by *row* (`11 + row`); skipping a system-value row here
+/// would shift every later comparison by one.
+pub fn signature_elements(
+    bytes: &[u8],
+) -> Result<Option<Vec<SignatureElement>>, VertexLayoutError> {
+    let container = match Container::parse(bytes) {
+        Ok(container) => container,
+        Err(_) if !bytes.starts_with(b"DXBC") => return Ok(None),
+        Err(_) => return Err(VertexLayoutError::NotDxbc),
+    };
+    let Some(part) = container.part(FourCC::ISG1) else {
+        return Ok(None);
+    };
+    let count = read_u32(part.data, 0)? as usize;
+    let base = read_u32(part.data, 4)? as usize;
+    if count > MAX_VERTEX_ATTRIBUTES {
+        return Err(VertexLayoutError::TooManyAttributes(count));
+    }
+    let mut elements = Vec::with_capacity(count);
+    for row in 0..count {
+        let at = base.checked_add(SIGNATURE_ELEMENT_LEN * row).ok_or(
+            VertexLayoutError::Malformed("the input signature offset overflows"),
+        )?;
+        let system_value = read_u32(part.data, at + ELEMENT_SYSTEM_VALUE)?;
+        let component_type = read_u32(part.data, at + ELEMENT_COMPONENT_TYPE)?;
+        let mask = *part
+            .data
+            .get(at + ELEMENT_MASK)
+            .ok_or(VertexLayoutError::Malformed(
+                "the input signature mask is truncated",
+            ))?;
+        let components = mask.count_ones();
+        if components == 0 || components > 4 || mask != (1u8 << components) - 1 {
+            return Err(VertexLayoutError::Malformed(
+                "an input signature mask is not 1..=4 contiguous components",
+            ));
+        }
+        let class = match component_type {
+            D3D_COMPONENT_UINT => RegisterComponentClass::Uint,
+            D3D_COMPONENT_SINT => RegisterComponentClass::Sint,
+            D3D_COMPONENT_FLOAT => RegisterComponentClass::Float,
+            other => {
+                return Err(VertexLayoutError::UnknownComponentType {
+                    index: row,
+                    component_type: other,
+                });
+            }
+        };
+        elements.push(SignatureElement {
+            class,
+            components: components as u8,
+            system_value: system_value != 0,
+        });
+    }
+    Ok(Some(elements))
+}
+
+/// Every graphics pipeline this process refused because its guest vertex layout
+/// and its vertex input signature disagreed.
+static STAGE_IN_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one stage-in refusal and returns its fixed word.
+///
+/// The caller must refuse the pipeline with this word; counting here means a
+/// refusal can never reach a boot unnamed.
+pub fn count_stage_in_refusal(word: &'static str) -> &'static str {
+    STAGE_IN_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    word
+}
+
+/// How many graphics pipelines this process refused because the guest's
+/// declaration order was not the program's signature order.
+pub fn stage_in_refusals() -> u64 {
+    STAGE_IN_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Every refusal [`VertexLayout::check_bound_strides`] has returned.
@@ -2497,5 +2965,238 @@ mod tests {
     fn the_dynamic_stride_constant_is_the_metal_sentinel() {
         assert_eq!(MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC, usize::MAX);
         assert_eq!(MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC, u64::MAX as usize);
+    }
+
+    // --- Stage-in signature guard ------------------------------------------
+
+    /// A guest layout in declaration order: `(format, offset)` per element,
+    /// numbered `11 + order` exactly as the guest encoder writes it.
+    fn guest_layout(elements: &[(VertexFormat, u32)]) -> VertexLayout {
+        let attributes = elements
+            .iter()
+            .enumerate()
+            .map(|(order, (format, offset))| VertexAttribute {
+                index: CONVERTER_ATTRIBUTE_BASE + u8::try_from(order).expect("<= 20 elements"),
+                format: *format,
+                offset: *offset,
+                buffer_index: 0,
+                stride: 32,
+            })
+            .collect();
+        VertexLayout::from_attributes(attributes).expect("a packed guest layout")
+    }
+
+    /// One parsed signature from raw `(component type, mask, system value)`
+    /// rows, in the order a container writes them.
+    fn signature(rows: &[(u32, u8, u32)]) -> Vec<SignatureElement> {
+        let elements = rows
+            .iter()
+            .enumerate()
+            .map(|(order, (component_type, mask, system_value))| Element {
+                name: if order % 2 == 0 { "A" } else { "B" },
+                semantic_index: 0,
+                system_value: *system_value,
+                component_type: *component_type,
+                mask: *mask,
+            })
+            .collect::<Vec<_>>();
+        let bytes = container(b"ISG1", &isg1(&elements));
+        signature_elements(&bytes)
+            .expect("the fixture signature parses")
+            .expect("the fixture carries an ISG1 part")
+    }
+
+    fn unorm8(components: u8) -> VertexFormat {
+        VertexFormat::with_components(VertexFormat::UNORM8, components).unwrap()
+    }
+
+    fn uint8(components: u8) -> VertexFormat {
+        VertexFormat::with_components(VertexFormat::UINT8, components).unwrap()
+    }
+
+    /// A normalized 8-bit colour and a `float2` position, declared in the same
+    /// order the signature names them: the two sources agree.
+    #[test]
+    fn a_matching_layout_and_signature_match() {
+        let guest = guest_layout(&[(float_format(2), 0), (unorm8(4), 8)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::Match);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_MATCH);
+        assert!(comparison.is_match());
+        assert_eq!(comparison.refusal_word(), None);
+        assert_eq!(comparison.guest_attributes(), 2);
+        assert_eq!(comparison.signature_attributes(), 2);
+        assert_eq!(comparison.unused_guest_attributes(), 0);
+        assert_eq!(
+            comparison.index_verdicts(),
+            &[StageInIndexVerdict::Match, StageInIndexVerdict::Match]
+        );
+        // A normalized colour is fetched into a float register, so it matches a
+        // float signature row even though its `VMVD` storage class differs.
+        assert_eq!(unorm8(4).register_class(), RegisterComponentClass::Float);
+        assert_eq!(uint8(4).register_class(), RegisterComponentClass::Uint);
+        assert_eq!(
+            VertexFormat::with_components(VertexFormat::SINT16, 2)
+                .unwrap()
+                .register_class(),
+            RegisterComponentClass::Sint
+        );
+    }
+
+    /// The guest declaration order is the reverse of the signature order: the
+    /// same two elements, transposed.
+    #[test]
+    fn a_declaration_order_swap_is_an_order_mismatch() {
+        let guest = guest_layout(&[(unorm8(4), 0), (float_format(2), 8)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::OrderMismatch);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_ORDER_MISMATCH);
+        assert_eq!(
+            comparison.refusal_word(),
+            Some(STAGE_IN_ORDER_MISMATCH),
+            "an order swap must refuse the pipeline by name"
+        );
+        assert_eq!(
+            comparison.index_verdicts(),
+            &[
+                StageInIndexVerdict::OrderMismatch,
+                StageInIndexVerdict::OrderMismatch
+            ]
+        );
+        assert_eq!(comparison.index_verdicts()[0].word(), "order-mismatch");
+        assert_eq!(comparison.guest_attributes(), 2);
+        assert_eq!(comparison.signature_attributes(), 2);
+    }
+
+    /// The index agrees on class but the signature names fewer components.
+    #[test]
+    fn a_component_count_disagreement_is_named() {
+        let guest = guest_layout(&[(float_format(2), 0), (unorm8(4), 8)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x07, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::ComponentCountMismatch);
+        assert_eq!(
+            comparison.verdict().word(),
+            STAGE_IN_COMPONENT_MISMATCH
+        );
+        assert_eq!(
+            comparison.index_verdicts()[0],
+            StageInIndexVerdict::ComponentCountMismatch
+        );
+        assert_eq!(
+            comparison.index_verdicts()[0].word(),
+            "component-count-mismatch"
+        );
+    }
+
+    /// The index agrees on component count but the register class differs.
+    #[test]
+    fn a_register_class_disagreement_is_named() {
+        let guest = guest_layout(&[(uint8(4), 0), (float_format(2), 8)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::FormatClassMismatch);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_FORMAT_MISMATCH);
+        assert_eq!(
+            comparison.index_verdicts()[0],
+            StageInIndexVerdict::FormatClassMismatch
+        );
+        assert_eq!(
+            comparison.index_verdicts()[0].word(),
+            "format-class-mismatch"
+        );
+    }
+
+    /// The signature reads an attribute the guest layout never installs.
+    #[test]
+    fn a_missing_attribute_is_a_count_mismatch() {
+        let guest = guest_layout(&[(float_format(2), 0)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::CountMismatch);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_COUNT_MISMATCH);
+        assert_eq!(
+            comparison.index_verdicts(),
+            &[StageInIndexVerdict::Match, StageInIndexVerdict::CountMismatch]
+        );
+    }
+
+    /// A guest element past the last signature row is a declaration tail the
+    /// program never reads, so it is harmless and the pipeline installs.
+    #[test]
+    fn a_declaration_tail_past_the_signature_is_harmless() {
+        let guest = guest_layout(&[(float_format(2), 0), (unorm8(4), 8), (float_format(3), 12)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::Match);
+        assert_eq!(comparison.refusal_word(), None);
+        assert_eq!(comparison.unused_guest_attributes(), 1);
+        assert_eq!(comparison.guest_attributes(), 3);
+        assert_eq!(comparison.signature_attributes(), 2);
+    }
+
+    /// A guest element landing on a system-value row shifts every later index,
+    /// so it is a count disagreement rather than a harmless tail.
+    #[test]
+    fn a_guest_element_on_a_system_value_row_is_a_count_mismatch() {
+        let guest = guest_layout(&[(float_format(2), 0), (unorm8(4), 8)]);
+        let signature = signature(&[
+            (D3D_COMPONENT_UINT, 0x01, SV_VERTEX_ID),
+            (D3D_COMPONENT_FLOAT, 0x03, 0),
+            (D3D_COMPONENT_FLOAT, 0x0f, 0),
+        ]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::CountMismatch);
+        assert_eq!(comparison.signature_attributes(), 2);
+    }
+
+    /// A signature of builtins only, against a layout with no attributes: the
+    /// program fetches nothing, so the verdict is a match with zero attributes.
+    #[test]
+    fn a_system_value_only_signature_matches_with_zero_attributes() {
+        let signature = signature(&[
+            (D3D_COMPONENT_UINT, 0x01, SV_VERTEX_ID),
+            (D3D_COMPONENT_UINT, 0x01, SV_INSTANCE_ID),
+        ]);
+        assert_eq!(signature.len(), 2);
+        assert!(signature.iter().all(|element| element.system_value));
+        let comparison = StageInComparison::compare(&VertexLayout::empty(), &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::Match);
+        assert_eq!(comparison.guest_attributes(), 0);
+        assert_eq!(comparison.signature_attributes(), 0);
+        assert_eq!(comparison.refusal_word(), None);
+    }
+
+    /// A payload with no signature is not compared: the index arm publishes
+    /// `unavailable`, never an invented match.
+    #[test]
+    fn a_payload_without_an_isg1_part_is_unavailable() {
+        let guest = guest_layout(&[(float_format(2), 0)]);
+        assert_eq!(signature_elements(b"not a container").unwrap(), None);
+        assert_eq!(
+            signature_elements(&container(b"RDEF", &[0, 0, 0, 0])).unwrap(),
+            None
+        );
+        let comparison = StageInComparison::unavailable(&guest);
+        assert_eq!(comparison.verdict(), StageInVerdict::Unavailable);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_UNAVAILABLE);
+        assert_eq!(comparison.refusal_word(), None);
+        assert_eq!(comparison.guest_attributes(), 1);
+        assert_eq!(comparison.signature_attributes(), 0);
+    }
+
+    /// A refusal is counted and returns its fixed word unchanged.
+    #[test]
+    fn a_stage_in_refusal_is_counted_and_named() {
+        let before = stage_in_refusals();
+        let word = count_stage_in_refusal(STAGE_IN_ORDER_MISMATCH);
+        assert_eq!(word, STAGE_IN_ORDER_MISMATCH);
+        assert_eq!(stage_in_refusals(), before + 1);
+        assert_eq!(
+            count_stage_in_refusal(STAGE_IN_COMPONENT_MISMATCH),
+            "stage-in-component-mismatch"
+        );
     }
 }

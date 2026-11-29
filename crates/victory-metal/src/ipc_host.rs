@@ -246,7 +246,9 @@ use crate::macos::registry::{
     FunctionRole, PipelineStage as RegistryPipelineStage, PipelineState, StageLibrary, TextureDesc,
     TextureDimension, TextureFormat, TextureUsage, compute_threadgroup_from_state,
 };
-use crate::macos::vertex_layout::VertexLayout;
+use crate::macos::vertex_layout::{
+    StageInComparison, VertexLayout, count_stage_in_refusal, signature_elements,
+};
 use crate::root_arguments::{RootParameterPlan, decode_root_plan};
 use crate::transport::{GuestTransport, MetalError};
 use crate::wire::{
@@ -4560,6 +4562,9 @@ impl<E: BatchExecutor> IpcHost<E> {
         // step rates); only a frame without one falls back to the vertex
         // stage's DXIL `ISG1` signature, and both paths are counted.
         let mut state = request.state.clone();
+        // Cycle 28B: the stage-in verdict of this registration, noted in the
+        // per-pipeline telemetry once the pipeline exists.
+        let mut stage_in_comparison: Option<StageInComparison> = None;
         if request.kind == PIPELINE_KIND_COMPUTE {
             // The translated compute container's `PSV0` is the authoritative
             // `[numthreads]` source: the guest cannot be trusted to declare it,
@@ -4608,6 +4613,13 @@ impl<E: BatchExecutor> IpcHost<E> {
             else {
                 return self.reject_host_translation("a graphics pipeline needs a vertex stage");
             };
+            // Cycle 28B: the guest's declaration order and the program's
+            // signature order are both legal and may differ. D3D12 matches an
+            // input element to a shader input by semantic, but the converter
+            // numbers Metal attributes by `ISG1` row, so an order disagreement
+            // would feed the wrong stream into every stage-in slot while every
+            // stride and offset check still passed. The comparison decides the
+            // pipeline here, before a handle exists.
             match trailing_vertex_layout_offset(&state) {
                 Some(at) => {
                     // Decode here as well as in the executor: a malformed
@@ -4615,12 +4627,40 @@ impl<E: BatchExecutor> IpcHost<E> {
                     // stats are the only place a per-slot stride fallback is
                     // visible to telemetry.
                     match VertexLayout::decode_with_stats(&state[at..]) {
-                        Ok((_layout, stats)) => {
+                        Ok((layout, stats)) => {
                             self.vertex_layout_guest = self.vertex_layout_guest.saturating_add(1);
                             self.vertex_layout_ia_stride_unknown = self
                                 .vertex_layout_ia_stride_unknown
                                 .saturating_add(u64::from(stats.unknown_stride_slots));
                             self.vertex_layout_source = "guest";
+                            match signature_elements(&dxil[vertex_index]) {
+                                Ok(Some(signature)) => {
+                                    let comparison = StageInComparison::compare(&layout, &signature);
+                                    if let Some(word) = comparison.refusal_word() {
+                                        let word = count_stage_in_refusal(word);
+                                        return self.reject_host_translation(format!(
+                                            "the guest vertex layout order is not the vertex \
+                                             signature order: {} guest attributes, {} signature \
+                                             attributes ({word})",
+                                            comparison.guest_attributes(),
+                                            comparison.signature_attributes(),
+                                        ));
+                                    }
+                                    stage_in_comparison = Some(comparison);
+                                }
+                                // No signature to compare: published as
+                                // `stage-in-unavailable`, never as a match.
+                                Ok(None) => {
+                                    stage_in_comparison =
+                                        Some(StageInComparison::unavailable(&layout));
+                                }
+                                Err(error) => {
+                                    return self.reject_host_translation(format!(
+                                        "the vertex input signature cannot be read for the \
+                                         stage-in comparison: {error}"
+                                    ));
+                                }
+                            }
                         }
                         Err(error) => {
                             return self.reject_host_translation(format!(
@@ -4709,6 +4749,17 @@ impl<E: BatchExecutor> IpcHost<E> {
             declared_views: declared[1],
             declared_tables: declared[2],
         });
+        // Cycle 28B: publish what the stage-in guard decided for this pipeline,
+        // so a boot reads the fixed verdict word and the two attribute counts
+        // beside the pipeline that drew.
+        if let Some(comparison) = &stage_in_comparison {
+            crate::macos::trace::note_stage_in(
+                handle,
+                comparison.verdict(),
+                comparison.guest_attributes(),
+                comparison.signature_attributes(),
+            );
+        }
         for stage in &request.stages {
             if let Some(index) = stage_kind_index(stage.stage) {
                 self.host_translated_stages[index] =
@@ -6344,6 +6395,211 @@ mod tests {
         stray.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
         stray.extend_from_slice(&[2, 3, 0, 0]);
         assert_eq!(trailing_vertex_layout_offset(&stray), None);
+    }
+
+    /// A synthetic `ISG1` part: `(float2 position, float4 colour)` in signature
+    /// order, the shape the fixture vertex function declares.
+    fn stage_in_signature_container() -> Vec<u8> {
+        fn isg1(rows: &[(u32, u8)]) -> Vec<u8> {
+            let base = 8u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            out.extend_from_slice(&base.to_le_bytes());
+            for (index, (component_type, mask)) in rows.iter().enumerate() {
+                // stream, name offset, semantic index, system value, component
+                // type, register, mask, read/write mask, reserved.
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(index as u32).to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&component_type.to_le_bytes());
+                out.extend_from_slice(&(index as u32).to_le_bytes());
+                out.push(*mask);
+                out.push(*mask);
+                out.extend_from_slice(&[0, 0]);
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            out
+        }
+        let data = isg1(&[(3, 0x03), (3, 0x0f)]);
+        let header = 0x20usize;
+        let table = header + 4;
+        let total = table + 8 + data.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0; 16]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(table as u32).to_le_bytes());
+        out.extend_from_slice(b"ISG1");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    /// A version 3 guest chunk in `entries` order: `(attribute index, format,
+    /// offset)`, every slot dynamic.
+    fn stage_in_chunk(entries: &[(u8, crate::macos::vertex_layout::VertexFormat, u32)]) -> Vec<u8> {
+        use crate::macos::vertex_layout::{
+            VERTEX_ATTRIBUTE_LEN, VERTEX_LAYOUT_HEADER_LEN, VERTEX_LAYOUT_MAGIC,
+            VERTEX_LAYOUT_VERSION_3, VertexStepFunction,
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
+        out.push(VERTEX_LAYOUT_VERSION_3);
+        out.push(u8::try_from(entries.len()).expect("a bounded fixture"));
+        for (index, format, offset) in entries {
+            out.push(*index);
+            out.push(format.code());
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.push(0);
+            // A version 3 stride is dynamic: the draw supplies it.
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert_eq!(
+            out.len(),
+            VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * entries.len()
+        );
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(VertexStepFunction::PerVertex.code());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out
+    }
+
+    /// One version 3 graphics registration whose vertex stage is the fixture
+    /// container and whose state carries the fixture chunk. Returns the reply
+    /// status, handle, reason and the server so the caller can read the host's
+    /// own counters after the session.
+    #[allow(clippy::type_complexity)]
+    fn register_with_stage_in_fixture(
+        dir: &TestDir,
+        chunk: &[u8],
+    ) -> (
+        u8,
+        Option<u64>,
+        Option<String>,
+        thread::JoinHandle<(Result<SessionSummary, HostError>, IpcHost<StubExecutor>)>,
+    ) {
+        let vertex_name = write_stage(dir, &stage_in_signature_container());
+        let pixel_name = write_stage(dir, b"pixel-dxil-for-stage-in");
+        let pool = host_translation_pool(dir);
+        let server = start(host(dir, StubExecutor::new(4096)).with_compiler_pool(pool));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+
+        let mut state = graphics_state();
+        state.extend_from_slice(chunk);
+        let request = pipeline_request_v3(
+            PIPELINE_KIND_GRAPHICS,
+            &[
+                (PIPELINE_STAGE_VERTEX, vertex_name.as_str(), "vs_main"),
+                (PIPELINE_STAGE_PIXEL, pixel_name.as_str(), "ps_main"),
+            ],
+            &state,
+            None,
+        );
+        let (status, handle, reason) = send_v3_pipeline(&mut client, &request);
+        drop(client);
+        (status, handle, reason, server.handle)
+    }
+
+    /// The guest's declaration order is not the signature order: the pipeline is
+    /// refused by name and counted, and nothing is installed.
+    #[test]
+    fn a_guest_layout_order_that_is_not_the_signature_order_is_refused_by_name() {
+        use crate::macos::vertex_layout::{
+            STAGE_IN_ORDER_MISMATCH, VertexFormat, stage_in_refusals,
+        };
+        let unorm8x4 = VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap();
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        // Declaration order: colour first, position second.
+        let chunk = stage_in_chunk(&[(11, unorm8x4, 0), (12, float2, 8)]);
+        let dir = TestDir::new();
+        let before = stage_in_refusals();
+        let (status, handle, reason, server) = register_with_stage_in_fixture(&dir, &chunk);
+        assert_eq!(
+            status, PIPELINE_REPLY_REJECTED,
+            "the order swap must refuse the pipeline"
+        );
+        assert_eq!(handle, None, "a refused pipeline has no handle");
+        let reason = reason.expect("a version 3 refusal names its reason");
+        assert!(
+            reason.contains(STAGE_IN_ORDER_MISMATCH),
+            "the refusal names the fixed word: {reason}"
+        );
+        let (result, host) = server.join().expect("server thread");
+        result.expect("session succeeds");
+        assert!(
+            host.executor.state().graphics_pipelines.is_empty(),
+            "a refused pipeline must not be installed"
+        );
+        assert_eq!(stage_in_refusals(), before + 1, "the refusal is counted");
+        assert!(
+            host.session_stats().host_pipeline_translations_ok == 0,
+            "the refusal happens before any pipeline is counted as registered"
+        );
+    }
+
+    /// The same fixture in signature order registers, and the trace ledger
+    /// publishes `stage-in-match` for its handle.
+    #[test]
+    fn a_signature_ordered_guest_layout_registers_and_publishes_the_verdict() {
+        use crate::macos::vertex_layout::{STAGE_IN_MATCH, VertexFormat, stage_in_refusals};
+        let unorm8x4 = VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap();
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        // Signature order: position first, colour second.
+        let chunk = stage_in_chunk(&[(11, float2, 8), (12, unorm8x4, 0)]);
+        let dir = TestDir::new();
+        let before = stage_in_refusals();
+        let (status, handle, reason, server) = register_with_stage_in_fixture(&dir, &chunk);
+        assert_eq!(
+            status, PIPELINE_REPLY_OK,
+            "the signature order must install: {reason:?}"
+        );
+        let pipeline_id = handle.expect("an accepted pipeline has a handle");
+        let (result, host) = server.join().expect("server thread");
+        result.expect("session succeeds");
+        assert_eq!(
+            host.executor.state().graphics_pipelines.len(),
+            1,
+            "the pipeline is installed"
+        );
+        assert_eq!(stage_in_refusals(), before, "nothing was refused");
+        assert_eq!(
+            host.session_stats().vertex_layout_source,
+            "guest",
+            "the descriptor still comes from the guest's own layout"
+        );
+
+        // The registration itself published the verdict for that handle; the
+        // row appears as soon as the pipeline draws.
+        crate::macos::trace::note_pipeline_work(&[
+            crate::wire_v3::CommandV3::SetGraphicsPipeline(crate::wire_v3::PipelineRef {
+                pipeline_id,
+            }),
+            crate::wire_v3::CommandV3::Draw(crate::wire_v3::DrawState {
+                vertex_count: 3,
+                instance_count: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            }),
+        ]);
+        let json = crate::macos::trace::pipeline_census().json_value();
+        assert!(json.contains("\"stage_in\": {"), "{json}");
+        assert!(
+            json.contains(&format!("\"verdict\": \"{STAGE_IN_MATCH}\"")),
+            "the registration's verdict is published for the handle: {json}"
+        );
+        assert!(
+            json.contains("\"attributes\": 2, \"signature_attributes\": 2"),
+            "{json}"
+        );
+        crate::macos::trace::reset_pipeline_census();
+        crate::macos::trace::reset_stage_in();
     }
 
     #[derive(Default)]
