@@ -1771,6 +1771,9 @@ fn write_telemetry(
     // hardware-visibility answer (rasterized vs rasterized-and-wrote-zero), and
     // it is bounded by `MAX_DRAW_PROBE_JSON_BYTES`.
     let draw_probe = victory_metal::macos::trace::draw_probe_member();
+    // Cycle 29: the bounded numeric summary of each pipeline's bound vertex
+    // root view. Numbers and one shape word only; no payload.
+    let root_view_probe = victory_metal::macos::trace::root_view_words_member();
     // Cycle 26 wave 26B: which pipeline rendered into which attachment class.
     let pass_classes = victory_metal::macos::render::state_trace::pass_classes_json();
     let snapshot_reasons = {
@@ -1883,6 +1886,7 @@ fn write_telemetry(
             "  \"root_argument_census\": {root_argument_census},\n",
             "  \"pipeline_census\": {pipeline_census},\n",
             "  {draw_probe},\n",
+            "  \"root_view_probe\": {root_view_probe},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
             "  \"state_trace\": {state_trace},\n",
@@ -1990,6 +1994,7 @@ fn write_telemetry(
         root_argument_census = root_argument_census,
         pipeline_census = pipeline_census,
         draw_probe = draw_probe,
+        root_view_probe = root_view_probe,
         present_trace = present_trace,
         images = images,
         loaded = !d3dmetal.is_empty(),
@@ -2790,6 +2795,7 @@ mod draw_trace_json_tests {
             "root_argument_census",
             "pipeline_census",
             "draw_probe",
+            "root_view_probe",
             "present_trace",
             "draw_trace",
             "state_trace",

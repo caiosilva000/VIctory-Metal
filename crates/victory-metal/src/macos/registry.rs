@@ -2690,6 +2690,12 @@ pub struct PipelineState {
     /// stage's DXIL `ISG1` signature, and the descriptor is set from it before
     /// the pipeline state is created.
     pub vertex_layout: Option<VertexLayout>,
+    /// The `VMPP` clip-position provenance a guest carried for this graphics
+    /// pipeline, or `None` when the blob had no such tail.
+    ///
+    /// The chunk is the producer's statement from the lowering pass that wrote
+    /// the DXIL; the host publishes it and never re-derives it.
+    pub position_provenance: Option<PositionProvenance>,
 }
 
 /// Magic of the compute threadgroup chunk a compute `PipelineState` carries.
@@ -2766,6 +2772,233 @@ pub fn compute_threadgroup_from_state(state: &[u8]) -> Result<Option<[u32; 3]>, 
         ));
     }
     Ok(Some(dimensions))
+}
+
+/// Magic that starts the clip-position provenance chunk appended to a graphics
+/// pipeline state blob.
+///
+/// The chunk is an append-only tail: a blob without it keeps its historical
+/// meaning, and a blob whose trailing bytes are not this chunk is still
+/// rejected exactly as before.
+pub const POSITION_PROVENANCE_MAGIC: [u8; 4] = *b"VMPP";
+/// Version byte of [`POSITION_PROVENANCE_MAGIC`]. Any other value is a named
+/// refusal, never a guess.
+pub const POSITION_PROVENANCE_VERSION: u8 = 1;
+/// Exact byte length of the chunk (`4` magic, `1` version, `1` flags,
+/// four channel tags and one written mask).
+pub const POSITION_PROVENANCE_LEN: usize = 11;
+
+/// Flag bit: the vertex program exports a clip position (`exp pos0`).
+pub const POSITION_PROVENANCE_POS0_EXPORTED: u8 = 1 << 0;
+/// Flag bit: the vertex program reads a root CBV.
+pub const POSITION_PROVENANCE_READS_ROOT_CBV: u8 = 1 << 1;
+/// Flag bit: the vertex program reads title memory at a computed address.
+pub const POSITION_PROVENANCE_READS_MEMORY_SPACE: u8 = 1 << 2;
+/// Flag bit: the vertex program declares stage-in (`ISG1`) inputs.
+pub const POSITION_PROVENANCE_READS_STAGE_IN: u8 = 1 << 3;
+/// Flag bit: the vertex program reads the vertex id / vertex-buffer index.
+pub const POSITION_PROVENANCE_READS_VERTEX_ID: u8 = 1 << 4;
+/// Flag bit: at least one channel tag is [`PositionChannelSource::Unsourced`].
+///
+/// Redundant with the tags, so the decoder derives the answer from them and
+/// never publishes a flag that disagrees with the row it accompanies.
+pub const POSITION_PROVENANCE_ANY_UNSOURCED: u8 = 1 << 5;
+/// Every flag bit this version defines.
+pub const POSITION_PROVENANCE_KNOWN_FLAGS: u8 =
+    POSITION_PROVENANCE_POS0_EXPORTED | POSITION_PROVENANCE_READS_ROOT_CBV
+        | POSITION_PROVENANCE_READS_MEMORY_SPACE | POSITION_PROVENANCE_READS_STAGE_IN
+        | POSITION_PROVENANCE_READS_VERTEX_ID | POSITION_PROVENANCE_ANY_UNSOURCED;
+/// Highest channel tag code this version defines.
+pub const POSITION_CHANNEL_SOURCE_MAX_CODE: u8 = 4;
+
+/// Where one channel of a translated vertex program's clip position comes from.
+///
+/// The tags are the producer's statement from the same lowering pass that wrote
+/// the DXIL. They are never re-derived on the host from the DXIL a receiver
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionChannelSource {
+    /// The program computes the channel, or its stage-in element supplies it.
+    Program,
+    /// The fetched format supplies no value for it: the input assembler fills
+    /// `0.0`.
+    DefaultZero,
+    /// The input assembler fills `1.0` (the fourth channel's fill).
+    DefaultOne,
+    /// Nothing supplies it and no fill applies.
+    Unsourced,
+    /// The program exports no clip position; only legal when `pos0_exported` is
+    /// clear, and then all four channels carry this tag.
+    Absent,
+}
+
+impl PositionChannelSource {
+    /// Stable one-byte wire code.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Program => 0,
+            Self::DefaultZero => 1,
+            Self::DefaultOne => 2,
+            Self::Unsourced => 3,
+            Self::Absent => 4,
+        }
+    }
+
+    /// Wire code, or `None` for a code this version does not define.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Program),
+            1 => Some(Self::DefaultZero),
+            2 => Some(Self::DefaultOne),
+            3 => Some(Self::Unsourced),
+            4 => Some(Self::Absent),
+            _ => None,
+        }
+    }
+
+    /// Fixed word telemetry publishes for this tag.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::DefaultZero => "default_zero",
+            Self::DefaultOne => "default_one",
+            Self::Unsourced => "unsourced",
+            Self::Absent => "absent",
+        }
+    }
+
+    /// Whether the input assembler fills this channel.
+    pub const fn is_default(self) -> bool {
+        matches!(self, Self::DefaultZero | Self::DefaultOne)
+    }
+}
+
+/// The `VMPP` clip-position provenance chunk of one graphics pipeline.
+///
+/// Every field is an enum tag or a boolean: no register value, shader byte,
+/// path or title identifier can appear here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionProvenance {
+    /// The vertex program exports a clip position at all.
+    pub pos0_exported: bool,
+    /// The vertex program reads a root CBV.
+    pub reads_root_cbv: bool,
+    /// The vertex program reads title memory at a computed address.
+    pub reads_memory_space: bool,
+    /// The vertex program declares stage-in (`ISG1`) inputs.
+    pub reads_stage_in: bool,
+    /// The vertex program reads the vertex id / vertex-buffer index.
+    pub reads_vertex_id: bool,
+    /// Per channel `(x, y, z, w)`, the source tag.
+    pub channels: [PositionChannelSource; 4],
+    /// Bit *n* set means the translated program itself writes that channel.
+    pub written_mask: u8,
+}
+
+impl PositionProvenance {
+    /// Whether any channel is [`PositionChannelSource::Unsourced`].
+    ///
+    /// Derived from the tags so the published row can never contradict itself.
+    pub fn any_unsourced(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|channel| *channel == PositionChannelSource::Unsourced)
+    }
+
+    /// Flag byte this struct encodes to (reserved bits always clear).
+    pub fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.pos0_exported {
+            flags |= POSITION_PROVENANCE_POS0_EXPORTED;
+        }
+        if self.reads_root_cbv {
+            flags |= POSITION_PROVENANCE_READS_ROOT_CBV;
+        }
+        if self.reads_memory_space {
+            flags |= POSITION_PROVENANCE_READS_MEMORY_SPACE;
+        }
+        if self.reads_stage_in {
+            flags |= POSITION_PROVENANCE_READS_STAGE_IN;
+        }
+        if self.reads_vertex_id {
+            flags |= POSITION_PROVENANCE_READS_VERTEX_ID;
+        }
+        if self.any_unsourced() {
+            flags |= POSITION_PROVENANCE_ANY_UNSOURCED;
+        }
+        flags
+    }
+
+    /// Encodes the chunk, including its magic and version.
+    pub fn encode(&self) -> [u8; POSITION_PROVENANCE_LEN] {
+        let mut out = [0u8; POSITION_PROVENANCE_LEN];
+        out[..4].copy_from_slice(&POSITION_PROVENANCE_MAGIC);
+        out[4] = POSITION_PROVENANCE_VERSION;
+        out[5] = self.flags();
+        for (index, channel) in self.channels.iter().enumerate() {
+            out[6 + index] = channel.code();
+        }
+        out[10] = self.written_mask & 0x0F;
+        out
+    }
+
+    /// Decodes one complete chunk.
+    ///
+    /// * a chunk of the wrong length: a named [`RegistryError::InvalidState`];
+    /// * another magic or version: a named refusal, never a guess;
+    /// * an unknown channel tag, an `absent` channel beside an exported
+    ///   position, or an `absent` set that is not the whole position: a named
+    ///   refusal.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RegistryError> {
+        if bytes.len() != POSITION_PROVENANCE_LEN {
+            return Err(RegistryError::InvalidState(
+                "clip-position provenance record has the wrong length",
+            ));
+        }
+        if bytes[..4] != POSITION_PROVENANCE_MAGIC {
+            return Err(RegistryError::InvalidState(
+                "clip-position provenance record has a bad magic",
+            ));
+        }
+        if bytes[4] != POSITION_PROVENANCE_VERSION {
+            return Err(RegistryError::InvalidState(
+                "clip-position provenance record has an unknown version",
+            ));
+        }
+        // Bits 6 and 7 are reserved: written zero, ignored by readers.
+        let flags = bytes[5] & POSITION_PROVENANCE_KNOWN_FLAGS;
+        let mut channels = [PositionChannelSource::Program; 4];
+        for (index, channel) in channels.iter_mut().enumerate() {
+            *channel = PositionChannelSource::from_code(bytes[6 + index]).ok_or(
+                RegistryError::InvalidState("clip-position provenance channel tag is unknown"),
+            )?;
+        }
+        let pos0_exported = flags & POSITION_PROVENANCE_POS0_EXPORTED != 0;
+        let absent = channels
+            .iter()
+            .filter(|channel| **channel == PositionChannelSource::Absent)
+            .count();
+        if absent != 0 && (pos0_exported || absent != channels.len()) {
+            return Err(RegistryError::InvalidState(
+                "clip-position provenance marks an exported position absent",
+            ));
+        }
+        let written_mask = bytes[10];
+        if written_mask & 0xF0 != 0 {
+            return Err(RegistryError::InvalidState(
+                "clip-position provenance written mask names a channel beyond w",
+            ));
+        }
+        Ok(Self {
+            pos0_exported,
+            reads_root_cbv: flags & POSITION_PROVENANCE_READS_ROOT_CBV != 0,
+            reads_memory_space: flags & POSITION_PROVENANCE_READS_MEMORY_SPACE != 0,
+            reads_stage_in: flags & POSITION_PROVENANCE_READS_STAGE_IN != 0,
+            reads_vertex_id: flags & POSITION_PROVENANCE_READS_VERTEX_ID != 0,
+            channels,
+            written_mask: written_mask & 0x0F,
+        })
+    }
 }
 
 /// Reads the compute stage's `[numthreads(x,y,z)]` from a DXBC container's
@@ -2858,6 +3091,9 @@ impl PipelineState {
             && !layout.is_empty()
         {
             layout.append_to(&mut out);
+        }
+        if let Some(provenance) = self.position_provenance.as_ref() {
+            out.extend_from_slice(&provenance.encode());
         }
         out
     }
@@ -3016,27 +3252,56 @@ impl PipelineState {
             (None, None, None)
         };
         // A version 3 host translation appends the vertex stage's layout after
-        // the state. A blob without one keeps its historical meaning exactly.
-        let vertex_layout = if reader.is_empty() {
-            None
-        } else {
-            let remaining = reader.remaining();
-            if !remaining.starts_with(&crate::macos::vertex_layout::VERTEX_LAYOUT_MAGIC) {
-                // Historical VPS1/VPS2 blobs reject every trailing byte; the
-                // only trailing section this host now understands is a chunk
-                // that starts with its own magic.
-                return Err(RegistryError::InvalidState("trailing bytes"));
-            }
-            match VertexLayout::decode(remaining) {
-                Ok(layout) => Some(layout),
-                Err(VertexLayoutError::UnknownFormat(code)) => {
-                    return Err(RegistryError::UnsupportedVertexFormat(code));
+        // the state, and a guest may append the `VMPP` clip-position provenance
+        // chunk after that (or, when it installs no descriptor, directly after
+        // the state). A blob without either keeps its historical meaning
+        // exactly; any other trailing byte is still rejected.
+        let mut remaining = reader.remaining();
+        let mut vertex_layout = None;
+        let mut position_provenance = None;
+        while !remaining.is_empty() {
+            if vertex_layout.is_none()
+                && remaining.starts_with(&crate::macos::vertex_layout::VERTEX_LAYOUT_MAGIC)
+            {
+                let Some(len) = vertex_layout_chunk_len(remaining) else {
+                    // Hand the whole tail to the layout decoder so a truncated
+                    // or unknown-version chunk fails exactly as it always did.
+                    return Err(match VertexLayout::decode(remaining) {
+                        Ok(_) => RegistryError::InvalidState("trailing bytes"),
+                        Err(VertexLayoutError::UnknownFormat(code)) => {
+                            RegistryError::UnsupportedVertexFormat(code)
+                        }
+                        Err(error) => RegistryError::InvalidVertexLayout(error.to_string()),
+                    });
+                };
+                match VertexLayout::decode(&remaining[..len]) {
+                    Ok(layout) => vertex_layout = Some(layout),
+                    Err(VertexLayoutError::UnknownFormat(code)) => {
+                        return Err(RegistryError::UnsupportedVertexFormat(code));
+                    }
+                    Err(error) => {
+                        return Err(RegistryError::InvalidVertexLayout(error.to_string()));
+                    }
                 }
-                Err(error) => {
-                    return Err(RegistryError::InvalidVertexLayout(error.to_string()));
-                }
+                remaining = &remaining[len..];
+                continue;
             }
-        };
+            if position_provenance.is_none() && remaining.starts_with(&POSITION_PROVENANCE_MAGIC) {
+                if remaining.len() < POSITION_PROVENANCE_LEN {
+                    return Err(RegistryError::InvalidState(
+                        "clip-position provenance record has the wrong length",
+                    ));
+                }
+                position_provenance =
+                    Some(PositionProvenance::decode(&remaining[..POSITION_PROVENANCE_LEN])?);
+                remaining = &remaining[POSITION_PROVENANCE_LEN..];
+                continue;
+            }
+            // Historical VPS1/VPS2 blobs reject every trailing byte; the only
+            // trailing sections this host understands start with their own
+            // magic and are accepted at most once.
+            return Err(RegistryError::InvalidState("trailing bytes"));
+        }
         Ok(Self {
             color_formats,
             depth_format,
@@ -3050,7 +3315,49 @@ impl PipelineState {
             depth_stencil,
             rasterizer,
             vertex_layout,
+            position_provenance,
         })
+    }
+
+    /// The clip-position provenance this blob carried, when it carried one.
+    pub fn position_provenance(&self) -> Option<&PositionProvenance> {
+        self.position_provenance.as_ref()
+    }
+}
+
+/// Byte length of the `VMVD` chunk that starts `bytes`.
+///
+/// `None` means the header cannot describe a chunk (truncated header, an
+/// impossible attribute/slot count, or a version this host does not know); the
+/// caller then lets [`VertexLayout::decode`] produce its own typed error.
+fn vertex_layout_chunk_len(bytes: &[u8]) -> Option<usize> {
+    use crate::macos::vertex_layout::{
+        MAX_VERTEX_ATTRIBUTES, VERTEX_ATTRIBUTE_LEN, VERTEX_LAYOUT_HEADER_LEN,
+        VERTEX_LAYOUT_V2_TRAILER_LEN, VERTEX_LAYOUT_VERSION, VERTEX_LAYOUT_VERSION_1,
+        VERTEX_LAYOUT_VERSION_3, VERTEX_SLOT_LEN,
+    };
+
+    if bytes.len() < VERTEX_LAYOUT_HEADER_LEN {
+        return None;
+    }
+    let count = usize::from(bytes[5]);
+    if count == 0 || count > MAX_VERTEX_ATTRIBUTES {
+        return None;
+    }
+    let attributes_end = VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * count;
+    match bytes[4] {
+        VERTEX_LAYOUT_VERSION_1 => Some(attributes_end),
+        VERTEX_LAYOUT_VERSION | VERTEX_LAYOUT_VERSION_3 => {
+            let slots_at = attributes_end;
+            let slot_count = usize::from(*bytes.get(slots_at)?);
+            if slot_count == 0 || slot_count > MAX_VERTEX_ATTRIBUTES {
+                return None;
+            }
+            attributes_end
+                .checked_add(VERTEX_LAYOUT_V2_TRAILER_LEN)?
+                .checked_add(VERTEX_SLOT_LEN * slot_count)
+        }
+        _ => None,
     }
 }
 
@@ -3280,10 +3587,6 @@ impl<'a> BlobReader<'a> {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| RegistryError::InvalidState("entry point is not UTF-8"))
-    }
-
-    fn is_empty(&self) -> bool {
-        self.offset == self.bytes.len()
     }
 
     fn remaining(&self) -> &'a [u8] {
@@ -5588,6 +5891,229 @@ mod tests {
             PipelineState::decode(&corrupt),
             Err(RegistryError::UnsupportedVertexFormat(0x31))
         ));
+    }
+
+    #[test]
+    fn a_blob_carrying_a_provenance_tail_decodes_to_the_exact_row() {
+        use PositionChannelSource::{Absent, DefaultOne, DefaultZero, Program, Unsourced};
+
+        let provenance = PositionProvenance {
+            pos0_exported: true,
+            reads_root_cbv: true,
+            reads_memory_space: false,
+            reads_stage_in: true,
+            reads_vertex_id: false,
+            channels: [Program, Program, DefaultZero, DefaultOne],
+            written_mask: 0b0011,
+        };
+        let state = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            position_provenance: Some(provenance),
+            ..PipelineState::default()
+        };
+        let encoded = state.encode(PipelineStage::Graphics);
+        // The chunk is exactly 11 bytes at the very end.
+        assert_eq!(&encoded[encoded.len() - 11..encoded.len() - 7], b"VMPP");
+        assert_eq!(encoded[encoded.len() - 7], POSITION_PROVENANCE_VERSION);
+        let decoded = PipelineState::decode_for(&encoded, PipelineStage::Graphics).unwrap();
+        assert_eq!(decoded.position_provenance(), Some(&provenance));
+        assert!(!decoded.position_provenance().unwrap().any_unsourced());
+
+        // A blob with no tail publishes no row, never an error.
+        let plain = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            ..PipelineState::default()
+        };
+        let plain_bytes = plain.encode(PipelineStage::Graphics);
+        let plain_decoded = PipelineState::decode(&plain_bytes).unwrap();
+        assert_eq!(plain_decoded.position_provenance(), None);
+
+        // A provenance-only tail (no descriptor) decodes too.
+        let only = PositionProvenance {
+            pos0_exported: true,
+            reads_root_cbv: false,
+            reads_memory_space: true,
+            reads_stage_in: false,
+            reads_vertex_id: true,
+            channels: [Program, Program, Program, Program],
+            written_mask: 0b1111,
+        };
+        let mut mixed = plain.encode(PipelineStage::Graphics);
+        mixed.extend_from_slice(&only.encode());
+        assert_eq!(PipelineState::decode(&mixed).unwrap().position_provenance(), Some(&only));
+
+        // A row with an unsourced channel says so, whatever the flag byte said.
+        let row = PositionProvenance {
+            pos0_exported: true,
+            reads_root_cbv: false,
+            reads_memory_space: false,
+            reads_stage_in: false,
+            reads_vertex_id: false,
+            channels: [Program, Program, Unsourced, DefaultZero],
+            written_mask: 0b0001,
+        };
+        let mut bytes = plain.encode(PipelineStage::Graphics);
+        let mut chunk = row.encode();
+        chunk[5] &= !POSITION_PROVENANCE_ANY_UNSOURCED;
+        bytes.extend_from_slice(&chunk);
+        let decoded_row = PipelineState::decode(&bytes).unwrap();
+        assert!(decoded_row.position_provenance().unwrap().any_unsourced());
+
+        // `absent` is legal only when no position is exported, and then for all
+        // four channels.
+        let absent_row = PositionProvenance {
+            pos0_exported: false,
+            reads_root_cbv: false,
+            reads_memory_space: false,
+            reads_stage_in: false,
+            reads_vertex_id: false,
+            channels: [Absent; 4],
+            written_mask: 0,
+        };
+        let mut bytes = plain.encode(PipelineStage::Graphics);
+        bytes.extend_from_slice(&absent_row.encode());
+        assert_eq!(
+            PipelineState::decode(&bytes).unwrap().position_provenance(),
+            Some(&absent_row)
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_unknown_provenance_tail_is_a_named_refusal() {
+        let plain = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            ..PipelineState::default()
+        }
+        .encode(PipelineStage::Graphics);
+        let good = PositionProvenance {
+            pos0_exported: true,
+            reads_root_cbv: false,
+            reads_memory_space: false,
+            reads_stage_in: false,
+            reads_vertex_id: false,
+            channels: [PositionChannelSource::Program; 4],
+            written_mask: 0x0F,
+        }
+        .encode();
+
+        // Truncated tail: never accepted as a shorter row.
+        let mut short = plain.clone();
+        short.extend_from_slice(&good[..POSITION_PROVENANCE_LEN - 1]);
+        assert!(matches!(
+            PipelineState::decode(&short),
+            Err(RegistryError::InvalidState(
+                "clip-position provenance record has the wrong length"
+            ))
+        ));
+
+        // Unknown version: a named refusal, never a guess.
+        let mut bad_version = plain.clone();
+        let mut chunk = good;
+        chunk[4] = POSITION_PROVENANCE_VERSION + 1;
+        bad_version.extend_from_slice(&chunk);
+        assert!(matches!(
+            PipelineState::decode(&bad_version),
+            Err(RegistryError::InvalidState(
+                "clip-position provenance record has an unknown version"
+            ))
+        ));
+
+        // Unknown channel tag.
+        let mut bad_tag = plain.clone();
+        let mut chunk = good;
+        chunk[8] = 9;
+        bad_tag.extend_from_slice(&chunk);
+        assert!(matches!(
+            PipelineState::decode(&bad_tag),
+            Err(RegistryError::InvalidState(
+                "clip-position provenance channel tag is unknown"
+            ))
+        ));
+
+        // An absent channel beside an exported position.
+        let mut bad_absent = plain.clone();
+        let mut chunk = good;
+        chunk[9] = PositionChannelSource::Absent.code();
+        bad_absent.extend_from_slice(&chunk);
+        assert!(matches!(
+            PipelineState::decode(&bad_absent),
+            Err(RegistryError::InvalidState(
+                "clip-position provenance marks an exported position absent"
+            ))
+        ));
+
+        // An unknown magic in the tail is still a trailing-bytes refusal.
+        let mut bad_magic = plain.clone();
+        let mut chunk = good;
+        chunk[..4].copy_from_slice(b"XXXX");
+        bad_magic.extend_from_slice(&chunk);
+        assert!(matches!(
+            PipelineState::decode(&bad_magic),
+            Err(RegistryError::InvalidState("trailing bytes"))
+        ));
+
+        // A written mask naming a channel beyond w.
+        let mut bad_mask = plain;
+        let mut chunk = good;
+        chunk[10] = 0x10;
+        bad_mask.extend_from_slice(&chunk);
+        assert!(matches!(
+            PipelineState::decode(&bad_mask),
+            Err(RegistryError::InvalidState(
+                "clip-position provenance written mask names a channel beyond w"
+            ))
+        ));
+    }
+
+    #[test]
+    fn the_vertex_layout_and_provenance_tails_decode_in_either_order() {
+        use PositionChannelSource::Program;
+
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        let layout = VertexLayout::from_attributes(vec![VertexAttribute {
+            index: 0,
+            format: float2,
+            offset: 0,
+            buffer_index: 0,
+            stride: 8,
+        }])
+        .expect("one float2 attribute");
+        let provenance = PositionProvenance {
+            pos0_exported: true,
+            reads_root_cbv: true,
+            reads_memory_space: false,
+            reads_stage_in: false,
+            reads_vertex_id: false,
+            channels: [Program; 4],
+            written_mask: 0x0F,
+        };
+        let body = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            ..PipelineState::default()
+        }
+        .encode(PipelineStage::Graphics);
+        let mut layout_bytes = Vec::new();
+        layout.append_to(&mut layout_bytes);
+
+        // The encoder's order: layout then provenance.
+        let mut ordered = body.clone();
+        ordered.extend_from_slice(&layout_bytes);
+        ordered.extend_from_slice(&provenance.encode());
+        let decoded = PipelineState::decode(&ordered).unwrap();
+        assert_eq!(decoded.vertex_layout, Some(layout.clone()));
+        assert_eq!(decoded.position_provenance(), Some(&provenance));
+
+        // The same two chunks in the other order decode identically.
+        let mut reversed = body;
+        reversed.extend_from_slice(&provenance.encode());
+        reversed.extend_from_slice(&layout_bytes);
+        let decoded = PipelineState::decode(&reversed).unwrap();
+        assert_eq!(decoded.vertex_layout, Some(layout));
+        assert_eq!(decoded.position_provenance(), Some(&provenance));
     }
 
     #[test]

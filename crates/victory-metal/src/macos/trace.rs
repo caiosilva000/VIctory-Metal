@@ -1892,6 +1892,7 @@ pub fn reset() {
     reset_work_trace();
     reset_stage_in();
     reset_position_sources();
+    reset_root_view_words();
 }
 
 /// One attachment the tracer may sample.
@@ -4243,23 +4244,50 @@ pub const MAX_POSITION_SOURCES_JSON_BYTES: usize = 8 * 1024;
 pub const POSITION_SOURCE_PROGRAM: &str = "program";
 
 /// The fixed word for a channel D3D's input assembler fills.
+///
+/// Kept as the legacy word [`note_position_sources`] publishes for a fill whose
+/// zero/one distinction the caller did not carry; [`POSITION_SOURCE_DEFAULT_ZERO`]
+/// and [`POSITION_SOURCE_DEFAULT_ONE`] are the exact words the `VMPP` row uses.
 pub const POSITION_SOURCE_DEFAULT: &str = "default";
+
+/// The fixed word for a channel the input assembler fills with `0.0`.
+pub const POSITION_SOURCE_DEFAULT_ZERO: &str = "default_zero";
+
+/// The fixed word for a channel the input assembler fills with `1.0`.
+pub const POSITION_SOURCE_DEFAULT_ONE: &str = "default_one";
 
 /// The fixed word for a channel nothing supplies.
 pub const POSITION_SOURCE_UNSOURCED: &str = "unsourced";
 
+/// The fixed word for a channel of a program that exports no position.
+pub const POSITION_SOURCE_ABSENT: &str = "absent";
+
 /// One pipeline's clip-position provenance as telemetry publishes it.
 ///
-/// Four fixed words and an id only: no register, shader byte or frame value
-/// reaches the object.
+/// Four fixed words, five booleans and a four-bit mask: no register, shader
+/// byte or frame value reaches the object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PositionSourcesRow {
     /// Host pipeline handle the row belongs to.
     pub pipeline_id: u64,
     /// Per position channel (x, y, z, w), the fixed source word
-    /// ([`POSITION_SOURCE_PROGRAM`], [`POSITION_SOURCE_DEFAULT`] or
-    /// [`POSITION_SOURCE_UNSOURCED`]).
+    /// ([`POSITION_SOURCE_PROGRAM`], the two default fills, [`POSITION_SOURCE_UNSOURCED`]
+    /// or [`POSITION_SOURCE_ABSENT`]).
     pub channels: [&'static str; 4],
+    /// The vertex program exports a clip position at all.
+    pub pos0_exported: bool,
+    /// Bit *n* set means the translated program itself writes that channel.
+    pub written_mask: u8,
+    /// The vertex program reads a root CBV.
+    pub reads_root_cbv: bool,
+    /// The vertex program reads title memory at a computed address.
+    pub reads_memory_space: bool,
+    /// The vertex program declares stage-in inputs.
+    pub reads_stage_in: bool,
+    /// The vertex program reads the vertex id / vertex-buffer index.
+    pub reads_vertex_id: bool,
+    /// Any channel tag is [`POSITION_SOURCE_UNSOURCED`].
+    pub any_unsourced: bool,
 }
 
 impl PositionSourcesRow {
@@ -4271,8 +4299,18 @@ impl PositionSourcesRow {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "{{\"pipeline_id\": {}, \"channels\": [{channels}]}}",
-            self.pipeline_id
+            "{{\"pipeline_id\": {}, \"channels\": [{channels}], \
+             \"pos0_exported\": {}, \"written_mask\": {}, \"reads_root_cbv\": {}, \
+             \"reads_memory_space\": {}, \"reads_stage_in\": {}, \
+             \"reads_vertex_id\": {}, \"any_unsourced\": {}}}",
+            self.pipeline_id,
+            self.pos0_exported,
+            self.written_mask & 0x0F,
+            self.reads_root_cbv,
+            self.reads_memory_space,
+            self.reads_stage_in,
+            self.reads_vertex_id,
+            self.any_unsourced,
         )
     }
 }
@@ -4299,6 +4337,10 @@ fn position_sources_log() -> &'static Mutex<PositionSourcesLog> {
 /// decision. The words come from the translation
 /// ([`victory_shader::emit::PositionSource::word`]), so the publication and
 /// the lowering cannot drift apart.
+///
+/// This is the legacy entry point: it carries no `VMPP` flag word, so it
+/// publishes a derived written mask and leaves the four read flags clear.
+/// [`note_position_provenance`] is the wire-fed form.
 pub fn note_position_sources(
     pipeline_id: u64,
     channels: [victory_shader::emit::PositionSource; 4],
@@ -4306,17 +4348,63 @@ pub fn note_position_sources(
     if pipeline_id == 0 {
         return;
     }
+    let mut written_mask = 0u8;
+    for (index, source) in channels.iter().enumerate() {
+        if *source == victory_shader::emit::PositionSource::Program {
+            written_mask |= 1 << index;
+        }
+    }
     let row = PositionSourcesRow {
         pipeline_id,
         channels: channels.map(|source| source.word()),
+        pos0_exported: true,
+        written_mask,
+        reads_root_cbv: false,
+        reads_memory_space: false,
+        reads_stage_in: false,
+        reads_vertex_id: false,
+        any_unsourced: channels
+            .iter()
+            .any(|source| *source == victory_shader::emit::PositionSource::Unsourced),
     };
+    insert_position_row(row);
+}
+
+/// Records the `VMPP` clipping provenance of one registered graphics pipeline.
+///
+/// Every field is an enum tag or a boolean the producer stated; nothing is
+/// re-derived from the DXIL. A registration that carried no chunk publishes no
+/// row, which is how "the guest is older than this contract" stays visible.
+pub fn note_position_provenance(
+    pipeline_id: u64,
+    provenance: &crate::macos::registry::PositionProvenance,
+) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let row = PositionSourcesRow {
+        pipeline_id,
+        channels: provenance.channels.map(|channel| channel.word()),
+        pos0_exported: provenance.pos0_exported,
+        written_mask: provenance.written_mask & 0x0F,
+        reads_root_cbv: provenance.reads_root_cbv,
+        reads_memory_space: provenance.reads_memory_space,
+        reads_stage_in: provenance.reads_stage_in,
+        reads_vertex_id: provenance.reads_vertex_id,
+        any_unsourced: provenance.any_unsourced(),
+    };
+    insert_position_row(row);
+}
+
+/// Inserts or replaces one row under the ledger's cap.
+fn insert_position_row(row: PositionSourcesRow) {
     let mut log = position_sources_log()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     if let Some(existing) = log
         .rows
         .iter_mut()
-        .find(|existing| existing.pipeline_id == pipeline_id)
+        .find(|existing| existing.pipeline_id == row.pipeline_id)
     {
         *existing = row;
         return;
@@ -4344,6 +4432,336 @@ pub fn reset_position_sources() {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     *log = PositionSourcesLog::default();
+}
+
+/// Pipelines whose bound root-view words the telemetry publishes.
+///
+/// Bounded independently of the census: eight rows of sixteen numbers keep the
+/// member under [`MAX_ROOT_VIEW_WORDS_JSON_BYTES`] while a boot still reads the
+/// transform of every pipeline that drew.
+pub const MAX_ROOT_VIEW_WORDS_ROWS: usize = 8;
+
+/// Words one root-view row publishes (`16` words = the first `64` bytes).
+pub const ROOT_VIEW_WORD_COUNT: usize = 16;
+
+/// Draws per pipeline the ledger samples before it keeps the last one.
+///
+/// A title writes its constant buffer more than once; sampling the first draw
+/// only could publish a zero-filled view that a later draw overwrote.
+pub const ROOT_VIEW_WORD_SAMPLES: u8 = 3;
+
+/// Hard cap on the serialised root-view words member.
+pub const MAX_ROOT_VIEW_WORDS_JSON_BYTES: usize = 16 * 1024;
+
+/// Fixed shape word: every published word is zero.
+pub const ROOT_VIEW_SHAPE_ZEROS: &str = "zeros";
+/// Fixed shape word: the words are a 4x4 identity.
+pub const ROOT_VIEW_SHAPE_IDENTITY: &str = "identity";
+/// Fixed shape word: a 2D scale/offset (affine) transform.
+pub const ROOT_VIEW_SHAPE_2D_SCALE_OFFSET: &str = "2d-scale-offset";
+/// Fixed shape word: an affine 4x4 transform whose z row is not the 2D one.
+pub const ROOT_VIEW_SHAPE_4X4: &str = "4x4";
+/// Fixed shape word: none of the above, decided from the numbers only.
+pub const ROOT_VIEW_SHAPE_OTHER: &str = "other";
+
+/// One pipeline's bound vertex root view, as bounded numbers only.
+///
+/// The first [`ROOT_VIEW_WORD_COUNT`] words are published twice, as `u32` and as
+/// `f32`, because a matrix and a pair of integers have the same bytes. Nothing
+/// else about the payload is retained or published.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RootViewWordsRow {
+    /// Host pipeline handle the row belongs to.
+    pub pipeline_id: u64,
+    /// Whether the draw had a bound root view at all.
+    ///
+    /// `false` means the vertex stage reads the converter's zero default: no
+    /// title write reached the parameter at the sampled draw. The numbers are
+    /// then all zero and the shape word says so, without inventing a value.
+    pub bound: bool,
+    /// Whether a vertex-stage layout declared this root parameter.
+    pub vertex_stage: bool,
+    /// Words of the view that were readable (`0..=16`).
+    pub words_read: u8,
+    /// The words read as `u32`.
+    pub words_u32: [u32; ROOT_VIEW_WORD_COUNT],
+    /// The same words read as `f32` (`NaN`/infinities are published as `null`).
+    pub words_f32: [f32; ROOT_VIEW_WORD_COUNT],
+    /// How many of the readable words interpret as a finite `f32`.
+    pub finite_words: u8,
+    /// How many of the readable words are non-zero.
+    pub nonzero_words: u8,
+    /// Smallest finite non-zero `|f32|` among the readable words.
+    pub min_magnitude: Option<f32>,
+    /// Largest finite `|f32|` among the readable words.
+    pub max_magnitude: Option<f32>,
+    /// One of the `ROOT_VIEW_SHAPE_*` words, decided from these numbers only.
+    pub shape: &'static str,
+}
+
+impl RootViewWordsRow {
+    fn json_value(&self) -> String {
+        let u32_words = self
+            .words_u32
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let f32_words = self
+            .words_f32
+            .iter()
+            .map(|word| json_f32(*word))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{\"pipeline_id\": {}, \"bound\": {}, \"vertex_stage\": {}, \"words_read\": {}, \
+             \"words_u32\": [{u32_words}], \"words_f32\": [{f32_words}], \
+             \"finite_words\": {}, \"nonzero_words\": {}, \
+             \"min_magnitude\": {}, \"max_magnitude\": {}, \"shape\": \"{}\"}}",
+            self.pipeline_id,
+            self.bound,
+            self.vertex_stage,
+            self.words_read,
+            self.finite_words,
+            self.nonzero_words,
+            self.min_magnitude.map_or_else(|| "null".to_string(), json_f32),
+            self.max_magnitude.map_or_else(|| "null".to_string(), json_f32),
+            self.shape,
+        )
+    }
+}
+
+/// One ledger slot: the row plus how many draws it has sampled.
+#[derive(Debug, Clone, Copy)]
+struct RootViewWordsSlot {
+    row: RootViewWordsRow,
+    samples: u8,
+}
+
+/// The bounded per-pipeline root-view ledger.
+#[derive(Default)]
+struct RootViewWordsLog {
+    rows: Vec<RootViewWordsSlot>,
+    /// Pipelines past [`MAX_ROOT_VIEW_WORDS_ROWS`], counted not retained.
+    omitted: u64,
+}
+
+static ROOT_VIEW_WORDS_LOG: OnceLock<Mutex<RootViewWordsLog>> = OnceLock::new();
+
+fn root_view_words_log() -> &'static Mutex<RootViewWordsLog> {
+    ROOT_VIEW_WORDS_LOG.get_or_init(|| Mutex::new(RootViewWordsLog::default()))
+}
+
+/// Whether the ledger still wants a sample for `pipeline_id`.
+///
+/// The draw path asks this before touching the buffer, so the (bounded) read
+/// happens at most [`ROOT_VIEW_WORD_SAMPLES`] times per pipeline.
+pub fn wants_root_view_words(pipeline_id: u64) -> bool {
+    if pipeline_id == 0 {
+        return false;
+    }
+    let log = root_view_words_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    match log.rows.iter().find(|slot| slot.row.pipeline_id == pipeline_id) {
+        Some(slot) => !slot.row.bound || slot.samples < ROOT_VIEW_WORD_SAMPLES,
+        // A ledger at its cap takes no more rows, so a never-retained pipeline
+        // is never sampled either.
+        None => log.rows.len() < MAX_ROOT_VIEW_WORDS_ROWS,
+    }
+}
+
+/// Records the first [`ROOT_VIEW_WORD_COUNT`] words of one bound root view.
+///
+/// `bytes` is the window the caller already read for the non-zero-byte probe;
+/// only `min(64, len)` bytes are interpreted and nothing is retained beyond the
+/// numbers above. `None` means the draw bound no root view at all: the row then
+/// says `bound: false` and all-zero numbers, and a later bound sample replaces
+/// it. Sampling stops after [`ROOT_VIEW_WORD_SAMPLES`] bound draws, so a long
+/// boot writes the ledger a bounded number of times.
+pub fn note_root_view_words(pipeline_id: u64, bytes: Option<&[u8]>, vertex_stage: bool) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let readable = bytes.map_or(0, |bytes| bytes.len().min(ROOT_VIEW_WORD_COUNT * 4));
+    let mut words_u32 = [0u32; ROOT_VIEW_WORD_COUNT];
+    if let Some(bytes) = bytes {
+        for (index, word) in words_u32.iter_mut().enumerate() {
+            let at = index * 4;
+            let Some(four) = bytes.get(at..at + 4) else {
+                break;
+            };
+            *word = u32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+        }
+    }
+    let words_f32 = words_u32.map(f32::from_bits);
+    let words_read = u8::try_from(readable / 4).unwrap_or(ROOT_VIEW_WORD_COUNT as u8);
+    let mut finite_words = 0u8;
+    let mut nonzero_words = 0u8;
+    let mut min_magnitude: Option<f32> = None;
+    let mut max_magnitude: Option<f32> = None;
+    for word in words_u32.iter().take(usize::from(words_read)) {
+        if *word != 0 {
+            nonzero_words = nonzero_words.saturating_add(1);
+        }
+        let value = f32::from_bits(*word);
+        if value.is_finite() {
+            finite_words = finite_words.saturating_add(1);
+            // A zero is a structural entry, not a magnitude: a matrix's
+            // `min_magnitude` stays the smallest non-zero coefficient.
+            if *word != 0 {
+                let magnitude = value.abs();
+                min_magnitude = Some(min_magnitude.map_or(magnitude, |min| min.min(magnitude)));
+            }
+            let magnitude = value.abs();
+            max_magnitude = Some(max_magnitude.map_or(magnitude, |max| max.max(magnitude)));
+        }
+    }
+    let row = RootViewWordsRow {
+        pipeline_id,
+        bound: bytes.is_some(),
+        vertex_stage,
+        words_read,
+        words_u32,
+        words_f32,
+        finite_words,
+        nonzero_words,
+        min_magnitude,
+        max_magnitude,
+        shape: classify_root_view_shape(&words_f32),
+    };
+    let mut log = root_view_words_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = log.rows.iter_mut().find(|slot| slot.row.pipeline_id == pipeline_id) {
+        // An unbound observation never erases a measurement.
+        if row.bound {
+            slot.row = row;
+            // Three bound samples per pipeline, then the ledger stops reading.
+            slot.samples = ROOT_VIEW_WORD_SAMPLES;
+        } else if !slot.row.bound {
+            slot.row = row;
+        }
+        return;
+    }
+    if log.rows.len() >= MAX_ROOT_VIEW_WORDS_ROWS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(RootViewWordsSlot {
+        row,
+        samples: u8::from(row.bound),
+    });
+}
+
+/// Decides one shape word from the numbers only.
+///
+/// The predicates are structural: `identity` is the exact 4x4 identity,
+/// `2d-scale-offset` is an affine transform whose z row is `(0, 0, 1, 0)` and
+/// whose fourth row is `(tx, ty, 0, 1)`, `4x4` is any other affine 4x4, and
+/// `zeros` is the all-zero row. Nothing about which title supplied the numbers
+/// participates.
+pub fn classify_root_view_shape(words: &[f32; ROOT_VIEW_WORD_COUNT]) -> &'static str {
+    let same = |left: f32, right: f32| left.to_bits() == right.to_bits();
+    let zero = |value: f32| value.to_bits() == 0;
+    if words.iter().all(|word| zero(*word)) {
+        return ROOT_VIEW_SHAPE_ZEROS;
+    }
+    const IDENTITY: [u32; ROOT_VIEW_WORD_COUNT] = [
+        0x3f80_0000,
+        0,
+        0,
+        0,
+        0,
+        0x3f80_0000,
+        0,
+        0,
+        0,
+        0,
+        0x3f80_0000,
+        0,
+        0,
+        0,
+        0,
+        0x3f80_0000,
+    ];
+    if words
+        .iter()
+        .zip(IDENTITY.iter())
+        .all(|(word, expected)| word.to_bits() == *expected)
+    {
+        return ROOT_VIEW_SHAPE_IDENTITY;
+    }
+    // An affine 4x4 has a zero last column and `1` in `m[3][3]`.
+    if !(zero(words[3]) && zero(words[7]) && zero(words[11]) && same(words[15], 1.0)) {
+        return ROOT_VIEW_SHAPE_OTHER;
+    }
+    let two_d = zero(words[2])
+        && zero(words[6])
+        && zero(words[8])
+        && zero(words[9])
+        && same(words[10], 1.0)
+        && zero(words[14]);
+    if two_d {
+        ROOT_VIEW_SHAPE_2D_SCALE_OFFSET
+    } else {
+        ROOT_VIEW_SHAPE_4X4
+    }
+}
+
+/// JSON number for a possibly non-finite `f32`.
+///
+/// JSON has no `NaN`/`Infinity`, so a non-finite word is published as `null`
+/// rather than as an invalid token.
+fn json_f32(value: f32) -> String {
+    if value.is_finite() {
+        format!("{value:.6}")
+    } else {
+        "null".to_string()
+    }
+}
+
+/// The bounded root-view words member the telemetry publishes.
+///
+/// Rows are sorted by `pipeline_id` and trimmed at a row boundary, so the
+/// member is always one valid object under
+/// [`MAX_ROOT_VIEW_WORDS_JSON_BYTES`].
+pub fn root_view_words_member() -> String {
+    let (mut rows, omitted) = {
+        let log = root_view_words_log()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (
+            log.rows.iter().map(|slot| slot.row).collect::<Vec<_>>(),
+            log.omitted,
+        )
+    };
+    rows.sort_by_key(|row| row.pipeline_id);
+    let mut keep = rows.len();
+    loop {
+        let body = rows[..keep]
+            .iter()
+            .map(RootViewWordsRow::json_value)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let json = format!(
+            "{{\"rows\": {keep}, \"omitted\": {}, \"pipelines\": [{body}]}}",
+            omitted.saturating_add((rows.len().saturating_sub(keep)) as u64),
+        );
+        if json.len() <= MAX_ROOT_VIEW_WORDS_JSON_BYTES || keep == 0 {
+            return json;
+        }
+        keep -= 1;
+    }
+}
+
+/// Clears the root-view ledger. Test-only seam, also used by [`reset`].
+#[doc(hidden)]
+pub fn reset_root_view_words() {
+    let mut log = root_view_words_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = RootViewWordsLog::default();
 }
 
 /// One pipeline's bounded census row.
@@ -4696,9 +5114,20 @@ impl PipelineCensus {
         loop {
             let mut program = 0u64;
             let mut default = 0u64;
+            let mut default_zero = 0u64;
+            let mut default_one = 0u64;
             let mut unsourced = 0u64;
+            let mut absent = 0u64;
+            let mut pos0_exported = 0u64;
+            let mut any_unsourced = 0u64;
             let mut by_channel = [0u64; 4];
             for row in &rows[..keep] {
+                if row.pos0_exported {
+                    pos0_exported = pos0_exported.saturating_add(1);
+                }
+                if row.any_unsourced {
+                    any_unsourced = any_unsourced.saturating_add(1);
+                }
                 for (channel, word) in row.channels.iter().enumerate() {
                     match *word {
                         POSITION_SOURCE_PROGRAM => program = program.saturating_add(1),
@@ -4706,6 +5135,17 @@ impl PipelineCensus {
                             default = default.saturating_add(1);
                             by_channel[channel] = by_channel[channel].saturating_add(1);
                         }
+                        POSITION_SOURCE_DEFAULT_ZERO => {
+                            default = default.saturating_add(1);
+                            default_zero = default_zero.saturating_add(1);
+                            by_channel[channel] = by_channel[channel].saturating_add(1);
+                        }
+                        POSITION_SOURCE_DEFAULT_ONE => {
+                            default = default.saturating_add(1);
+                            default_one = default_one.saturating_add(1);
+                            by_channel[channel] = by_channel[channel].saturating_add(1);
+                        }
+                        POSITION_SOURCE_ABSENT => absent = absent.saturating_add(1),
                         _ => unsourced = unsourced.saturating_add(1),
                     }
                 }
@@ -4718,6 +5158,9 @@ impl PipelineCensus {
             let json = format!(
                 "{{\"registered\": {}, \"rows\": {keep}, \"omitted\": {}, \
                  \"program\": {program}, \"default\": {default}, \"unsourced\": {unsourced}, \
+                 \"default_zero\": {default_zero}, \"default_one\": {default_one}, \
+                 \"absent\": {absent}, \"pos0_exported\": {pos0_exported}, \
+                 \"any_unsourced\": {any_unsourced}, \
                  \"default_by_channel\": [{}, {}, {}, {}], \"pipelines\": [{body}]}}",
                 self.position_sources_registered,
                 self.position_sources_omitted
@@ -10174,6 +10617,183 @@ mod draw_probe_publish_tests {
         );
         reset_censuses();
         draw_probe::reset();
+    }
+
+    /// Cycle 29: a `VMPP`-carrying registration publishes its exact row —
+    /// the four channel tags plus the flag/mask words — inside the same
+    /// bounded `position_sources` member.
+    #[test]
+    fn the_position_sources_member_publishes_the_provenance_chunk() {
+        use crate::macos::registry::{PositionChannelSource, PositionProvenance};
+
+        reset_censuses();
+        draw_probe::reset();
+        note_pipeline_work(&indexed_draw(21));
+        note_position_provenance(
+            21,
+            &PositionProvenance {
+                pos0_exported: true,
+                reads_root_cbv: true,
+                reads_memory_space: false,
+                reads_stage_in: true,
+                reads_vertex_id: true,
+                channels: [
+                    PositionChannelSource::Program,
+                    PositionChannelSource::DefaultZero,
+                    PositionChannelSource::DefaultOne,
+                    PositionChannelSource::Unsourced,
+                ],
+                written_mask: 0b0001,
+            },
+        );
+        let census = pipeline_census();
+        let json = census.json_value();
+        assert!(
+            json.contains(
+                "\"pipeline_id\": 21, \"channels\": [\"program\", \"default_zero\", \
+                 \"default_one\", \"unsourced\"], \"pos0_exported\": true, \
+                 \"written_mask\": 1, \"reads_root_cbv\": true, \
+                 \"reads_memory_space\": false, \"reads_stage_in\": true, \
+                 \"reads_vertex_id\": true, \"any_unsourced\": true"
+            ),
+            "{json}"
+        );
+        // The legacy counts still name both fills and the unsourced channel.
+        assert!(json.contains("\"default\": 2"), "{json}");
+        assert!(json.contains("\"default_zero\": 1"), "{json}");
+        assert!(json.contains("\"default_one\": 1"), "{json}");
+        assert!(json.contains("\"unsourced\": 1"), "{json}");
+        assert!(json.contains("\"pos0_exported\": 1"), "{json}");
+        assert!(json.contains("\"any_unsourced\": 1"), "{json}");
+        reset_censuses();
+        draw_probe::reset();
+    }
+
+    /// Cycle 29: the root-view member publishes bounded numbers and one shape
+    /// word per pipeline; every shape word is decided from the numbers alone.
+    #[test]
+    fn the_root_view_words_member_is_bounded_numbers_and_one_shape_word() {
+        reset_root_view_words();
+        let mut words = [0u8; 64];
+        // Column-major 4x4 with a 2D scale and a translation.
+        let values: [f32; 16] = [
+            2.0, 0.0, 0.0, 0.0, //
+            0.0, 3.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            1.5, -2.0, 0.0, 1.0,
+        ];
+        for (index, value) in values.iter().enumerate() {
+            words[index * 4..index * 4 + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        for pipeline_id in 1..=5u64 {
+            assert!(wants_root_view_words(pipeline_id));
+            note_root_view_words(pipeline_id, Some(&words), true);
+        }
+        let member = root_view_words_member();
+        assert!(member.contains("\"rows\": 5"), "{member}");
+        assert!(
+            member.contains("\"shape\": \"2d-scale-offset\""),
+            "{member}"
+        );
+        assert!(member.contains("\"finite_words\": 16"), "{member}");
+        assert!(member.contains("\"words_read\": 16"), "{member}");
+        assert!(member.contains("\"vertex_stage\": true"), "{member}");
+        // The 3.0 magnitude is the largest and the smallest non-zero one is 1.0.
+        assert!(member.contains("\"min_magnitude\": 1.000000"), "{member}");
+        assert!(member.contains("\"max_magnitude\": 3.000000"), "{member}");
+        assert!(
+            member.len() <= MAX_ROOT_VIEW_WORDS_JSON_BYTES,
+            "{} bytes",
+            member.len()
+        );
+        assert_eq!(
+            member.matches('{').count(),
+            member.matches('}').count(),
+            "balanced braces"
+        );
+        assert_eq!(
+            member.matches('[').count(),
+            member.matches(']').count(),
+            "balanced brackets"
+        );
+
+        // Sampling stops after ROOT_VIEW_WORD_SAMPLES draws.
+        for _ in 0..ROOT_VIEW_WORD_SAMPLES {
+            note_root_view_words(1, Some(&[0u8; 64]), true);
+        }
+        assert!(!wants_root_view_words(1));
+
+        // A ledger at its cap takes no more rows and counts the omission.
+        for pipeline_id in 6..=12u64 {
+            note_root_view_words(pipeline_id, Some(&words), false);
+        }
+        assert!(!wants_root_view_words(99));
+        let member = root_view_words_member();
+        assert!(member.contains("\"rows\": 8"), "{member}");
+        assert!(member.contains("\"omitted\": 4"), "{member}");
+        reset_root_view_words();
+    }
+
+    /// The shape classifier: structural decisions only, from the numbers.
+    #[test]
+    fn the_root_view_shape_is_decided_from_the_numbers_only() {
+        let mut words = [0.0f32; ROOT_VIEW_WORD_COUNT];
+        assert_eq!(classify_root_view_shape(&words), ROOT_VIEW_SHAPE_ZEROS);
+
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(classify_root_view_shape(&identity), ROOT_VIEW_SHAPE_IDENTITY);
+
+        // A pure 2D scale with no translation is still a 2D affine transform.
+        words = [0.0; ROOT_VIEW_WORD_COUNT];
+        words[0] = 2.0;
+        words[5] = 0.5;
+        words[10] = 1.0;
+        words[15] = 1.0;
+        assert_eq!(
+            classify_root_view_shape(&words),
+            ROOT_VIEW_SHAPE_2D_SCALE_OFFSET
+        );
+
+        // A full 3D affine world-view-projection transform.
+        words = identity;
+        words[14] = -1.0;
+        words[10] = 0.25;
+        assert_eq!(classify_root_view_shape(&words), ROOT_VIEW_SHAPE_4X4);
+
+        // A projective matrix has a non-zero last column.
+        words = identity;
+        words[3] = 0.001;
+        assert_eq!(classify_root_view_shape(&words), ROOT_VIEW_SHAPE_OTHER);
+    }
+
+    /// The root-view member stays under its hard cap with maximum-width numbers.
+    #[test]
+    fn a_full_root_view_member_stays_under_its_hard_cap() {
+        reset_root_view_words();
+        let mut words = [0u8; 64];
+        for index in 0..16 {
+            // A large negative, non-finite and integer mix.
+            let bits = match index % 3 {
+                0 => u32::MAX,
+                1 => (-1.0e30f32).to_bits(),
+                _ => 3_276_500u32,
+            };
+            words[index * 4..index * 4 + 4].copy_from_slice(&bits.to_le_bytes());
+        }
+        for pipeline_id in 1..=MAX_ROOT_VIEW_WORDS_ROWS as u64 {
+            note_root_view_words(pipeline_id, Some(&words), true);
+        }
+        let member = root_view_words_member();
+        assert!(
+            member.len() <= MAX_ROOT_VIEW_WORDS_JSON_BYTES,
+            "{} bytes",
+            member.len()
+        );
+        assert!(
+            !member.contains("NaN") && !member.contains("inf"),
+            "a non-finite word is published as null: {member}"
+        );
+        reset_root_view_words();
     }
 
     /// A full probe (every row, every layout slot, every format) stays inside
