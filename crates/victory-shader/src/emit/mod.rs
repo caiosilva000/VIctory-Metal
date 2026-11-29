@@ -301,7 +301,10 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use lower::{POSITION_CHANNEL_UNSOURCED, POSITION_CHANNEL_UNSTORED, PositionRow, PositionSource};
+pub use lower::{
+    POSITION_CHANNEL_UNSOURCED, POSITION_CHANNEL_UNSTORED, POSITION_W_FILL, PositionRow,
+    PositionSource,
+};
 pub use sampler::StaticSampler;
 pub use stats::{
     StatsUnavailable, TranslationStats, program_translation_stats, program_words, translation_stats,
@@ -879,6 +882,35 @@ pub fn emit_with(
     options: Options,
 ) -> Result<HostShader, ShaderError> {
     emit_pruned(
+        &EmitInput {
+            c,
+            native,
+            p,
+            st,
+            io,
+            res,
+        },
+        options,
+        None,
+    )
+}
+
+/// [`emit_with`] beside the clip position's provenance ([`PositionRow`]).
+///
+/// [`translate_with_row`] for a caller that already ran the earlier stages
+/// (the same contract as [`emit_with`]): the payload and the row come from one
+/// lowering, so the row describes exactly the DXIL returned (ADR-111). A
+/// caller that holds the container uses [`translate_with_row`] instead.
+pub fn emit_with_row(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Result<(HostShader, Option<PositionRow>), ShaderError> {
+    emit_pruned_row(
         &EmitInput {
             c,
             native,

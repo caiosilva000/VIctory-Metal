@@ -47,6 +47,10 @@ const CLIP_THEN_POSITION: [u32; 5] = [
     0xBF81_0000, // s_endpgm
 ];
 
+/// `exp pos0, v4, v5, v6, off done` then `s_endpgm`: the export enables three
+/// channels and names no value for the fourth.
+const POSITION_WITHOUT_W: [u32; 3] = [0xF800_08C7, 0x0006_0504, 0xBF81_0000];
+
 /// One `float` signature element of `cols` channels from `col`.
 fn element(name: &str, kind: u8, row: u32, col: u8, cols: u8) -> SigElement {
     SigElement {
@@ -282,6 +286,48 @@ fn a_fill_widens_a_three_column_position_to_four() {
     let osg = osg1(&lowered);
     let position = osg.iter().find(|e| e.kind == 3).expect("a position element");
     assert_eq!(position.cols, 4, "the fill's column is declared");
+}
+
+#[test]
+fn a_three_channel_export_is_completed_with_one_and_four_columns() {
+    // `exp pos0, v4, v5, v6, off done` with a `SV_Position` element that
+    // declares three columns: neither the export nor the console signature
+    // names a fourth channel, so the emitted element would keep `w` at its
+    // zero initialiser and clip every vertex of every draw (measured: 0 of
+    // 4,096 samples). The exporter stores D3D's `1.0` explicitly and declares
+    // the column.
+    let lowered = lower_vertex(
+        vec![record(Usage::Other(0), 0, 0b1111, 4)],
+        vec![element("POSITION", 0, 0, 0, 3)],
+        vec![position(3)],
+        &POSITION_WITHOUT_W,
+        8,
+    )
+    .expect("an export of three channels lowers");
+    assert_eq!(stored_columns(&lowered, 0), vec![0, 1, 2, 3]);
+    assert_eq!(
+        lowered
+            .stores
+            .iter()
+            .find(|(id, col, _)| *id == 0 && *col == 3)
+            .map(|(_, _, value)| *value),
+        Some(Some(ONE_F32)),
+        "the fourth channel is stored as 1.0, not left at the initialiser"
+    );
+    assert_eq!(
+        lowered.position_sources,
+        Some([
+            PositionSource::Program,
+            PositionSource::Program,
+            PositionSource::Program,
+            PositionSource::Default,
+        ]),
+        "the completed channel is D3D's fill, not the program's value"
+    );
+    assert_eq!(lowered.position_fill_one, 0b1000);
+    let osg = osg1(&lowered);
+    let position = osg.iter().find(|e| e.kind == 3).expect("a position element");
+    assert_eq!(position.cols, 4, "the completed column is declared");
 }
 
 #[test]

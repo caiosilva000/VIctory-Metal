@@ -41,12 +41,17 @@ type Why = &'static str;
 pub enum PositionSource {
     /// The program computes the channel, or its stage-in element supplies it.
     Program,
-    /// The fetched format supplies no value for it: D3D's input assembler
-    /// fills it (`0.0`, and `1.0` for the clip position's fourth channel).
+    /// D3D supplies the value, not the program: the fetched format fills the
+    /// channel (`0.0`, and `1.0` for the clip position's fourth channel), and
+    /// a console export that enables no fourth channel is completed with the
+    /// same `1.0` ([`POSITION_W_FILL`]).
     Default,
     /// Nothing supplies it and no fill applies: the program reads a register
-    /// no instruction writes and no input loads. The export refuses it by
-    /// name ([`POSITION_CHANNEL_UNSOURCED`]) instead of storing `0.0`.
+    /// no instruction writes and no input loads, directly or through the
+    /// moves, bit manipulations, selects and identities that carry it
+    /// (`Lower::leftover`). A direct read is refused by name
+    /// ([`POSITION_CHANNEL_UNSOURCED`]) instead of storing `0.0`; a carried
+    /// one is reported here, so no silent zero is ever called the program's.
     Unsourced,
 }
 
@@ -84,6 +89,26 @@ impl PositionSource {
 /// The fixed word a clip position channel with no source at all is refused
 /// with.
 pub const POSITION_CHANNEL_UNSOURCED: &str = "position-channel-unsourced";
+
+/// `1.0f`'s bits, as the emitter passes a float channel and as an inline
+/// constant's pattern.
+const ONE_F32_BITS: u32 = 0x3F80_0000;
+
+/// The fourth clip position channel's value when a console export enables no
+/// value for it: `1.0f`'s bits.
+///
+/// DXIL declares `SV_Position` as a `float4` with mask `0xF` and D3D completes
+/// a `(x, y, z)` clip position with `w = 1.0`; an element that declares three
+/// columns leaves `w` at its zero initialiser, which clips every vertex of
+/// every draw (measured: 0 of 4,096 samples for three columns and 4,096 for
+/// four, on the identical geometry). The exporter therefore stores this value
+/// explicitly instead of relying on the initialiser, and widens the emitted
+/// element to four columns (ADR-114).
+pub const POSITION_W_FILL: u32 = ONE_F32_BITS;
+
+/// The clip position's fourth channel: the one D3D completes with
+/// [`POSITION_W_FILL`] when the console export enables no value for it.
+const POSITION_W_CHANNEL: u8 = 3;
 
 /// The fixed word a clip position channel that has a value but no column in
 /// the emitted `SV_Position` element is refused with.
@@ -126,6 +151,15 @@ enum Val {
     I32(V),
     Bit(V),
     Missing(Why),
+}
+
+/// What one exported channel stores: the program's own value, or a literal the
+/// emitter supplies because D3D supplies it (the clip position's fourth
+/// channel, [`POSITION_W_FILL`]).
+#[derive(Debug, Clone, Copy)]
+enum StoreValue {
+    Value(Value),
+    Literal(u32),
 }
 
 #[cfg(test)]
@@ -11424,6 +11458,208 @@ impl<'a> Lower<'a> {
             .unwrap_or(row)
     }
 
+    /// Whether `v` holds nothing but the leftover of a register no
+    /// instruction writes and no stage-in input loads, carried through
+    /// operations that cannot give it a source.
+    ///
+    /// [`Lower::unsourced`] names the leftovers themselves, and the export's
+    /// provenance refuses one that reaches a clip-position channel directly.
+    /// One instruction later the same invention is harder to see: a `v_mov`,
+    /// a bit manipulation (`v_and_b32`, `v_or_b32`, `v_xor_b32`, `v_bfe_u32`,
+    /// `v_bfi_b32`), a select (`v_cndmask_b32`) or the plain arithmetic
+    /// identity of one (add `0`, multiply by `1.0`, shift by `0`) computes its
+    /// value from the leftover and from inline constants alone, so the stored
+    /// `0.0` is still not the program's. The provenance reports such a channel
+    /// [`PositionSource::Unsourced`], never [`PositionSource::Program`].
+    ///
+    /// This is classification only: no register's numeric value changes, so no
+    /// translation starts failing because a channel is recognised. A guarded
+    /// write and a value with another source (a fetched attribute, a program
+    /// value) are not *solely* a leftover and answer `false`.
+    fn leftover(&self, v: Value, path: &mut HashSet<Value>) -> bool {
+        if self.unsourced.contains(&v) {
+            return true;
+        }
+        // Around a loop the value that comes round is the one that went in,
+        // which this walk cannot see: guessing either way would be a claim.
+        if !path.insert(v) {
+            return false;
+        }
+        let r = self.leftover_def(v, path);
+        path.remove(&v);
+        r
+    }
+
+    /// [`Lower::leftover`] for a value with a definition: a phi of leftovers,
+    /// or an instruction that moves, masks, selects or is an identity of one.
+    fn leftover_def(&self, v: Value, path: &mut HashSet<Value>) -> bool {
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            let args = &self.x.p.blocks[b].phis[i].args;
+            // A phi is its arguments: one another source supplies is one.
+            return !args.is_empty() && args.iter().all(|&arg| self.leftover(arg, path));
+        }
+        let Some((b, i, inst)) = self.def_site(v) else {
+            return false;
+        };
+        // A guarded write keeps the register's previous value in the lanes the
+        // guard leaves out: that value is a second source.
+        if self.x.st.guards[b][i].is_some() {
+            return false;
+        }
+        match &inst.fields {
+            Fields::Valu(f) => {
+                // SDWA places the result's bits from more than the operand
+                // (`dst_unused` keeps the old ones) and DPP takes its operand
+                // from another lane: neither is a move of this one.
+                if f.sdwa.is_some() || f.dpp.is_some() {
+                    return false;
+                }
+                match inst.name() {
+                    // A move, `abs`/`neg` and an output modifier are functions
+                    // of the operand, so they add no source.
+                    "v_mov_b32" => self.leftover_sources(inst, path),
+                    // Bit manipulation of the leftover: every result bit comes
+                    // from it or from an inline constant.
+                    "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_bfe_u32" | "v_bfi_b32" => {
+                        self.leftover_sources(inst, path)
+                    }
+                    // An unsourced selector or an unsourced operand means the
+                    // choice, not the program, decides the channel.
+                    "v_cndmask_b32" => {
+                        (0..f.src.len()).any(|k| self.leftover_src(inst, k, path))
+                    }
+                    // The plain arithmetic identity of a leftover: adding `0`
+                    // (`+0.0`), subtracting `0`, multiplying by `1` (`1.0`) or
+                    // shifting by `0` leaves exactly the leftover's bits.
+                    "v_add_f32" | "v_add_u32" | "v_add_i32" => {
+                        (Self::inline_bits(inst, 1) == Some(0) && self.leftover_src(inst, 0, path))
+                            || (Self::inline_bits(inst, 0) == Some(0)
+                                && self.leftover_src(inst, 1, path))
+                    }
+                    "v_sub_f32" | "v_sub_u32" | "v_sub_i32" => {
+                        Self::inline_bits(inst, 1) == Some(0) && self.leftover_src(inst, 0, path)
+                    }
+                    "v_mul_f32" => {
+                        (Self::inline_bits(inst, 1) == Some(ONE_F32_BITS)
+                            && self.leftover_src(inst, 0, path))
+                            || (Self::inline_bits(inst, 0) == Some(ONE_F32_BITS)
+                                && self.leftover_src(inst, 1, path))
+                    }
+                    "v_mul_u32_u24" => {
+                        (Self::inline_bits(inst, 1) == Some(1) && self.leftover_src(inst, 0, path))
+                            || (Self::inline_bits(inst, 0) == Some(1)
+                                && self.leftover_src(inst, 1, path))
+                    }
+                    "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32" => {
+                        Self::inline_bits(inst, 0) == Some(0) && self.leftover_src(inst, 1, path)
+                    }
+                    _ => false,
+                }
+            }
+            Fields::Sop { dst, .. } => match inst.name() {
+                // Both arms of the select: SCC is a boolean and carries no
+                // value this walk follows, so the arms it picks between are
+                // what decides.
+                "s_cselect_b32" => {
+                    self.leftover_src(inst, 0, path) && self.leftover_src(inst, 1, path)
+                }
+                // `s_cmov_b32` keeps the destination when SCC is clear, and
+                // that kept value is a second source the IR records as a read
+                // of the destination.
+                "s_cmov_b32" => {
+                    let Some(Operand::Scalar { code, .. }) = *dst else {
+                        return false;
+                    };
+                    self.leftover_src(inst, 0, path)
+                        && inst.read(Reg::S(code)).is_some_and(|v| self.leftover(v, path))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether every operand of `inst` that names a register reads a leftover,
+    /// and one of them does: an inline constant or a literal is its own value
+    /// and supplies no source, so the result comes from the leftover alone.
+    fn leftover_sources(&self, inst: &Inst, path: &mut HashSet<Value>) -> bool {
+        let n = match &inst.fields {
+            Fields::Valu(f) => f.src.len(),
+            Fields::Sop { src, .. } => src.len(),
+            _ => 0,
+        };
+        let mut any = false;
+        for k in 0..n {
+            if !Self::operand_is_register(inst, k) {
+                continue;
+            }
+            if !self.leftover_src(inst, k, path) {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Whether operand `k` names a register (not `null`, an inline constant or
+    /// a literal, none of which carries a value of its own).
+    fn operand_is_register(inst: &Inst, k: usize) -> bool {
+        let op = match &inst.fields {
+            Fields::Valu(f) => f.src.get(k),
+            Fields::Sop { src, .. } => src.get(k),
+            _ => None,
+        };
+        match op {
+            Some(Operand::Vector { .. }) => true,
+            Some(Operand::Scalar { code, .. }) => *code != NULL,
+            _ => false,
+        }
+    }
+
+    /// Whether operand `k` of `inst` reads a leftover.
+    fn leftover_src(&self, inst: &Inst, k: usize, path: &mut HashSet<Value>) -> bool {
+        let op = match &inst.fields {
+            Fields::Valu(f) => f.src.get(k),
+            Fields::Sop { src, .. } => src.get(k),
+            _ => None,
+        };
+        match op {
+            Some(op) => self.leftover_operand(inst, op, path),
+            None => false,
+        }
+    }
+
+    /// Whether the register operand `op` of `inst` reads a leftover.
+    fn leftover_operand(&self, inst: &Inst, op: &Operand, path: &mut HashSet<Value>) -> bool {
+        match *op {
+            Operand::Vector { reg, .. } => inst
+                .read(Reg::V(reg))
+                .is_some_and(|v| self.leftover(v, path)),
+            Operand::Scalar { code, .. } => {
+                code != NULL && inst.read(Reg::S(code)).is_some_and(|v| self.leftover(v, path))
+            }
+            // A literal and an inline constant are their own value: no source,
+            // and no leftover either.
+            Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => false,
+        }
+    }
+
+    /// The bit pattern of operand `k` of `inst` when it is a literal or an
+    /// inline constant (`null` reads as `0`), for the identity operations.
+    fn inline_bits(inst: &Inst, k: usize) -> Option<u32> {
+        let op = match &inst.fields {
+            Fields::Valu(f) => f.src.get(k),
+            Fields::Sop { src, .. } => src.get(k),
+            _ => None,
+        };
+        match *op? {
+            Operand::Scalar { code: NULL, .. } => Some(0),
+            Operand::Const(code) => crate::resource::inline(code),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    }
+
     /// Records the provenance of the clip position's four channels and
     /// refuses one no source supplies.
     ///
@@ -11433,19 +11669,34 @@ impl<'a> Lower<'a> {
     /// the fetched format omits ([`PositionSource::Default`]), or a register no
     /// instruction writes and no input loads — which the hardware leaves at
     /// whatever the last wave had, so storing `0.0` there would be an invention
-    /// (refused as [`POSITION_CHANNEL_UNSOURCED`]).
+    /// (refused as [`POSITION_CHANNEL_UNSOURCED`]). A register read the program
+    /// carries through a move, a bit manipulation, a select or an identity
+    /// ([`Lower::leftover`]) is the same invention one instruction later: the
+    /// channel is reported [`PositionSource::Unsourced`], never `Program`.
+    /// Classification only: the stored value is unchanged, so no translation
+    /// starts failing because a channel is recognised.
     fn note_position(&mut self, e: &Export) -> Result<(), Why> {
         for ch in 0..4usize {
             let (source, one) = match e.values[ch] {
                 Some(v) => match self.io_provenance.get(&v) {
                     Some(&known) => known,
                     None if self.unsourced.contains(&v) => return Err(POSITION_CHANNEL_UNSOURCED),
+                    // A value computed from nothing but a leftover has no
+                    // source either: the row says so instead of calling it the
+                    // program's, so a `v_mov` (or an `and`, a select, a `×1`)
+                    // cannot launder an unsourced channel into `program`.
+                    None if self.leftover(v, &mut HashSet::new()) => {
+                        (PositionSource::Unsourced, false)
+                    }
                     // An instruction wrote it (or a constant did): the program
                     // supplies the channel.
                     None => (PositionSource::Program, false),
                 },
-                // The export enables no channel: the store writes none, so
-                // this is the row's answer, not a refusal (as before).
+                // A console export that enables no fourth channel stores the
+                // value D3D completes the clip position with (`1.0`), not an
+                // unwritten zero ([`POSITION_W_FILL`]); any other channel the
+                // export does not enable is the row's answer, not a refusal.
+                None if ch == usize::from(POSITION_W_CHANNEL) => (PositionSource::Default, true),
                 None => (PositionSource::Unsourced, false),
             };
             let merged = match (self.position_sources[ch], source) {
@@ -11471,13 +11722,15 @@ impl<'a> Lower<'a> {
     /// The clip position element and column channel `ch` of `e` stores to.
     ///
     /// A channel inside the emitted element's columns is stored there. A
-    /// channel past them can still be stored when the input assembler fills
-    /// it: the fill is D3D's own `0.0`/`1.0` (`a two-component position
-    /// reaches clip space as `(x, y, 0, 1)`), not a console value, so the
-    /// emitted element is widened to declare its column. A channel with a
-    /// value the program computes while the console's signature declares
-    /// fewer components is refused ([`POSITION_CHANNEL_UNSTORED`]): storing
-    /// it would claim a channel the console's own signature does not declare,
+    /// channel past them can still be stored when the emitter supplies its
+    /// value: the input assembler's fill is D3D's own `0.0`/`1.0` (`a
+    /// two-component position reaches clip space as `(x, y, 0, 1)`), and the
+    /// fourth channel a console export enables no value for is D3D's `1.0`
+    /// ([`POSITION_W_FILL`]) — neither is a console value, so the emitted
+    /// element is widened to declare its column. A channel with a value the
+    /// program computes while the console's signature declares fewer
+    /// components is refused ([`POSITION_CHANNEL_UNSTORED`]): storing it
+    /// would claim a channel the console's own signature does not declare,
     /// and dropping it would leave the provenance row claiming a value the
     /// DXIL never writes.
     fn position_channel(&mut self, e: &Export, ch: u8) -> Result<(usize, u8), Why> {
@@ -11495,7 +11748,14 @@ impl<'a> Lower<'a> {
         if ch >= col && ch < col + cols {
             return Ok((id, ch - col));
         }
-        let _value = e.values[usize::from(ch)].ok_or(POSITION_CHANNEL_UNSTORED)?;
+        // The channel is stored by the caller — the program's own value, or
+        // the `1.0` the emitter supplies for a fourth channel the console
+        // export enables no value for (`note_position` says so). Any other
+        // channel with no value is not a store at all.
+        let stored = e.values[usize::from(ch)].is_some() || ch == POSITION_W_CHANNEL;
+        if !stored {
+            return Err(POSITION_CHANNEL_UNSTORED);
+        }
         // Widening must not claim another element's columns: a register row
         // carries the elements' masks side by side (`mesh_pack` packs rows).
         let free = !self.s.outputs.iter().enumerate().any(|(j, o)| {
@@ -11562,8 +11822,18 @@ impl<'a> Lower<'a> {
         // (`position-channel-unstored`) rather than leaving it out.
         if !self.s.pixel && e.target == Target::Position(0) {
             for ch in 0..4u8 {
-                let Some(value) = e.values[usize::from(ch)] else {
-                    continue;
+                let value = match e.values[usize::from(ch)] {
+                    Some(value) => StoreValue::Value(value),
+                    // A console export that enables three channels names no
+                    // fourth value, and an element that declares three
+                    // columns leaves `w` at its zero initialiser: D3D's clip
+                    // position is a `float4`, so a zero `w` clips every vertex
+                    // of every draw (ADR-114, [`POSITION_W_FILL`]). The channel
+                    // is stored explicitly instead and the element widened to
+                    // declare it, which is the complementary case of the store
+                    // widening ADR-114 added.
+                    None if ch == POSITION_W_CHANNEL => StoreValue::Literal(POSITION_W_FILL),
+                    None => continue,
                 };
                 let (id, col) = self.position_channel(&e, ch)?;
                 stores.push((id, col, value, None));
@@ -11613,7 +11883,7 @@ impl<'a> Lower<'a> {
                     });
                     if let Some(id) = found {
                         let col = src.expect("found").1 - outputs[id].col;
-                        stores.push((id, col, value, Some(high)));
+                        stores.push((id, col, StoreValue::Value(value), Some(high)));
                     }
                 }
             }
@@ -11685,7 +11955,7 @@ impl<'a> Lower<'a> {
                 Target::Primitive => return Err("a primitive export"),
             };
             if let Some((id, col)) = found {
-                stores.push((id, col, value, None));
+                stores.push((id, col, StoreValue::Value(value), None));
             }
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
@@ -11721,7 +11991,12 @@ impl<'a> Lower<'a> {
         // Compilers emit an element's stores together; hosts expect that.
         let mut ready = Vec::with_capacity(stores.len());
         for (id, col, value, half) in stores {
-            let mut x = self.i32_of(value)?;
+            let mut x = match value {
+                StoreValue::Value(value) => self.i32_of(value)?,
+                // `1.0f`'s bits: the value D3D completes a three-channel clip
+                // position with ([`POSITION_W_FILL`]).
+                StoreValue::Literal(bits) => self.s.m.i32(bits),
+            };
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
@@ -11737,8 +12012,12 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
-                    let f = match self.floats.get(&value) {
-                        Some(&f) => f,
+                    let f = match value {
+                        StoreValue::Value(value) => self.floats.get(&value).copied(),
+                        StoreValue::Literal(_) => None,
+                    };
+                    let f = match f {
+                        Some(f) => f,
                         None => self.as_float(x),
                     };
                     (".f32", f)
