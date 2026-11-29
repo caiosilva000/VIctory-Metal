@@ -765,7 +765,7 @@ fn publish_completion(
     };
     // The counters are read here, after the GPU finished this command buffer, so
     // no submission pays a synchronous wait for them (ADR-103).
-    if let Some(counters) = counters {
+    for counters in counters.into_iter().flatten() {
         counters.publish();
     }
     // Log outside the state lock: a tracing subscriber must never be able to
@@ -907,7 +907,9 @@ struct AsyncSubmitState {
     held: HashMap<u64, ObjcObject>,
     /// Visibility counters a submission armed, keyed by fence, read and
     /// released by the completion handler once that command buffer completes.
-    visibility: HashMap<u64, PendingVisibility>,
+    /// One command buffer may carry several armed passes, so the entry is a
+    /// list.
+    visibility: HashMap<u64, Vec<PendingVisibility>>,
     /// Command family and first command index of every committed buffer.
     ///
     /// Metal reports a fault for the whole command buffer, so this is the only
@@ -971,7 +973,7 @@ impl AsyncSubmitState {
     /// Tracks one freshly committed command buffer.
     /// Keeps a submission's armed counters until its completion handler runs.
     fn attach_visibility(&mut self, fence: u64, pending: PendingVisibility) {
-        self.visibility.insert(fence, pending);
+        self.visibility.entry(fence).or_default().push(pending);
     }
 
     fn note_commit(&mut self, fence: u64, command_buffer: ObjcObject, site: (&'static str, usize)) {
@@ -2072,7 +2074,7 @@ impl DirectMetalTransport {
         sequence: u32,
         site: (&'static str, usize),
         trace_wait: bool,
-        visibility: Option<PendingVisibility>,
+        visibility: Vec<PendingVisibility>,
     ) -> Result<(), MetalError> {
         self.await_slot()?;
         let state_ptr = Arc::as_ptr(&self.async_submit);
@@ -2100,7 +2102,7 @@ impl DirectMetalTransport {
         {
             let mut state = self.lock_async()?;
             state.note_commit(fence, command_buffer, site);
-            if let Some(visibility) = visibility {
+            for visibility in visibility {
                 state.attach_visibility(fence, visibility);
             }
         }
@@ -5075,6 +5077,9 @@ fn half_to_f32(bits: u16) -> f32 {
         _ => sign * (1.0 + mantissa / 1024.0) * 2.0f32.powi(i32::from(exponent) - 15),
     }
 }
+
+/// Maximum passes one submission may arm a visibility counter for.
+const VISIBILITY_MAX_PROBES_PER_SUBMISSION: usize = 8;
 
 /// Maximum visibility-counter slots one traced pass may arm.
 ///
@@ -13113,7 +13118,7 @@ impl DirectMetalTransport {
         stats: &mut EncoderStats,
         residency: Option<&ResidencySet>,
         visibility_wanted: bool,
-    ) -> Result<(EncodedSubmission, Option<PendingVisibility>), MetalError> {
+    ) -> Result<(EncodedSubmission, Vec<PendingVisibility>), MetalError> {
         let _pool = AutoreleasePool::new();
         // SAFETY: `queue_raw()` is a valid `MTLCommandQueue`; the command buffer
         // is autoreleased and stays alive for this pool.
@@ -13125,10 +13130,15 @@ impl DirectMetalTransport {
         }
         stats.command_buffers = 1;
         let mut staged: Vec<ObjcObject> = Vec::new();
-        // One visibility buffer per submission, on the first drawn pass that
-        // encodes an indexed draw; every later pass skips it.
-        let mut visibility_available = visibility_wanted;
-        let mut visibility_pending: Option<PendingVisibility> = None;
+        // Every drawn pass that encodes an indexed draw arms its own bounded
+        // buffer; the budget keeps a pathological submission from allocating
+        // without a bound.
+        let mut visibility_budget = if visibility_wanted {
+            VISIBILITY_MAX_PROBES_PER_SUBMISSION
+        } else {
+            0
+        };
+        let mut visibility_pending: Vec<PendingVisibility> = Vec::new();
 
         for segment in segments {
             match segment {
@@ -13317,7 +13327,7 @@ impl DirectMetalTransport {
                             .filter(|op| matches!(op, PreparedRenderOp::DrawIndexed { .. }))
                             .count();
                         let mut visibility = None;
-                        if visibility_available
+                        if visibility_budget > 0
                             && draws > 0
                             && indexed_ops > 0
                             && !ops.iter().any(PreparedRenderOp::is_indirect)
@@ -13325,7 +13335,7 @@ impl DirectMetalTransport {
                             visibility =
                                 VisibilityProbe::new(self.device_raw(), descriptor, &ops);
                             if visibility.is_some() {
-                                visibility_available = false;
+                                visibility_budget = visibility_budget.saturating_sub(1);
                             }
                         }
                         if ops.iter().any(PreparedRenderOp::is_indirect) {
@@ -13565,7 +13575,7 @@ impl DirectMetalTransport {
                         // draw reached it) is released unread.
                         if let Some(probe) = visibility.take() {
                             if probe.slots > 0 && !probe.pipelines.is_empty() {
-                                visibility_pending = Some(probe.into_pending());
+                                visibility_pending.push(probe.into_pending());
                             } else {
                                 probe.release();
                             }
