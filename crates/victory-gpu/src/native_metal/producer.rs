@@ -156,6 +156,7 @@ use victory_metal::wire_v3::{
 };
 pub use victory_metal::wire_v3::SubmissionV3;
 use victory_shader::emit::USER_DATA_SPACE;
+use victory_shader::native::{NativeProgram, ResourceType, RootType};
 
 /// One stage's packed root-constant block, in user-data dword order.
 #[derive(Debug, Default)]
@@ -418,6 +419,329 @@ pub mod root_argument_census {
         if count.is_power_of_two() {
             let counts = counts();
             tracing::warn!(?counts, "root-argument refusal census");
+        }
+        count
+    }
+
+    /// The counters, in [`NAMES`] order.
+    pub fn counts() -> [u64; NAMES.len()] {
+        std::array::from_fn(|i| COUNTS[i].load(Relaxed))
+    }
+}
+
+// ------------------------------------------------------- root view content
+//
+// Cycle 27 wave 27B. One root buffer view is bound on every probed indexed
+// draw and the host measured no non-zero byte in it. Two readings are possible
+// and they lead to opposite fixes: the view is a live input the guest never
+// filled (a pack or upload fault), or the program never reads it (and its zero
+// content is irrelevant). Only the guest can settle that question without a
+// guess, because the console program's own reflection — its root layout and its
+// used-resource list — is here, not on the host.
+//
+// The host mirrors these fixed words in
+// `victory_metal::macos::root_arguments` (`RootViewState`), which owns the
+// content probe and the fourth word (`unreadable`: the host could not read the
+// bound bytes at all). Both sides publish the same strings, and the host
+// module's tests pin them.
+
+/// The fixed state words of one bound root view.
+///
+/// The host's `victory_metal::macos::root_arguments::RootViewState` publishes
+/// the same four strings; this crate cannot import that module while it is
+/// `pub(crate)`, so the words are restated here and a test pins them.
+pub mod root_view_state {
+    /// The reflection declares the root parameter and the program reads it.
+    pub const DECLARED_AND_READ: &str = "declared-and-read";
+    /// The reflection declares the root parameter and never reads it.
+    pub const DECLARED_NOT_READ: &str = "declared-not-read";
+    /// A view is bound where the reflection declares no root view.
+    pub const BOUND_NOT_DECLARED: &str = "bound-not-declared";
+    /// Neither reading can be proven.
+    pub const UNREADABLE: &str = "unreadable";
+
+    /// The words in counter order.
+    pub const NAMES: [&str; 4] = [
+        DECLARED_AND_READ,
+        DECLARED_NOT_READ,
+        BOUND_NOT_DECLARED,
+        UNREADABLE,
+    ];
+}
+
+/// The most declared root views one stage's reflection may contribute.
+pub const MAX_DECLARED_ROOT_VIEWS: usize = 16;
+
+/// The most bound root views one list records for its report.
+pub const MAX_ROOT_VIEW_OBSERVATIONS: usize = 8;
+
+/// The view kind a root parameter carries in the console program's reflection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootViewKind {
+    /// A constant buffer read through the root parameter.
+    ConstantBufferView,
+    /// A shader resource read through the root parameter.
+    ShaderResourceView,
+    /// An unordered access written through the root parameter.
+    UnorderedAccessView,
+}
+
+impl RootViewKind {
+    /// The fixed word.
+    pub fn word(self) -> &'static str {
+        match self {
+            RootViewKind::ConstantBufferView => "cbv",
+            RootViewKind::ShaderResourceView => "srv",
+            RootViewKind::UnorderedAccessView => "uav",
+        }
+    }
+
+    /// The kind a console program's used-resource entry names.
+    pub fn from_resource_type(kind: ResourceType) -> Option<Self> {
+        match kind {
+            ResourceType::Cbv => Some(RootViewKind::ConstantBufferView),
+            ResourceType::Srv => Some(RootViewKind::ShaderResourceView),
+            ResourceType::Uav => Some(RootViewKind::UnorderedAccessView),
+            ResourceType::Sampler | ResourceType::Other(_) => None,
+        }
+    }
+}
+
+/// Which command list domain declared or bound a root view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootViewDomain {
+    /// The graphics root signature.
+    Graphics,
+    /// The compute root signature.
+    Compute,
+}
+
+impl RootViewDomain {
+    /// The fixed word.
+    pub fn word(self) -> &'static str {
+        match self {
+            RootViewDomain::Graphics => "graphics",
+            RootViewDomain::Compute => "compute",
+        }
+    }
+}
+
+/// Stage bit names for [`RootViewDeclaration::stages`] and
+/// [`RootViewBinding::stages`].
+///
+/// A bitmask stays numeric and bounded while still naming every stage that
+/// declares the parameter: a merged graphics pipeline can declare one view in
+/// two stages.
+pub mod root_view_stage {
+    /// Vertex-stage family (`Ls`/`Hs`/`Es`/`Gs`/`Vs`).
+    pub const VERTEX: u8 = 1 << 0;
+    /// Pixel stage.
+    pub const PIXEL: u8 = 1 << 1;
+    /// Compute and amplification programs.
+    pub const COMPUTE: u8 = 1 << 2;
+    /// Mesh program.
+    pub const MESH: u8 = 1 << 3;
+
+    /// The bit a console program's hardware stage sets.
+    pub fn bit(stage: victory_shader::native::HwStage) -> u8 {
+        use victory_shader::native::HwStage;
+        match stage {
+            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Vs => VERTEX,
+            HwStage::Ps => PIXEL,
+            HwStage::Cs | HwStage::As => COMPUTE,
+            HwStage::Ms => MESH,
+        }
+    }
+
+    /// The fixed stage words of a mask, `+`-joined in bit order.
+    pub fn words(mask: u8) -> String {
+        let mut words: Vec<&'static str> = Vec::new();
+        if mask & VERTEX != 0 {
+            words.push("vertex");
+        }
+        if mask & PIXEL != 0 {
+            words.push("pixel");
+        }
+        if mask & COMPUTE != 0 {
+            words.push("compute");
+        }
+        if mask & MESH != 0 {
+            words.push("mesh");
+        }
+        if words.is_empty() {
+            "none".to_string()
+        } else {
+            words.join("+")
+        }
+    }
+}
+
+/// One root buffer view the console program's reflection declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootViewDeclaration {
+    /// Root parameter index the title sets (the wire slot).
+    pub slot: u16,
+    /// Translated register space the view's address is bound in.
+    pub space: u16,
+    /// The console shader register (`b`/`t`/`u` number).
+    pub register: u32,
+    /// The view kind, when the reflection states one.
+    pub kind: Option<RootViewKind>,
+    /// Which stages declare the parameter ([`root_view_stage`] bits).
+    pub stages: u8,
+    /// Whether the program reads the parameter.
+    pub read: bool,
+}
+
+/// Every root buffer view a set of console programs declares, and whether it is
+/// read.
+///
+/// A `RootType::Descriptor` root parameter *is* a 64-bit buffer address, so it
+/// can only be a root CBV, SRV or UAV. The program's used-resource list says
+/// which kind it is and whether the program reads it: a declared descriptor
+/// with no used entry is `declared-not-read`, which is the reflection's own
+/// answer and not a guess. Entries merge by root parameter — a read in any stage
+/// marks it read, because the question is per draw, not per stage — and at most
+/// [`MAX_DECLARED_ROOT_VIEWS`] are returned.
+pub fn declared_root_views(programs: &[NativeProgram]) -> Vec<RootViewDeclaration> {
+    let mut out: Vec<RootViewDeclaration> = Vec::new();
+    let push = |out: &mut Vec<RootViewDeclaration>, entry: RootViewDeclaration| {
+        if let Some(known) = out.iter_mut().find(|known| known.slot == entry.slot) {
+            known.read |= entry.read;
+            known.stages |= entry.stages;
+            if known.kind.is_none() {
+                known.kind = entry.kind;
+            }
+            return;
+        }
+        if out.len() < MAX_DECLARED_ROOT_VIEWS {
+            out.push(entry);
+        }
+    };
+    let space = victory_shader::emit::ROOT_CBV_SPACE as u16;
+    for program in programs {
+        for parameter in &program.layout {
+            if parameter.root != RootType::Descriptor {
+                continue;
+            }
+            let used = program
+                .used
+                .iter()
+                .find(|used| used.slot == parameter.slot && used.root == RootType::Descriptor);
+            push(
+                &mut out,
+                RootViewDeclaration {
+                    slot: u16::from(parameter.slot),
+                    space,
+                    register: parameter.base_register,
+                    kind: used.and_then(|used| RootViewKind::from_resource_type(used.kind)),
+                    stages: root_view_stage::bit(program.stage),
+                    read: used.is_some(),
+                },
+            );
+        }
+        for used in &program.used {
+            if used.root != RootType::Descriptor {
+                continue;
+            }
+            push(
+                &mut out,
+                RootViewDeclaration {
+                    slot: u16::from(used.slot),
+                    space,
+                    register: used.lower_bound,
+                    kind: RootViewKind::from_resource_type(used.kind),
+                    stages: root_view_stage::bit(program.stage),
+                    read: true,
+                },
+            );
+        }
+    }
+    out.sort_by_key(|entry| entry.slot);
+    out
+}
+
+/// One bound root view as this list reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootViewBinding {
+    /// Wire root parameter the title's command named.
+    pub wire_slot: u16,
+    /// Register space of the declaration.
+    pub space: u16,
+    /// Console shader register of the declaration, when one declared it.
+    pub register: Option<u32>,
+    /// The view kind, when the reflection states one.
+    pub kind: Option<RootViewKind>,
+    /// Which stages declare the parameter ([`root_view_stage`] bits); zero when
+    /// the reflected contract does not declare the bound parameter.
+    pub stages: u8,
+    /// Which root signature bound it.
+    pub domain: RootViewDomain,
+    /// Byte offset of the view inside its allocation.
+    pub offset: u64,
+    /// Length of the resolved range in bytes.
+    pub length: u64,
+    /// The decided state word.
+    pub state: &'static str,
+}
+
+impl RootViewBinding {
+    /// The row as a JSON object with numeric fields only.
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"wire_slot\":{},\"kind\":\"{}\",\"space\":{},\"register\":{},\
+             \"stages\":\"{}\",\"stage_mask\":{},\"domain\":\"{}\",\
+             \"offset\":{},\"length\":{},\"state\":\"{}\"}}",
+            self.wire_slot,
+            self.kind.map_or("unknown", RootViewKind::word),
+            self.space,
+            self.register
+                .map_or("null".to_string(), |register| register.to_string()),
+            root_view_stage::words(self.stages),
+            self.stages,
+            self.domain.word(),
+            self.offset,
+            self.length,
+            self.state
+        )
+    }
+}
+
+/// Root views bound by one list, counted by their fixed state word.
+///
+/// Each bound view is classified once from the reflection, counted, and logged
+/// at powers of two, so a title that rebinds the same view every draw cannot
+/// fill the log.
+pub mod root_view_census {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::root_view_state;
+
+    /// The counter names, in [`root_view_state::NAMES`] order.
+    pub const NAMES: [&str; 4] = root_view_state::NAMES;
+
+    static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+
+    /// The counter slot of one state word, if it is one of the four.
+    fn slot(state: &str) -> Option<usize> {
+        NAMES.iter().position(|word| *word == state)
+    }
+
+    /// Counts one bound root view and logs the whole census at powers of two.
+    pub(crate) fn note(state: &'static str) -> u64 {
+        let Some(slot) = slot(state) else {
+            return 0;
+        };
+        let count = COUNTS[slot].fetch_add(1, Relaxed) + 1;
+        if count.is_power_of_two() {
+            let counts = counts();
+            tracing::info!(
+                declared_and_read = counts[0],
+                declared_not_read = counts[1],
+                bound_not_declared = counts[2],
+                unreadable = counts[3],
+                "root view state census"
+            );
         }
         count
     }
@@ -1125,6 +1449,17 @@ pub struct MetalProducer {
     /// Declared roots-constant blocks, per stage: `(graphics, root parameter,
     /// space)` to the translated block's dword count.
     root_constant_blocks: BTreeMap<(bool, u16, u16), u32>,
+    /// Root buffer views the bound console programs declare, per domain
+    /// (`true` graphics). A domain key exists only once a pipeline selected
+    /// there declared its contract, so "no contract" and "a contract with no
+    /// root view" stay distinguishable.
+    root_view_declarations: BTreeMap<bool, Vec<RootViewDeclaration>>,
+    /// Every root view this list bound, classified against those declarations,
+    /// in binding order and bounded by [`MAX_ROOT_VIEW_OBSERVATIONS`].
+    root_views: Vec<RootViewBinding>,
+    /// `(graphics, slot, state)` rows already logged, so a title that rebinds
+    /// the same view on every draw cannot fill the log.
+    root_views_logged: BTreeSet<(bool, u16, &'static str)>,
     /// The active descriptor heaps once the list called `SetDescriptorHeaps`
     /// (ADR-064). `None` means the list never bound one, so root descriptor
     /// tables keep resolving through the live-slot registry fallback.
@@ -1154,6 +1489,9 @@ impl MetalProducer {
             commands: Vec::new(),
             root_arguments: Vec::new(),
             root_constant_blocks: BTreeMap::new(),
+            root_view_declarations: BTreeMap::new(),
+            root_views: Vec::new(),
+            root_views_logged: BTreeSet::new(),
             descriptor_heaps: None,
             emitted_descriptor_heaps: None,
         })
@@ -1366,6 +1704,130 @@ impl MetalProducer {
         }
     }
 
+    /// Declares the root buffer views the bound stage's console program
+    /// declares, and whether it reads them.
+    ///
+    /// A new bound pipeline replaces the previous one's contract wholesale, so
+    /// a stale declaration can never classify a view of another signature. An
+    /// empty list still records the contract: "the program declares no root
+    /// view" is an answer, and a view bound there is `bound-not-declared`.
+    pub fn declare_root_view_layout(
+        &mut self,
+        stage: RootSignatureStage,
+        declarations: &[RootViewDeclaration],
+    ) {
+        let bounded: Vec<RootViewDeclaration> = declarations
+            .iter()
+            .take(MAX_DECLARED_ROOT_VIEWS)
+            .copied()
+            .collect();
+        self.root_view_declarations
+            .insert(stage == RootSignatureStage::Graphics, bounded);
+    }
+
+    /// Every root view this list bound, in binding order, bounded.
+    pub fn root_views(&self) -> &[RootViewBinding] {
+        &self.root_views
+    }
+
+    /// The list's root-view answer as one bounded JSON object.
+    ///
+    /// `root_view_state` is the decisive word across the views this list bound
+    /// (a view the program reads outranks an undeclared binding, which outranks
+    /// a declared-but-unread view), so a boot reads one word per pipeline rather
+    /// than a table it has to reduce itself.
+    pub fn root_view_report(&self) -> String {
+        const PRIORITY: [&str; 4] = [
+            root_view_state::UNREADABLE,
+            root_view_state::DECLARED_NOT_READ,
+            root_view_state::BOUND_NOT_DECLARED,
+            root_view_state::DECLARED_AND_READ,
+        ];
+        let mut state = None;
+        for view in &self.root_views {
+            let rank = PRIORITY
+                .iter()
+                .position(|word| *word == view.state)
+                .unwrap_or(0);
+            state = Some(match state {
+                None => (rank, view.state),
+                Some((seen, _)) if rank > seen => (rank, view.state),
+                Some(seen) => seen,
+            });
+        }
+        let word = state.map_or(root_view_state::UNREADABLE, |(_, word)| word);
+        let views: Vec<String> = self.root_views.iter().map(RootViewBinding::json).collect();
+        format!(
+            "{{\"root_view_state\":\"{word}\",\"root_views_bound\":{},\"root_views\":[{}]}}",
+            self.root_views.len(),
+            views.join(",")
+        )
+    }
+
+    /// Classifies one bound root view against the domain's declared contract.
+    ///
+    /// The host cannot answer this: the console program's used-resource list
+    /// never leaves this process. The content probe is the host's half of the
+    /// contract (`root_view_nonzero_bytes`), so this row carries no byte count.
+    fn note_bound_root_view(
+        &mut self,
+        stage: RootSignatureStage,
+        view: &RootBufferView,
+        length: u32,
+    ) {
+        let graphics = stage == RootSignatureStage::Graphics;
+        let declared = self.root_view_declarations.get(&graphics);
+        let declaration = declared.and_then(|list| {
+            list.iter()
+                .find(|declaration| declaration.slot == view.slot)
+        });
+        let state = match (declared, declaration) {
+            (None, _) => root_view_state::UNREADABLE,
+            (Some(_), None) => root_view_state::BOUND_NOT_DECLARED,
+            (Some(_), Some(declaration)) if declaration.read => root_view_state::DECLARED_AND_READ,
+            (Some(_), Some(_)) => root_view_state::DECLARED_NOT_READ,
+        };
+        root_view_census::note(state);
+        // One bounded line per (domain, slot, state): the boot's answer to
+        // "which root parameter is this, and is it read". A title that rebinds
+        // the same view every draw repeats nothing.
+        if self.root_views_logged.len() < 64
+            && self.root_views_logged.insert((graphics, view.slot, state))
+        {
+            tracing::info!(
+                domain = if graphics { "graphics" } else { "compute" },
+                wire_slot = view.slot,
+                space = declaration
+                    .map_or(victory_shader::emit::ROOT_CBV_SPACE as u16, |d| { d.space }),
+                register = declaration.map(|d| d.register),
+                kind = declaration
+                    .and_then(|d| d.kind)
+                    .map_or("unknown", RootViewKind::word),
+                offset = view.offset,
+                length,
+                root_view_state = state,
+                "root view bound"
+            );
+        }
+        if self.root_views.len() < MAX_ROOT_VIEW_OBSERVATIONS {
+            self.root_views.push(RootViewBinding {
+                wire_slot: view.slot,
+                space: declaration.map_or(victory_shader::emit::ROOT_CBV_SPACE as u16, |d| d.space),
+                register: declaration.map(|d| d.register),
+                kind: declaration.and_then(|d| d.kind),
+                stages: declaration.map_or(0, |d| d.stages),
+                domain: if graphics {
+                    RootViewDomain::Graphics
+                } else {
+                    RootViewDomain::Compute
+                },
+                offset: view.offset,
+                length: u64::from(length),
+                state,
+            });
+        }
+    }
+
     fn constants_state(
         &self,
         stage: RootSignatureStage,
@@ -1539,6 +2001,8 @@ impl MetalProducer {
         self.emitted_mesh_pipeline = None;
         self.emitted_descriptor_heaps = None;
         self.root_arguments.clear();
+        self.root_views.clear();
+        self.root_views_logged.clear();
     }
 
     fn ensure_room(&self, extra: usize) -> Result<(), ProducerError> {
@@ -2237,6 +2701,7 @@ impl MetalProducer {
             ));
         }
         self.compute.views.insert(view.slot, view);
+        self.note_bound_root_view(RootSignatureStage::Compute, &view, view.length as u32);
         self.record_root_argument(RootArgument::root_view(view.slot, space, view.length as u32))
     }
 
@@ -2374,6 +2839,7 @@ impl MetalProducer {
         let length = u32::try_from(view.length).unwrap_or(u32::MAX);
         self.graphics.views.insert(view.slot, view);
         self.dirty.views.insert(view.slot);
+        self.note_bound_root_view(RootSignatureStage::Graphics, &view, length);
         self.record_root_argument(RootArgument::root_view(view.slot, space, length))
     }
 
@@ -7426,5 +7892,250 @@ mod tests {
                 "compute segment {indexes:?} re-emits its root constants"
             );
         }
+    }
+
+    /// A console program whose root layout declares `layout` and whose used
+    /// list is `used`.
+    fn root_view_program(
+        layout: Vec<victory_shader::native::RootParam>,
+        used: Vec<victory_shader::native::UsedResource>,
+    ) -> victory_shader::native::NativeProgram {
+        victory_shader::native::NativeProgram {
+            stage: victory_shader::native::HwStage::Vs,
+            wave64: false,
+            vgprs: 0,
+            layout,
+            used,
+            io: victory_shader::native::StageIo::None,
+            code: Vec::new(),
+        }
+    }
+
+    fn descriptor_root(slot: u8) -> victory_shader::native::RootParam {
+        victory_shader::native::RootParam {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: u32::from(slot) + 2,
+            user_data: slot.saturating_mul(2),
+            slot,
+        }
+    }
+
+    fn used_root(kind: ResourceType, slot: u8) -> victory_shader::native::UsedResource {
+        victory_shader::native::UsedResource {
+            kind,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: u32::from(slot) + 2,
+            stride: 1,
+            dwords: 2,
+            user_data: slot.saturating_mul(2),
+            slot,
+        }
+    }
+
+    /// The reflection names which root parameter is a buffer view and whether
+    /// the program reads it: a declared descriptor with no used entry is
+    /// `declared-not-read`, never a guess.
+    #[test]
+    fn reflection_names_read_and_unread_root_views() {
+        let read = declared_root_views(&[root_view_program(
+            vec![descriptor_root(0)],
+            vec![used_root(ResourceType::Cbv, 0)],
+        )]);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].slot, 0);
+        assert_eq!(read[0].register, 2);
+        assert_eq!(read[0].kind, Some(RootViewKind::ConstantBufferView));
+        assert_eq!(read[0].stages, root_view_stage::VERTEX);
+        assert!(read[0].read);
+
+        let unread =
+            declared_root_views(&[root_view_program(vec![descriptor_root(1)], Vec::new())]);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].slot, 1);
+        assert!(!unread[0].read);
+        // A used descriptor the layout omits is still named and read.
+        let missing = declared_root_views(&[root_view_program(
+            Vec::new(),
+            vec![used_root(ResourceType::Srv, 3)],
+        )]);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].slot, 3);
+        assert_eq!(missing[0].kind, Some(RootViewKind::ShaderResourceView));
+        assert!(missing[0].read);
+    }
+
+    /// The fixed words this crate publishes are the host contract's words.
+    #[test]
+    fn the_root_view_state_words_are_the_host_contract_words() {
+        assert_eq!(root_view_state::DECLARED_AND_READ, "declared-and-read");
+        assert_eq!(root_view_state::DECLARED_NOT_READ, "declared-not-read");
+        assert_eq!(root_view_state::BOUND_NOT_DECLARED, "bound-not-declared");
+        assert_eq!(root_view_state::UNREADABLE, "unreadable");
+        assert_eq!(RootViewKind::ConstantBufferView.word(), "cbv");
+        assert_eq!(RootViewKind::ShaderResourceView.word(), "srv");
+        assert_eq!(RootViewKind::UnorderedAccessView.word(), "uav");
+    }
+
+    /// A root view bound at a parameter the pipeline reads is
+    /// `declared-and-read` and reports the parameter it names; the same view
+    /// against a program that never reads it is `declared-not-read`; a slot the
+    /// contract does not declare is `bound-not-declared`; and a list with no
+    /// contract at all is `unreadable`.
+    #[test]
+    fn a_bound_root_view_is_classified_against_the_declared_contract() {
+        let mut producer = MetalProducer::new(30, 1).expect("producer");
+        let view = |slot: u16| RootBufferView {
+            slot,
+            allocation_id: 0x40_0000,
+            generation: 1,
+            offset: 0x10_0000,
+            length: 64,
+        };
+
+        // No contract yet: nothing can be proven.
+        producer
+            .set_graphics_root_buffer_view(view(0))
+            .expect("root view");
+        assert_eq!(
+            producer.root_views().last().map(|binding| binding.state),
+            Some(root_view_state::UNREADABLE)
+        );
+
+        // The contract declares slot 0 and reads it.
+        producer.declare_root_view_layout(
+            RootSignatureStage::Graphics,
+            &[RootViewDeclaration {
+                slot: 0,
+                space: 1,
+                register: 2,
+                kind: Some(RootViewKind::ConstantBufferView),
+                stages: root_view_stage::VERTEX,
+                read: true,
+            }],
+        );
+        producer
+            .set_graphics_root_buffer_view(view(0))
+            .expect("root view");
+        let binding = *producer.root_views().last().expect("binding");
+        assert_eq!(binding.state, root_view_state::DECLARED_AND_READ);
+        assert_eq!(binding.wire_slot, 0);
+        assert_eq!(binding.register, Some(2));
+        assert_eq!(binding.kind, Some(RootViewKind::ConstantBufferView));
+        assert_eq!(binding.stages, root_view_stage::VERTEX);
+        assert!(binding.json().contains("\"stages\":\"vertex\""));
+        assert_eq!(binding.offset, 0x10_0000);
+        assert_eq!(binding.length, 64);
+        assert!(binding.json().contains("\"state\":\"declared-and-read\""));
+        assert!(
+            producer
+                .root_view_report()
+                .contains("\"root_view_state\":\"declared-and-read\"")
+        );
+
+        // The same declaration without the used entry: declared, not read.
+        producer.declare_root_view_layout(
+            RootSignatureStage::Graphics,
+            &[RootViewDeclaration {
+                slot: 0,
+                space: 1,
+                register: 2,
+                kind: None,
+                stages: root_view_stage::VERTEX,
+                read: false,
+            }],
+        );
+        producer
+            .set_graphics_root_buffer_view(view(0))
+            .expect("root view");
+        assert_eq!(
+            producer.root_views().last().map(|binding| binding.state),
+            Some(root_view_state::DECLARED_NOT_READ)
+        );
+
+        // A slot the contract does not declare reaches no input.
+        producer
+            .set_graphics_root_buffer_view(view(4))
+            .expect("root view");
+        assert_eq!(
+            producer.root_views().last().map(|binding| binding.state),
+            Some(root_view_state::BOUND_NOT_DECLARED)
+        );
+        assert_eq!(producer.root_views().last().map(|b| b.register), Some(None));
+
+        // A read view outranks the others in the list's single word.
+        assert!(
+            producer
+                .root_view_report()
+                .contains("\"root_view_state\":\"declared-and-read\"")
+        );
+    }
+
+    /// An empty contract is an answer: the program declares no root view, so a
+    /// view bound there is `bound-not-declared`, not unreadable.
+    #[test]
+    fn an_empty_declared_contract_still_classifies_a_bound_view() {
+        let mut producer = MetalProducer::new(31, 1).expect("producer");
+        producer.declare_root_view_layout(RootSignatureStage::Graphics, &[]);
+        producer
+            .set_graphics_root_buffer_view(RootBufferView {
+                slot: 1,
+                allocation_id: 0x40_0000,
+                generation: 1,
+                offset: 0,
+                length: 16,
+            })
+            .expect("root view");
+        assert_eq!(
+            producer.root_views().last().map(|binding| binding.state),
+            Some(root_view_state::BOUND_NOT_DECLARED)
+        );
+        // The compute domain still has no contract.
+        producer.declare_root_view_layout(RootSignatureStage::Compute, &[]);
+        producer
+            .set_compute_root_buffer_view(RootBufferView {
+                slot: 1,
+                allocation_id: 0x40_0000,
+                generation: 1,
+                offset: 0,
+                length: 16,
+            })
+            .expect("compute root view");
+        assert_eq!(
+            producer.root_views().last().map(|binding| binding.state),
+            Some(root_view_state::BOUND_NOT_DECLARED)
+        );
+        assert_eq!(
+            producer.root_views().last().map(|binding| binding.domain),
+            Some(RootViewDomain::Compute)
+        );
+    }
+
+    /// The report is bounded however many views a list binds.
+    #[test]
+    fn the_root_view_report_stays_bounded() {
+        let mut producer = MetalProducer::new(32, 1).expect("producer");
+        producer.declare_root_view_layout(RootSignatureStage::Graphics, &[]);
+        for slot in 0..(MAX_ROOT_VIEW_OBSERVATIONS as u16 + 6) {
+            producer
+                .set_graphics_root_buffer_view(RootBufferView {
+                    slot,
+                    allocation_id: 0x40_0000,
+                    generation: 1,
+                    offset: 0,
+                    length: 16,
+                })
+                .expect("root view");
+        }
+        assert_eq!(producer.root_views().len(), MAX_ROOT_VIEW_OBSERVATIONS);
+        assert_eq!(
+            producer
+                .root_view_report()
+                .matches("\"wire_slot\":")
+                .count(),
+            MAX_ROOT_VIEW_OBSERVATIONS
+        );
     }
 }
