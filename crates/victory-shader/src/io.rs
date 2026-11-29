@@ -47,6 +47,14 @@ pub enum Input {
         row: u8,
         channel: u8,
     },
+    /// A channel of a vertex attribute the fetched format does not supply:
+    /// D3D's input assembler fills it in. `one` is the fourth channel of the
+    /// clip position, which is `1.0` where every other fill is `0.0`.
+    StageDefault {
+        row: u8,
+        channel: u8,
+        one: bool,
+    },
     /// `index` 0 is i, 1 is j (2 the pull model's w).
     Barycentric {
         kind: Barycentric,
@@ -230,13 +238,47 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 (Reg::V(2), Input::PrimitiveId),
                 (Reg::V(3), Input::InstanceId),
             ];
+            // Every VGPR a fetched channel lands in. A channel past an
+            // attribute's mask belongs to it only where no attribute's format
+            // supplies that register: the record names the attribute's last
+            // destination channel (`native`'s stage data) but `VsInput` does
+            // not carry it, so the conservative fill is used — every channel
+            // above the fetch mask that no other attribute fetches.
+            let mut fetched = [false; 256];
             for i in inputs {
-                for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
-                    let input = Input::Attribute {
+                for channel in 0..4u8 {
+                    if i.mask >> channel & 1 != 0 {
+                        fetched[usize::from(i.vgpr.saturating_add(channel))] = true;
+                    }
+                }
+            }
+            for i in inputs {
+                for channel in 0..4u8 {
+                    let vgpr = i.vgpr.saturating_add(channel);
+                    if i.mask >> channel & 1 != 0 {
+                        let input = Input::Attribute {
+                            row: i.row,
+                            channel,
+                        };
+                        loaded.push((Reg::V(vgpr), input));
+                        continue;
+                    }
+                    // Past the mask the format supplied no value: the input
+                    // assembler fills it (0, and 1 for the clip position's
+                    // fourth channel). The row itself must declare the
+                    // channel; a read of one it does not is refused where it
+                    // is lowered.
+                    if fetched[usize::from(vgpr)] {
+                        continue;
+                    }
+                    let input = Input::StageDefault {
                         row: i.row,
                         channel,
+                        // Usage 0 is the position the console's compiler
+                        // labels (`lower::unnamed_row` reads the same byte).
+                        one: channel == 3 && i.usage == Usage::Other(0),
                     };
-                    loaded.push((Reg::V(i.vgpr + channel), input));
+                    loaded.push((Reg::V(vgpr), input));
                 }
             }
             (loaded, &[][..], &outputs[..])
