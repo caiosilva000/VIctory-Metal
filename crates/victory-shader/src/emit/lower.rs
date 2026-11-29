@@ -51,6 +51,26 @@ pub enum PositionSource {
 }
 
 impl PositionSource {
+    /// The tag's wire number, as the `VMPP` contract fixes it.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Program => 0,
+            Self::Default => 1,
+            Self::Unsourced => 3,
+        }
+    }
+
+    /// The tag a wire number names, or `None` for one this version does not
+    /// define.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Program,
+            1 | 2 => Self::Default,
+            3 => Self::Unsourced,
+            _ => return None,
+        })
+    }
+
     /// The fixed word the change that feeds telemetry publishes.
     pub fn word(&self) -> &'static str {
         match self {

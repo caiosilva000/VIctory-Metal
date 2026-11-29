@@ -198,6 +198,11 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    /// The clip position's provenance the same lowering produced beside
+    /// `host` (ADR-111), `None` for a program that exports none. It is kept
+    /// here so registration carries it into the state blob without
+    /// translating the container a second time.
+    pub(crate) position_row: Option<victory_shader::emit::PositionRow>,
 }
 
 #[cfg(windows)]
@@ -320,13 +325,17 @@ fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
         );
     }
     let (host, cached) = crate::shader_cache::host_shader(container);
-    (host.and_then(|host| with_resources(container, host)), cached)
+    (
+        host.and_then(|(host, row)| with_resources(container, host, row)),
+        cached,
+    )
 }
 
 #[cfg(windows)]
 fn with_resources(
     container: &[u8],
     host: victory_shader::emit::HostShader,
+    position_row: Option<victory_shader::emit::PositionRow>,
 ) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -344,7 +353,11 @@ fn with_resources(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    Ok(Translated { host, used })
+    Ok(Translated {
+        host,
+        used,
+        position_row,
+    })
 }
 
 #[cfg(windows)]
@@ -443,11 +456,15 @@ pub(crate) fn translate_linked(
             let mesh = ms.with_translation(Translated {
                 host: ms_host,
                 used: ms_used,
+                // A linked pair is re-lowered with pruned outputs, so it has
+                // no row of its own; a mesh program exports no clip position.
+                position_row: None,
             });
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => Some(p.with_translation(Translated {
                     host,
                     used: p.translated()?.used.clone(),
+                    position_row: None,
                 })),
                 _ => None,
             };
@@ -755,7 +772,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<u64, String> {
     // different host PSO instead of colliding on one key. A pipeline with no
     // recorded graphics state (compute, or a legacy description) keeps the
     // historical default blob.
-    use crate::native_metal::pso::PipelineStage;
+    use crate::native_metal::pso::{self, PipelineStage};
     let pixel_entry = programs
         .iter()
         .find(|program| program.stage == PipelineStage::Pixel)
@@ -786,6 +803,24 @@ pub(crate) fn native_pipeline(this: This) -> Result<u64, String> {
                             "guest vertex layout omitted; the host will fall back to the shader signature"
                         ),
                     }
+                }
+                // ADR-111: the vertex program's clip position provenance is
+                // the last section, beside the layout, because the host reads
+                // both tails after the versioned state. It comes from the
+                // translation this registration already made, never from a
+                // second one.
+                if !mesh
+                    && let Some(vertex) = p
+                        .shaders
+                        .iter()
+                        .find(|shader| shader.stage == "vertex")
+                    && let Some(translated) = vertex.translated()
+                    && let Some(row) = translated.position_row
+                {
+                    pso::push_position_tail(
+                        &mut state,
+                        pso::PositionTail::of(&row, &translated.host),
+                    );
                 }
                 Some(state)
             }

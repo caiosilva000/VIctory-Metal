@@ -20,8 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, PositionRow, PositionSource, StaticSampler, UserData};
 use victory_shader::{HwStage, RootType};
+
+/// A cached translation: the host shader and the clip position's provenance
+/// the same lowering produced beside it (ADR-111). `None` for a program that
+/// exports no clip position.
+pub type CachedShader = (HostShader, Option<PositionRow>);
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -256,10 +261,13 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
 
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
-pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
+pub fn host_shader(container: &[u8]) -> (Result<CachedShader, String>, bool) {
     let options = runtime_options();
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        victory_shader::emit::translate_with_row(c, options)
+            .map(|(host, row)| (host, row))
+            .map_err(|e| e.to_string())
+    };
     let build = translation_build(options);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
@@ -275,16 +283,19 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
-    made: Mutex<Option<Result<HostShader, String>>>,
+    made: Mutex<Option<Result<CachedShader, String>>>,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
     fn version(&self) -> u32 {
-        // The build fingerprint in the input does the versioning.
-        1
+        // The build fingerprint in the input does the versioning of the
+        // translation; the payload's own shape is versioned here, because
+        // version 2 appends the clip position's provenance record (ADR-111)
+        // and a version 1 entry would decode without it.
+        2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -299,8 +310,8 @@ fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> (Result<HostShader, String>, bool) {
+    translate: impl Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync,
+) -> (Result<CachedShader, String>, bool) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -389,9 +400,9 @@ fn root_type(code: u32) -> RootType {
 
 /// Little-endian words and length-prefixed lists; a refusal is its
 /// reason's text.
-fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
-    let s = match translation {
-        Ok(s) => s,
+fn encode(translation: &Result<CachedShader, String>) -> Vec<u8> {
+    let (s, row) = match translation {
+        Ok((s, row)) => (s, *row),
         Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
     };
     // Every field by name: a field added to `HostShader` must be added here
@@ -468,10 +479,20 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5,
     );
+    // ADR-111: the clip position's provenance travels with the translation, so
+    // a cache hit publishes the same row a miss does. One presence byte, then
+    // four channel tags and the fill-one mask: enum tags only.
+    out.push(u8::from(row.is_some()));
+    for tag in row.map_or([0u8; 4], |row| row.sources.map(PositionSource::code)) {
+        out.push(tag);
+    }
+    out.push(row.map_or(0, |row| row.fill_one));
+    out.push(u8::from(row.is_some_and(|row| row.reads_vertex_id)));
+    out.push(u8::from(row.is_some_and(|row| row.reads_stage_in)));
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
+fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -534,7 +555,24 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         root_srv_bytes.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     let memory = r.word()?;
-    r.0.is_empty().then_some(Ok(HostShader {
+    // ADR-111: the record the encoder appends. A miss always writes it, so a
+    // well-formed entry that stops here predates it and is re-translated
+    // rather than read without its row.
+    let present = *r.take(1)?.first()?;
+    let mut sources = [PositionSource::Program; 4];
+    for source in &mut sources {
+        *source = PositionSource::from_code(*r.take(1)?.first()?)?;
+    }
+    let fill_one = *r.take(1)?.first()?;
+    let reads_vertex_id = *r.take(1)?.first()? != 0;
+    let reads_stage_in = *r.take(1)?.first()? != 0;
+    let row = (present != 0).then_some(PositionRow {
+        sources,
+        fill_one,
+        reads_vertex_id,
+        reads_stage_in,
+    });
+    let host = HostShader {
         stage,
         dxil,
         user_data,
@@ -550,7 +588,8 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
-    }))
+    };
+    r.0.is_empty().then_some(Ok((host, row)))
 }
 
 #[cfg(test)]
@@ -607,22 +646,22 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
+            Ok((shader(), None))
         };
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok(shader()), false)
+            (Ok((shader(), None)), false)
         );
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok(shader()), true)
+            (Ok((shader(), None)), true)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
         assert_eq!(
             cached(&cache, &[8; 32], container, translate).0,
-            Ok(shader())
+            Ok((shader(), None))
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
@@ -632,12 +671,12 @@ mod tests {
         }
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok(shader()), false)
+            (Ok((shader(), None)), false)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 3);
         assert_eq!(
             cached(&cache, &build, container, translate),
-            (Ok(shader()), true)
+            (Ok((shader(), None)), true)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
@@ -645,12 +684,46 @@ mod tests {
         let fails = AtomicU64::new(0);
         let fail = |_: &[u8]| {
             fails.fetch_add(1, Ordering::Relaxed);
-            Err::<HostShader, _>("unsupported".to_owned())
+            Err::<CachedShader, _>("unsupported".to_owned())
         };
         let refused = (Err("unsupported".to_owned()), false);
         assert_eq!(cached(&cache, &build, b"other", fail), refused);
         assert_eq!(cached(&cache, &build, b"other", fail), (refused.0, true));
         assert_eq!(fails.load(Ordering::Relaxed), 1);
+    }
+
+    /// ADR-111: the clip position's provenance travels inside the entry, so a
+    /// cache hit publishes exactly the row the translation produced. Without
+    /// this the row exists only on a cold cache and a warm boot loses it.
+    #[test]
+    fn a_cached_translation_keeps_the_clip_position_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [9u8; 32];
+        let container = b"a console container with a vertex program".as_slice();
+        let mut host = shader();
+        host.stage = HwStage::Vs;
+        let row = PositionRow {
+            sources: [
+                PositionSource::Program,
+                PositionSource::Default,
+                PositionSource::Default,
+                PositionSource::Default,
+            ],
+            fill_one: 0b1000,
+            reads_vertex_id: true,
+            reads_stage_in: true,
+        };
+        let translate = |_: &[u8]| Ok((host.clone(), Some(row)));
+        assert_eq!(
+            cached(&cache, &build, container, translate),
+            (Ok((host.clone(), Some(row))), false)
+        );
+        assert_eq!(
+            cached(&cache, &build, container, translate),
+            (Ok((host, Some(row))), true),
+            "a cache hit publishes the row a miss does"
+        );
     }
 
     /// A translation whose entry cannot be written (the cache folder is
@@ -665,11 +738,11 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
+            Ok((shader(), None))
         };
         assert_eq!(
             cached(&cache, &[7; 32], b"a container", translate),
-            (Ok(shader()), false)
+            (Ok((shader(), None)), false)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
@@ -698,7 +771,7 @@ mod tests {
         assert!(
             std::str::from_utf8(ENCODING)
                 .unwrap()
-                .contains("fn encode(translation: &Result<HostShader, String>)")
+                .contains("fn encode(translation: &Result<CachedShader, String>)")
         );
     }
 
@@ -716,8 +789,8 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&Ok(shader()));
-        assert_eq!(decode(&bytes), Some(Ok(shader())));
+        let bytes = encode(&Ok((shader(), None)));
+        assert_eq!(decode(&bytes), Some(Ok((shader(), None))));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
