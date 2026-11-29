@@ -1771,6 +1771,12 @@ fn write_telemetry(
     // hardware-visibility answer (rasterized vs rasterized-and-wrote-zero), and
     // it is bounded by `MAX_DRAW_PROBE_JSON_BYTES`.
     let draw_probe = victory_metal::macos::trace::draw_probe_member();
+    // Cycle 31: the bounded per-pipeline fragment-side state. One row per
+    // drawing pipeline: the blend/write/format state its draws were encoded
+    // with, the guest's declared blend factors, the decoded numeric colour of
+    // the bound vertex stream, and the fragment stage's own inputs. An
+    // unmeasured field is `null` with a reason word, never a zero.
+    let fragment_probe = victory_metal::macos::trace::fragment_probe_member();
     // Cycle 29: the bounded numeric summary of each pipeline's bound vertex
     // root view. Numbers and one shape word only; no payload.
     let root_view_probe = victory_metal::macos::trace::root_view_words_member();
@@ -1891,6 +1897,7 @@ fn write_telemetry(
             "  \"root_argument_census\": {root_argument_census},\n",
             "  \"pipeline_census\": {pipeline_census},\n",
             "  {draw_probe},\n",
+            "  {fragment_probe},\n",
             "  \"root_view_probe\": {root_view_probe},\n  {pipeline_pass_compatibility},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
@@ -1999,6 +2006,7 @@ fn write_telemetry(
         root_argument_census = root_argument_census,
         pipeline_census = pipeline_census,
         draw_probe = draw_probe,
+        fragment_probe = fragment_probe,
         root_view_probe = root_view_probe,
         pipeline_pass_compatibility = pipeline_pass_compatibility,
         present_trace = present_trace,
@@ -2801,6 +2809,7 @@ mod draw_trace_json_tests {
             "root_argument_census",
             "pipeline_census",
             "draw_probe",
+            "fragment_probe",
             "root_view_probe",
             "pipeline_pass_compatibility",
             "present_trace",
@@ -3105,6 +3114,64 @@ mod cycle_24_telemetry_tests {
             json.contains("\"root_argument_census\": {"),
             "the census sits beside the descriptor-table census: {json}"
         );
+    }
+
+    /// Cycle 31: `fragment_probe` reaches `telemetry.json` as a bounded nested
+    /// object beside `draw_probe`, carries one row per drawing pipeline, and is
+    /// present (with zero rows) on a boot that measured nothing.
+    #[test]
+    fn telemetry_publishes_the_fragment_probe_object() {
+        use victory_metal::macos::trace::{
+            FragmentBlendFactors, note_declared_blend, reset_fragment_probe,
+        };
+
+        reset_fragment_probe();
+        let empty = read_telemetry("fragment-probe-empty", &Stats::default());
+        assert!(
+            empty
+                .contains("  \"fragment_probe\": {\"rows\": 0, \"omitted\": 0, \"pipelines\": []}"),
+            "an unmeasured fragment probe still publishes the object: {empty}"
+        );
+
+        for pipeline_id in [1u64, 2, 3, 5, 6] {
+            note_declared_blend(
+                pipeline_id,
+                FragmentBlendFactors {
+                    enabled: pipeline_id == 2,
+                    src_rgb: "src_alpha",
+                    dst_rgb: "inv_src_alpha",
+                    ..FragmentBlendFactors::default()
+                },
+                u64::from(pipeline_id == 2),
+            );
+        }
+        let json = read_telemetry("fragment-probe", &Stats::default());
+        assert!(
+            json.contains("  \"fragment_probe\": {\"rows\": 5, \"omitted\": 0"),
+            "one row per drawing pipeline: {json}"
+        );
+        for expected in [
+            "\"pipeline_id\": 2",
+            "\"blend\": {",
+            "\"declared_blend\": {",
+            "\"src_rgb\": \"src_alpha\"",
+            "\"dst_rgb\": \"inv_src_alpha\"",
+            "\"rgb_op\": \"add\"",
+            "\"write_mask\": 15",
+            "\"format\": null",
+            "\"vertex\": {",
+            "\"color_min\": null",
+            "\"color_max\": null",
+            "\"fragment\": {",
+            "\"argbuf_nonzero_words\": null",
+            "\"textures\": null",
+            "\"samplers\": null",
+            "\"written_mask\": null",
+            "\"reads_stage_in\": null",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        reset_fragment_probe();
     }
 }
 

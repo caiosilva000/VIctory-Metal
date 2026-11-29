@@ -1893,6 +1893,7 @@ pub fn reset() {
     reset_stage_in();
     reset_position_sources();
     reset_root_view_words();
+    reset_fragment_probe();
 }
 
 /// One attachment the tracer may sample.
@@ -5404,6 +5405,14 @@ fn apply_pipeline_work(commands: &[CommandV3], subtract: bool) {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let mut current = 0u64;
+    // Cycle 31: the guest's declared blend state, tracked beside the census so
+    // the fragment probe can publish the declaration the host compared the
+    // encoded state against. `SetBlendState` is encoder state: it applies to
+    // every later draw whatever pipeline is selected, so the run of draws one
+    // declaration covers is flushed when the pair changes. A refused submission
+    // subtracts work, not declarations, so the subtract pass records nothing.
+    let mut blend: Option<FragmentBlendFactors> = None;
+    let mut segment: Option<(u64, FragmentBlendFactors, u64)> = None;
     for command in commands {
         match command {
             CommandV3::SetGraphicsPipeline(selected) => {
@@ -5418,12 +5427,44 @@ fn apply_pipeline_work(commands: &[CommandV3], subtract: bool) {
                 current = selected.pipeline_id;
                 continue;
             }
+            CommandV3::SetBlendState(state) => {
+                if !subtract {
+                    blend = FragmentBlendFactors::from_wire(state);
+                }
+                continue;
+            }
+            CommandV3::Draw(_)
+            | CommandV3::DrawInstanced(_)
+            | CommandV3::DrawIndexed(_)
+            | CommandV3::DrawIndexedInstanced(_) => {
+                if !subtract && let Some(factors) = blend {
+                    match &mut segment {
+                        Some((pipeline, seen, draws))
+                            if *pipeline == current && *seen == factors =>
+                        {
+                            *draws = draws.saturating_add(1);
+                        }
+                        _ => {
+                            flush_declared_blend(&mut segment);
+                            segment = Some((current, factors, 1));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         let Some(delta) = PipelineDelta::for_command(command) else {
             continue;
         };
         log.apply(current, delta, subtract);
+    }
+    flush_declared_blend(&mut segment);
+}
+
+/// Records one declared-blend segment, if it names a pipeline.
+fn flush_declared_blend(segment: &mut Option<(u64, FragmentBlendFactors, u64)>) {
+    if let Some((pipeline_id, factors, draws)) = segment.take() {
+        note_declared_blend(pipeline_id, factors, draws);
     }
 }
 
@@ -7301,6 +7342,1146 @@ pub fn rt_class_for(texture: usize) -> Option<&'static str> {
         return None;
     }
     with_log(|log| log.rts.class_of(texture))
+}
+
+// ---------------------------------------------------------------------------
+// Cycle 31: the fragment-side probe (`fragment_probe` in `telemetry.json`).
+//
+// Coverage and colour are separate links (ADR-121): a boot that passes 4.8e9
+// visibility samples and still reads a zero attachment cannot say from the
+// frame probe alone which link is broken. This probe publishes the *state* of
+// the fragment side, one bounded row per drawing pipeline: the blend/write/
+// format state a draw was encoded with, the guest's declared blend factors, the
+// decoded numeric values of the vertex stream the colour attribute reads, and
+// the fragment stage's own inputs.
+//
+// Every value names the link that produced it (`source`) and, when it is
+// absent, the reason word that says why. An absent value is `null` with a
+// reason, never a zero that looks like a measurement.
+// ---------------------------------------------------------------------------
+
+/// Pipelines the fragment probe publishes.
+pub const MAX_FRAGMENT_PROBE_ROWS: usize = 8;
+
+/// Hard cap on the serialised `fragment_probe` member.
+///
+/// Five drawing-pipeline rows measure about 6 KiB with no producer-decode
+/// field set and about 7 KiB when one row carries a decoded vertex window, so
+/// the cap is not the normal path; it exists so a pathological boot still
+/// publishes one valid object instead of an unbounded member. Rows are trimmed
+/// whole, never cut.
+pub const MAX_FRAGMENT_PROBE_JSON_BYTES: usize = 8 * 1024;
+
+/// Vertices per pipeline whose per-attribute values the probe publishes.
+pub const FRAGMENT_PROBE_VERTEX_SAMPLES: usize = 4;
+
+/// Fixed source word: the host read the value from the state the draw was
+/// encoded with (on the content-hashed path that is the pipeline's own baked
+/// state, which is what `MTLRenderPipelineState` compiled in).
+pub const FRAGMENT_SOURCE_ENCODED: &str = "encoded";
+/// Fixed source word: the value is the guest's wire declaration.
+pub const FRAGMENT_SOURCE_WIRE: &str = "wire_declared";
+/// Fixed source word: the value was read back from the pipeline's attachment
+/// formats (`MTLRenderPipelineDescriptor` colour formats).
+pub const FRAGMENT_SOURCE_DESCRIPTOR: &str = "pipeline_descriptor";
+/// Fixed source word: the value is the decoded attribute extent of the bound
+/// vertex stream.
+pub const FRAGMENT_SOURCE_EXTENTS: &str = "attribute_extents";
+/// Fixed source word: the value is this probe's own decode of a bounded window
+/// of the bound vertex stream.
+pub const FRAGMENT_SOURCE_VERTEX_WINDOW: &str = "decoded_window";
+/// Fixed source word: no producer measured the value yet.
+pub const FRAGMENT_SOURCE_NOT_WIRED: &str = "not_wired";
+
+/// Fixed reason word: the value is a measurement.
+pub const FRAGMENT_REASON_NONE: &str = "none";
+/// Fixed reason word: no draw of this pipeline was encoded with a blend state.
+pub const FRAGMENT_REASON_NO_ENCODED_STATE: &str = "no_encoded_state";
+/// Fixed reason word: the guest sent no `SetBlendState` under this pipeline.
+pub const FRAGMENT_REASON_NO_WIRE_BLEND: &str = "no_wire_blend_state";
+/// Fixed reason word: no producer noted the blend factors the pipeline
+/// descriptor was built with (the encode-time probe publishes only its
+/// enable flag and write mask).
+pub const FRAGMENT_REASON_NO_COMPILED_BLEND: &str = "no_compiled_blend_producer";
+/// Fixed reason word: no host ledger retained a row for this pipeline.
+pub const FRAGMENT_REASON_NO_PIPELINE_ROW: &str = "no_pipeline_row";
+/// Fixed reason word: the pipeline's descriptor rows name no colour format.
+pub const FRAGMENT_REASON_NO_COLOUR_FORMAT: &str = "no_colour_format";
+/// Fixed reason word: the pipeline installs no `uchar_norm4` colour attribute.
+pub const FRAGMENT_REASON_NO_COLOUR_ATTRIBUTE: &str = "no_colour_attribute";
+/// Fixed reason word: the descriptor declares the colour attribute but the
+/// producer decoded no extent for it (no vertex reached it, or its slot is
+/// bound with a draw-time stride the extent decode did not have).
+pub const FRAGMENT_REASON_NO_DECODED_EXTENT: &str = "no_decoded_extent";
+/// Fixed reason word: the decode was not given all three attribute offsets.
+pub const FRAGMENT_REASON_NO_LAYOUT: &str = "no_attribute_layout";
+/// Fixed reason word: no producer handed the probe a vertex window.
+pub const FRAGMENT_REASON_NO_VERTEX_WINDOW: &str = "no_vertex_window";
+/// Fixed reason word: the window was shorter than the sampled vertices.
+pub const FRAGMENT_REASON_SHORT_WINDOW: &str = "short_window";
+/// Fixed reason word: the fragment stage's own inputs have no producer yet.
+pub const FRAGMENT_REASON_NO_STAGE_PRODUCER: &str = "no_fragment_stage_producer";
+
+/// The colour blend/output state one draw was encoded with.
+///
+/// The factors are D3D12 wire words, in the order the host bakes them into
+/// `MTLRenderPipelineColorAttachmentDescriptor`; `write_mask` keeps the wire's
+/// `R=1,G=2,B=4,A=8` order and is republished in `MTLColorWriteMask` order by
+/// the encoded row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentBlendFactors {
+    /// `BlendEnable` of the first attachment.
+    pub enabled: bool,
+    /// Source colour factor word.
+    pub src_rgb: &'static str,
+    /// Destination colour factor word.
+    pub dst_rgb: &'static str,
+    /// Colour blend operation word.
+    pub rgb_op: &'static str,
+    /// Source alpha factor word.
+    pub src_alpha: &'static str,
+    /// Destination alpha factor word.
+    pub dst_alpha: &'static str,
+    /// Alpha blend operation word.
+    pub alpha_op: &'static str,
+    /// Colour write mask bits in D3D12 order (`R=1,G=2,B=4,A=8`).
+    pub write_mask: u8,
+}
+
+impl Default for FragmentBlendFactors {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            src_rgb: "one",
+            dst_rgb: "zero",
+            rgb_op: "add",
+            src_alpha: "one",
+            dst_alpha: "zero",
+            alpha_op: "add",
+            write_mask: 0x0F,
+        }
+    }
+}
+
+/// The fixed telemetry word of a wire blend factor.
+fn blend_factor_word(factor: crate::wire_v3::BlendFactor) -> &'static str {
+    use crate::wire_v3::BlendFactor;
+    match factor {
+        BlendFactor::Zero => "zero",
+        BlendFactor::One => "one",
+        BlendFactor::SrcColor => "src_color",
+        BlendFactor::InvSrcColor => "inv_src_color",
+        BlendFactor::SrcAlpha => "src_alpha",
+        BlendFactor::InvSrcAlpha => "inv_src_alpha",
+        BlendFactor::DestAlpha => "dest_alpha",
+        BlendFactor::InvDestAlpha => "inv_dest_alpha",
+        BlendFactor::DestColor => "dest_color",
+        BlendFactor::InvDestColor => "inv_dest_color",
+        BlendFactor::SrcAlphaSat => "src_alpha_sat",
+        BlendFactor::BlendFactor => "blend_factor",
+        BlendFactor::InvBlendFactor => "inv_blend_factor",
+        BlendFactor::Src1Color => "src1_color",
+        BlendFactor::InvSrc1Color => "inv_src1_color",
+        BlendFactor::Src1Alpha => "src1_alpha",
+        BlendFactor::InvSrc1Alpha => "inv_src1_alpha",
+    }
+}
+
+/// The fixed telemetry word of a wire blend operation.
+fn blend_op_word(op: crate::wire_v3::BlendOperation) -> &'static str {
+    use crate::wire_v3::BlendOperation;
+    match op {
+        BlendOperation::Add => "add",
+        BlendOperation::Subtract => "subtract",
+        BlendOperation::RevSubtract => "rev_subtract",
+        BlendOperation::Min => "min",
+        BlendOperation::Max => "max",
+    }
+}
+
+impl FragmentBlendFactors {
+    /// Reads the first attachment of one wire blend state.
+    ///
+    /// `None` when the state names no attachment: a blend state with nothing to
+    /// apply is published as unknown with a reason, never as a zero.
+    pub fn from_wire(state: &crate::wire_v3::BlendState) -> Option<Self> {
+        let attachment = state.attachments.first()?;
+        Some(Self {
+            enabled: attachment.enable,
+            src_rgb: blend_factor_word(attachment.src_color),
+            dst_rgb: blend_factor_word(attachment.dst_color),
+            rgb_op: blend_op_word(attachment.color_op),
+            src_alpha: blend_factor_word(attachment.src_alpha),
+            dst_alpha: blend_factor_word(attachment.dst_alpha),
+            alpha_op: blend_op_word(attachment.alpha_op),
+            write_mask: attachment.write_mask,
+        })
+    }
+
+    /// The wire bits as `MTLColorWriteMask` bits (`R=8,G=4,B=2,A=1`).
+    pub fn mask_mtl(&self) -> u32 {
+        let wire = u32::from(self.write_mask & 0x0F);
+        ((wire & 0b0001) << 3)
+            | ((wire & 0b0010) << 1)
+            | ((wire & 0b0100) >> 1)
+            | ((wire & 0b1000) >> 3)
+    }
+}
+
+/// The attribute byte offsets one vertex stream carries, for the probe's decode.
+///
+/// `stride` is the draw-time element stride; every offset is inside one
+/// element, measured from the element's first byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VertexAttributeOffsets {
+    /// Bytes from one vertex's first byte to the next.
+    pub stride: u32,
+    /// Byte offset of the `uchar_norm4` colour attribute, when declared.
+    pub color: Option<u32>,
+    /// Byte offset of the `float3` position attribute, when declared.
+    pub position: Option<u32>,
+    /// Byte offset of the `float2` texture-coordinate attribute, when declared.
+    pub uv: Option<u32>,
+}
+
+/// The first [`FRAGMENT_PROBE_VERTEX_SAMPLES`] vertices of one bound stream,
+/// decoded through [`VertexAttributeOffsets`].
+///
+/// Every published number is a decode of bytes the draw's own vertex binding
+/// names. `vertices` says how many elements the window actually held, so a
+/// short window is a named value and never a fabricated zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FragmentVertexWindow {
+    /// The offsets the decode used.
+    pub offsets: VertexAttributeOffsets,
+    /// `uchar_norm4` colour of each sampled vertex, normalised to `0..=1`.
+    pub color: [[f32; 4]; FRAGMENT_PROBE_VERTEX_SAMPLES],
+    /// Per-channel minimum over the decoded colour values.
+    pub color_min: [f32; 4],
+    /// Per-channel maximum over the decoded colour values.
+    pub color_max: [f32; 4],
+    /// `float3` position of each sampled vertex.
+    pub position: [[f32; 3]; FRAGMENT_PROBE_VERTEX_SAMPLES],
+    /// `float2` texture coordinate of each sampled vertex.
+    pub uv: [[f32; 2]; FRAGMENT_PROBE_VERTEX_SAMPLES],
+    /// Vertices decoded (`0..=4`).
+    pub vertices: u32,
+    /// Whether at least one vertex decoded and every value was finite.
+    pub finite: bool,
+    /// What measured these numbers.
+    pub source: &'static str,
+    /// Fixed reason word: [`FRAGMENT_REASON_NONE`] when the decode succeeded.
+    pub reason: &'static str,
+}
+
+impl Default for FragmentVertexWindow {
+    fn default() -> Self {
+        Self {
+            offsets: VertexAttributeOffsets::default(),
+            color: [[0.0; 4]; FRAGMENT_PROBE_VERTEX_SAMPLES],
+            color_min: [0.0; 4],
+            color_max: [0.0; 4],
+            position: [[0.0; 3]; FRAGMENT_PROBE_VERTEX_SAMPLES],
+            uv: [[0.0; 2]; FRAGMENT_PROBE_VERTEX_SAMPLES],
+            vertices: 0,
+            finite: false,
+            source: FRAGMENT_SOURCE_NOT_WIRED,
+            reason: FRAGMENT_REASON_NO_VERTEX_WINDOW,
+        }
+    }
+}
+
+/// Reads one `uchar_norm4` colour from `bytes` at `at`.
+///
+/// Each component is `byte / 255`, so `(0,0,0,0)` decodes to an exact zero and
+/// `0xFF` to an exact `1.0`.
+pub fn decode_uchar_norm4(bytes: &[u8], at: usize) -> Option<[f32; 4]> {
+    let four = bytes.get(at..at.checked_add(4)?)?;
+    Some([
+        f32::from(four[0]) / 255.0,
+        f32::from(four[1]) / 255.0,
+        f32::from(four[2]) / 255.0,
+        f32::from(four[3]) / 255.0,
+    ])
+}
+
+/// Reads one `float3` from `bytes` at `at`, little-endian.
+pub fn decode_float3(bytes: &[u8], at: usize) -> Option<[f32; 3]> {
+    let twelve = bytes.get(at..at.checked_add(12)?)?;
+    let word = |four: &[u8]| f32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+    Some([
+        word(&twelve[0..4]),
+        word(&twelve[4..8]),
+        word(&twelve[8..12]),
+    ])
+}
+
+/// Reads one `float2` from `bytes` at `at`, little-endian.
+pub fn decode_float2(bytes: &[u8], at: usize) -> Option<[f32; 2]> {
+    let eight = bytes.get(at..at.checked_add(8)?)?;
+    let word = |four: &[u8]| f32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+    Some([word(&eight[0..4]), word(&eight[4..8])])
+}
+
+/// Decodes the first [`FRAGMENT_PROBE_VERTEX_SAMPLES`] vertices of `bytes`.
+///
+/// `bytes` starts at the element the draw reads; elements advance by
+/// `offsets.stride`. A window without all three attribute offsets decodes
+/// nothing and says `no_attribute_layout`, so "the stream has no colour
+/// attribute" can never be read as "the colour is black". An all-zero window
+/// decodes to an exact zero extent and `reason = "none"`: that *is* the
+/// measurement that says the vertices literally carry black.
+pub fn decode_vertex_window(
+    bytes: &[u8],
+    offsets: &VertexAttributeOffsets,
+) -> FragmentVertexWindow {
+    let mut window = FragmentVertexWindow {
+        offsets: *offsets,
+        source: FRAGMENT_SOURCE_VERTEX_WINDOW,
+        reason: FRAGMENT_REASON_NONE,
+        ..FragmentVertexWindow::default()
+    };
+    if offsets.stride == 0 {
+        window.reason = FRAGMENT_REASON_SHORT_WINDOW;
+        return window;
+    }
+    if offsets.color.is_none() || offsets.position.is_none() || offsets.uv.is_none() {
+        window.reason = FRAGMENT_REASON_NO_LAYOUT;
+        return window;
+    }
+    let stride = offsets.stride as usize;
+    let mut decoded = 0u32;
+    let mut finite = true;
+    let mut min = [f32::INFINITY; 4];
+    let mut max = [f32::NEG_INFINITY; 4];
+    for vertex in 0..FRAGMENT_PROBE_VERTEX_SAMPLES {
+        let base = vertex * stride;
+        let Some(limit) = base.checked_add(stride) else {
+            break;
+        };
+        if limit > bytes.len() {
+            break;
+        }
+        let (Some(color), Some(position), Some(uv)) = (
+            offsets
+                .color
+                .and_then(|at| decode_uchar_norm4(bytes, base + at as usize)),
+            offsets
+                .position
+                .and_then(|at| decode_float3(bytes, base + at as usize)),
+            offsets
+                .uv
+                .and_then(|at| decode_float2(bytes, base + at as usize)),
+        ) else {
+            break;
+        };
+        finite &= color
+            .iter()
+            .chain(position.iter())
+            .chain(uv.iter())
+            .all(|value| value.is_finite());
+        window.color[vertex] = color;
+        window.position[vertex] = position;
+        window.uv[vertex] = uv;
+        for (channel, value) in color.iter().enumerate() {
+            min[channel] = min[channel].min(*value);
+            max[channel] = max[channel].max(*value);
+        }
+        decoded = decoded.saturating_add(1);
+    }
+    window.vertices = decoded;
+    window.finite = finite && decoded > 0;
+    if decoded == 0 {
+        window.reason = FRAGMENT_REASON_SHORT_WINDOW;
+        return window;
+    }
+    window.color_min = min;
+    window.color_max = max;
+    window
+}
+
+/// The fragment stage's own inputs, as a producer measures them.
+///
+/// Every field is a count, a mask or a flag read from the stage's argument
+/// buffer and its translated program; no word value or byte is retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FragmentStageInputs {
+    /// Non-zero 4-byte words in the stage's `buffer(2)` window.
+    pub argbuf_nonzero_words: u32,
+    /// Words that window scan covered.
+    pub argbuf_scan_words: u32,
+    /// Bytes the argument buffer occupied.
+    pub argbuf_total_bytes: u32,
+    /// Textures the stage bound.
+    pub textures: u32,
+    /// Samplers the stage bound.
+    pub samplers: u32,
+    /// `SV_Target0` write mask of the pixel program (`0` = writes nothing).
+    pub written_mask: u8,
+    /// Whether the program reads an interpolated `stage_in` value.
+    pub reads_stage_in: bool,
+    /// Whether the program samples a texture.
+    pub reads_texture: bool,
+    /// Whether the program reads a constant buffer.
+    pub reads_constant_buffer: bool,
+    /// What measured these values.
+    pub source: &'static str,
+}
+
+/// One row of the fragment probe: one drawing pipeline.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FragmentProbeRow {
+    /// Host pipeline handle the row belongs to.
+    pub pipeline_id: u64,
+    /// The blend/output state one pipeline's `MTLRenderPipelineState` was
+    /// built with, when a producer noted it. This is the compiled side of the
+    /// comparison and the only place its factors are published.
+    pub compiled_blend: Option<FragmentBlendFactors>,
+    /// The two facts the encode-time draw probe republishes when no compiled
+    /// state was noted: `(blend_enabled, MTLColorWriteMask)` of the state the
+    /// draw encoded with. Its factors are never published from here, because
+    /// that probe does not record them.
+    pub encoded_state: Option<(bool, u32)>,
+    /// The guest's declared blend factors, when the wire carried them.
+    pub declared_blend: Option<FragmentBlendFactors>,
+    /// Draws the declared state applied to.
+    pub declared_draws: u64,
+    /// Whether two declarations under this pipeline disagreed.
+    pub declared_conflict: bool,
+    /// Colour attachment formats the pipeline descriptor declares.
+    pub color_formats: Vec<u32>,
+    /// The decoded vertex window a producer handed the probe.
+    pub vertex: Option<FragmentVertexWindow>,
+    /// The fragment stage's inputs a producer handed the probe.
+    pub stage: Option<FragmentStageInputs>,
+}
+
+/// One bounded ledger slot.
+#[derive(Default)]
+struct FragmentProbeSlot {
+    pipeline_id: u64,
+    encoded_blend: Option<FragmentBlendFactors>,
+    declared_blend: Option<FragmentBlendFactors>,
+    declared_draws: u64,
+    declared_conflict: bool,
+    vertex: Option<FragmentVertexWindow>,
+    stage: Option<FragmentStageInputs>,
+}
+
+/// The bounded fragment-probe ledger.
+#[derive(Default)]
+struct FragmentProbeLog {
+    rows: Vec<FragmentProbeSlot>,
+    omitted: u64,
+}
+
+static FRAGMENT_PROBE_LOG: OnceLock<Mutex<FragmentProbeLog>> = OnceLock::new();
+
+fn fragment_probe_log() -> &'static Mutex<FragmentProbeLog> {
+    FRAGMENT_PROBE_LOG.get_or_init(|| Mutex::new(FragmentProbeLog::default()))
+}
+
+/// Lines [`fragment_probe_member`] has already written to stderr.
+static FRAGMENT_PROBE_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// Records the guest's declared blend state for one drawing pipeline.
+///
+/// Called from the always-on wire scan with the run of draws one declaration
+/// applied to: the encoder's blend state applies to every later draw regardless
+/// of the selected pipeline, so the caller passes the pipeline selected when
+/// each draw was seen. A later declaration under the same pipeline replaces the
+/// stored factors and marks `conflict`, so a title that changes blend mid-frame
+/// is visible instead of averaged.
+pub fn note_declared_blend(pipeline_id: u64, factors: FragmentBlendFactors, draws: u64) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let mut log = fragment_probe_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = log
+        .rows
+        .iter_mut()
+        .find(|slot| slot.pipeline_id == pipeline_id)
+    {
+        if let Some(seen) = slot.declared_blend
+            && seen != factors
+        {
+            slot.declared_conflict = true;
+        }
+        slot.declared_blend = Some(factors);
+        slot.declared_draws = slot.declared_draws.saturating_add(draws);
+        return;
+    }
+    if log.rows.len() >= MAX_FRAGMENT_PROBE_ROWS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(FragmentProbeSlot {
+        pipeline_id,
+        declared_blend: Some(factors),
+        declared_draws: draws,
+        ..FragmentProbeSlot::default()
+    });
+}
+
+/// Records the decoded vertex window of one draw of `pipeline_id`.
+///
+/// `bytes` starts at the element the draw reads and holds at most one bounded
+/// window; only the numbers [`decode_vertex_window`] derives are retained.
+/// Nothing of `bytes` is stored or published.
+pub fn note_fragment_vertex_window(
+    pipeline_id: u64,
+    bytes: &[u8],
+    offsets: &VertexAttributeOffsets,
+) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let window = decode_vertex_window(bytes, offsets);
+    let mut log = fragment_probe_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = log
+        .rows
+        .iter_mut()
+        .find(|slot| slot.pipeline_id == pipeline_id)
+    {
+        slot.vertex = Some(window);
+        return;
+    }
+    if log.rows.len() >= MAX_FRAGMENT_PROBE_ROWS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(FragmentProbeSlot {
+        pipeline_id,
+        vertex: Some(window),
+        ..FragmentProbeSlot::default()
+    });
+}
+
+/// Records the blend/output state one pipeline's descriptor was actually built
+/// with.
+///
+/// The producer is the descriptor build path: `MTLRenderPipelineState` bakes the
+/// per-attachment blend factors and the colour write mask, so a call here is the
+/// only way the *compiled* factors (as opposed to the guest's declaration the
+/// always-on wire scan records) reach telemetry. `None` means the state names no
+/// attachment and the row keeps publishing the declaration alone.
+pub fn note_pipeline_blend(pipeline_id: u64, state: &crate::wire_v3::BlendState) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let Some(factors) = FragmentBlendFactors::from_wire(state) else {
+        return;
+    };
+    let mut log = fragment_probe_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = log
+        .rows
+        .iter_mut()
+        .find(|slot| slot.pipeline_id == pipeline_id)
+    {
+        slot.encoded_blend = Some(factors);
+        return;
+    }
+    if log.rows.len() >= MAX_FRAGMENT_PROBE_ROWS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(FragmentProbeSlot {
+        pipeline_id,
+        encoded_blend: Some(factors),
+        ..FragmentProbeSlot::default()
+    });
+}
+
+/// Records the fragment stage's own inputs for `pipeline_id`.
+pub fn note_fragment_stage_inputs(pipeline_id: u64, inputs: FragmentStageInputs) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let mut log = fragment_probe_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(slot) = log
+        .rows
+        .iter_mut()
+        .find(|slot| slot.pipeline_id == pipeline_id)
+    {
+        slot.stage = Some(inputs);
+        return;
+    }
+    if log.rows.len() >= MAX_FRAGMENT_PROBE_ROWS {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(FragmentProbeSlot {
+        pipeline_id,
+        stage: Some(inputs),
+        ..FragmentProbeSlot::default()
+    });
+}
+
+/// The fixed word of one `MTLPixelFormat` code, or `unknown`.
+///
+/// The word is the same name the rest of the telemetry uses for a format
+/// (`rgba8unorm`, `bgra8unorm`, `depth32float`, …). An unsupported code keeps
+/// its numeric `format` in the row and says `unknown` here.
+fn pixel_format_word(code: u32) -> &'static str {
+    match code {
+        70 => "rgba8unorm",
+        80 => "bgra8unorm",
+        250 => "depth16unorm",
+        260 => "depth32float",
+        261 => "depth32float_stencil8",
+        _ => "unknown",
+    }
+}
+
+/// JSON array of numbers, or `null` when the value is absent.
+fn optional_f32_array(values: Option<&[f32]>) -> String {
+    match values {
+        Some(values) => {
+            let body = values
+                .iter()
+                .map(|value| json_f32(*value))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{body}]")
+        }
+        None => "null".to_string(),
+    }
+}
+
+/// One row's blend/output object.
+///
+/// `blend` is the compiled side and `declared_blend` the guest's, so a boot can
+/// compare them directly. `blend.factors` is non-null only when a producer
+/// noted the state the pipeline descriptor was built with; the encode-time
+/// draw probe republishes just the enable flag and the mask, and
+/// `factors_reason` says so instead of inventing factors.
+fn fragment_blend_members(row: &FragmentProbeRow) -> String {
+    let (enabled, mask_mtl, factors, factors_reason) = match (row.compiled_blend, row.encoded_state)
+    {
+        (Some(state), _) => (
+            state.enabled.to_string(),
+            state.mask_mtl().to_string(),
+            fragment_factors_json(state),
+            FRAGMENT_REASON_NONE,
+        ),
+        (None, Some((enabled, mask))) => (
+            enabled.to_string(),
+            mask.to_string(),
+            "null".to_string(),
+            FRAGMENT_REASON_NO_COMPILED_BLEND,
+        ),
+        (None, None) => (
+            "null".to_string(),
+            "null".to_string(),
+            "null".to_string(),
+            FRAGMENT_REASON_NO_COMPILED_BLEND,
+        ),
+    };
+    let known = enabled != "null";
+    let encoded_reason = if known {
+        FRAGMENT_REASON_NONE
+    } else {
+        FRAGMENT_REASON_NO_ENCODED_STATE
+    };
+    let declared_enabled = match row.declared_blend {
+        Some(state) => state.enabled.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "\"blend\": {{\"known\": {}, \"enabled\": {}, \"mask_mtl\": {}, \
+         \"factors\": {}, \"factors_reason\": \"{}\", \
+         \"source\": \"{}\", \"reason\": \"{}\"}}, \
+         \"declared_blend\": {}",
+        known,
+        enabled,
+        mask_mtl,
+        factors,
+        factors_reason,
+        FRAGMENT_SOURCE_ENCODED,
+        encoded_reason,
+        match row.declared_blend {
+            Some(state) => format!(
+                "{{\"known\": true, \"enabled\": {declared_enabled}, \
+                 \"src_rgb\": \"{}\", \"dst_rgb\": \"{}\", \"rgb_op\": \"{}\", \
+                 \"src_alpha\": \"{}\", \"dst_alpha\": \"{}\", \"alpha_op\": \"{}\", \
+                 \"write_mask\": {}, \"draws\": {}, \"conflict\": {}, \
+                 \"source\": \"{}\", \"reason\": \"{}\"}}",
+                state.src_rgb,
+                state.dst_rgb,
+                state.rgb_op,
+                state.src_alpha,
+                state.dst_alpha,
+                state.alpha_op,
+                state.write_mask,
+                row.declared_draws,
+                row.declared_conflict,
+                FRAGMENT_SOURCE_WIRE,
+                FRAGMENT_REASON_NONE,
+            ),
+            None => format!(
+                "{{\"known\": false, \"enabled\": null, \"src_rgb\": null, \
+                 \"dst_rgb\": null, \"rgb_op\": null, \"src_alpha\": null, \
+                 \"dst_alpha\": null, \"alpha_op\": null, \"write_mask\": null, \
+                 \"draws\": {}, \"conflict\": false, \"source\": \"{}\", \
+                 \"reason\": \"{}\"}}",
+                row.declared_draws, FRAGMENT_SOURCE_WIRE, FRAGMENT_REASON_NO_WIRE_BLEND,
+            ),
+        }
+    )
+}
+
+/// One blend state's factors as a JSON object (no enable flag, no mask).
+fn fragment_factors_json(state: FragmentBlendFactors) -> String {
+    format!(
+        "{{\"src_rgb\": \"{}\", \"dst_rgb\": \"{}\", \"rgb_op\": \"{}\", \
+         \"src_alpha\": \"{}\", \"dst_alpha\": \"{}\", \"alpha_op\": \"{}\"}}",
+        state.src_rgb,
+        state.dst_rgb,
+        state.rgb_op,
+        state.src_alpha,
+        state.dst_alpha,
+        state.alpha_op,
+    )
+}
+
+/// One row's vertex object.
+///
+/// The colour extent has two producers, and the row names which one it read:
+/// a decoded window (the probe's own `uchar_norm4` decode of the bound stream)
+/// when a producer handed one over, otherwise the shared draw probe's decoded
+/// attribute extent. Both are decodes of the same bytes; neither is a guess.
+fn fragment_vertex_members(
+    probe: Option<&PipelineProbe>,
+    window: Option<FragmentVertexWindow>,
+) -> String {
+    // The colour attribute's extent already exists in the shared probe: the
+    // producer decodes every descriptor attribute through the installed
+    // `MTLVertexDescriptor` and publishes its min/max. Lift the `uchar_norm4`
+    // one instead of decoding a second time.
+    let mut color_attribute: Option<(u32, &'static str, [f32; 4], [f32; 4], u32)> = None;
+    // The descriptor can declare the colour attribute while the extent decode
+    // produced nothing (a slot bound with a draw-time stride has no declared
+    // stride to decode with). The two facts are published separately so
+    // "declared" is never mistaken for "measured".
+    let mut declared_format: Option<&'static str> = None;
+    let mut layout_known = false;
+    if let Some(probe) = probe
+        && let Some(vmvd) = probe.vmvd.as_ref()
+    {
+        layout_known = true;
+        for (index, format) in vmvd.formats.iter().enumerate() {
+            if *format != "uchar_norm4" {
+                continue;
+            }
+            declared_format = Some(format);
+            if let Some(extent) = probe.attribute_extents.get(index) {
+                color_attribute = Some((
+                    extent.attribute,
+                    format,
+                    extent.min,
+                    extent.max,
+                    extent.vertices,
+                ));
+            }
+            break;
+        }
+    }
+    // The extent is known exactly when `color_min` is non-null; the row says
+    // which producer measured it rather than repeating the flag.
+    let decoded = window.filter(|window| window.vertices > 0);
+    let (min, max, vertices, color_source, color_reason) = match (decoded, color_attribute) {
+        (Some(window), _) => (
+            optional_f32_array(Some(&window.color_min)),
+            optional_f32_array(Some(&window.color_max)),
+            window.vertices.to_string(),
+            FRAGMENT_SOURCE_VERTEX_WINDOW,
+            FRAGMENT_REASON_NONE,
+        ),
+        (None, Some((_, _, min, max, vertices))) => (
+            optional_f32_array(Some(&min)),
+            optional_f32_array(Some(&max)),
+            vertices.to_string(),
+            FRAGMENT_SOURCE_EXTENTS,
+            FRAGMENT_REASON_NONE,
+        ),
+        (None, None) => (
+            "null".to_string(),
+            "null".to_string(),
+            "0".to_string(),
+            FRAGMENT_SOURCE_NOT_WIRED,
+            if !layout_known {
+                FRAGMENT_REASON_NO_PIPELINE_ROW
+            } else if declared_format.is_some() {
+                FRAGMENT_REASON_NO_DECODED_EXTENT
+            } else {
+                FRAGMENT_REASON_NO_COLOUR_ATTRIBUTE
+            },
+        ),
+    };
+    let attribute = color_attribute.map_or_else(
+        || "null".to_string(),
+        |(attribute, _, _, _, _)| attribute.to_string(),
+    );
+    // A decoded window was read through this probe's own `uchar_norm4` colour
+    // contract and a descriptor summary names it directly, so the format is
+    // published whenever either is known.
+    let format = color_attribute
+        .map(|(_, format, _, _, _)| format)
+        .or(declared_format)
+        .unwrap_or(if decoded.is_some() {
+            "uchar_norm4"
+        } else {
+            "none"
+        });
+    let stride = window
+        .map(|window| window.offsets.stride.to_string())
+        .or_else(|| {
+            probe
+                .and_then(|probe| probe.effective_wire_stride)
+                .map(|stride| stride.to_string())
+        });
+    let samples = match window {
+        Some(window) => format!(
+            "{{\"vertices\": {}, \"finite\": {}, \
+             \"color\": {}, \"position\": {}, \"uv\": {}, \
+             \"source\": \"{}\", \"reason\": \"{}\"}}",
+            window.vertices,
+            window.finite,
+            json_matrix_4(&window.color),
+            json_matrix_3(&window.position),
+            json_matrix_2(&window.uv),
+            window.source,
+            window.reason,
+        ),
+        None => format!(
+            "{{\"vertices\": 0, \"finite\": false, \
+             \"color\": null, \"position\": null, \"uv\": null, \
+             \"source\": \"{}\", \"reason\": \"{}\"}}",
+            FRAGMENT_SOURCE_NOT_WIRED, FRAGMENT_REASON_NO_VERTEX_WINDOW,
+        ),
+    };
+    format!(
+        "\"vertex\": {{\"color_attribute\": {}, \"color_format\": \"{}\", \
+         \"color_min\": {}, \"color_max\": {}, \"color_vertices\": {}, \
+         \"color_source\": \"{}\", \"color_reason\": \"{}\", \
+         \"stride\": {}, \"samples\": {}}}",
+        attribute,
+        format,
+        min,
+        max,
+        vertices,
+        color_source,
+        color_reason,
+        stride.map_or_else(|| "null".to_string(), |stride| stride),
+        samples,
+    )
+}
+
+/// One row's fragment-stage object.
+fn fragment_stage_members(stage: Option<FragmentStageInputs>) -> String {
+    match stage {
+        Some(stage) => format!(
+            "\"fragment\": {{\"argbuf_nonzero_words\": {}, \
+             \"argbuf_scan_words\": {}, \
+             \"argbuf_total_bytes\": {}, \"textures\": {}, \"samplers\": {}, \
+             \"written_mask\": {}, \"writes_target0\": {}, \
+             \"reads_stage_in\": {}, \"reads_texture\": {}, \
+             \"reads_constant_buffer\": {}, \"source\": \"{}\", \"reason\": \"{}\"}}",
+            stage.argbuf_nonzero_words,
+            stage.argbuf_scan_words,
+            stage.argbuf_total_bytes,
+            stage.textures,
+            stage.samplers,
+            stage.written_mask,
+            stage.written_mask != 0,
+            stage.reads_stage_in,
+            stage.reads_texture,
+            stage.reads_constant_buffer,
+            stage.source,
+            FRAGMENT_REASON_NONE,
+        ),
+        None => format!(
+            "\"fragment\": {{\"argbuf_nonzero_words\": null, \
+             \"argbuf_scan_words\": null, \"argbuf_total_bytes\": null, \
+             \"textures\": null, \"samplers\": null, \"written_mask\": null, \
+             \"writes_target0\": null, \"reads_stage_in\": null, \
+             \"reads_texture\": null, \"reads_constant_buffer\": null, \
+             \"source\": \"{}\", \"reason\": \"{}\"}}",
+            FRAGMENT_SOURCE_NOT_WIRED, FRAGMENT_REASON_NO_STAGE_PRODUCER,
+        ),
+    }
+}
+
+/// `[[a,b,c,d], ...]` with JSON-safe numbers.
+fn json_matrix_4(values: &[[f32; 4]; FRAGMENT_PROBE_VERTEX_SAMPLES]) -> String {
+    let rows = values
+        .iter()
+        .map(|row| {
+            format!(
+                "[{}]",
+                row.iter()
+                    .map(|v| json_f32(*v))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{rows}]")
+}
+
+/// `[[a,b,c], ...]` with JSON-safe numbers.
+fn json_matrix_3(values: &[[f32; 3]; FRAGMENT_PROBE_VERTEX_SAMPLES]) -> String {
+    let rows = values
+        .iter()
+        .map(|row| {
+            format!(
+                "[{}]",
+                row.iter()
+                    .map(|v| json_f32(*v))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{rows}]")
+}
+
+/// `[[a,b], ...]` with JSON-safe numbers.
+fn json_matrix_2(values: &[[f32; 2]; FRAGMENT_PROBE_VERTEX_SAMPLES]) -> String {
+    let rows = values
+        .iter()
+        .map(|row| {
+            format!(
+                "[{}]",
+                row.iter()
+                    .map(|v| json_f32(*v))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{rows}]")
+}
+
+/// One row of the published member.
+fn fragment_row_json(row: &FragmentProbeRow, probe: Option<&PipelineProbe>) -> String {
+    let format = row.color_formats.first().copied();
+    let format_reason = if format.is_some() {
+        FRAGMENT_REASON_NONE
+    } else {
+        // A retained row with no colour format is a different fact from a
+        // pipeline no ledger saw, and the row says which.
+        FRAGMENT_REASON_NO_COLOUR_FORMAT
+    };
+    let formats = row
+        .color_formats
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"pipeline_id\": {}, {}, \
+         \"format\": {}, \"format_word\": \"{}\", \
+         \"format_source\": \"{}\", \"format_reason\": \"{}\", \
+         \"color_formats\": [{}], {}}}",
+        row.pipeline_id,
+        fragment_blend_members(row),
+        format.map_or_else(|| "null".to_string(), |code| code.to_string()),
+        format.map_or("none", |code| pixel_format_word(code)),
+        FRAGMENT_SOURCE_DESCRIPTOR,
+        format_reason,
+        formats,
+        {
+            let vertex = fragment_vertex_members(probe, row.vertex);
+            let stage = fragment_stage_members(row.stage);
+            format!("{vertex}, {stage}")
+        }
+    )
+}
+
+/// The bounded log line of one fragment-probe row.
+fn fragment_row_line(row: &FragmentProbeRow) -> String {
+    let blend = match (row.compiled_blend, row.encoded_state) {
+        (Some(state), _) => Some((state.enabled, format!("0x{:X}", state.mask_mtl()))),
+        (None, Some((enabled, mask))) => Some((enabled, format!("0x{mask:X}"))),
+        (None, None) => row
+            .declared_blend
+            .map(|state| (state.enabled, format!("0x{:X}", state.mask_mtl()))),
+    };
+    let format = row
+        .color_formats
+        .first()
+        .copied()
+        .map_or("none", pixel_format_word);
+    let color_max = row
+        .vertex
+        .filter(|window| window.vertices > 0)
+        .map(|window| {
+            window
+                .color_max
+                .iter()
+                .map(|value| format!("{value:.1}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| "null".to_string());
+    let (argbuf_words, textures, writes_target) = match row.stage {
+        Some(stage) => (
+            stage.argbuf_nonzero_words.to_string(),
+            stage.textures.to_string(),
+            u8::from(stage.written_mask != 0).to_string(),
+        ),
+        None => ("null".to_string(), "null".to_string(), "null".to_string()),
+    };
+    let (blend_word, mask_word) = match blend {
+        Some((enabled, mask)) => (if enabled { "on" } else { "off" }, mask),
+        None => ("unknown", "none".to_string()),
+    };
+    format!(
+        "fragment_probe pipeline={} blend={} write_mask={} fmt={} \
+         vertex_color_max={} argbuf_words={} textures={} writes_target={}",
+        row.pipeline_id,
+        blend_word,
+        mask_word,
+        format,
+        color_max,
+        argbuf_words,
+        textures,
+        writes_target,
+    )
+}
+
+/// The fragment probe as the `fragment_probe` telemetry member.
+///
+/// The rows are the union of every pipeline the shared draw probe, the
+/// pipeline/pass census and this ledger retained, sorted by id and bounded by
+/// [`MAX_FRAGMENT_PROBE_ROWS`]. Reading it never arms the tracer, never reads a
+/// guest buffer and never waits on a submission; it is called once when the
+/// host serialises `telemetry.json`.
+pub fn fragment_probe_member() -> String {
+    let probes = crate::macos::draw_probe::snapshot();
+    let pass_rows = crate::macos::device::pipeline_pass_census::snapshot().0;
+    let (slots, omitted) = {
+        let log = fragment_probe_log()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (
+            log.rows
+                .iter()
+                .map(|slot| FragmentProbeSlot {
+                    pipeline_id: slot.pipeline_id,
+                    encoded_blend: slot.encoded_blend,
+                    declared_blend: slot.declared_blend,
+                    declared_draws: slot.declared_draws,
+                    declared_conflict: slot.declared_conflict,
+                    vertex: slot.vertex,
+                    stage: slot.stage,
+                })
+                .collect::<Vec<_>>(),
+            log.omitted,
+        )
+    };
+    let mut ids: Vec<u64> = slots.iter().map(|slot| slot.pipeline_id).collect();
+    ids.extend(probes.iter().map(|(id, _)| *id));
+    ids.extend(pass_rows.iter().map(|row| row.pipeline_id));
+    ids.sort_unstable();
+    ids.dedup();
+    ids.retain(|id| *id != 0);
+    let total = ids.len();
+    ids.truncate(MAX_FRAGMENT_PROBE_ROWS);
+    let rows: Vec<FragmentProbeRow> = ids
+        .iter()
+        .map(|id| {
+            let slot = slots.iter().find(|slot| slot.pipeline_id == *id);
+            FragmentProbeRow {
+                pipeline_id: *id,
+                compiled_blend: None,
+                encoded_state: None,
+                declared_blend: slot.and_then(|slot| slot.declared_blend),
+                declared_draws: slot.map_or(0, |slot| slot.declared_draws),
+                declared_conflict: slot.is_some_and(|slot| slot.declared_conflict),
+                color_formats: pass_rows
+                    .iter()
+                    .find(|row| row.pipeline_id == *id)
+                    .map(|row| row.pipeline_color_formats.clone())
+                    .unwrap_or_default(),
+                vertex: slot.and_then(|slot| slot.vertex),
+                stage: slot.and_then(|slot| slot.stage),
+            }
+        })
+        .map(|mut row| {
+            // A producer may have noted the state the descriptor was built
+            // with; otherwise the shared probe contributes the two facts a
+            // draw encodes with (on the content-hashed path that is the
+            // pipeline's own baked blend state). `blend` and `declared_blend`
+            // then sit side by side for comparison.
+            row.compiled_blend = slots
+                .iter()
+                .find(|slot| slot.pipeline_id == row.pipeline_id)
+                .and_then(|slot| slot.encoded_blend);
+            if row.compiled_blend.is_none() {
+                let probe = probes.iter().find(|(id, _)| *id == row.pipeline_id);
+                row.encoded_state = probe
+                    .and_then(|(_, probe)| probe.state)
+                    .map(|state| (state.blend_enabled, state.color_write_mask));
+            }
+            row
+        })
+        .collect();
+    let mut keep = rows.len();
+    loop {
+        let body = rows[..keep]
+            .iter()
+            .map(|row| {
+                let probe = probes.iter().find(|(id, _)| *id == row.pipeline_id);
+                fragment_row_json(row, probe.map(|(_, probe)| probe))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let json = format!(
+            "\"fragment_probe\": {{\"rows\": {keep}, \"omitted\": {}, \"pipelines\": [{body}]}}",
+            omitted.saturating_add((total.saturating_sub(keep)) as u64),
+        );
+        if json.len() <= MAX_FRAGMENT_PROBE_JSON_BYTES || keep == 0 {
+            log_fragment_rows(&rows[..keep]);
+            return json;
+        }
+        keep -= 1;
+    }
+}
+
+/// Writes one bounded log line per pipeline, once per process.
+///
+/// The host writes `telemetry.json` once, so a boot carries one line per
+/// drawing pipeline; the atomic keeps a second write (a test, a resumed
+/// daemon) from appending a second set.
+fn log_fragment_rows(rows: &[FragmentProbeRow]) {
+    for row in rows {
+        if FRAGMENT_PROBE_LINES.fetch_add(1, Ordering::Relaxed) >= MAX_FRAGMENT_PROBE_ROWS as u64 {
+            return;
+        }
+        eprintln!("{}", fragment_row_line(row));
+    }
+}
+
+/// Clears the fragment-probe ledger. Test-only seam, also used by [`reset`].
+#[doc(hidden)]
+pub fn reset_fragment_probe() {
+    let mut log = fragment_probe_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = FragmentProbeLog::default();
 }
 
 #[cfg(test)]
@@ -11251,5 +12432,375 @@ mod draw_probe_publish_tests {
         assert!(!fields.contains("null"), "{fields}");
         draw_probe::reset();
         reset_censuses();
+    }
+
+    /// The attribute offsets the fragment-probe decode tests use: a 24-byte
+    /// element, `uchar_norm4` colour at 0, `float3` position at 4, `float2` UV
+    /// at 16.
+    fn probe_offsets() -> VertexAttributeOffsets {
+        VertexAttributeOffsets {
+            stride: 24,
+            color: Some(0),
+            position: Some(4),
+            uv: Some(16),
+        }
+    }
+
+    /// Cycle 31: `fragment_probe` carries one bounded row per drawing pipeline
+    /// with every required field, and every unmeasured field is `null` with a
+    /// reason word rather than a zero that looks like a measurement.
+    #[test]
+    fn the_fragment_probe_publishes_a_row_for_every_drawing_pipeline() {
+        reset_censuses();
+        crate::macos::device::reset_pipeline_pass_compatibility();
+        draw_probe::reset();
+        reset_fragment_probe();
+        for pipeline_id in [1u64, 2, 3, 5, 6] {
+            note_declared_blend(
+                pipeline_id,
+                FragmentBlendFactors {
+                    enabled: pipeline_id == 2,
+                    src_rgb: "src_alpha",
+                    dst_rgb: "inv_src_alpha",
+                    rgb_op: "add",
+                    src_alpha: "one",
+                    dst_alpha: "zero",
+                    alpha_op: "add",
+                    write_mask: 0x0F,
+                },
+                u64::from(pipeline_id == 2),
+            );
+        }
+        let member = fragment_probe_member();
+        assert_structural_json(&member);
+        assert!(
+            member.starts_with("\"fragment_probe\": {\"rows\": 5, \"omitted\": 0"),
+            "{member}"
+        );
+        assert!(
+            member.len() <= MAX_FRAGMENT_PROBE_JSON_BYTES,
+            "{} bytes exceeds the cap",
+            member.len()
+        );
+        for pipeline_id in [1u64, 2, 3, 5, 6] {
+            let row = census_row(&member, pipeline_id);
+            for field in [
+                "\"blend\": {",
+                "\"factors\": null",
+                "\"factors_reason\": \"no_compiled_blend_producer\"",
+                "\"declared_blend\": {",
+                "\"src_rgb\": \"src_alpha\"",
+                "\"dst_rgb\": \"inv_src_alpha\"",
+                "\"rgb_op\": \"add\"",
+                "\"src_alpha\": \"one\"",
+                "\"dst_alpha\": \"zero\"",
+                "\"alpha_op\": \"add\"",
+                "\"write_mask\": 15",
+                "\"format\": null",
+                "\"format_word\": \"none\"",
+                "\"vertex\": {",
+                "\"color_attribute\": null",
+                "\"color_min\": null",
+                "\"color_max\": null",
+                "\"samples\": {",
+                "\"color\": null",
+                "\"position\": null",
+                "\"uv\": null",
+                "\"fragment\": {",
+                "\"argbuf_nonzero_words\": null",
+                "\"argbuf_scan_words\": null",
+                "\"argbuf_total_bytes\": null",
+                "\"textures\": null",
+                "\"samplers\": null",
+                "\"written_mask\": null",
+                "\"writes_target0\": null",
+                "\"reads_stage_in\": null",
+                "\"reads_texture\": null",
+                "\"reads_constant_buffer\": null",
+                "\"source\": \"not_wired\"",
+            ] {
+                assert!(
+                    row.contains(field),
+                    "pipeline {pipeline_id} is missing {field}: {row}"
+                );
+            }
+        }
+        reset_fragment_probe();
+        draw_probe::reset();
+        crate::macos::device::reset_pipeline_pass_compatibility();
+        reset_censuses();
+    }
+
+    /// An all-zero vertex window is a *measurement* of a black stream: the
+    /// colour extent is exactly zero and the reason word says the decode
+    /// succeeded, so `max = 0` can never be read as "not measured".
+    #[test]
+    fn an_all_zero_vertex_window_measures_a_zero_colour_max() {
+        let offsets = probe_offsets();
+        let bytes = vec![0u8; offsets.stride as usize * FRAGMENT_PROBE_VERTEX_SAMPLES];
+        let window = decode_vertex_window(&bytes, &offsets);
+        assert_eq!(window.vertices, FRAGMENT_PROBE_VERTEX_SAMPLES as u32);
+        assert!(window.finite, "{window:?}");
+        assert_eq!(window.reason, FRAGMENT_REASON_NONE);
+        assert_eq!(window.color_max, [0.0; 4]);
+        assert_eq!(window.color_min, [0.0; 4]);
+        assert_eq!(window.position[0], [0.0; 3]);
+        assert_eq!(window.uv[3], [0.0; 2]);
+
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+        note_fragment_vertex_window(2, &bytes, &offsets);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(
+            row.contains("\"color_max\": [0.000000,0.000000,0.000000,0.000000]"),
+            "{row}"
+        );
+        assert!(
+            row.contains("\"color_source\": \"decoded_window\""),
+            "{row}"
+        );
+        assert!(row.contains("\"color_reason\": \"none\""), "{row}");
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// One non-zero colour channel survives the decode exactly: `0x80` is
+    /// `128/255` in f32, `0xFF` is exactly `1.0`, and the untouched channels
+    /// stay at an exact zero.
+    #[test]
+    fn a_single_non_zero_colour_channel_round_trips_exactly() {
+        let offsets = probe_offsets();
+        let stride = offsets.stride as usize;
+        let mut bytes = vec![0u8; stride * FRAGMENT_PROBE_VERTEX_SAMPLES];
+        for vertex in 0..FRAGMENT_PROBE_VERTEX_SAMPLES {
+            bytes[vertex * stride + 1] = 128;
+        }
+        let window = decode_vertex_window(&bytes, &offsets);
+        let expected = 128.0f32 / 255.0f32;
+        assert_eq!(window.color_max, [0.0, expected, 0.0, 0.0]);
+        assert_eq!(window.color_min, [0.0, expected, 0.0, 0.0]);
+        for vertex in 0..FRAGMENT_PROBE_VERTEX_SAMPLES {
+            assert_eq!(window.color[vertex][1], expected);
+        }
+
+        // `0xFF` is exactly one, and the other channels are exactly zero.
+        let mut full = vec![0u8; stride * FRAGMENT_PROBE_VERTEX_SAMPLES];
+        for vertex in 0..FRAGMENT_PROBE_VERTEX_SAMPLES {
+            full[vertex * stride + 3] = 255;
+        }
+        let window = decode_vertex_window(&full, &offsets);
+        assert_eq!(window.color_max, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(window.color_min, [0.0, 0.0, 0.0, 1.0]);
+
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+        note_fragment_vertex_window(2, &bytes, &offsets);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(
+            row.contains("\"color_max\": [0.000000,0.501961,0.000000,0.000000]"),
+            "{row}"
+        );
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// A short window is a named value, not four invented zeros.
+    #[test]
+    fn a_window_shorter_than_one_element_publishes_a_reason() {
+        let offsets = probe_offsets();
+        let window = decode_vertex_window(&[0u8; 8], &offsets);
+        assert_eq!(window.vertices, 0);
+        assert!(!window.finite);
+        assert_eq!(window.reason, FRAGMENT_REASON_SHORT_WINDOW);
+        // A stream with no colour attribute is not a black colour.
+        let no_colour = VertexAttributeOffsets {
+            color: None,
+            ..offsets
+        };
+        let window = decode_vertex_window(&vec![0u8; 24 * 4], &no_colour);
+        assert_eq!(window.vertices, 0);
+        assert_eq!(window.reason, FRAGMENT_REASON_NO_LAYOUT);
+    }
+
+    /// The always-on wire scan attributes the guest's declared blend state to
+    /// the pipeline that drew, and a second, different declaration under the
+    /// same pipeline is published as a conflict instead of being averaged.
+    #[test]
+    fn the_wire_blend_state_reaches_the_fragment_probe() {
+        use crate::wire_v3::{
+            BlendAttachment, BlendFactor, BlendOperation, BlendState, DrawIndexedState, PipelineRef,
+        };
+        reset_censuses();
+        draw_probe::reset();
+        reset_fragment_probe();
+        let blend = |write_mask: u8| BlendState {
+            independent_blend: false,
+            alpha_to_coverage: false,
+            attachments: vec![BlendAttachment {
+                enable: false,
+                src_color: BlendFactor::One,
+                dst_color: BlendFactor::Zero,
+                color_op: BlendOperation::Add,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::Zero,
+                alpha_op: BlendOperation::Add,
+                write_mask,
+            }],
+        };
+        let draw = || {
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 6,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            })
+        };
+        let commands = vec![
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 2 }),
+            CommandV3::SetBlendState(blend(0x0F)),
+            draw(),
+            draw(),
+        ];
+        note_pipeline_work(&commands);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"src_rgb\": \"one\""), "{row}");
+        assert!(row.contains("\"dst_rgb\": \"zero\""), "{row}");
+        assert!(row.contains("\"write_mask\": 15"), "{row}");
+        assert!(row.contains("\"draws\": 2"), "{row}");
+        assert!(row.contains("\"conflict\": false"), "{row}");
+        assert!(row.contains("\"enabled\": false"), "{row}");
+
+        let commands = vec![
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: 2 }),
+            CommandV3::SetBlendState(blend(0b0111)),
+            draw(),
+        ];
+        note_pipeline_work(&commands);
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"write_mask\": 7"), "{row}");
+        assert!(row.contains("\"draws\": 3"), "{row}");
+        assert!(row.contains("\"conflict\": true"), "{row}");
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// The compiled side of the blend comparison: a producer that notes the
+    /// state the descriptor was built with publishes its factors, and they sit
+    /// beside the guest's declaration rather than replacing it.
+    #[test]
+    fn a_compiled_blend_state_is_published_beside_the_declaration() {
+        use crate::wire_v3::{BlendAttachment, BlendFactor, BlendOperation, BlendState};
+        reset_censuses();
+        draw_probe::reset();
+        reset_fragment_probe();
+        let state = BlendState {
+            independent_blend: false,
+            alpha_to_coverage: false,
+            attachments: vec![BlendAttachment {
+                enable: true,
+                src_color: BlendFactor::SrcAlpha,
+                dst_color: BlendFactor::InvSrcAlpha,
+                color_op: BlendOperation::Add,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::Zero,
+                alpha_op: BlendOperation::Add,
+                write_mask: 0x0F,
+            }],
+        };
+        note_pipeline_blend(2, &state);
+        // The guest declares something else under the same pipeline.
+        note_declared_blend(
+            2,
+            FragmentBlendFactors {
+                enabled: false,
+                src_rgb: "one",
+                dst_rgb: "zero",
+                ..FragmentBlendFactors::default()
+            },
+            581,
+        );
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"enabled\": true"), "{row}");
+        // The wire mask `0x0F` is Metal's `MTLColorWriteMaskAll` (15).
+        assert!(row.contains("\"mask_mtl\": 15"), "{row}");
+        assert!(
+            row.contains(
+                "\"factors\": {\"src_rgb\": \"src_alpha\", \"dst_rgb\": \"inv_src_alpha\", \
+                 \"rgb_op\": \"add\", \"src_alpha\": \"one\", \"dst_alpha\": \"zero\", \
+                 \"alpha_op\": \"add\"}"
+            ),
+            "{row}"
+        );
+        assert!(row.contains("\"factors_reason\": \"none\""), "{row}");
+        assert!(row.contains("\"src_rgb\": \"one\""), "{row}");
+        assert!(row.contains("\"draws\": 581"), "{row}");
+        reset_fragment_probe();
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// The shape a Boot #61 row has: the descriptor declares the `uchar_norm4`
+    /// colour attribute, and the extent decode produced nothing for it (a
+    /// draw-time stride leaves no declared stride to decode with). The row
+    /// names the format, keeps the extent `null`, and says why.
+    #[test]
+    fn a_declared_but_undecoded_colour_attribute_is_named_as_such() {
+        reset_censuses();
+        crate::macos::device::reset_pipeline_pass_compatibility();
+        draw_probe::reset();
+        reset_fragment_probe();
+        draw_probe::note_vmvd(
+            2,
+            VmvdSummary {
+                attributes: 3,
+                slots: vec![VmvdSlot {
+                    buffer_index: 0,
+                    stride: 0,
+                    step: StepFunction::PerVertex,
+                    attributes: 3,
+                }],
+                formats: vec!["float3", "uchar_norm4", "float2"],
+            },
+        );
+        let member = fragment_probe_member();
+        let row = census_row(&member, 2);
+        assert!(row.contains("\"color_format\": \"uchar_norm4\""), "{row}");
+        assert!(row.contains("\"color_attribute\": null"), "{row}");
+        assert!(row.contains("\"color_min\": null"), "{row}");
+        assert!(row.contains("\"color_max\": null"), "{row}");
+        assert!(
+            row.contains("\"color_reason\": \"no_decoded_extent\""),
+            "{row}"
+        );
+        reset_fragment_probe();
+        draw_probe::reset();
+        crate::macos::device::reset_pipeline_pass_compatibility();
+        reset_censuses();
+    }
+
+    /// A pipeline the probe never measured is absent, never a fabricated row;
+    /// an empty ledger still publishes the object.
+    #[test]
+    fn an_empty_fragment_probe_still_publishes_the_object() {
+        reset_censuses();
+        crate::macos::device::reset_pipeline_pass_compatibility();
+        draw_probe::reset();
+        reset_fragment_probe();
+        let member = fragment_probe_member();
+        assert_eq!(
+            member,
+            "\"fragment_probe\": {\"rows\": 0, \"omitted\": 0, \"pipelines\": []}"
+        );
     }
 }
