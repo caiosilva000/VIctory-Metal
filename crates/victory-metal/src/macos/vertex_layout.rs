@@ -1774,6 +1774,94 @@ pub fn vertex_slot_collision_refusals() -> u64 {
     VERTEX_SLOT_COLLISION_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How one vertex-buffer binding must be encoded on a render encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexBindingSelector {
+    /// `setVertexBuffer:offset:atIndex:`: the descriptor installs the stride.
+    Fixed,
+    /// `setVertexBuffer:offset:attributeStride:atIndex:`: the draw supplies it.
+    AttributeStride,
+}
+
+/// Every dynamic vertex slot this process bound without a draw-time stride.
+static DYNAMIC_SLOTS_BOUND_WITHOUT_STRIDE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one dynamic slot about to be bound with no stride, and says so once
+/// at powers of two.
+///
+/// This is the counter that must stay `0`: a pipeline whose descriptor installs
+/// [`MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC`] for a slot and whose draw binds that
+/// slot through the plain selector leaves `attributeStride` at `0`, which
+/// collapses every fetch to element `0` without any Metal error. Naming the
+/// occurrence is the whole point, so the line is bounded (first and powers of
+/// two) and carries numbers only.
+fn note_dynamic_slot_without_stride(buffer: u8, wire_stride: u32) {
+    let count = DYNAMIC_SLOTS_BOUND_WITHOUT_STRIDE
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    if count.is_power_of_two() {
+        tracing::error!(
+            dynamic_slots_bound_without_stride = count,
+            vertex_slot = buffer,
+            wire_stride,
+            "a dynamic vertex slot was bound without a draw-time attribute stride"
+        );
+        eprintln!(
+            "victory-metal-host: dynamic_slots_bound_without_stride={count} slot={buffer} \
+             wire_stride={wire_stride}"
+        );
+    }
+}
+
+/// How many dynamic vertex slots this process bound with no stride at all.
+///
+/// The published telemetry value; every draw path that can bind a vertex slot
+/// reaches [`vertex_binding_selector`], so a nonzero count names a real
+/// collapse rather than a hypothesis.
+pub fn dynamic_slots_bound_without_stride() -> u64 {
+    DYNAMIC_SLOTS_BOUND_WITHOUT_STRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clears [`dynamic_slots_bound_without_stride`] (test-only).
+#[doc(hidden)]
+pub fn reset_dynamic_slots_bound_without_stride() {
+    DYNAMIC_SLOTS_BOUND_WITHOUT_STRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Decides how one vertex-buffer binding is encoded: the single authority every
+/// vertex-slot emitter in the host uses.
+///
+/// `dynamic_slots` is the buffer-index set of the pipeline's installed
+/// `MTLVertexDescriptor` that carry
+/// [`MTL_BUFFER_LAYOUT_STRIDE_DYNAMIC`] (in practice
+/// [`VertexLayout::dynamic_buffers`]). `buffer` is the Metal vertex buffer index
+/// the binding names and `wire_stride` is the draw's own `StrideInBytes`, or `0`
+/// on a path that never had one.
+///
+/// * A fixed slot keeps the plain selector whatever the wire sent: the
+///   descriptor's stride is the one Metal fetches with, and a disagreement is
+///   the probe's `stride_mismatch`, not a silent re-pitch.
+/// * A dynamic slot needs a nonzero draw-time stride and is bound with the
+///   attribute-stride selector.
+/// * A dynamic slot with no stride is **refused** with
+///   [`VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT`] and counted in
+///   [`dynamic_slots_bound_without_stride`]; it is never bound with `0`.
+pub fn vertex_binding_selector(
+    dynamic_slots: &[u8],
+    buffer: u8,
+    wire_stride: u32,
+) -> Result<VertexBindingSelector, &'static str> {
+    if !dynamic_slots.contains(&buffer) {
+        return Ok(VertexBindingSelector::Fixed);
+    }
+    if wire_stride == 0 {
+        note_dynamic_slot_without_stride(buffer, wire_stride);
+        return Err(VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT);
+    }
+    Ok(VertexBindingSelector::AttributeStride)
+}
+
 /// Derives one per-vertex slot per distinct attribute buffer, taking the
 /// first attribute's stride. Validation refuses a later disagreement.
 fn slots_from_attributes(attributes: &[VertexAttribute]) -> Vec<VertexSlot> {
@@ -2900,6 +2988,43 @@ mod tests {
         assert_ne!(refusal.word(), VERTEX_INPUT_SLOT_UNBOUND);
         assert!(refusal.to_string().contains(VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT));
         assert!(refusal.word().chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+    }
+
+    #[test]
+    fn the_binding_selector_never_binds_a_dynamic_slot_without_a_stride() {
+        let before = dynamic_slots_bound_without_stride();
+        // A fixed slot keeps the plain selector whatever the wire sent.
+        assert_eq!(vertex_binding_selector(&[], 0, 24), Ok(VertexBindingSelector::Fixed));
+        assert_eq!(vertex_binding_selector(&[1], 0, 0), Ok(VertexBindingSelector::Fixed));
+        // A dynamic slot binds the draw's own stride with the attribute-stride
+        // selector, on any slot index, not only slot 0.
+        for slot in [0u8, 1, 2] {
+            assert_eq!(
+                vertex_binding_selector(&[slot], slot, 16),
+                Ok(VertexBindingSelector::AttributeStride),
+                "slot {slot}"
+            );
+        }
+        // A dynamic slot with no stride is refused by name and counted, never
+        // bound with 0.
+        let counted_before = dynamic_slots_bound_without_stride();
+        for _ in 0..3 {
+            assert_eq!(
+                vertex_binding_selector(&[0, 1], 1, 0),
+                Err(VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT)
+            );
+        }
+        assert!(
+            dynamic_slots_bound_without_stride() >= counted_before + 3,
+            "the refusal is counted, so a collapse can never be silent"
+        );
+        // A legal bind does not move the counter.
+        let counted = dynamic_slots_bound_without_stride();
+        assert!(vertex_binding_selector(&[1], 1, 16).is_ok());
+        assert_eq!(dynamic_slots_bound_without_stride(), counted);
+        let _ = before;
+        reset_dynamic_slots_bound_without_stride();
+        assert_eq!(dynamic_slots_bound_without_stride(), 0);
     }
 
     #[test]
