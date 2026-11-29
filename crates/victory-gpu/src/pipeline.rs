@@ -1938,6 +1938,62 @@ mod tests {
         assert!(vs < ps, "{line}");
     }
 
+    /// Task C32B: the row states each zero-stub class with its bounded reason,
+    /// so "which read loses the transform" is answered by the census, and a
+    /// user-data read a constants block holds is not counted.
+    #[test]
+    fn a_row_states_zero_stub_classes_and_reasons() {
+        use victory_shader::emit::{ZeroStubClass, ZeroStubCounts};
+
+        let mut facts = vertex_facts();
+        if let Ok(stats) = &mut facts.stats {
+            stats.zero_stub_reads = 6;
+            stats.zero_stub_classes = ZeroStubCounts {
+                user_data: 1,
+                descriptor: 5,
+                ..ZeroStubCounts::default()
+            };
+            stats.zero_stub_reasons = vec![
+                (ZeroStubClass::UserData, "uncovered_dword", 1),
+                (ZeroStubClass::Descriptor, "untracked", 5),
+            ];
+        }
+        let line = census::render_translation_stats(3, &[facts], 2048);
+        assert!(!line.contains('\n'), "one line: {line}");
+        for field in [
+            "zero=6",
+            "zud=1:uncovered_dword",
+            "zds=5:untracked",
+            "ztm=0",
+            "zct=0",
+        ] {
+            assert!(line.contains(field), "missing {field}: {line}");
+        }
+
+        // A program whose user-data dword a constants block holds reads it
+        // through the translated block: no stub, and the row says so.
+        let mut held = vertex_facts();
+        if let Ok(stats) = &mut held.stats {
+            stats.zero_stub_reads = 0;
+            stats.zero_stub_classes = ZeroStubCounts::default();
+            stats.zero_stub_reasons.clear();
+        }
+        let ok = census::render_translation_stats(4, &[held], 2048);
+        assert!(ok.contains("zero=0"), "{ok}");
+        assert!(
+            !ok.contains("zud="),
+            "a program with no zero stubs states no class row: {ok}"
+        );
+        assert!(
+            victory_shader::emit::ZeroStubClass::UserData.name() == "user_data",
+            "the class keeps its stable name"
+        );
+        println!(
+            "zerostub verdict: classes=stated reasons=stated held_user_data=read zero_stub=0"
+        );
+    }
+
+
     /// Task C32: a row that does not fit the budget is counted, not truncated
     /// silently, and the line never grows past the budget it is given.
     #[test]

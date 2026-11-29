@@ -78,10 +78,13 @@
 //! * "zero stub" is a read of one of the load classes whose value the
 //!   translation cannot take from any resource: `Lower::inst` leaves it
 //!   `Val::Missing` (a root-signature dword no parameter holds,
-//!   `Lower::user_data_smem`; an untracked descriptor, `Lower::smem`) or writes
-//!   it as the constant zero (`Lower::sop`'s `s_getpc_b64` arm writes the code
-//!   offset with a zero high dword). What the host's null view or absent root
-//!   constant supplies in that case is 0; see [`zero_stub`].
+//!   `Lower::user_data_smem`; a descriptor heap's dword, `Lower::user`; an
+//!   untracked descriptor, `Lower::smem`) or writes it as the constant zero
+//!   (`Lower::sop`'s `s_getpc_b64` arm writes the code offset with a zero high
+//!   dword). What the host's null view or absent root constant supplies in that
+//!   case is 0; see [`ZeroStubClass`] and [`zero_stub`]. A user-data dword a
+//!   constants block holds is resolved to that parameter first and is a read,
+//!   not a zero: the declaration the layout states decides.
 //!
 //! # The clip-space evaluator
 //!
@@ -151,6 +154,86 @@ const PROGRAM_OFFSET_TAGS: [&str; MAX_PROGRAM_WORD_OFFSET] = [
     "program+8",
 ];
 
+/// Where a zero-stub read looked and found no data, so the host supplies the
+/// constant 0. The class names the site, not the value: an unavailable read
+/// keeps its class and its count ([`TranslationStats::zero_stub_reads`]) even
+/// when the code around it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ZeroStubClass {
+    /// A user-data dword: the root-signature memory the layout does not cover,
+    /// or a parameter that is not a constants block.
+    UserData,
+    /// A descriptor the resource tracker could not bind (an untracked table
+    /// entry, a buffer load with no tracked descriptor).
+    Descriptor,
+    /// A read from title memory the host has no copy for.
+    TitleMemory,
+    /// The program's own constant table: `s_getpc_b64`'s zero high dword, a
+    /// dword past the table, or a descriptor-heap dword read as a number.
+    ConstantTable,
+}
+
+impl ZeroStubClass {
+    /// The stable `[a-z_]` name a census publishes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::UserData => "user_data",
+            Self::Descriptor => "descriptor",
+            Self::TitleMemory => "title_memory",
+            Self::ConstantTable => "constant_table",
+        }
+    }
+
+    /// The summary field's short tag.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::UserData => "zud",
+            Self::Descriptor => "zds",
+            Self::TitleMemory => "ztm",
+            Self::ConstantTable => "zct",
+        }
+    }
+
+    /// Every class, in the order the summary states them.
+    pub const ALL: [ZeroStubClass; 4] = [
+        Self::UserData,
+        Self::Descriptor,
+        Self::TitleMemory,
+        Self::ConstantTable,
+    ];
+}
+
+/// Zero-stub reads by class. The totals sum to
+/// [`TranslationStats::zero_stub_reads`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZeroStubCounts {
+    pub user_data: usize,
+    pub descriptor: usize,
+    pub title_memory: usize,
+    pub constant_table: usize,
+}
+
+impl ZeroStubCounts {
+    /// How many reads `class` accounts for.
+    pub fn of(self, class: ZeroStubClass) -> usize {
+        match class {
+            ZeroStubClass::UserData => self.user_data,
+            ZeroStubClass::Descriptor => self.descriptor,
+            ZeroStubClass::TitleMemory => self.title_memory,
+            ZeroStubClass::ConstantTable => self.constant_table,
+        }
+    }
+
+    fn add(&mut self, class: ZeroStubClass) {
+        match class {
+            ZeroStubClass::UserData => self.user_data += 1,
+            ZeroStubClass::Descriptor => self.descriptor += 1,
+            ZeroStubClass::TitleMemory => self.title_memory += 1,
+            ZeroStubClass::ConstantTable => self.constant_table += 1,
+        }
+    }
+}
+
 /// Numeric, asset-free summary of what the translator did to one shader
 /// container. Counts and public ISA mnemonic classes only — never bytes.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -167,6 +250,13 @@ pub struct TranslationStats {
     /// `s_load*`/`s_buffer_load*`/`buffer_load*`/`tbuffer_load*`/`s_getpc*`
     /// reads the translation gives the constant 0 instead of data.
     pub zero_stub_reads: usize,
+    /// [`Self::zero_stub_reads`] by the site the translation looked at
+    /// ([`ZeroStubClass`]).
+    pub zero_stub_classes: ZeroStubCounts,
+    /// The bounded reasons inside the classes, by `(class, reason, count)`,
+    /// at most [`MAX_MNEMONICS`] entries. A class's total is exact; a reason
+    /// past the bound is counted in [`Self::zero_stub_classes`] only.
+    pub zero_stub_reasons: Vec<(ZeroStubClass, &'static str, usize)>,
     /// The number of `exp pos0` instructions.
     pub exp_pos0_count: usize,
     /// Any `exp pos0` with `compr = 1` (fp16-packed export).
@@ -220,7 +310,7 @@ impl TranslationStats {
             (None, None) => "none".to_string(),
         };
         let mut line = format!(
-            "inst={} unimpl={} zero={} exp0={} compr={} mask={} vid={} iid={} sgpr=0x{:08x} clip={}",
+            "inst={} unimpl={} zero={} exp0={} compr={} mask={} vid={} iid={} sgpr=0x{:08x} clip={}{}",
             self.instruction_count,
             self.unimplemented_op_count,
             self.zero_stub_reads,
@@ -231,8 +321,52 @@ impl TranslationStats {
             vgpr(self.instance_id_vgpr),
             self.reads_sgpr_mask,
             clip,
+            self.zero_stub_summary(),
         );
         line.truncate(MAX_SUMMARY);
+        line
+    }
+
+    /// The zero stubs by class, each with its bounded reason when it has one:
+    /// ` zud=0 zds=2:untracked ztm=0 zct=1:pchigh`. Stable, `[a-z0-9_:=+]`
+    /// only after the leading space, so it parses and never adds a path.
+    ///
+    /// Empty when there is no zero stub: `zero=0` already says so, and a row
+    /// for a program with none keeps the length it had.
+    pub fn zero_stub_summary(&self) -> String {
+        if self.zero_stub_reads == 0 {
+            return String::new();
+        }
+        // A row read back from a cache entry that predates the class
+        // breakdown has the total but no classes. Say so by name instead of
+        // printing four fabricated zeros.
+        let classified = ZeroStubClass::ALL
+            .into_iter()
+            .map(|class| self.zero_stub_classes.of(class))
+            .sum::<usize>();
+        if classified != self.zero_stub_reads {
+            return " zclass=unknown".to_string();
+        }
+        let mut line = String::new();
+        for class in ZeroStubClass::ALL {
+            let count = self.zero_stub_classes.of(class);
+            line.push(' ');
+            line.push_str(class.tag());
+            line.push('=');
+            line.push_str(&count.to_string());
+            if count > 0 {
+                let reasons: Vec<&str> = self
+                    .zero_stub_reasons
+                    .iter()
+                    .filter(|e| e.0 == class)
+                    .map(|e| e.1)
+                    .collect();
+                if !reasons.is_empty() {
+                    line.push(':');
+                    line.push_str(&reasons.join("+"));
+                }
+            }
+        }
         line
     }
 
@@ -786,11 +920,24 @@ fn collect(decoded: &[Instruction], p: &Program, ctx: &Ctx<'_>) -> TranslationSt
         }
     }
 
-    // Zero stubs: reads the translation gives no source.
+    // Zero stubs: reads the translation gives no source, by class and reason.
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
-            if zero_stub(inst, (b, i), ctx) {
+            if let Some((class, reason)) = zero_stub(inst, (b, i), ctx) {
                 stats.zero_stub_reads += 1;
+                stats.zero_stub_classes.add(class);
+                let at_bound = stats.zero_stub_reasons.len() >= MAX_MNEMONICS;
+                match stats
+                    .zero_stub_reasons
+                    .iter_mut()
+                    .find(|e| e.0 == class && e.1 == reason)
+                {
+                    Some(entry) => entry.2 += 1,
+                    None if !at_bound => {
+                        stats.zero_stub_reasons.push((class, reason, 1));
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -906,55 +1053,135 @@ fn record(mnemonics: &mut Vec<(&'static str, usize)>, name: &'static str) {
     }
 }
 
-/// Whether the read at `site` resolves to the constant 0 instead of data.
+/// Where the read at `site` finds no data, or `None` when it reads one.
 ///
-/// The three sites `emit/lower.rs` has:
+/// The sites `emit/lower.rs` has:
 ///
 /// * `s_getpc_b64`: `Lower::sop` writes the code offset in the low dword and
 ///   the constant 0 above it (`self.set(hi, Val::I32(zero))`), which is
 ///   correct on a 32-bit code address and is still a zero the program reads;
-/// * `s_load_dword*`/`s_buffer_load_dword*`: `Lower::user_data_smem` writes
-///   `Val::Missing("a root-signature dword no parameter holds")` for a dword no
-///   root parameter covers, and `Lower::smem`/`Lower::descriptor_data` do the
-///   same for an untracked descriptor; a root parameter of a descriptor heap
-///   reads a literal 0 (`Lower::user`);
-/// * `buffer_load_*`/`tbuffer_load_format_*`: `Lower::buffer` has no descriptor
-///   for an untracked site.
+/// * `s_load_dword*`/`s_buffer_load_dword*`: a dword no root parameter holds
+///   (`Lower::user_data_smem`), a parameter whose `Lower::user` has no value
+///   (a descriptor heap's literal 0), or a scalar address the tracker could
+///   not trace (`Lower::descriptor_data`'s refusals);
+/// * `buffer_load_*`/`tbuffer_load_format_*`: `Lower::buffer` has no
+///   descriptor for an untracked site.
 ///
-/// In every case the host supplies nothing for the read (no root constant, no
-/// view), whose value is 0.
-fn zero_stub(inst: &Inst, site: resource::Site, ctx: &Ctx<'_>) -> bool {
+/// The user-data arm resolves each dword to the root parameter the layout says
+/// holds it *before* it answers, so a dword a constants block carries is a
+/// read, not a zero stub (`Lower::user` reads it). Only a dword no parameter
+/// holds, or one whose parameter is a descriptor heap or not an address, is a
+/// named zero.
+fn zero_stub(
+    inst: &Inst,
+    site: resource::Site,
+    ctx: &Ctx<'_>,
+) -> Option<(ZeroStubClass, &'static str)> {
     let name = inst.name();
     match &inst.fields {
-        Fields::Sop { .. } => name == "s_getpc_b64",
+        Fields::Sop { .. } => (name == "s_getpc_b64")
+            .then_some((ZeroStubClass::ConstantTable, "pchigh")),
         Fields::Smem { .. } if is_scalar_read(name) => {
-            let Some(res) = ctx.res else { return true };
+            let Some(res) = ctx.res else {
+                return Some((
+                    if name.starts_with("s_buffer_load") {
+                        ZeroStubClass::Descriptor
+                    } else {
+                        ZeroStubClass::UserData
+                    },
+                    "no_layout",
+                ));
+            };
+            // `s_buffer_load_*` names a descriptor, not the root signature's
+            // memory (`Lower::smem` reads it from `res.descriptors`): a tracked
+            // one is a read, and only an untracked one is a zero.
+            if name.starts_with("s_buffer_load") {
+                return (!res.descriptors.iter().any(|d| d.site == site))
+                    .then_some((ZeroStubClass::Descriptor, "untracked"));
+            }
             match res.scalar.iter().find(|(s, _)| *s == site).map(|(_, a)| a) {
-                None => true,
+                None => Some((ZeroStubClass::Descriptor, "untracked")),
                 Some(address) => match address.param {
-                    resource::CODE => false,
-                    resource::USER_DATA => true,
-                    resource::MEMORY => false,
+                    resource::CODE => None,
+                    resource::MEMORY => None,
+                    resource::USER_DATA => user_data_stub(inst, address, ctx),
                     param => match ctx.layout.get(param) {
-                        Some(p) => {
-                            matches!(p.root, RootType::ResourceHeap | RootType::SamplerHeap)
+                        Some(p)
+                            if matches!(
+                                p.root,
+                                RootType::ResourceHeap | RootType::SamplerHeap
+                            ) =>
+                        {
+                            Some((ZeroStubClass::ConstantTable, "heap_dword"))
                         }
-                        None => true,
+                        Some(_) => None,
+                        None => Some((ZeroStubClass::Descriptor, "untracked")),
                     },
                 },
             }
         }
+        Fields::Buffer { .. } if name.ends_with("_inv") => None,
         Fields::Buffer { .. } => {
-            let Some(res) = ctx.res else { return true };
-            !res.descriptors.iter().any(|d| d.site == site)
+            let Some(res) = ctx.res else {
+                return Some((ZeroStubClass::Descriptor, "no_layout"));
+            };
+            (!res.descriptors.iter().any(|d| d.site == site))
+                .then_some((ZeroStubClass::Descriptor, "untracked"))
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// A scalar read from the root signature's memory: `None` when every dword it
+/// loads is a root parameter `Lower::user` reads, otherwise the class and
+/// reason of the first dword that is not.
+///
+/// A `UserData` address only exists for a program whose layout spills user data
+/// through the pointer in user data 0-1 (`resource::Tracer::spill_loads`), so
+/// that program uses title memory and `Lower::user` reads a root descriptor's
+/// dword too. A constants block or a table always reads. A descriptor heap's
+/// dword is the literal 0 (`Lower::user`), and a dword no parameter covers is
+/// [`Lower::user_data_smem`]'s `Val::Missing`.
+fn user_data_stub(
+    inst: &Inst,
+    address: &resource::Address,
+    ctx: &Ctx<'_>,
+) -> Option<(ZeroStubClass, &'static str)> {
+    let count = scalar_read_dwords(inst.name()).unwrap_or(1);
+    for k in 0..count {
+        let index = address.offset / 4 + k;
+        let Some((param, _dword)) = ctx.layout.iter().enumerate().find_map(|(i, p)| {
+            let dword = index.checked_sub(p.user_data.into())?;
+            (dword < p.sgprs).then_some((i, dword))
+        }) else {
+            return Some((ZeroStubClass::UserData, "uncovered_dword"));
+        };
+        match ctx.layout[param].root {
+            RootType::Constants | RootType::Table | RootType::Descriptor => {}
+            RootType::ResourceHeap | RootType::SamplerHeap => {
+                return Some((ZeroStubClass::ConstantTable, "heap_dword"));
+            }
+            _ => return Some((ZeroStubClass::UserData, "root_descriptor")),
+        }
+    }
+    None
 }
 
 /// `s_load_dword*` or `s_buffer_load_dword*`: a scalar read with a result.
 fn is_scalar_read(name: &str) -> bool {
     name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")
+}
+
+/// The dwords an `s_load_dword*` reads.
+fn scalar_read_dwords(name: &str) -> Option<u32> {
+    match name.strip_prefix("s_load_dword")? {
+        "" => Some(1),
+        "x2" => Some(2),
+        "x4" => Some(4),
+        "x8" => Some(8),
+        "x16" => Some(16),
+        _ => None,
+    }
 }
 
 // --- the evaluator -------------------------------------------------------
@@ -1648,6 +1875,216 @@ mod tests {
             stats.zero_stub_reads, 2,
             "the pc's high dword and the unbound root-signature read"
         );
+        assert_eq!(
+            stats.zero_stub_classes,
+            ZeroStubCounts {
+                user_data: 1,
+                constant_table: 1,
+                ..ZeroStubCounts::default()
+            },
+            "the two sites are named by class, not lumped into one count"
+        );
+        assert_eq!(
+            stats.zero_stub_reasons,
+            [
+                (ZeroStubClass::ConstantTable, "pchigh", 1),
+                (ZeroStubClass::UserData, "no_layout", 1),
+            ]
+        );
+        let line = stats.summary_line();
+        assert!(line.contains("zero=2"), "{line}");
+        assert!(line.contains("zud=1:no_layout"), "{line}");
+        assert!(line.contains("zct=1:pchigh"), "{line}");
+        assert!(line.len() <= MAX_SUMMARY, "{line}");
+    }
+
+    #[test]
+    fn an_untracked_buffer_is_a_descriptor_zero_stub() {
+        // `tbuffer_load_format_x v0, v0, s0, 0`: a formatted buffer read whose
+        // descriptor no table or root parameter tracked.
+        let mut words = TBUFFER_LOAD.to_vec();
+        words.push(S_ENDPGM);
+        let stats =
+            emitted(&passes_with(&words, HwStage::Ps, &[])).expect("the words decode");
+        assert_eq!(stats.zero_stub_reads, 1);
+        assert_eq!(
+            stats.zero_stub_classes,
+            ZeroStubCounts {
+                descriptor: 1,
+                ..ZeroStubCounts::default()
+            }
+        );
+        assert_eq!(
+            stats.zero_stub_reasons,
+            [(ZeroStubClass::Descriptor, "untracked", 1)]
+        );
+        assert!(stats.summary_line().contains("zds=1:untracked"));
+    }
+
+    /// A descriptor heap's dword read as a number is the literal 0
+    /// (`Lower::user`), so it is a constant-table zero, not a user-data one.
+    #[test]
+    fn a_tracked_scalar_buffer_load_is_not_a_zero_stub() {
+        // A table at s0; load its descriptor, then read through it with
+        // `s_buffer_load_dword` (the compiler's scalar constant load).
+        let layout = [RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let mut words = vec![
+            0xBE86_0300, // s_mov_b32 s6, s0
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+            0xF420_0504,
+            0xFA00_0008, // s_buffer_load_dword s20, s[8:11], 0x8
+        ];
+        words.push(S_ENDPGM);
+        let stats =
+            emitted(&passes_with(&words, HwStage::Cs, &layout)).expect("the words decode");
+        assert!(
+            stats.reads_smem_count >= 2,
+            "both scalar loads are in the census"
+        );
+        assert_eq!(
+            stats.zero_stub_reads, 0,
+            "the descriptor is tracked, so the buffer load reads data"
+        );
+    }
+
+    #[test]
+    fn a_buffer_cache_invalidation_is_not_a_read() {
+        // `buffer_gl0_inv`: a no-op on the host, not a load with no descriptor.
+        let words = [0xE1C4_0000, 0, S_ENDPGM];
+        let stats = emitted(&passes_with(&words, HwStage::Cs, &[])).expect("the words decode");
+        assert_eq!(stats.zero_stub_reads, 0);
+    }
+
+
+    /// A descriptor heap's dword read as a number is the literal 0
+    /// (`Lower::user`), so it is a constant-table zero, not a user-data one.
+    #[test]
+    fn a_descriptor_heap_dword_read_as_data_is_a_constant_table_zero() {
+        // `s_load_dword s1, s[0:1], 0` with root parameter 0 a resource-heap
+        // index in s0.
+        let layout = [RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let mut words = vec![0xBE81_0380, 0xF400_0040, 0xFA00_0000];
+        words.push(S_ENDPGM);
+        let stats =
+            emitted(&passes_with(&words, HwStage::Cs, &layout)).expect("the words decode");
+        assert_eq!(
+            stats.zero_stub_classes,
+            ZeroStubCounts {
+                constant_table: 1,
+                ..ZeroStubCounts::default()
+            },
+            "a heap index read as data is the host's supplied 0"
+        );
+        assert_eq!(
+            stats.zero_stub_reasons,
+            [(ZeroStubClass::ConstantTable, "heap_dword", 1)]
+        );
+    }
+
+    /// The ordering defect: a user-data dword a constants block carries is a
+    /// read through the translated block (`Lower::user`), not a zero stub.
+    /// The dword's address is `USER_DATA` because the program spills user data
+    /// through the pointer in user data 0-1; the layout then says which
+    /// parameter holds it.
+    #[test]
+    fn a_user_data_dword_a_constants_block_holds_is_read_not_stubbed() {
+        let stats = emitted(&passes_with(&spilled_user_data(), HwStage::Cs, &spill_layout()))
+            .expect("the words decode");
+        assert_eq!(
+            stats.zero_stub_reads, 0,
+            "the constants block holds the dword, so it is read"
+        );
+        assert_eq!(stats.zero_stub_classes, ZeroStubCounts::default());
+        assert!(
+            stats.summary_line().contains("zero=0"),
+            "{}",
+            stats.summary_line()
+        );
+    }
+
+    /// The same site with no parameter holding its dword stays a named zero:
+    /// the declaration is consulted, and a genuinely unavailable read keeps
+    /// its class and count.
+    #[test]
+    fn a_user_data_dword_no_parameter_holds_is_a_named_zero() {
+        let layout = [RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 17,
+            slot: 0,
+        }];
+        let stats = emitted(&passes_with(&spilled_user_data(), HwStage::Cs, &layout))
+            .expect("the words decode");
+        assert_eq!(stats.zero_stub_reads, 1);
+        assert_eq!(
+            stats.zero_stub_classes,
+            ZeroStubCounts {
+                user_data: 1,
+                ..ZeroStubCounts::default()
+            }
+        );
+        assert_eq!(
+            stats.zero_stub_reasons,
+            [(ZeroStubClass::UserData, "uncovered_dword", 1)]
+        );
+    }
+
+    /// The layout the spill fixtures track against: a table at user data 6 and
+    /// a constants block at 16 (`resource::Tracer::spill_loads`'s shape).
+    fn spill_layout() -> [RootParam; 2] {
+        [
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 16,
+                slot: 1,
+            },
+        ]
+    }
+
+    /// A compute program that spills user-data dword 16 to s4, then uses it as
+    /// a table offset. Synthetic words only.
+    fn spilled_user_data() -> Vec<u32> {
+        let mut words = vec![
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0x8703_FF01, // s_and_b32 s3, s1, 0xff
+            0x0000_00FF,
+            0xF400_0101, // s_load_dword s4, s[2:3], 0 (user data 16)
+            0xFA00_0000,
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s4
+            0x0800_0000,
+        ];
+        words.push(S_ENDPGM);
+        words
     }
 
     #[test]
@@ -1684,6 +2121,21 @@ mod tests {
         assert_eq!(stats.clip_eval, None);
         assert_eq!(stats.vertex_id_vgpr, None);
         assert_eq!(stats.exp_pos0_count, 1);
+    }
+
+    #[test]
+    fn a_row_without_its_class_breakdown_says_unknown_not_zero() {
+        // What a cache entry written before the breakdown reconstructs: the
+        // total is stored, the classes are not.
+        let stats = TranslationStats {
+            stage: Some("vs"),
+            zero_stub_reads: 5,
+            ..TranslationStats::default()
+        };
+        let line = stats.summary_line();
+        assert!(line.contains("zero=5"), "{line}");
+        assert!(line.contains("zclass=unknown"), "{line}");
+        assert!(!line.contains("zud=0"), "no fabricated zero class: {line}");
     }
 
     #[test]
@@ -1964,13 +2416,17 @@ mod tests {
     }
 
     fn passes(words: &[u32], stage: HwStage) -> Pages {
+        passes_with(words, stage, &[])
+    }
+
+    fn passes_with(words: &[u32], stage: HwStage, layout: &[RootParam]) -> Pages {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let stage_io = match stage {
             HwStage::Vs => StageIo::Vs {
                 inputs: Vec::new(),
                 outputs: Vec::new(),
             },
-            _ => StageIo::Ps {
+            HwStage::Ps => StageIo::Ps {
                 // Attribute 0 in x, as a title's stage data lists it: the
                 // fixture's `v_interp_p1_f32` reads it.
                 inputs: vec![crate::native::PsInput {
@@ -1987,12 +2443,16 @@ mod tests {
                 db_shader_control: 0,
                 patches: Vec::new(),
             },
+            _ => StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 0,
+                threads: [1, 1, 1],
+            }),
         };
         let native = NativeProgram {
             stage,
             wave64: false,
             vgprs: 256,
-            layout: Vec::new(),
+            layout: layout.to_vec(),
             used: Vec::new(),
             io: stage_io,
             code,
