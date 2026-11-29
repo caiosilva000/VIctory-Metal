@@ -31,6 +31,7 @@ use crate::abi::VmBufferId;
 use crate::macos::device::{DirectMetalTransport, RegisteredBuffer};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::texture::VmTextureId;
+use crate::macos::vertex_layout::{vertex_binding_selector, VertexBindingSelector};
 use crate::transport::MetalError;
 use crate::wire_v3::{
     BlendState, CommandV3, DepthStencilState, IndexFormat, MAX_COLOR_ATTACHMENTS, PrimitiveTopology,
@@ -103,6 +104,9 @@ const RECT_LIST_POSITION_BYTES: usize = 8;
 const MAX_RECT_LIST_RECTS: usize = 16_384;
 /// Bound on the synthesized vertex scratch of one rect-list draw (16 MiB).
 const MAX_RECT_LIST_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Vertex buffer indices Metal accepts, the bound on one encoder's
+/// [`BoundVertexBinding`] ledger (one entry per slot, replaced on rebind).
+const MAX_VERTEX_SLOTS: usize = 32;
 
 /// Apple `MTLClearColor` (`double red, green, blue, alpha`).
 #[repr(C)]
@@ -1123,6 +1127,24 @@ impl RenderPass {
     }
 }
 
+/// One vertex-buffer binding a render encoder actually encoded.
+///
+/// It is recorded by [`RenderEncoder::bind_vertex_stream`], the single place a
+/// vertex slot reaches Metal, so a published row can name the offset and the
+/// stride that were really set instead of the ones a caller intended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundVertexBinding {
+    /// Metal vertex buffer index.
+    pub slot: usize,
+    /// Byte offset of vertex zero inside the buffer.
+    pub offset: usize,
+    /// Draw-time attribute stride actually supplied, `0` when the binding used
+    /// the plain selector (the descriptor's own stride is then in force).
+    pub stride: u32,
+    /// Whether the attribute-stride selector was used.
+    pub dynamic: bool,
+}
+
 /// A compiled `MTLRenderPipelineState` for one vertex/fragment pair.
 pub struct GraphicsPipeline {
     state: ObjcObject,
@@ -1553,6 +1575,20 @@ pub struct RenderEncoder<'a> {
     /// encoder ends. Metal's command buffer retains resources named by encoded
     /// draws, so they can be released after `endEncoding`.
     rect_list_scratch: Vec<ObjcObject>,
+    /// Vertex buffer indices the current pipeline's `MTLVertexDescriptor`
+    /// installs as `MTLBufferLayoutStrideDynamic`, in index order.
+    ///
+    /// Every vertex-slot bind consults this set through
+    /// [`vertex_binding_selector`], so a dynamic slot can never reach Metal
+    /// through the plain selector. Empty for a legacy `GraphicsPipeline`, which
+    /// installs no vertex descriptor at all (`GraphicsPipeline::compile_mrt_with_state`
+    /// never calls `setVertexDescriptor:`).
+    dynamic_slots: Vec<u8>,
+    /// Every vertex-slot bind this encoder actually encoded, in bind order.
+    bound_vertex_slots: Vec<BoundVertexBinding>,
+    /// Clip-space corners the last rect-list expansion fed for vertex ids
+    /// `0..4`, as the two little-endian `f32` components it wrote.
+    last_rect_list_clip: Option<[[f32; 2]; 4]>,
 }
 
 impl<'a> RenderEncoder<'a> {
@@ -1594,6 +1630,12 @@ impl<'a> RenderEncoder<'a> {
             trace_attachment: "offscreen",
             trace_pipeline_id: 0,
             rect_list_scratch: Vec::new(),
+            // A `GraphicsPipeline` never installs an `MTLVertexDescriptor`, so
+            // no slot of it is dynamic: the plain selector stays correct for
+            // this encoder's whole life.
+            dynamic_slots: Vec::new(),
+            bound_vertex_slots: Vec::new(),
+            last_rect_list_clip: None,
         })
     }
 
@@ -1633,6 +1675,11 @@ impl<'a> RenderEncoder<'a> {
             trace_attachment,
             trace_pipeline_id: 0,
             rect_list_scratch: Vec::new(),
+            // Set by `set_pipeline_state` from the bound pipeline's own
+            // descriptor; until then no slot is known to be dynamic.
+            dynamic_slots: Vec::new(),
+            bound_vertex_slots: Vec::new(),
+            last_rect_list_clip: None,
         }
     }
 
@@ -1765,9 +1812,18 @@ impl<'a> RenderEncoder<'a> {
         state: objc::Id,
         depth_state: Option<objc::Id>,
         pipeline_id: u64,
+        dynamic_slots: &[u8],
     ) -> Result<(), MetalError> {
         self.ensure_encoder()?;
         self.trace_pipeline_id = pipeline_id;
+        // The pipeline's own descriptor is authoritative for which slots carry
+        // a draw-time stride; every later vertex bind consults this set.
+        //
+        // `bound_vertex_slots` is deliberately *not* cleared here: a vertex
+        // binding is encoder state and survives a pipeline change, so the set of
+        // bindings in force at the next draw is what a row must report.
+        self.dynamic_slots.clear();
+        self.dynamic_slots.extend_from_slice(dynamic_slots);
         let suppressed = depth_state.is_some_and(|depth_state| {
             state_trace::depth_class(depth_state) == Some(state_trace::DepthClass::Invented)
         });
@@ -2010,6 +2066,15 @@ impl<'a> RenderEncoder<'a> {
 
     /// Binds an `MTLBuffer` for the vertex stage at `index`.
     ///
+    /// This is the **only** plain vertex-slot entry point and it carries no
+    /// wire stride: it is correct exactly when the bound pipeline's layout for
+    /// `index` is a fixed-stride descriptor. The decision is not made here — it
+    /// is made by [`vertex_binding_selector`] against the dynamic-slot set of
+    /// the pipeline this encoder last bound, so a dynamic slot reaching this
+    /// method is refused by name (and counted in
+    /// [`crate::macos::vertex_layout::dynamic_slots_bound_without_stride`])
+    /// instead of being bound with `attributeStride = 0`.
+    ///
     /// # Safety
     ///
     /// `buffer` must be a live `id<MTLBuffer>` (or null) whose backing storage
@@ -2020,16 +2085,20 @@ impl<'a> RenderEncoder<'a> {
         offset: usize,
         index: usize,
     ) -> Result<(), MetalError> {
-        self.bind_buffer(buffer, offset, index, BufferStage::Vertex)
+        // SAFETY: the caller guarantees the buffer is live for the pass.
+        unsafe { self.bind_vertex_stream(buffer, offset, index, 0) }
     }
 
     /// Binds an `MTLBuffer` for the vertex stage with a draw-time attribute
     /// stride.
     ///
-    /// `stride` is used only by a pipeline whose `MTLVertexBufferLayoutDescriptor`
-    /// installed `MTLBufferLayoutStrideDynamic`; it is the wire `StrideInBytes`
-    /// of this binding, so the vertex function fetches element `n` at
-    /// `base + n * stride`.
+    /// `stride` is the wire `StrideInBytes` of this binding, so the vertex
+    /// function fetches element `n` at `base + n * stride`. It is set only when
+    /// the bound pipeline's descriptor installs
+    /// `MTLBufferLayoutStrideDynamic` for `index`; a fixed slot keeps the plain
+    /// selector, whose descriptor stride is the one Metal fetches with (that is
+    /// the pre-existing behaviour, and the probe reports a disagreement as
+    /// `stride_mismatch` rather than re-pitching the descriptor silently).
     ///
     /// # Safety
     ///
@@ -2055,21 +2124,130 @@ impl<'a> RenderEncoder<'a> {
                 "dynamic vertex attribute stride must be nonzero",
             ));
         }
-        self.ensure_encoder()?;
-        // SAFETY: `self.enc` is a live render encoder, `buffer` is a caller-
-        // provided live `MTLBuffer` (non-null, per the check above), and the
-        // offset/stride/index match the selector's `NSUInteger` arguments.
-        unsafe {
-            msg_send_void_buffer_stride(
-                self.enc,
-                objc::sel(c"setVertexBuffer:offset:attributeStride:atIndex:"),
-                buffer,
-                offset,
-                stride,
-                index,
-            )
+        let stride = u32::try_from(stride).map_err(|_| {
+            MetalError::InvalidArg("dynamic vertex attribute stride exceeds u32")
+        })?;
+        // SAFETY: the caller guarantees the buffer is live for the pass.
+        unsafe { self.bind_vertex_stream(buffer, offset, index, stride) }
+    }
+
+    /// Binds one vertex slot through the single selector decision.
+    ///
+    /// `wire_stride` is `0` on a path that never carried a `StrideInBytes`.
+    /// This is the one place a vertex slot reaches Metal: it refuses a dynamic
+    /// slot with no stride by name and records the binding it actually encoded,
+    /// so no emitter and no measurement can disagree about what was set.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must be a live `id<MTLBuffer>` whose backing storage stays valid
+    /// until the pass's command buffer completes.
+    unsafe fn bind_vertex_stream(
+        &mut self,
+        buffer: *mut c_void,
+        offset: usize,
+        index: usize,
+        wire_stride: u32,
+    ) -> Result<(), MetalError> {
+        if buffer.is_null() {
+            return Err(MetalError::InvalidArg("render buffer is nil"));
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(MetalError::InvalidArg(
+                "render buffer offset must be 4-byte aligned",
+            ));
+        }
+        let slot = u8::try_from(index).ok();
+        let selector = match slot {
+            Some(slot) => {
+                vertex_binding_selector(&self.dynamic_slots, slot, wire_stride)
+                    .map_err(MetalError::InvalidArg)?
+            }
+            // Metal accepts vertex buffer indices 0..=31; an index outside `u8`
+            // cannot be a slot the layout names, so it stays a plain bind and
+            // Metal refuses it at encode time exactly as before.
+            None => VertexBindingSelector::Fixed,
         };
+        self.ensure_encoder()?;
+        match selector {
+            VertexBindingSelector::AttributeStride => {
+                // SAFETY: `self.enc` is a live render encoder, `buffer` is the
+                // caller's live `MTLBuffer` (non-null, checked above), and the
+                // offset/stride/index match the selector's `NSUInteger`
+                // arguments.
+                unsafe {
+                    msg_send_void_buffer_stride(
+                        self.enc,
+                        objc::sel(c"setVertexBuffer:offset:attributeStride:atIndex:"),
+                        buffer,
+                        offset,
+                        wire_stride as usize,
+                        index,
+                    )
+                };
+            }
+            VertexBindingSelector::Fixed => {
+                // SAFETY: `self.enc` is a live render encoder and `buffer` is
+                // the caller's live `MTLBuffer`; the plain selector takes the
+                // descriptor's own stride.
+                unsafe { msg_send_void_buffer(self.enc, objc::sel(c"setVertexBuffer:offset:atIndex:"), buffer, offset, index) };
+            }
+        }
+        self.note_bound_vertex_slot(index, offset, wire_stride, selector);
         Ok(())
+    }
+
+    /// Records the binding in force at `slot`, replacing an older one.
+    ///
+    /// One entry per slot keeps the ledger bounded by the 32 Metal vertex
+    /// buffer indices however many times a pass rebinds.
+    fn note_bound_vertex_slot(
+        &mut self,
+        slot: usize,
+        offset: usize,
+        wire_stride: u32,
+        selector: VertexBindingSelector,
+    ) {
+        let binding = BoundVertexBinding {
+            slot,
+            offset,
+            // The pitch actually in force through *this* selector: the
+            // descriptor's own stride for a plain bind (reported as `0`, since
+            // this row does not guess it), or the draw's wire stride for the
+            // attribute-stride selector.
+            stride: match selector {
+                VertexBindingSelector::AttributeStride => wire_stride,
+                VertexBindingSelector::Fixed => 0,
+            },
+            dynamic: selector == VertexBindingSelector::AttributeStride,
+        };
+        if let Some(existing) = self
+            .bound_vertex_slots
+            .iter_mut()
+            .find(|existing| existing.slot == slot)
+        {
+            *existing = binding;
+            return;
+        }
+        if self.bound_vertex_slots.len() < MAX_VERTEX_SLOTS {
+            self.bound_vertex_slots.push(binding);
+        }
+    }
+
+    /// Every vertex binding in force on this encoder, in bind order.
+    pub fn bound_vertex_slots(&self) -> &[BoundVertexBinding] {
+        &self.bound_vertex_slots
+    }
+
+    /// The buffer indices the current pipeline installs a draw-time stride for.
+    pub fn dynamic_vertex_slots(&self) -> &[u8] {
+        &self.dynamic_slots
+    }
+
+    /// Clip-space corners the last rect-list expansion fed for vertex ids
+    /// `0..4`, when one was expanded on this encoder.
+    pub fn last_rect_list_clip(&self) -> Option<[[f32; 2]; 4]> {
+        self.last_rect_list_clip
     }
 
     /// Binds an `MTLBuffer` for the fragment stage at `index`.
@@ -2192,6 +2370,22 @@ impl<'a> RenderEncoder<'a> {
         }
     }
 
+    /// Binds one `MTLBuffer` with the plain `set*Buffer:offset:atIndex:`
+    /// selector. **Never a vertex input.**
+    ///
+    /// A vertex input must go through [`Self::bind_vertex_stream`], which is the
+    /// only place a vertex slot reaches Metal and the only place the dynamic
+    /// descriptor decision is made. This method's callers are:
+    ///
+    /// * the fragment, mesh and object stages (different slot tables, no
+    ///   vertex descriptor);
+    /// * [`Self::bind_argument_buffer`], which binds the converted top-level
+    ///   **argument buffer** at its reflected index. That index is not a vertex
+    ///   stream: a guest stream occupying it is the separate, named
+    ///   `vertex-input-slot-collides-argument-buffer` class
+    ///   ([`crate::macos::vertex_layout::refuse_vertex_slot_collision`]), and
+    ///   `crate::macos::vertex_layout::ARGUMENT_BUFFER_VERTEX_SLOT` documents the
+    ///   reserved index.
     fn bind_buffer(
         &mut self,
         buffer: *mut c_void,
@@ -2653,12 +2847,18 @@ impl<'a> RenderEncoder<'a> {
 
     /// Expands a rect list and rebinds the corner slot with a draw-time stride.
     ///
-    /// `attribute_stride` is the stride the synthesized vertex scratch was
-    /// written with, for a pipeline whose `MTLVertexBufferLayoutDescriptor`
-    /// installs `MTLBufferLayoutStrideDynamic` at `vertex_buffer_index`: such a
-    /// descriptor carries no stride, so the expansion's own bind has to supply
-    /// it with `setVertexBuffer:offset:attributeStride:atIndex:` or every vertex
-    /// fetches element 0. `None` keeps the historical fixed-descriptor bind.
+    /// The expansion writes its synthesized vertices with the wire `stride` it
+    /// read them from, and it always offers that pitch as the corner slot's
+    /// attribute stride. Whether the rebind is actually encoded with
+    /// `setVertexBuffer:offset:attributeStride:atIndex:` is decided by
+    /// [`vertex_binding_selector`] against the **bound pipeline's** dynamic-slot
+    /// set, not by the caller: a descriptor that installs
+    /// `MTLBufferLayoutStrideDynamic` anywhere — slot 0 or any other slot —
+    /// receives the pitch, and a fixed descriptor keeps the plain bind.
+    ///
+    /// `attribute_stride` overrides the offered pitch; `None` means "the stride
+    /// the scratch was written with", which is the correct value for every
+    /// caller. It exists for a caller that synthesized a different pitch.
     ///
     /// # Safety
     ///
@@ -2779,6 +2979,12 @@ impl<'a> RenderEncoder<'a> {
             let position = fourth + RECT_LIST_POSITION_OFFSET;
             expanded[position..position + 4].copy_from_slice(&p3[0].to_le_bytes());
             expanded[position + 4..position + 8].copy_from_slice(&p3[1].to_le_bytes());
+            // The corners of the first rectangle are exactly the clip-space
+            // positions vertex ids 0..4 of this draw are fed, so publishing them
+            // is a measurement of what the expansion wrote, not a re-derivation.
+            if rect == 0 {
+                self.last_rect_list_clip = Some([p0, p1, p2, p3]);
+            }
         }
 
         let mut indices = Vec::with_capacity(index_len);
@@ -2823,18 +3029,16 @@ impl<'a> RenderEncoder<'a> {
         // buffer holds `index_count` aligned `u16` values, and the vertex
         // buffer holds `rects * 4` stride-sized vertices.
         unsafe {
-            match attribute_stride {
-                // The descriptor installs a draw-time stride for this slot, so
-                // the bind must supply the pitch `expanded` was written with.
-                Some(attribute_stride) => self.set_vertex_buffer_attribute_stride(
-                    vertex_raw,
-                    0,
-                    attribute_stride,
-                    vertex_buffer_index,
-                )?,
-                // A fixed descriptor carries the stride itself.
-                None => self.set_vertex_buffer(vertex_raw, 0, vertex_buffer_index)?,
-            }
+            // The pitch the scratch was written with is offered unconditionally;
+            // `bind_vertex_stream` decides whether the descriptor needs it or
+            // already carries it, and refuses a dynamic slot that has none.
+            let attribute_stride = attribute_stride.unwrap_or(stride);
+            self.set_vertex_buffer_attribute_stride(
+                vertex_raw,
+                0,
+                attribute_stride,
+                vertex_buffer_index,
+            )?;
             self.draw_indexed_primitives_instanced(
                 PrimitiveType::Triangle,
                 index_count,

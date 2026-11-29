@@ -4309,6 +4309,108 @@ fn content_hashed_depth_state(
     state::new_depth_stencil_state(transport, &effective)
 }
 
+/// Bounded vertex slots one published draw row retains.
+const MAX_ROW_SLOTS: usize = 8;
+/// Bounded clip-space corners one published draw row retains.
+const MAX_ROW_CLIP: usize = 4;
+
+/// One vertex slot of the layout a pipeline bound, as the draw row publishes it.
+///
+/// `installed_stride` is what the `MTLVertexDescriptor` holds — `0` for a slot
+/// that installs `MTLBufferLayoutStrideDynamic`, whose real pitch the draw
+/// supplies. `dynamic` is the classification, never inferred from the stride.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutSlotClass {
+    /// Metal vertex buffer index.
+    buffer: u8,
+    /// `MTLVertexBufferLayoutDescriptor.stride`, `0` when dynamic.
+    installed_stride: u32,
+    /// Whether the descriptor installs `MTLBufferLayoutStrideDynamic`.
+    dynamic: bool,
+}
+
+/// The bounded layout classification and fragment-input counts a draw row
+/// publishes for one bound pipeline.
+///
+/// Empty and zero unless the draw probe is enabled: the classification is only
+/// published when a boot asked for it, so the pipeline-bind path stays
+/// allocation-free on a normal run.
+fn pipeline_input_row(
+    abi: Option<&PipelineAbi>,
+    probe_layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+) -> (Vec<LayoutSlotClass>, u32, u32) {
+    let layout_slots = probe_layout
+        .map(|layout| {
+            layout
+                .slots()
+                .iter()
+                .take(MAX_ROW_SLOTS)
+                .map(|slot| LayoutSlotClass {
+                    buffer: slot.buffer_index,
+                    installed_stride: if layout.is_dynamic_slot(slot.buffer_index) {
+                        0
+                    } else {
+                        slot.stride
+                    },
+                    dynamic: layout.is_dynamic_slot(slot.buffer_index),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (mut textures, mut samplers) = (0u32, 0u32);
+    if let Some(fragment) = abi.and_then(|abi| abi.fragment.as_ref()) {
+        for parameter in fragment.parameters() {
+            match parameter.kind() {
+                crate::macos::bindings::RootParameterKind::DescriptorTable(kind) => match kind {
+                    crate::macos::bindings::DescriptorTableKind::Texture
+                    | crate::macos::bindings::DescriptorTableKind::ShaderResourceView => {
+                        textures = textures.saturating_add(1);
+                    }
+                    crate::macos::bindings::DescriptorTableKind::Sampler => {
+                        samplers = samplers.saturating_add(1);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    (layout_slots, textures, samplers)
+}
+
+/// Builds one pipeline-bind op, including the probe-only input row.
+fn pipeline_op(
+    state: objc::Id,
+    depth_state: Option<DepthState>,
+    pipeline_id: u64,
+    dynamic_slots: Vec<u8>,
+    abi: Option<&PipelineAbi>,
+    probe_layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+) -> PreparedRenderOp {
+    let (layout_slots, fragment_textures, fragment_samplers) =
+        pipeline_input_row(abi, probe_layout);
+    PreparedRenderOp::Pipeline {
+        state,
+        depth_state,
+        pipeline_id,
+        dynamic_slots,
+        layout_slots,
+        fragment_textures,
+        fragment_samplers,
+    }
+}
+
+/// The fixed telemetry word for one Metal primitive.
+fn primitive_word(primitive: PrimitiveType) -> &'static str {
+    match primitive {
+        PrimitiveType::Point => "point",
+        PrimitiveType::Line => "line",
+        PrimitiveType::LineStrip => "line_strip",
+        PrimitiveType::Triangle => "triangle",
+        PrimitiveType::TriangleStrip => "triangle_strip",
+    }
+}
+
 /// One validated render-segment command.
 enum PreparedRenderOp {
     Pipeline {
@@ -4321,6 +4423,14 @@ enum PreparedRenderOp {
         /// `MTLBufferLayoutStrideDynamic`. A binding on one of them must be
         /// encoded with `setVertexBuffer:offset:attributeStride:atIndex:`.
         dynamic_slots: Vec<u8>,
+        /// The installed layout's per-slot classification, bounded, for the
+        /// dynamic-slot draw row. Empty unless the draw probe is enabled.
+        layout_slots: Vec<LayoutSlotClass>,
+        /// Descriptor tables the fragment stage's reflected signature declares,
+        /// so a row can say whether the fragment stage reads a texture at all.
+        fragment_textures: u32,
+        /// Sampler tables the fragment stage's reflected signature declares.
+        fragment_samplers: u32,
     },
     /// Binds a depth/stencil state built from a wire `SetDepthStencilState`.
     /// The id is owned by the device's [`DepthStencilCache`].
@@ -4361,6 +4471,10 @@ enum PreparedRenderOp {
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
+        /// The guest's own topology word (`triangle_list`, `rect_list`, …), for
+        /// the dynamic-slot draw row: the host may encode a different Metal
+        /// primitive than the guest named.
+        guest_topology: &'static str,
     },
     /// An Xbox rect-list draw (ADR-065): three vertices per rect, expanded to
     /// two triangles on the CPU. `slot` is the vertex buffer the guest bound
@@ -4372,13 +4486,11 @@ enum PreparedRenderOp {
         slot: usize,
         vertex_start: usize,
         vertex_count: usize,
-        /// The draw-time attribute stride the expansion must supply when the
-        /// pipeline installs a dynamic vertex-buffer layout at `slot`. `None`
-        /// for a fixed descriptor, which already carries its stride.
-        attribute_stride: Option<usize>,
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
+        /// The guest's own topology word (`rect_list`).
+        guest_topology: &'static str,
     },
     DrawIndexed {
         primitive: PrimitiveType,
@@ -4389,9 +4501,13 @@ enum PreparedRenderOp {
         base_vertex: isize,
         instance_count: usize,
         base_instance: usize,
+        /// The wire `start_index`, for the dynamic-slot draw row.
+        first_index: u32,
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
+        /// The guest's own topology word (`triangle_list`, …).
+        guest_topology: &'static str,
     },
     /// One mesh draw with the per-stage threadgroup sizes recorded on the
     /// registered mesh pipeline.
@@ -4573,29 +4689,13 @@ fn copy_readable_bytes(buffer: objc::Id, offset: usize, len: usize) -> Option<Ve
 }
 
 /// Which vertex-buffer selector one binding must use at encode time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VertexBindingSelector {
-    /// `setVertexBuffer:offset:atIndex:`: the descriptor installs the stride.
-    Fixed,
-    /// `setVertexBuffer:offset:attributeStride:atIndex:`: the draw supplies it.
-    AttributeStride,
-}
-
-/// Decides how one vertex binding is encoded.
 ///
-/// A slot the pipeline installed as dynamic must be bound with the wire stride
-/// the draw set, so a binding that carries no stride at all (a legacy path that
-/// never had one) is refused by its fixed word instead of bound with `0`.
-fn vertex_binding_selector(
-    dynamic: bool,
-    wire_stride: u32,
-) -> Result<VertexBindingSelector, &'static str> {
-    match (dynamic, wire_stride) {
-        (true, 0) => Err(crate::macos::vertex_layout::VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT),
-        (true, _) => Ok(VertexBindingSelector::AttributeStride),
-        (false, _) => Ok(VertexBindingSelector::Fixed),
-    }
-}
+/// The decision itself lives in
+/// [`crate::macos::vertex_layout::vertex_binding_selector`], so every emitter —
+/// this file's two prepare/encode paths and the render encoder — asks one
+/// function with one answer. Re-exported here because the draw probe and the
+/// unit tests below name it beside the encode sites.
+pub use crate::macos::vertex_layout::{vertex_binding_selector, VertexBindingSelector};
 
 /// Refuses a draw whose bound streams cannot satisfy a dynamic vertex slot.
 ///
@@ -5545,6 +5645,18 @@ impl VisibilityProbe {
         Some(slot)
     }
 
+    /// Drops the last armed slot because its draw encoded nothing.
+    ///
+    /// A rect list the expansion refused encodes no GPU work, so its counter
+    /// slot would read `0` for a draw that never happened — a measured zero
+    /// that is not a measurement. The slot index is not reused (`next` already
+    /// advanced), which keeps the encode-order invariant of the counter buffer.
+    fn disarm(&mut self, slot: usize) {
+        if self.armed.last().is_some_and(|(armed, _)| *armed == slot) {
+            self.armed.pop();
+        }
+    }
+
     /// Releases the buffer without publishing anything.
     fn release(&self) {
         if !self.buffer.is_null() {
@@ -5669,6 +5781,90 @@ mod rect_list_census {
     }
 }
 
+/// Publishes one bounded per-pipeline draw row from what the encoder encoded.
+///
+/// Every value comes from the encoder (`bound_vertex_slots`,
+/// `dynamic_vertex_slots`, `last_rect_list_clip`) or from the op the command
+/// stream produced, never from a re-derivation, so the row cannot disagree with
+/// the Metal calls that were made. It is recorded only when the draw probe is
+/// enabled, the same decision that arms the visibility counter.
+#[allow(clippy::too_many_arguments)]
+fn note_dynamic_slot_draw(
+    enabled: bool,
+    encoder: &crate::macos::render::RenderEncoder<'_>,
+    pipeline_id: u64,
+    shape: &'static str,
+    guest_topology: &'static str,
+    encoded_primitive: &'static str,
+    vertex_count: u32,
+    index_count: u32,
+    base_vertex: i32,
+    first_index: u32,
+    vertex_start: u32,
+    instance_count: u32,
+    corner_slot: u32,
+    refusal: &'static str,
+    encoded: bool,
+    layout: &[LayoutSlotClass],
+    fragment_textures: u32,
+    fragment_samplers: u32,
+) {
+    if !enabled || pipeline_id == 0 {
+        return;
+    }
+    let dynamic = encoder.dynamic_vertex_slots();
+    let slots: Vec<DynamicSlotBindingRow> = encoder
+        .bound_vertex_slots()
+        .iter()
+        .take(MAX_ROW_SLOTS)
+        .map(|binding| DynamicSlotBindingRow {
+            buffer: u32::try_from(binding.slot).unwrap_or(u32::MAX),
+            offset: u64::try_from(binding.offset).unwrap_or(u64::MAX),
+            stride: binding.stride,
+            selector: if binding.dynamic {
+                "attribute_stride"
+            } else {
+                "plain"
+            },
+            dynamic: u8::try_from(binding.slot).is_ok_and(|slot| dynamic.contains(&slot)),
+        })
+        .collect();
+    let layout: Vec<DynamicSlotLayoutRow> = layout
+        .iter()
+        .take(MAX_ROW_SLOTS)
+        .map(|slot| DynamicSlotLayoutRow {
+            buffer: u32::from(slot.buffer),
+            installed_stride: slot.installed_stride,
+            dynamic: slot.dynamic,
+        })
+        .collect();
+    let clip: Vec<[f32; 2]> = encoder
+        .last_rect_list_clip()
+        .map(|corners| corners.iter().take(MAX_ROW_CLIP).copied().collect())
+        .unwrap_or_default();
+    dynamic_slot_census::note(DynamicSlotRow {
+        pipeline_id,
+        shape,
+        guest_topology,
+        encoded_primitive,
+        vertex_count,
+        index_count,
+        base_vertex,
+        first_index,
+        vertex_start,
+        instance_count,
+        corner_slot,
+        clip,
+        refusal,
+        encoded,
+        slots,
+        layout,
+        fragment_textures,
+        fragment_samplers,
+        draws: 1,
+    });
+}
+
 /// Encodes one draw op, expanding a rect list into two triangles (ADR-065).
 ///
 /// A rect list the host cannot expand is a named, counted refusal: the
@@ -5682,7 +5878,8 @@ fn push_draw_ops(
     topology: PrimitiveType,
     rect_list: bool,
     position: Option<(objc::Id, usize, u32)>,
-    attribute_stride: Option<usize>,
+    corner_dynamic: bool,
+    guest_topology: &'static str,
     vertex_start: usize,
     vertex_count: usize,
     instance_count: usize,
@@ -5697,6 +5894,7 @@ fn push_draw_ops(
             instance_count,
             base_instance,
             pipeline_id,
+            guest_topology,
         });
         return Ok(());
     }
@@ -5709,14 +5907,13 @@ fn push_draw_ops(
                 slot: 0,
                 vertex_start,
                 vertex_count,
-                attribute_stride,
                 pipeline_id,
+                guest_topology,
             });
-            pipeline_pass_census::note_rect_list(
-                pipeline_id,
-                true,
-                attribute_stride.is_some(),
-            );
+            // The expansion's own bind asks the encoder whether the corner slot
+            // is dynamic; this row records the same predicate so a boot can
+            // compare the prediction with the encoded bind.
+            pipeline_pass_census::note_rect_list(pipeline_id, true, corner_dynamic);
             Ok(())
         }
         Some(_) => {
@@ -5732,22 +5929,16 @@ fn push_draw_ops(
     }
 }
 
-/// The draw-time attribute stride a rect-list expansion has to supply.
+/// Whether the guest's corner stream lives on a slot the pipeline installed as
+/// dynamic.
 ///
-/// Only a pipeline that installed a dynamic vertex-buffer layout for the slot
-/// the guest's corners live in needs one: such a descriptor carries no stride,
-/// so the expansion's own bind is the only place the pitch can come from. A
-/// fixed descriptor already carries it and the expansion keeps the historical
-/// plain bind.
-fn rect_attribute_stride(
-    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
-    position: &Option<(objc::Id, usize, u32)>,
-) -> Option<usize> {
-    let layout = layout?;
-    if !layout.is_dynamic_slot(0) {
-        return None;
-    }
-    position.map(|(_, _, stride)| stride as usize)
+/// The rect-list expansion no longer needs this to encode correctly — it offers
+/// the wire pitch to the encoder's own
+/// [`crate::macos::vertex_layout::vertex_binding_selector`] decision — but the
+/// per-pipeline census still publishes whether the corner slot needed a
+/// draw-time stride, and both answers come from this one predicate.
+fn rect_corner_is_dynamic(layout: Option<&crate::macos::vertex_layout::VertexLayout>) -> bool {
+    layout.is_some_and(|layout| layout.is_dynamic_slot(0))
 }
 
 fn to_usize(value: u64) -> Result<usize, MetalError> {
@@ -8728,7 +8919,11 @@ pub(crate) mod pipeline_pass_census {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{{\"pipelines\": [{body}], \"bounded\": true, \"omitted\": {omitted}}}")
+        format!(
+            "{{\"pipelines\": [{body}], \"bounded\": true, \"omitted\": {omitted}, \
+             \"dynamic_slots_bound_without_stride\": {}}}",
+            crate::macos::vertex_layout::dynamic_slots_bound_without_stride()
+        )
     }
 
     /// Drops every row (test-only).
@@ -8756,6 +8951,245 @@ pub fn pipeline_pass_compatibility_json() -> String {
 #[doc(hidden)]
 pub fn reset_pipeline_pass_compatibility() {
     pipeline_pass_census::reset();
+}
+
+/// One vertex binding a draw actually encoded, as the row publishes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicSlotBindingRow {
+    /// Metal vertex buffer index.
+    pub buffer: u32,
+    /// Byte offset of vertex zero inside the buffer.
+    pub offset: u64,
+    /// The draw-time attribute stride actually set, `0` when the binding used
+    /// the plain selector.
+    pub stride: u32,
+    /// `attribute_stride` or `plain`: the selector the encoder emitted.
+    pub selector: &'static str,
+    /// Whether the pipeline installs `MTLBufferLayoutStrideDynamic` there.
+    pub dynamic: bool,
+}
+
+/// One slot of the layout the bound pipeline installed, as the row publishes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicSlotLayoutRow {
+    /// Metal vertex buffer index.
+    pub buffer: u32,
+    /// `MTLVertexBufferLayoutDescriptor.stride`; `0` means dynamic.
+    pub installed_stride: u32,
+    /// Whether the descriptor installs `MTLBufferLayoutStrideDynamic`.
+    pub dynamic: bool,
+}
+
+/// One pipeline's last encoded draw, with every fact needed to explain its
+/// visibility count.
+///
+/// One row per pipeline (a later draw replaces an earlier one), bounded to
+/// [`MAX_PIPELINES`](pipeline_pass_census::MAX_PIPELINES) rows, numbers and
+/// fixed words only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicSlotRow {
+    /// Wire pipeline handle the draw named.
+    pub pipeline_id: u64,
+    /// `draw`, `draw_indexed` or `rect_list`: the shape the host encoded.
+    pub shape: &'static str,
+    /// The guest's topology word.
+    pub guest_topology: &'static str,
+    /// The `MTLPrimitiveType` the host actually encoded.
+    pub encoded_primitive: &'static str,
+    /// Vertices the draw named.
+    pub vertex_count: u32,
+    /// Indices the draw encoded (`0` for a non-indexed draw).
+    pub index_count: u32,
+    /// Indexed draw `base_vertex`.
+    pub base_vertex: i32,
+    /// Indexed draw `first_index`.
+    pub first_index: u32,
+    /// First vertex the draw reads.
+    pub vertex_start: u32,
+    /// Instances the draw encoded.
+    pub instance_count: u32,
+    /// Vertex buffer the rect-list corners were read from; `u32::MAX` when the
+    /// draw was not a rect list.
+    pub corner_slot: u32,
+    /// Clip-space corners fed for vertex ids `0..4` (`rect_list` only).
+    pub clip: Vec<[f32; 2]>,
+    /// `none`, or the rect-list refusal word when nothing was encoded.
+    pub refusal: &'static str,
+    /// Whether the host encoded GPU work for this draw.
+    pub encoded: bool,
+    /// Every vertex binding in force at the draw, bounded.
+    pub slots: Vec<DynamicSlotBindingRow>,
+    /// The installed layout's per-slot classification, bounded.
+    pub layout: Vec<DynamicSlotLayoutRow>,
+    /// Descriptor text/SRV tables the fragment stage's signature declares.
+    pub fragment_textures: u32,
+    /// Sampler tables the fragment stage's signature declares.
+    pub fragment_samplers: u32,
+    /// Draws this row has observed for the pipeline.
+    pub draws: u64,
+}
+
+/// Bounded per-pipeline rows: the last draw of every drawing pipeline.
+pub(crate) mod dynamic_slot_census {
+    use std::sync::{Mutex, OnceLock};
+
+    use super::{DynamicSlotBindingRow, DynamicSlotLayoutRow, DynamicSlotRow};
+    use crate::macos::device::pipeline_pass_census::MAX_PIPELINES;
+
+    /// Rows retained: one per drawing pipeline, the same bound the pass census
+    /// publishes.
+    pub(crate) const MAX_ROWS: usize = MAX_PIPELINES;
+
+    static LEDGER: OnceLock<Mutex<Vec<DynamicSlotRow>>> = OnceLock::new();
+
+    fn ledger() -> &'static Mutex<Vec<DynamicSlotRow>> {
+        LEDGER.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// Records (or replaces) the row of one pipeline.
+    ///
+    /// The row is updated in place, so a pass with thousands of draws allocates
+    /// nothing after the first: the vectors keep their capacity.
+    pub(crate) fn note(row: DynamicSlotRow) {
+        if row.pipeline_id == 0 {
+            return;
+        }
+        let mut rows = ledger().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = rows
+            .iter_mut()
+            .find(|existing| existing.pipeline_id == row.pipeline_id)
+        {
+            let draws = existing.draws.saturating_add(1);
+            *existing = row;
+            existing.draws = draws;
+            return;
+        }
+        if rows.len() >= MAX_ROWS {
+            return;
+        }
+        rows.push(row);
+        rows.sort_by_key(|row| row.pipeline_id);
+    }
+
+    /// Retained rows, sorted by pipeline id.
+    pub(crate) fn snapshot() -> Vec<DynamicSlotRow> {
+        let mut rows = ledger().lock().unwrap_or_else(|error| error.into_inner());
+        rows.sort_by_key(|row| row.pipeline_id);
+        rows.clone()
+    }
+
+    /// Drops every row (test-only).
+    pub(crate) fn reset() {
+        let mut rows = ledger().lock().unwrap_or_else(|error| error.into_inner());
+        rows.clear();
+    }
+
+    fn slots_json(slots: &[DynamicSlotBindingRow]) -> String {
+        slots
+            .iter()
+            .map(|slot| {
+                format!(
+                    "{{\"buffer\": {}, \"offset\": {}, \"stride\": {}, \
+                     \"selector\": \"{}\", \"dynamic\": {}}}",
+                    slot.buffer, slot.offset, slot.stride, slot.selector, slot.dynamic
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn layout_json(layout: &[DynamicSlotLayoutRow]) -> String {
+        layout
+            .iter()
+            .map(|slot| {
+                format!(
+                    "{{\"buffer\": {}, \"installed_stride\": {}, \"dynamic\": {}}}",
+                    slot.buffer, slot.installed_stride, slot.dynamic
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn clip_json(clip: &[[f32; 2]]) -> String {
+        clip.iter()
+            .map(|corner| format!("[{}, {}]", corner[0], corner[1]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The ledger as one bounded JSON array plus the process counter that must
+    /// stay `0`.
+    pub(crate) fn json_value() -> String {
+        let rows = snapshot();
+        let body = rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{{\"pipeline_id\": {}, \"shape\": \"{}\", \"guest_topology\": \"{}\", \
+                     \"encoded_primitive\": \"{}\", \"vertex_count\": {}, \"index_count\": {}, \
+                     \"base_vertex\": {}, \"first_index\": {}, \"vertex_start\": {}, \
+                     \"instance_count\": {}, \"corner_slot\": {}, \"clip\": [{}], \
+                     \"refusal\": \"{}\", \"encoded\": {}, \"slots\": [{}], \
+                     \"layout\": [{}], \"fragment_textures\": {}, \"fragment_samplers\": {}, \
+                     \"draws\": {}}}",
+                    row.pipeline_id,
+                    row.shape,
+                    row.guest_topology,
+                    row.encoded_primitive,
+                    row.vertex_count,
+                    row.index_count,
+                    row.base_vertex,
+                    row.first_index,
+                    row.vertex_start,
+                    row.instance_count,
+                    row.corner_slot,
+                    clip_json(&row.clip),
+                    row.refusal,
+                    row.encoded,
+                    slots_json(&row.slots),
+                    layout_json(&row.layout),
+                    row.fragment_textures,
+                    row.fragment_samplers,
+                    row.draws,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{\"rows\": [{body}], \"bounded\": true, \"max_rows\": {MAX_ROWS}, \
+             \"dynamic_slots_bound_without_stride\": {}, \
+             \"dynamic_slot_rows_omitted\": {}}}",
+            crate::macos::vertex_layout::dynamic_slots_bound_without_stride(),
+            rows.len().saturating_sub(MAX_ROWS),
+        )
+    }
+}
+
+/// Every drawing pipeline's last encoded draw, as telemetry members.
+///
+/// The member name and shape are stable (`dynamic_slot_bindings`), numeric and
+/// asset-free. It is the instrument that explains a visibility count: the exact
+/// topology and counts the host encoded, every bound slot with the offset and
+/// stride actually set, the layout's own dynamic/fixed classification, the
+/// clip-space corners a rect-list expansion fed, and the counter that must stay
+/// `0`.
+pub fn dynamic_slot_bindings_json() -> String {
+    format!(
+        "\"dynamic_slot_bindings\": {}",
+        dynamic_slot_census::json_value()
+    )
+}
+
+/// The retained draw rows, sorted by pipeline id.
+pub fn dynamic_slot_rows() -> Vec<DynamicSlotRow> {
+    dynamic_slot_census::snapshot()
+}
+
+/// Drops the per-pipeline draw ledger (test-only).
+#[doc(hidden)]
+pub fn reset_dynamic_slot_rows() {
+    dynamic_slot_census::reset();
 }
 
 /// Resolves the wire root-parameter slot `wire_slot` of `site` against the
@@ -11785,15 +12219,17 @@ fn build_render_ops(
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
-                ops.push(PreparedRenderOp::Pipeline {
-                    state: state_raw,
+                ops.push(pipeline_op(
+                    state_raw,
                     depth_state,
-                    pipeline_id: pipeline.pipeline_id,
-                    dynamic_slots: active_layout
+                    pipeline.pipeline_id,
+                    active_layout
                         .as_ref()
                         .map(|layout| layout.dynamic_buffers().to_vec())
                         .unwrap_or_default(),
-                });
+                    abi.as_ref(),
+                    probe_layout.as_ref(),
+                ));
                 // The carried rasterizer applies after the pipeline bind and
                 // before the draw. A pipeline without one emits no op: the
                 // trace records Metal's encoder default explicitly at draw time.
@@ -11908,15 +12344,17 @@ fn build_render_ops(
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
-                ops.push(PreparedRenderOp::Pipeline {
-                    state: state_raw,
+                ops.push(pipeline_op(
+                    state_raw,
                     depth_state,
-                    pipeline_id: pipeline.pipeline_id,
-                    dynamic_slots: active_layout
+                    pipeline.pipeline_id,
+                    active_layout
                         .as_ref()
                         .map(|layout| layout.dynamic_buffers().to_vec())
                         .unwrap_or_default(),
-                });
+                    abi.as_ref(),
+                    probe_layout.as_ref(),
+                ));
                 // The carried rasterizer applies after the pipeline bind and
                 // before the draw. A pipeline without one emits no op: the
                 // trace records Metal's encoder default explicitly at draw time.
@@ -12014,15 +12452,17 @@ fn build_render_ops(
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), true);
-                ops.push(PreparedRenderOp::Pipeline {
-                    state: state_raw,
+                ops.push(pipeline_op(
+                    state_raw,
                     depth_state,
-                    pipeline_id: pipeline.pipeline_id,
-                    dynamic_slots: active_layout
+                    pipeline.pipeline_id,
+                    active_layout
                         .as_ref()
                         .map(|layout| layout.dynamic_buffers().to_vec())
                         .unwrap_or_default(),
-                });
+                    abi.as_ref(),
+                    probe_layout.as_ref(),
+                ));
                 current_pipeline = true;
                 mesh_pipeline = Some(pipeline.pipeline_id);
                 current_pipeline_id = pipeline.pipeline_id;
@@ -12566,7 +13006,8 @@ fn build_render_ops(
                     topology,
                     rect_list,
                     rect_position,
-                    rect_attribute_stride(active_layout.as_ref(), &rect_position),
+                    rect_corner_is_dynamic(active_layout.as_ref()),
+                    probe_topology_word,
                     draw.start_vertex as usize,
                     draw.vertex_count as usize,
                     draw.instance_count as usize,
@@ -12641,7 +13082,8 @@ fn build_render_ops(
                     topology,
                     rect_list,
                     rect_position,
-                    rect_attribute_stride(active_layout.as_ref(), &rect_position),
+                    rect_corner_is_dynamic(active_layout.as_ref()),
+                    probe_topology_word,
                     draw.start_vertex as usize,
                     draw.vertex_count_per_instance as usize,
                     draw.instance_count as usize,
@@ -12738,7 +13180,9 @@ fn build_render_ops(
                     base_vertex: draw.base_vertex as isize,
                     instance_count: draw.instance_count as usize,
                     base_instance: draw.start_instance as usize,
+                    first_index: draw.start_index,
                     pipeline_id: current_pipeline_id,
+                    guest_topology: probe_topology_word,
                 });
             }
             CommandV3::DrawIndexedInstanced(draw) => {
@@ -12833,7 +13277,9 @@ fn build_render_ops(
                     base_vertex: draw.base_vertex as isize,
                     instance_count: draw.instance_count as usize,
                     base_instance: draw.start_instance as usize,
+                    first_index: draw.start_index,
                     pipeline_id: current_pipeline_id,
+                    guest_topology: probe_topology_word,
                 });
             }
             CommandV3::ExecuteIndirectDraw(draw) => {
@@ -14679,10 +15125,13 @@ impl DirectMetalTransport {
                         if let Some(residency) = residency {
                             residency.use_resources(encoder.raw_encoder());
                         }
-                        // The slots the pipeline bound by this point installed
-                        // `MTLBufferLayoutStrideDynamic`: their draw must bind
-                        // through `setVertexBuffer:offset:attributeStride:atIndex:`.
-                        let mut dynamic_slots: Vec<u8> = Vec::new();
+                        // The pipeline's own descriptor decides which vertex
+                        // slots carry a draw-time stride. The encoder keeps that
+                        // set (`set_pipeline_state`) and every vertex bind asks
+                        // it, so there is no second, drifting copy here.
+                        let mut layout_slots: Vec<LayoutSlotClass> = Vec::new();
+                        let mut fragment_textures = 0u32;
+                        let mut fragment_samplers = 0u32;
                         for op in &ops {
                             match op {
                                 PreparedRenderOp::Pipeline {
@@ -14690,12 +15139,18 @@ impl DirectMetalTransport {
                                     depth_state,
                                     pipeline_id,
                                     dynamic_slots: pipeline_dynamic,
+                                    layout_slots: pipeline_layout,
+                                    fragment_textures: pipeline_textures,
+                                    fragment_samplers: pipeline_samplers,
                                 } => {
-                                    dynamic_slots.clone_from(pipeline_dynamic);
+                                    layout_slots.clone_from(pipeline_layout);
+                                    fragment_textures = *pipeline_textures;
+                                    fragment_samplers = *pipeline_samplers;
                                     encoder.set_pipeline_state(
                                         *state,
                                         depth_state.as_ref().map(DepthState::raw),
                                         *pipeline_id,
+                                        pipeline_dynamic,
                                     )?;
                                 }
                                 PreparedRenderOp::DepthStencil(raw) => {
@@ -14732,31 +15187,30 @@ impl DirectMetalTransport {
                                 PreparedRenderOp::VertexBuffers(bindings) => {
                                     for binding in bindings {
                                         // SAFETY: registry-held buffer, validated
-                                        // range; a dynamic slot's stride is the wire
-                                        // stride the draw bound with it.
-                                        match vertex_binding_selector(
-                                            u8::try_from(binding.slot).is_ok_and(|slot| {
-                                                dynamic_slots.contains(&slot)
-                                            }),
-                                            binding.stride,
-                                        ) {
-                                            Ok(VertexBindingSelector::AttributeStride) => unsafe {
+                                        // range. The selector decision belongs to
+                                        // the encoder, which holds the bound
+                                        // pipeline's dynamic-slot set: a nonzero
+                                        // wire stride is *offered* to the
+                                        // attribute-stride entry (which uses it
+                                        // only for a dynamic slot and refuses a
+                                        // dynamic slot given none), and a binding
+                                        // that carries no stride takes the plain
+                                        // entry, which refuses a dynamic slot by
+                                        // name instead of binding `0`.
+                                        unsafe {
+                                            if binding.stride == 0 {
+                                                encoder.set_vertex_buffer(
+                                                    binding.buffer,
+                                                    binding.offset,
+                                                    binding.slot,
+                                                )?
+                                            } else {
                                                 encoder.set_vertex_buffer_attribute_stride(
                                                     binding.buffer,
                                                     binding.offset,
                                                     binding.stride as usize,
                                                     binding.slot,
                                                 )?
-                                            },
-                                            Ok(VertexBindingSelector::Fixed) => unsafe {
-                                                encoder.set_vertex_buffer(
-                                                    binding.buffer,
-                                                    binding.offset,
-                                                    binding.slot,
-                                                )?
-                                            },
-                                            Err(reason) => {
-                                                return Err(MetalError::InvalidArg(reason));
                                             }
                                         }
                                     }
@@ -14809,6 +15263,7 @@ impl DirectMetalTransport {
                                     instance_count,
                                     base_instance,
                                     pipeline_id,
+                                    guest_topology,
                                 } => {
                                     // Cycle 28: a non-indexed draw arms its own
                                     // slot exactly like an indexed one, so its
@@ -14841,6 +15296,26 @@ impl DirectMetalTransport {
                                             slot * 8,
                                         );
                                     }
+                                    note_dynamic_slot_draw(
+                                        visibility_wanted,
+                                        &encoder,
+                                        *pipeline_id,
+                                        "draw",
+                                        guest_topology,
+                                        primitive_word(*primitive),
+                                        u32::try_from(*vertex_count).unwrap_or(u32::MAX),
+                                        0,
+                                        0,
+                                        0,
+                                        u32::try_from(*vertex_start).unwrap_or(u32::MAX),
+                                        u32::try_from(*instance_count).unwrap_or(u32::MAX),
+                                        u32::MAX,
+                                        "none",
+                                        true,
+                                        &layout_slots,
+                                        fragment_textures,
+                                        fragment_samplers,
+                                    );
                                 }
                                 PreparedRenderOp::DrawRectList {
                                     vertex_buffer,
@@ -14849,8 +15324,8 @@ impl DirectMetalTransport {
                                     slot,
                                     vertex_start,
                                     vertex_count,
-                                    attribute_stride,
                                     pipeline_id,
+                                    guest_topology,
                                 } => {
                                     // The expansion encodes its own triangles, so
                                     // the counter covers whatever it draws.
@@ -14873,18 +15348,58 @@ impl DirectMetalTransport {
                                             *slot,
                                             *vertex_start,
                                             *vertex_count,
-                                            *attribute_stride,
+                                            // The expansion offers the pitch it
+                                            // wrote the scratch with; the
+                                            // encoder decides whether the
+                                            // corner slot needs it.
+                                            None,
                                         )?
                                     };
                                     // A refusal is counted under its own name inside
-                                    // the encoder and encodes no GPU work.
-                                    let _ = outcome;
+                                    // the encoder and encodes no GPU work, so its
+                                    // counter slot is released instead of
+                                    // publishing a zero for a draw that never
+                                    // happened.
+                                    let (refusal, encoded) = match outcome {
+                                        crate::macos::render::RectListOutcome::Drawn { .. } => {
+                                            ("none", true)
+                                        }
+                                        crate::macos::render::RectListOutcome::Refused {
+                                            reason,
+                                        } => (reason.name(), false),
+                                    };
+                                    if !encoded
+                                        && let (Some(armed), Some(probe)) = (armed, visibility.as_mut())
+                                    {
+                                        probe.disarm(armed);
+                                    }
                                     if let Some(armed) = armed {
                                         encoder.set_visibility_result_mode(
                                             MTL_VISIBILITY_RESULT_MODE_DISABLED,
                                             armed * 8,
                                         );
                                     }
+                                    note_dynamic_slot_draw(
+                                        visibility_wanted,
+                                        &encoder,
+                                        *pipeline_id,
+                                        "rect_list",
+                                        guest_topology,
+                                        primitive_word(PrimitiveType::Triangle),
+                                        u32::try_from(*vertex_count).unwrap_or(u32::MAX),
+                                        u32::try_from((*vertex_count / 3).saturating_mul(6))
+                                            .unwrap_or(u32::MAX),
+                                        0,
+                                        0,
+                                        u32::try_from(*vertex_start).unwrap_or(u32::MAX),
+                                        1,
+                                        u32::try_from(*slot).unwrap_or(u32::MAX),
+                                        refusal,
+                                        encoded,
+                                        &layout_slots,
+                                        fragment_textures,
+                                        fragment_samplers,
+                                    );
                                 }
                                 PreparedRenderOp::DrawIndexed {
                                     primitive,
@@ -14895,7 +15410,9 @@ impl DirectMetalTransport {
                                     base_vertex,
                                     instance_count,
                                     base_instance,
+                                    first_index,
                                     pipeline_id,
+                                    guest_topology,
                                 } => {
                                     // Arm this draw's own visibility slot, then
                                     // stop counting so the next draw cannot add
@@ -14931,6 +15448,29 @@ impl DirectMetalTransport {
                                             slot * 8,
                                         );
                                     }
+                                    note_dynamic_slot_draw(
+                                        visibility_wanted,
+                                        &encoder,
+                                        *pipeline_id,
+                                        "draw_indexed",
+                                        guest_topology,
+                                        primitive_word(*primitive),
+                                        // An indexed draw names no vertex
+                                        // count: the index count is what the
+                                        // host encoded.
+                                        0,
+                                        u32::try_from(*index_count).unwrap_or(u32::MAX),
+                                        i32::try_from(*base_vertex).unwrap_or(i32::MIN),
+                                        *first_index,
+                                        u32::try_from(*index_offset).unwrap_or(u32::MAX),
+                                        u32::try_from(*instance_count).unwrap_or(u32::MAX),
+                                        u32::MAX,
+                                        "none",
+                                        true,
+                                        &layout_slots,
+                                        fragment_textures,
+                                        fragment_samplers,
+                                    );
                                 }
                                 PreparedRenderOp::DispatchMesh {
                                     group_counts,
@@ -16096,6 +16636,7 @@ fn encode_indirect_render_segment(
                 depth_state,
                 pipeline_id: _,
                 dynamic_slots: pipeline_dynamic,
+                ..
             } => {
                 dynamic_slots.clone_from(pipeline_dynamic);
                 // The indirect path bypasses `RenderEncoder::set_pipeline_state`
@@ -16178,13 +16719,13 @@ fn encode_indirect_render_segment(
             }
             PreparedRenderOp::VertexBuffers(bindings) => {
                 for binding in bindings {
-                    // SAFETY: registry-held buffer, validated range. A dynamic
-                    // slot is bound with the wire stride the draw supplied.
-                    match vertex_binding_selector(
-                        u8::try_from(binding.slot)
-                            .is_ok_and(|slot| dynamic_slots.contains(&slot)),
-                        binding.stride,
-                    ) {
+                    // SAFETY: registry-held buffer, validated range. The
+                    // decision is the shared one every emitter uses: a dynamic
+                    // slot is bound with the draw's own wire stride, and a
+                    // dynamic slot with no stride is refused by name (counted)
+                    // instead of bound with `0`.
+                    let slot = u8::try_from(binding.slot).unwrap_or(u8::MAX);
+                    match vertex_binding_selector(&dynamic_slots, slot, binding.stride) {
                         Ok(VertexBindingSelector::AttributeStride) => unsafe {
                             msg_send_set_vertex_buffer_attribute_stride(
                                 enc,
@@ -16256,6 +16797,7 @@ fn encode_indirect_render_segment(
                 instance_count,
                 base_instance,
                 pipeline_id: _,
+                guest_topology: _,
             } => {
                 // SAFETY: every count was validated in prepare.
                 unsafe {
@@ -16288,7 +16830,9 @@ fn encode_indirect_render_segment(
                 base_vertex,
                 instance_count,
                 base_instance,
+                first_index: _,
                 pipeline_id: _,
+                guest_topology: _,
             } => {
                 // SAFETY: the index window was validated in prepare.
                 unsafe {
@@ -21040,24 +21584,30 @@ mod vertex_decode_tests {
 
     #[test]
     fn the_encode_selector_follows_the_installed_dynamic_stride() {
+        let before = crate::macos::vertex_layout::dynamic_slots_bound_without_stride();
         // A fixed slot keeps the plain selector whatever the wire sent.
         assert_eq!(
-            vertex_binding_selector(false, 24),
+            vertex_binding_selector(&[], 0, 24),
             Ok(VertexBindingSelector::Fixed)
         );
         assert_eq!(
-            vertex_binding_selector(false, 0),
+            vertex_binding_selector(&[], 0, 0),
             Ok(VertexBindingSelector::Fixed)
         );
         // A dynamic slot binds the wire stride with the attribute-stride
-        // selector, and refuses a binding that carries none.
+        // selector — on any slot index, not only slot 0 — and refuses a
+        // binding that carries none instead of binding `0`.
         assert_eq!(
-            vertex_binding_selector(true, 16),
+            vertex_binding_selector(&[1], 1, 16),
             Ok(VertexBindingSelector::AttributeStride)
         );
         assert_eq!(
-            vertex_binding_selector(true, 0),
+            vertex_binding_selector(&[0, 1], 1, 0),
             Err(crate::macos::vertex_layout::VERTEX_INPUT_UNBOUND_DYNAMIC_SLOT)
+        );
+        assert!(
+            crate::macos::vertex_layout::dynamic_slots_bound_without_stride() >= before + 1,
+            "the refusal is counted so a collapse can never be silent"
         );
     }
 
