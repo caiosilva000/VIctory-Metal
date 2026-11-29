@@ -94,7 +94,8 @@ use victory_metal::wire_v3::{
     VertexBufferSet, Viewport,
 };
 use victory_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SignatureFlags, emit, translated_pipeline_root_signature,
+    HostShader, Options, PositionRow, PositionSource, ROOT_CBV_SPACE, SignatureFlags, emit,
+    emit_with_row, translated_pipeline_root_signature,
 };
 use victory_shader::native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource,
@@ -123,6 +124,8 @@ const CBV_SCALE: f32 = 1.0 / 32768.0;
 const ZERO: u16 = 128;
 /// Inline integer constant `1` (codes 128..192 are the integers `0..=64`).
 const INT_ONE: u16 = 129;
+/// Inline integer constant `-1` (codes 193..208 are the integers `-1..=-16`).
+const INT_MINUS_ONE: u16 = 193;
 const HALF: u16 = 240;
 const ONE: u16 = 242;
 const MINUS_ONE: u16 = 243;
@@ -147,6 +150,14 @@ const CLIP_CONSTANTS: [u16; 4] = [ONE, ONE, ZERO, ONE];
 /// Case 6's constant colour: opaque magenta.
 const COLOUR_P6: [u8; 4] = [255, 0, 255, 255];
 const P6_CONSTANTS: [u16; 4] = [ONE, ZERO, ONE, ONE];
+/// Case 7's constant colour: opaque cyan. Case 7 draws case 1's geometry with
+/// the clip position's `z` taken from a leftover, so a pixel here is the
+/// observation that the classification changed no value.
+const COLOUR_LAUNDERED: [u8; 4] = [0, 255, 255, 255];
+const LAUNDERED_CONSTANTS: [u16; 4] = [ZERO, ONE, ONE, ONE];
+/// Case 8's constant colour: opaque purple, `(0.5, 0, 0.5, 1)`.
+const COLOUR_THREE_EXPORT: [u8; 4] = [128, 0, 128, 255];
+const THREE_EXPORT_CONSTANTS: [u16; 4] = [HALF, ZERO, HALF, ONE];
 
 /// Clear colour `0, 0, 0, 1` as float.
 const CLEAR_FLOAT: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -158,6 +169,8 @@ const HANDLE_FULL_TARGET: u64 = 0xC293;
 const HANDLE_THREE_COLUMN: u64 = 0xC294;
 const HANDLE_CLIP: u64 = 0xC295;
 const HANDLE_P6: u64 = 0xC296;
+const HANDLE_LAUNDERED: u64 = 0xC297;
+const HANDLE_THREE_EXPORT: u64 = 0xC298;
 /// Wire allocation ids.
 const ALLOC_TARGET_VERTEXLESS: u64 = 1;
 const ALLOC_TARGET_STAGE_IN: u64 = 2;
@@ -175,6 +188,10 @@ const ALLOC_TARGET_P6: u64 = 13;
 const ALLOC_INDEX_P6: u64 = 14;
 const ALLOC_VERTEX_P6: u64 = 15;
 const ALLOC_CBV_P6: u64 = 16;
+const ALLOC_TARGET_LAUNDERED: u64 = 17;
+const ALLOC_INDEX_LAUNDERED: u64 = 18;
+const ALLOC_TARGET_THREE_EXPORT: u64 = 19;
+const ALLOC_INDEX_THREE_EXPORT: u64 = 20;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 const S_WAITCNT_ALL: u32 = 0xBF8C_0000;
@@ -320,6 +337,21 @@ fn translate(
     emit(&c, native, &p, &st, &raised, &res)
 }
 
+/// [`translate`], beside the clip position's provenance row: both come from
+/// the one lowering, so a case can assert what a receiver of this payload is
+/// told about the position it draws with (ADR-111).
+fn translate_row(
+    container: &[u8],
+    native: &NativeProgram,
+) -> Result<(HostShader, Option<PositionRow>), victory_shader::ShaderError> {
+    let c = Container::parse(container)?;
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let raised = io::raise(&p, native)?;
+    emit_with_row(&c, native, &p, &st, &raised, &res, Options::default())
+}
+
 /// The magnitude in the stage-in stream: `32765`, the console coordinate range
 /// named by the task, with room inside an exact power-of-two scale.
 const POSITION_MAGNITUDE: f32 = 32765.0;
@@ -386,6 +418,92 @@ fn vertexless_vertex_with_position_mask(
     }]);
     let container = build_container(&[(FourCC::ISG1, isg), (FourCC::OSG1, osg)]);
     translate(&container, &native)
+}
+
+/// The vertexless shape around `words`, emitted with a console `OSG1` that
+/// declares `mask` channels for `SV_Position`, beside the provenance row the
+/// same lowering produced.
+fn vertexless_row(
+    words: &[u32],
+    mask: u8,
+) -> Result<(HostShader, Option<PositionRow>), victory_shader::ShaderError> {
+    let native = NativeProgram {
+        stage: HwStage::Vs,
+        wave64: false,
+        vgprs: 8,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Vs {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        },
+        code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+    };
+    // No ISG row: the program reads no fetched attribute.
+    let isg = signature_part(&[]);
+    let osg = signature_part(&[Row {
+        name: "SV_Position",
+        index: 0,
+        sv: 1,
+        register: 0,
+        mask,
+        raw: 3,
+    }]);
+    let container = build_container(&[(FourCC::ISG1, isg), (FourCC::OSG1, osg)]);
+    translate_row(&container, &native)
+}
+
+/// Case 7's vertex program: case 1's triangle with `z` computed from `v1`, a
+/// VGPR no instruction writes and no fetch fills, through a move and a mask.
+///
+/// `v1` reads as `0.0`, so the geometry is case 1's; what changes is what the
+/// row says about `z`. Before this change one `v_mov` laundered the leftover
+/// into `program`.
+fn laundered_vertex() -> Result<(HostShader, Option<PositionRow>), victory_shader::ShaderError> {
+    let words: Vec<u32> = vec![
+        v_and_b32(4, INT_ONE, 0),       // v4 = v0 & 1
+        v_cvt_f32_u32(4, vgpr(4)),      // v4 = float(v4)
+        v_mul_f32(4, FOUR, 4),          // v4 = 4.0 * v4
+        v_add_f32(4, MINUS_ONE, 4),     // v4 = v4 - 1.0
+        v_lshrrev_b32(5, INT_ONE, 0),   // v5 = v0 >> 1
+        v_cvt_f32_u32(5, vgpr(5)),      // v5 = float(v5)
+        v_mul_f32(5, FOUR, 5),          // v5 = 4.0 * v5
+        v_add_f32(5, MINUS_ONE, 5),     // v5 = v5 - 1.0
+        v_mov_b32(6, vgpr(1)),          // v6 = v1: no instruction writes v1
+        v_and_b32(6, INT_MINUS_ONE, 6), // v6 = v6 & -1: still only the leftover
+        v_mov_b32(7, ONE),              // v7 = 1.0 (w)
+        0xF800_08CF,                    // exp pos0 v5, v4, v6, v7 done
+        0x0706_0405,
+        S_ENDPGM,
+    ];
+    vertexless_row(&words, 0xF)
+}
+
+/// Case 8's vertex program: case 1's triangle exported with three channels,
+/// against a console `OSG1` that declares three columns.
+///
+/// `exp pos0, v5, v4, v6, off done` names no fourth value. Left to the
+/// element's zero initialiser, `w = 0` clips every vertex of every draw
+/// (measured: 0 of 4,096 samples for three columns and 4,096 for four on the
+/// identical geometry), so the draw itself is the proof that the exporter
+/// stores D3D's `1.0` and declares the column.
+fn three_channel_vertex() -> Result<(HostShader, Option<PositionRow>), victory_shader::ShaderError>
+{
+    let words: Vec<u32> = vec![
+        v_and_b32(4, INT_ONE, 0),     // v4 = v0 & 1
+        v_cvt_f32_u32(4, vgpr(4)),    // v4 = float(v4)
+        v_mul_f32(4, FOUR, 4),        // v4 = 4.0 * v4
+        v_add_f32(4, MINUS_ONE, 4),   // v4 = v4 - 1.0
+        v_lshrrev_b32(5, INT_ONE, 0), // v5 = v0 >> 1
+        v_cvt_f32_u32(5, vgpr(5)),    // v5 = float(v5)
+        v_mul_f32(5, FOUR, 5),        // v5 = 4.0 * v5
+        v_add_f32(5, MINUS_ONE, 5),   // v5 = v5 - 1.0
+        v_mov_b32(6, ZERO),           // v6 = 0.0 (z)
+        0xF800_08C7,                  // exp pos0 v5, v4, v6, off done (no w)
+        0x0006_0405,
+        S_ENDPGM,
+    ];
+    vertexless_row(&words, 0x7)
 }
 
 /// Case 2's vertex program: one `float2` position input over ±32765 multiplied
@@ -2594,4 +2712,379 @@ fn case_6_p6_wire_shape_with_a_vertex_stage_root_view() {
             .unregister_buffer(id)
             .expect("unregister a test page");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Case 7: a clip-position channel laundered from a leftover register.
+// ---------------------------------------------------------------------------
+
+/// A position channel computed from a VGPR no instruction writes, through a
+/// `v_mov` and a `v_and_b32`. The stored value is `0.0`, as before; what the
+/// case asserts is that the provenance row now says so (`unsourced`) instead of
+/// calling it the program's own value, and that recognising it changed no
+/// register: the same triangle still covers the target.
+#[test]
+fn case_7_laundered_leftover_position_is_reported_unsourced() {
+    let (vertex, row) = match laundered_vertex() {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!(
+                "e2e verdict: case=7 samples=0 pixels=0/{PIXELS} first_failing_link=dxil"
+            );
+            panic!("the laundered-position console program did not translate: {error}");
+        }
+    };
+    let row = row.expect("the program exports a clip position");
+    let channels = row.sources.map(|source| source.word());
+    // The row is the one the translation beside it produced (ADR-111): `z` is
+    // a move and a mask away from a register nothing supplies.
+    assert_eq!(
+        row.sources,
+        [
+            PositionSource::Program,
+            PositionSource::Program,
+            PositionSource::Unsourced,
+            PositionSource::Program,
+        ],
+        "the laundered channel must be unsourced, never the program's"
+    );
+    assert!(
+        row.sources.contains(&PositionSource::Unsourced),
+        "any_unsourced must be true for a channel nothing supplies"
+    );
+    assert!(row.reads_vertex_id, "the program reads the vertex id");
+    assert!(!row.reads_stage_in, "and declares no stage-in");
+
+    let (worker, library) = match converter_paths() {
+        Ok(paths) => paths,
+        Err(reason) => {
+            eprintln!(
+                "PARTIAL: {reason}; case 7's draw skipped (the row above is asserted)"
+            );
+            return;
+        }
+    };
+    let _env = ConverterEnv::set(&library);
+
+    let pixel_host = constant_pixel(LAUNDERED_CONSTANTS).expect("the constant pixel translates");
+    let pair = match convert_vertexless_pair(worker, "c30b-laundered", &vertex, &pixel_host) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("e2e verdict: case=7 samples=0 pixels=0/{PIXELS} first_failing_link=dxil");
+            eprintln!("e2e detail: case=7 the converter did not accept the DXIL: {error}");
+            return;
+        }
+    };
+    assert!(pair.map.is_empty(), "a vertexless pipeline binds no root parameter");
+
+    let derived = VertexLayout::from_dxil_container(&vertex.dxil)
+        .expect("a vertexless signature lays out as no attributes");
+    assert!(derived.attributes().is_empty(), "no fetched attribute");
+    let position_mask = output_row_mask(&vertex.dxil, 1);
+
+    // SAFETY: this binary runs with --test-threads=1.
+    unsafe { std::env::set_var(trace::DRAW_TRACE_ENV, "1") };
+    trace::reset();
+    draw_probe::reset();
+
+    let transport = DirectMetalTransport::new().expect("Metal device should open");
+    let info = transport.device_info().expect("device info");
+    let target = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Rgba8Unorm)
+        .expect("colour target");
+    let target_id = transport
+        .register_render_target(&target)
+        .expect("register target");
+
+    let state = PipelineState {
+        color_formats: vec![TextureFormat::Rgba8Unorm],
+        depth_format: None,
+        fragment_entry: Some("main".to_string()),
+        vertex_layout: None,
+        rasterizer: Some(cull_none()),
+        ..PipelineState::default()
+    };
+    let abi = PipelineAbi::graphics(
+        Some(pair.vertex.layout.clone()),
+        Some(pair.pixel.layout.clone()),
+    )
+    .with_root_parameters(pair.map.clone());
+    register_pipeline(
+        &transport,
+        HANDLE_LAUNDERED,
+        &pair.vertex.metallib,
+        &pair.pixel.metallib,
+        state,
+        abi,
+    );
+
+    let (_index_page, index_id) = index_page(&transport, &[0u8, 0, 1, 0, 2, 0]);
+
+    let mut allocations = HashMap::new();
+    allocations.insert((ALLOC_TARGET_LAUNDERED, 1u32), VmBufferId(target_id.0));
+    allocations.insert((ALLOC_INDEX_LAUNDERED, 1u32), index_id);
+
+    let commands = vertexless_commands(
+        HANDLE_LAUNDERED,
+        ALLOC_TARGET_LAUNDERED,
+        ALLOC_INDEX_LAUNDERED,
+        EDGE,
+        EDGE,
+    );
+
+    reset_draw_visibility();
+    let (reply, stats) = transport
+        .submit_v3_with_stats(
+            &SubmissionV3 {
+                sequence: 2907,
+                list: None,
+                commands,
+            },
+            &allocations,
+        )
+        .expect("the laundered-position pass must execute");
+    assert_eq!(reply.status, ReplyStatus::Ok, "submission status");
+    assert_eq!(stats.render_encoders, 1, "one render pass");
+    transport.wait_for_gpu().expect("GPU completion");
+
+    let pixels = transport
+        .read_render_target_rgba8(&target)
+        .expect("colour readback");
+    let drawn = pixels.iter().filter(|pixel| **pixel == COLOUR_LAUNDERED).count();
+    let probe = probe(HANDLE_LAUNDERED);
+    let mut facts = vertexless_facts(
+        &vertex,
+        position_mask,
+        &pair,
+        derived.attributes().len(),
+        &probe,
+    );
+    facts[0].1 = !vertex.dxil.is_empty() && position_mask.is_some();
+    let link = failing_link(probe.samples, drawn, PIXELS, &facts, "sv-position-w");
+
+    eprintln!(
+        "e2e verdict: case=7 samples={} pixels={drawn}/{PIXELS} first_failing_link={link}",
+        probe.samples
+    );
+    eprintln!(
+        "e2e detail: case=7 device={} covered={drawn}/{PIXELS} emitted_position_mask={position_mask:?} \
+         channels={channels:?} any_unsourced=true draws={} vertexless_draws={} vmvd_slots={} facts={facts:?}",
+        info.name_str(),
+        probe.draws,
+        probe.vertexless_draws,
+        probe.vmvd_slots,
+    );
+
+    assert_eq!(
+        position_mask,
+        Some(0xF),
+        "the emitted container declares four SV_Position columns"
+    );
+    assert_eq!(probe.draws, 1, "one traced indexed draw");
+    // The leftover reads as `0.0` and `w` is `1.0`, so the classification
+    // changed no value: the triangle covers the target exactly as case 1's.
+    assert!(
+        probe.samples > 0,
+        "the laundered triangle must still reach the clipper; the row, not the geometry, changed"
+    );
+    assert_eq!(
+        drawn, PIXELS,
+        "the laundered-position triangle must cover every pixel; it covered {drawn} \
+         (first_failing_link={link})"
+    );
+    assert_eq!(
+        pixel_at(&pixels, 32, 32),
+        COLOUR_LAUNDERED,
+        "centre sample is drawn"
+    );
+
+    transport
+        .unregister_buffer(index_id)
+        .expect("unregister the index page");
+}
+
+// ---------------------------------------------------------------------------
+// Case 8: a three-channel `pos0` export.
+// ---------------------------------------------------------------------------
+
+/// A console program exporting three clip-position channels against an
+/// `OSG1` that declares three columns: neither the export nor the signature
+/// names a fourth value. The exporter stores D3D's `1.0` and declares the
+/// column, so the draw covers the target; before that change `w` kept its zero
+/// initialiser and every vertex was clipped.
+#[test]
+fn case_8_three_channel_position_export_covers_the_target() {
+    let (vertex, row) = match three_channel_vertex() {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!(
+                "e2e verdict: case=8 samples=0 pixels=0/{PIXELS} first_failing_link=dxil"
+            );
+            panic!("the three-channel console program did not translate: {error}");
+        }
+    };
+    let row = row.expect("the program exports a clip position");
+    let channels = row.sources.map(|source| source.word());
+    assert_eq!(
+        row.sources,
+        [
+            PositionSource::Program,
+            PositionSource::Program,
+            PositionSource::Program,
+            PositionSource::Default,
+        ],
+        "the fourth channel is D3D's fill, not the program's value"
+    );
+    assert_eq!(
+        row.fill_one, 0b1000,
+        "and that fill is the clip position's 1.0, not its 0.0"
+    );
+    assert!(
+        !row.sources.contains(&PositionSource::Unsourced),
+        "a completed position has no unsourced channel"
+    );
+
+    let (worker, library) = match converter_paths() {
+        Ok(paths) => paths,
+        Err(reason) => {
+            eprintln!(
+                "PARTIAL: {reason}; case 8's draw skipped (the row above is asserted)"
+            );
+            return;
+        }
+    };
+    let _env = ConverterEnv::set(&library);
+
+    let pixel_host = constant_pixel(THREE_EXPORT_CONSTANTS).expect("the constant pixel translates");
+    let pair = match convert_vertexless_pair(worker, "c30b-three-export", &vertex, &pixel_host) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("e2e verdict: case=8 samples=0 pixels=0/{PIXELS} first_failing_link=dxil");
+            eprintln!("e2e detail: case=8 the converter did not accept the DXIL: {error}");
+            return;
+        }
+    };
+    assert!(pair.map.is_empty(), "a vertexless pipeline binds no root parameter");
+
+    let derived = VertexLayout::from_dxil_container(&vertex.dxil)
+        .expect("a vertexless signature lays out as no attributes");
+    assert!(derived.attributes().is_empty(), "no fetched attribute");
+    let position_mask = output_row_mask(&vertex.dxil, 1);
+    assert_eq!(
+        position_mask,
+        Some(0xF),
+        "the console's three columns were widened to the four D3D links"
+    );
+
+    // SAFETY: this binary runs with --test-threads=1.
+    unsafe { std::env::set_var(trace::DRAW_TRACE_ENV, "1") };
+    trace::reset();
+    draw_probe::reset();
+
+    let transport = DirectMetalTransport::new().expect("Metal device should open");
+    let info = transport.device_info().expect("device info");
+    let target = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Rgba8Unorm)
+        .expect("colour target");
+    let target_id = transport
+        .register_render_target(&target)
+        .expect("register target");
+
+    let state = PipelineState {
+        color_formats: vec![TextureFormat::Rgba8Unorm],
+        depth_format: None,
+        fragment_entry: Some("main".to_string()),
+        vertex_layout: None,
+        rasterizer: Some(cull_none()),
+        ..PipelineState::default()
+    };
+    let abi = PipelineAbi::graphics(
+        Some(pair.vertex.layout.clone()),
+        Some(pair.pixel.layout.clone()),
+    )
+    .with_root_parameters(pair.map.clone());
+    register_pipeline(
+        &transport,
+        HANDLE_THREE_EXPORT,
+        &pair.vertex.metallib,
+        &pair.pixel.metallib,
+        state,
+        abi,
+    );
+
+    let (_index_page, index_id) = index_page(&transport, &[0u8, 0, 1, 0, 2, 0]);
+
+    let mut allocations = HashMap::new();
+    allocations.insert((ALLOC_TARGET_THREE_EXPORT, 1u32), VmBufferId(target_id.0));
+    allocations.insert((ALLOC_INDEX_THREE_EXPORT, 1u32), index_id);
+
+    let commands = vertexless_commands(
+        HANDLE_THREE_EXPORT,
+        ALLOC_TARGET_THREE_EXPORT,
+        ALLOC_INDEX_THREE_EXPORT,
+        EDGE,
+        EDGE,
+    );
+
+    reset_draw_visibility();
+    let (reply, stats) = transport
+        .submit_v3_with_stats(
+            &SubmissionV3 {
+                sequence: 2908,
+                list: None,
+                commands,
+            },
+            &allocations,
+        )
+        .expect("the three-channel pass must execute");
+    assert_eq!(reply.status, ReplyStatus::Ok, "submission status");
+    assert_eq!(stats.render_encoders, 1, "one render pass");
+    transport.wait_for_gpu().expect("GPU completion");
+
+    let pixels = transport
+        .read_render_target_rgba8(&target)
+        .expect("colour readback");
+    let drawn = pixels
+        .iter()
+        .filter(|pixel| **pixel == COLOUR_THREE_EXPORT)
+        .count();
+    let probe = probe(HANDLE_THREE_EXPORT);
+    let facts = vertexless_facts(
+        &vertex,
+        position_mask,
+        &pair,
+        derived.attributes().len(),
+        &probe,
+    );
+    let link = failing_link(probe.samples, drawn, PIXELS, &facts, "sv-position-w");
+
+    eprintln!(
+        "e2e verdict: case=8 samples={} pixels={drawn}/{PIXELS} first_failing_link={link}",
+        probe.samples
+    );
+    eprintln!(
+        "e2e detail: case=8 device={} covered={drawn}/{PIXELS} emitted_position_mask={position_mask:?} \
+         channels={channels:?} fill_one={:#06b} draws={} vertexless_draws={} vmvd_slots={} facts={facts:?}",
+        info.name_str(),
+        row.fill_one,
+        probe.draws,
+        probe.vertexless_draws,
+        probe.vmvd_slots,
+    );
+
+    assert_eq!(probe.draws, 1, "one traced indexed draw");
+    assert_eq!(
+        drawn, PIXELS,
+        "a three-channel clip position must cover every pixel through the completed w = 1.0; \
+         it covered {drawn} (first_failing_link={link})"
+    );
+    assert_eq!(
+        pixel_at(&pixels, 32, 32),
+        COLOUR_THREE_EXPORT,
+        "centre sample is drawn"
+    );
+
+    transport
+        .unregister_buffer(index_id)
+        .expect("unregister the index page");
 }

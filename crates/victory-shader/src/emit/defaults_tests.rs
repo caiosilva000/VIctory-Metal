@@ -24,6 +24,18 @@ const POSITION_ONLY: [u32; 3] = [0xF800_08CF, 0x0706_0504, 0xBF81_0000];
 /// registers the fetch shader never filled.
 const POSITION_FROM_V8: [u32; 3] = [0xF800_08CF, 0x0B0A_0908, 0xBF81_0000];
 
+/// `v_mov_b32 v6, v1` (a VGPR no instruction writes and no fetch fills),
+/// `v_and_b32 v6, -1, v6`, then `exp pos0, v4, v5, v6, v7 done`: `z` is a
+/// leftover one move and one mask away from where it was read, and nothing
+/// that produced it is a source.
+const LAUNDERED_LEFTOVER_POSITION: [u32; 5] = [
+    0x7E0C_0301, // v_mov_b32 v6, v1 (v1 is never written)
+    0x360C_0CC1, // v_and_b32 v6, -1, v6
+    0xF800_08CF, // exp pos0, v4, v5, v6, v7 done
+    0x0706_0504,
+    0xBF81_0000, // s_endpgm
+];
+
 /// `v_mov_b32 v4..v7, v0` (the vertex id) then `exp pos0, v4, v5, v6, v7
 /// done` and `s_endpgm`: the vertexless fullscreen shape, whose only input is
 /// the vertex id.
@@ -338,11 +350,12 @@ fn a_generic_reduced_row_fills_the_fourth_channel_with_zero() {
 }
 
 #[test]
-fn a_position_export_that_enables_no_fourth_channel_leaves_w_unwritten() {
-    // `exp pos0, v4, v5, v6 done`: the fourth channel is not enabled, so the
-    // store writes no w at all. The row says so (`unsourced`) instead of
-    // inventing the zero a leftover register read would produce, and nothing
-    // is refused: the console export leaves it unenabled too.
+fn a_position_export_that_enables_no_fourth_channel_stores_the_completed_one() {
+    // `exp pos0, v4, v5, v6 done`: the console export enables no fourth
+    // channel. Leaving it to the element's zero initialiser clipped every
+    // vertex of every draw, so the exporter stores the `1.0` D3D completes a
+    // clip position with, and the row names it the fill it is (`default`,
+    // `1.0`) rather than the program's value or an unsourced one.
     let lowered = lower_vertex(
         vec![position_record(0b1111)],
         vec![element("POSITION", 0, 0, 4)],
@@ -352,13 +365,48 @@ fn a_position_export_that_enables_no_fourth_channel_leaves_w_unwritten() {
     .expect("an export with no fourth channel lowers");
     assert_eq!(
         lowered.position_sources,
-        Some([Program, Program, Program, PositionSource::Unsourced])
+        Some([Program, Program, Program, Default])
     );
-    assert_eq!(lowered.position_fill_one, 0, "no channel is a fill");
-    assert_eq!(stored(&lowered, 3), None, "no store writes w");
+    assert_eq!(
+        lowered.position_fill_one,
+        0b1000,
+        "only the fourth channel is the completed 1.0"
+    );
     for col in 0..3 {
         assert_eq!(stored(&lowered, col), Some(None), "channel {col} is stored");
     }
+    assert_eq!(
+        stored(&lowered, 3),
+        Some(Some(ONE_F32)),
+        "w is stored as 1.0, never left at the zero initialiser"
+    );
+}
+
+#[test]
+fn a_leftover_carried_through_a_move_and_a_mask_is_still_unsourced() {
+    // `v_mov_b32 v6, v1` over a VGPR no instruction writes, then
+    // `v_and_b32 v6, -1, v6`: `z` is computed from nothing but the leftover,
+    // so the row names the channel `unsourced` instead of `program`. The
+    // translation still succeeds (the classification changes no register
+    // value), which is what keeps the row publishable — a silent zero is
+    // named, never laundered.
+    let lowered = lower_vertex(
+        vec![position_record(0b1111)],
+        vec![element("POSITION", 0, 0, 4)],
+        &LAUNDERED_LEFTOVER_POSITION,
+        8,
+    )
+    .expect("an export through a move of a leftover lowers");
+    assert_eq!(
+        lowered.position_sources,
+        Some([Program, Program, PositionSource::Unsourced, Program]),
+        "the channel the leak reaches is unsourced; the others are the program's"
+    );
+    assert_eq!(lowered.position_fill_one, 0, "no channel is a fill");
+    // The value is still stored (the register keeps its own bits): the row is
+    // the only thing that changed, so a receiver that refuses unsourced
+    // positions still sees where the value came from.
+    assert!(stored(&lowered, 2).is_some(), "z is still stored");
 }
 
 #[test]
