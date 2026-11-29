@@ -4344,6 +4344,30 @@ fn build_dxbc_container(parts: &[(victory_shader::FourCC, Vec<u8>)]) -> Vec<u8> 
     out
 }
 
+/// Whether an uploaded stage carries the translated root signature as its
+/// `RTS0` part.
+///
+/// Off by default. Boot #65 (Cycle 32) measured that a container whose only
+/// signature witness is our `RTS0` makes the converter reflect the constants
+/// block but **no root views**, so every root-view argument was refused
+/// (`plan-identity-undeclared`) and the guest submitted no draw at all. The
+/// declaration census still reports wire versus reflected counts with the
+/// witness off, so the reconciliation can continue on a boot that renders.
+/// Set `VICTORY_METAL_EMBED_RTS0=1` to reproduce the experiment.
+#[cfg(any(windows, test))]
+fn embed_signature_witness() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_METAL_EMBED_RTS0").is_ok_and(|value| value == "1")
+    });
+    *ON
+}
+
+/// The no-op form for builds that never upload a stage.
+#[cfg(not(any(windows, test)))]
+fn embed_signature_witness() -> bool {
+    false
+}
+
 /// `container` with its `RTS0` part replaced by `root_signature`.
 ///
 /// The converter takes the translated root signature from the DXIL container
@@ -4493,10 +4517,14 @@ fn register_with_host_translation(
     // emitter's containers have none. Embed the translated witness in every
     // uploaded stage, or the converter reflects no root-parameter declaration
     // and the host's constants parameter is absent (`declared_constants = 0`).
-    let stage_bytes: Vec<Vec<u8>> = programs
-        .iter()
-        .map(|program| embed_translated_root_signature(&program.dxil, details.root_signature))
-        .collect::<Result<_, _>>()?;
+    let stage_bytes: Vec<Vec<u8>> = if embed_signature_witness() {
+        programs
+            .iter()
+            .map(|program| embed_translated_root_signature(&program.dxil, details.root_signature))
+            .collect::<Result<_, _>>()?
+    } else {
+        programs.iter().map(|program| program.dxil.clone()).collect()
+    };
     let mut uploaded: Vec<(u8, String, &str)> = Vec::with_capacity(programs.len());
     for (program, bytes) in programs.iter().zip(&stage_bytes) {
         let file = upload_host_stage(&share, bytes)?;
@@ -4596,7 +4624,7 @@ fn register_with_details_inner(
         // root signature from the container, and an embedded one is the only
         // form a per-job conversion accepts.
         let embedded;
-        let compile_program = if details.root_signature.is_empty() {
+        let compile_program = if details.root_signature.is_empty() || !embed_signature_witness() {
             program
         } else {
             embedded = StageProgram {
