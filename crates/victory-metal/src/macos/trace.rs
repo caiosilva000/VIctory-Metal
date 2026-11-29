@@ -1891,6 +1891,7 @@ pub fn reset() {
     with_log(|log| *log = TraceLog::default());
     reset_work_trace();
     reset_stage_in();
+    reset_position_sources();
 }
 
 /// One attachment the tracer may sample.
@@ -4222,6 +4223,129 @@ pub fn reset_stage_in() {
     *log = StageInLog::default();
 }
 
+/// Pipelines whose clip-position provenance the census publishes.
+///
+/// Bounded independently of [`MAX_STAGE_IN_PIPELINES`]: four short words per
+/// row, so sixteen rows keep the member far under its cap while a boot still
+/// reads the position of every pipeline that drew.
+pub const MAX_POSITION_SOURCES: usize = 16;
+
+/// Hard cap on the serialised `position_sources` member.
+///
+/// [`MAX_POSITION_SOURCES`] rows of one id and four short words fit well
+/// inside it; [`PipelineCensus::position_sources_json`] trims at a row
+/// boundary and counts every trimmed row in `omitted`, so the member is
+/// always one valid object under the cap.
+pub const MAX_POSITION_SOURCES_JSON_BYTES: usize = 8 * 1024;
+
+/// The fixed word for a channel the program supplies
+/// ([`victory_shader::emit::PositionSource::Program`]).
+pub const POSITION_SOURCE_PROGRAM: &str = "program";
+
+/// The fixed word for a channel D3D's input assembler fills.
+pub const POSITION_SOURCE_DEFAULT: &str = "default";
+
+/// The fixed word for a channel nothing supplies.
+pub const POSITION_SOURCE_UNSOURCED: &str = "unsourced";
+
+/// One pipeline's clip-position provenance as telemetry publishes it.
+///
+/// Four fixed words and an id only: no register, shader byte or frame value
+/// reaches the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionSourcesRow {
+    /// Host pipeline handle the row belongs to.
+    pub pipeline_id: u64,
+    /// Per position channel (x, y, z, w), the fixed source word
+    /// ([`POSITION_SOURCE_PROGRAM`], [`POSITION_SOURCE_DEFAULT`] or
+    /// [`POSITION_SOURCE_UNSOURCED`]).
+    pub channels: [&'static str; 4],
+}
+
+impl PositionSourcesRow {
+    fn json_value(&self) -> String {
+        let channels = self
+            .channels
+            .iter()
+            .map(|word| format!("\"{word}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{\"pipeline_id\": {}, \"channels\": [{channels}]}}",
+            self.pipeline_id
+        )
+    }
+}
+
+/// The bounded per-pipeline position-provenance ledger.
+#[derive(Default)]
+struct PositionSourcesLog {
+    rows: Vec<PositionSourcesRow>,
+    /// Rows past [`MAX_POSITION_SOURCES`], counted not retained.
+    omitted: u64,
+}
+
+static POSITION_SOURCES_LOG: OnceLock<Mutex<PositionSourcesLog>> = OnceLock::new();
+
+fn position_sources_log() -> &'static Mutex<PositionSourcesLog> {
+    POSITION_SOURCES_LOG.get_or_init(|| Mutex::new(PositionSourcesLog::default()))
+}
+
+/// Records one graphics pipeline's clip-position provenance, replacing an
+/// earlier row for the same pipeline.
+///
+/// Always on and bounded to [`MAX_POSITION_SOURCES`] rows; it never allocates
+/// on a draw path (registration only) and never changes a registration
+/// decision. The words come from the translation
+/// ([`victory_shader::emit::PositionSource::word`]), so the publication and
+/// the lowering cannot drift apart.
+pub fn note_position_sources(
+    pipeline_id: u64,
+    channels: [victory_shader::emit::PositionSource; 4],
+) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let row = PositionSourcesRow {
+        pipeline_id,
+        channels: channels.map(|source| source.word()),
+    };
+    let mut log = position_sources_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(existing) = log
+        .rows
+        .iter_mut()
+        .find(|existing| existing.pipeline_id == pipeline_id)
+    {
+        *existing = row;
+        return;
+    }
+    if log.rows.len() >= MAX_POSITION_SOURCES {
+        log.omitted = log.omitted.saturating_add(1);
+        return;
+    }
+    log.rows.push(row);
+}
+
+/// One snapshot of the position-provenance ledger and its omission count.
+fn position_sources_snapshot() -> (Vec<PositionSourcesRow>, u64) {
+    let log = position_sources_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    (log.rows.clone(), log.omitted)
+}
+
+/// Clears the position-provenance ledger. Test-only seam, also used by
+/// [`reset`].
+#[doc(hidden)]
+pub fn reset_position_sources() {
+    let mut log = position_sources_log()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *log = PositionSourcesLog::default();
+}
+
 /// One pipeline's bounded census row.
 ///
 /// It names counts, the registered declared shape and (Cycle 27) the shared
@@ -4396,6 +4520,13 @@ pub struct PipelineCensus {
     /// Stage-in verdicts the ledger retained, whatever the pipeline later did.
     /// Published inside the `stage_in` member as `registered`.
     pub stage_in_registered: u64,
+    /// Cycle 28C: the clip-position provenance rows the ledger retained for
+    /// the pipelines this object publishes, and those it could not (past
+    /// [`MAX_POSITION_SOURCES`] or trimmed to fit). Published inside the
+    /// `position_sources` member.
+    pub position_sources: Vec<PositionSourcesRow>,
+    pub position_sources_omitted: u64,
+    pub position_sources_registered: u64,
     /// Retained rows, sorted by `pipeline_id`.
     pub entries: Vec<PipelineCensusEntry>,
 }
@@ -4465,9 +4596,10 @@ impl PipelineCensus {
                 .collect::<Vec<_>>()
                 .join(", ");
             let stage_in = self.stage_in_json(&retained[..keep]);
+            let position_sources = self.position_sources_json(&retained[..keep]);
             let json = format!(
                 "{{\"observed\": {}, \"omitted\": {omitted}, \"pipelines\": [{body}], \
-                 \"stage_in\": {stage_in}}}",
+                 \"stage_in\": {stage_in}, \"position_sources\": {position_sources}}}",
                 self.observed
             );
             if json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES || keep == 0 {
@@ -4533,6 +4665,69 @@ impl PipelineCensus {
                     .saturating_add((rows.len().saturating_sub(keep)) as u64),
             );
             if json.len() <= MAX_STAGE_IN_JSON_BYTES || keep == 0 {
+                return json;
+            }
+            keep -= 1;
+        }
+    }
+
+    /// The bounded `position_sources` member: one row per *drawing* pipeline
+    /// this object publishes whose translated vertex entry has a clip
+    /// position.
+    ///
+    /// `entries` is exactly the rows [`Self::json_value`] kept, so the member
+    /// never names a pipeline the object omits. Each channel carries one fixed
+    /// word; `default_by_channel` counts the fills per channel, so a boot reads
+    /// "w is a fill" off `default_by_channel[3]` without walking the rows.
+    fn position_sources_json(&self, entries: &[&PipelineCensusEntry]) -> String {
+        let published = |entry: &PipelineCensusEntry| {
+            entry.draws.saturating_add(entry.draw_indexed) > 0 || entry.rt_sampled
+        };
+        let rows: Vec<&PositionSourcesRow> = entries
+            .iter()
+            .filter(|entry| published(entry))
+            .filter_map(|entry| {
+                self.position_sources
+                    .iter()
+                    .find(|row| row.pipeline_id == entry.pipeline_id)
+            })
+            .collect();
+        let mut keep = rows.len();
+        loop {
+            let mut program = 0u64;
+            let mut default = 0u64;
+            let mut unsourced = 0u64;
+            let mut by_channel = [0u64; 4];
+            for row in &rows[..keep] {
+                for (channel, word) in row.channels.iter().enumerate() {
+                    match *word {
+                        POSITION_SOURCE_PROGRAM => program = program.saturating_add(1),
+                        POSITION_SOURCE_DEFAULT => {
+                            default = default.saturating_add(1);
+                            by_channel[channel] = by_channel[channel].saturating_add(1);
+                        }
+                        _ => unsourced = unsourced.saturating_add(1),
+                    }
+                }
+            }
+            let body = rows[..keep]
+                .iter()
+                .map(|row| row.json_value())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let json = format!(
+                "{{\"registered\": {}, \"rows\": {keep}, \"omitted\": {}, \
+                 \"program\": {program}, \"default\": {default}, \"unsourced\": {unsourced}, \
+                 \"default_by_channel\": [{}, {}, {}, {}], \"pipelines\": [{body}]}}",
+                self.position_sources_registered,
+                self.position_sources_omitted
+                    .saturating_add((rows.len().saturating_sub(keep)) as u64),
+                by_channel[0],
+                by_channel[1],
+                by_channel[2],
+                by_channel[3],
+            );
+            if json.len() <= MAX_POSITION_SOURCES_JSON_BYTES || keep == 0 {
                 return json;
             }
             keep -= 1;
@@ -4784,6 +4979,8 @@ pub fn pipeline_census() -> PipelineCensus {
     let probes = crate::macos::draw_probe::snapshot();
     let (stage_in_rows, stage_in_omitted) = stage_in_snapshot();
     let stage_in_registered = stage_in_rows.len() as u64;
+    let (position_rows, position_omitted) = position_sources_snapshot();
+    let position_registered = position_rows.len() as u64;
     let mut entries: Vec<PipelineCensusEntry> = scanned
         .into_iter()
         .map(|(pipeline_id, delta)| {
@@ -4828,6 +5025,9 @@ pub fn pipeline_census() -> PipelineCensus {
         omitted,
         stage_in_omitted,
         stage_in_registered,
+        position_sources: position_rows,
+        position_sources_omitted: position_omitted,
+        position_sources_registered: position_registered,
         entries,
     }
 }
@@ -9494,6 +9694,9 @@ mod pipeline_census_tests {
             omitted: 0,
             stage_in_omitted: 0,
             stage_in_registered: 0,
+            position_sources: Vec::new(),
+            position_sources_omitted: 0,
+            position_sources_registered: 0,
             entries,
         };
         let json = oversized.json_value();
@@ -9566,6 +9769,7 @@ mod draw_probe_publish_tests {
         reset_root_argument_census();
         reset_descriptor_table_refusal_census();
         reset_stage_in();
+        reset_position_sources();
     }
 
     /// A row noted through the shared contract appears in the evidence object
@@ -9853,6 +10057,120 @@ mod draw_probe_publish_tests {
                 MAX_STAGE_IN_PIPELINES, census.stage_in_omitted
             )),
             "the stage-in row cap and its omission count are published: {json}"
+        );
+        reset_censuses();
+        draw_probe::reset();
+    }
+
+    /// Cycle 28C: the census publishes one bounded `position_sources` member —
+    /// four fixed words per drawing pipeline — so a boot reads off that a
+    /// two-component position's `w` is a fill and not a program value.
+    #[test]
+    fn the_position_sources_member_is_bounded_fixed_words() {
+        use victory_shader::emit::PositionSource::{Default, Program, Unsourced};
+
+        reset_censuses();
+        draw_probe::reset();
+        note_pipeline_work(&indexed_draw(4));
+        note_pipeline_work(&indexed_draw(5));
+        note_pipeline_work(&indexed_draw(6));
+        note_refused_pipeline_work(&indexed_draw(6));
+        // The two-component position: x and y fetched, z and w filled.
+        note_position_sources(4, [Program, Program, Default, Default]);
+        // A position channel nothing supplies: x and y fetched, w unsourced.
+        note_position_sources(5, [Program, Program, Unsourced, Unsourced]);
+        // A pipeline whose only draw was refused is not a drawing pipeline.
+        note_position_sources(6, [Program, Program, Program, Program]);
+
+        let census = pipeline_census();
+        assert_eq!(census.position_sources_registered, 3);
+        let json = census.json_value();
+        assert!(json.contains("\"position_sources\": {"), "{json}");
+        assert!(json.contains("\"registered\": 3"), "{json}");
+        assert!(json.contains("\"rows\": 2"), "{json}");
+        assert!(
+            json.contains(
+                "\"pipeline_id\": 4, \"channels\": [\"program\", \"program\", \"default\", \
+                 \"default\"]"
+            ),
+            "{json}"
+        );
+        assert!(
+            !json.contains("\"pipeline_id\": 6, \"channels\""),
+            "a pipeline that never drew publishes no row: {json}"
+        );
+        // Two fills, both in channels 2 and 3 of the same row.
+        assert!(json.contains("\"default\": 2"), "{json}");
+        assert!(json.contains("\"unsourced\": 2"), "{json}");
+        assert!(
+            json.contains("\"default_by_channel\": [0, 0, 1, 1]"),
+            "the fourth channel is a fill in one of the two rows: {json}"
+        );
+        assert!(
+            json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        assert_eq!(
+            json.matches('{').count(),
+            json.matches('}').count(),
+            "balanced braces"
+        );
+        reset_censuses();
+        draw_probe::reset();
+    }
+
+    /// A row replaced for the same pipeline is published once, and a ledger
+    /// over its cap still publishes one valid, bounded member.
+    #[test]
+    fn the_position_sources_member_replaces_rows_and_stays_under_its_cap() {
+        use victory_shader::emit::PositionSource::{Default, Program};
+
+        reset_censuses();
+        draw_probe::reset();
+        note_pipeline_work(&indexed_draw(11));
+        note_position_sources(11, [Program, Program, Program, Program]);
+        note_position_sources(11, [Program, Program, Default, Default]);
+        let json = pipeline_census().json_value();
+        assert!(json.contains("\"rows\": 1"), "{json}");
+        assert_eq!(
+            json.matches("[\"program\", \"program\"").count(),
+            1,
+            "the later row replaces the earlier one: {json}"
+        );
+        assert!(
+            json.contains("\"channels\": [\"program\", \"program\", \"default\", \"default\"]"),
+            "{json}"
+        );
+
+        reset_censuses();
+        for pipeline_id in 1..=(MAX_POSITION_SOURCES as u64 + 4) {
+            note_pipeline_work(&indexed_draw(pipeline_id));
+            note_position_sources(pipeline_id, [Program, Program, Default, Default]);
+        }
+        let census = pipeline_census();
+        let json = census.json_value();
+        assert!(
+            json.len() <= MAX_PIPELINE_CENSUS_JSON_BYTES,
+            "{} bytes",
+            json.len()
+        );
+        assert_eq!(
+            json.matches('{').count(),
+            json.matches('}').count(),
+            "balanced braces"
+        );
+        assert_eq!(census.position_sources.len(), MAX_POSITION_SOURCES);
+        assert!(
+            census.position_sources_omitted > 0,
+            "a row past the ledger cap is counted, not dropped silently"
+        );
+        assert!(
+            json.contains(&format!(
+                "\"rows\": {}, \"omitted\": {}",
+                MAX_POSITION_SOURCES, census.position_sources_omitted
+            )),
+            "the row cap and its omission count are published: {json}"
         );
         reset_censuses();
         draw_probe::reset();

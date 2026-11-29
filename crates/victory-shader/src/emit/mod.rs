@@ -273,6 +273,8 @@ pub use root_signature::{
 };
 #[cfg(all(test, windows))]
 mod memory_tests;
+#[cfg(test)]
+mod defaults_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
@@ -296,6 +298,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use lower::{POSITION_CHANNEL_UNSOURCED, PositionSource};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
@@ -873,6 +876,16 @@ fn emit_pruned(
     options: Options,
     keep: Option<&lower::KeptOutputs>,
 ) -> Result<HostShader, ShaderError> {
+    emit_pruned_row(input, options, keep).map(|(shader, _)| shader)
+}
+
+/// [`emit_pruned`], with the clip position's per-channel provenance beside
+/// the translated payload ([`position_sources`]).
+fn emit_pruned_row(
+    input: &EmitInput<'_>,
+    options: Options,
+    keep: Option<&lower::KeptOutputs>,
+) -> Result<(HostShader, Option<[lower::PositionSource; 4]>), ShaderError> {
     // ADR-025a: refuse an unsound host-width pair before any work, so no
     // path (translate, translate_linked, emit) reaches the lowering with it.
     // `lower_pruned` repeats the check for direct lowering.
@@ -987,34 +1000,67 @@ fn emit_pruned(
         }
         l => l?,
     };
-    Ok(HostShader {
-        stage: native.stage,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        static_samplers: l
-            .samplers
-            .iter()
-            .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
-            .collect(),
-        samplers: l.samplers,
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_srv_bytes: l.root_srv_bytes,
-        memory: l.memory,
-        memory_writes: l.memory_writes,
-        view_addresses: l.view_addresses,
-        heap: l.heap,
-        heap_writes: l.heap_writes,
-        view_marks: l.view_marks,
-    })
+    Ok((
+        HostShader {
+            stage: native.stage,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: l
+                .samplers
+                .iter()
+                .enumerate()
+                .map(|(n, &w)| {
+                    let mut s = StaticSampler::from_words(w);
+                    if l.cmp_samplers >> n & 1 != 0 {
+                        s.filter |= 0x80;
+                    }
+                    s
+                })
+                .collect(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_srv_bytes: l.root_srv_bytes,
+            memory: l.memory,
+            memory_writes: l.memory_writes,
+            view_addresses: l.view_addresses,
+            heap: l.heap,
+            heap_writes: l.heap_writes,
+            view_marks: l.view_marks,
+        },
+        l.position_sources,
+    ))
+}
+
+/// The clip position's per-channel provenance in a translated vertex
+/// container: for each of its four channels, whether the program supplies it,
+/// whether D3D's input assembler fills it, or whether nothing does
+/// ([`lower::PositionSource`]).
+///
+/// `None` for a container that is not a vertex program, or one whose program
+/// exports no clip position. It re-runs the translation, so a caller publishes
+/// it from a container it already keeps rather than on a draw path.
+pub fn position_sources(
+    container: &[u8],
+) -> Result<Option<[lower::PositionSource; 4]>, ShaderError> {
+    let prep = prepare(container)?;
+    if prep.native.stage != HwStage::Vs {
+        return Ok(None);
+    }
+    let (_, row) = emit_pruned_row(
+        &EmitInput {
+            c: &prep.c,
+            native: &prep.native,
+            p: &prep.p,
+            st: &prep.st,
+            io: &prep.io,
+            res: &prep.res,
+        },
+        Options::default(),
+        None,
+    )?;
+    Ok(row)
 }
 
 /// The rows of an `ISG1`/`OSG1` part.

@@ -635,6 +635,52 @@ impl Module {
         self.written_call_blocks(name).len()
     }
 
+    /// The arguments (after the `dx.op` opcode) of every call of `name` that
+    /// [`Module::write`] writes, each with the constant value it holds: a
+    /// constant, or one a bitcast, truncation or integer extension converts.
+    /// `None` for a value the program computes, for structural tests.
+    #[cfg(test)]
+    pub fn written_call_args(&self, name: &str) -> Vec<Vec<Option<i64>>> {
+        let plan = self.plan();
+        let mut calls = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if !plan.live[i as usize] || self.funcs[*f as usize].name != name {
+                    continue;
+                }
+                let folded = args
+                    .iter()
+                    .skip(1)
+                    .map(|&a| self.folded_int_value(a))
+                    .collect();
+                calls.push(folded);
+            }
+        }
+        calls
+    }
+
+    /// The constant `v` holds, following the conversions a fill's value takes
+    /// on its way to a store.
+    #[cfg(test)]
+    fn folded_int_value(&self, v: V) -> Option<i64> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => Some(x),
+                _ => None,
+            },
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast | Cast::Trunc | Cast::ZExt | Cast::SExt, x) => {
+                    self.folded_int_value(*x)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The blocks, instructions (phis included) and conditional branches
     /// [`Module::write`] writes.
     #[cfg(test)]

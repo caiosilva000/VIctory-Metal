@@ -31,6 +31,40 @@ use mesh::{pack_rows, prune_signature, row_order};
 
 type Why = &'static str;
 
+/// Where one channel of a vertex program's clip position comes from.
+///
+/// D3D's input assembler fills the components a vertex format does not
+/// supply, so an exported position is not always four program values: a boot
+/// that sees an all-zero `w` needs to know whether the program wrote it or
+/// nothing did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionSource {
+    /// The program computes the channel, or its stage-in element supplies it.
+    Program,
+    /// The fetched format supplies no value for it: D3D's input assembler
+    /// fills it (`0.0`, and `1.0` for the clip position's fourth channel).
+    Default,
+    /// Nothing supplies it and no fill applies: the program reads a register
+    /// no instruction writes and no input loads. The export refuses it by
+    /// name ([`POSITION_CHANNEL_UNSOURCED`]) instead of storing `0.0`.
+    Unsourced,
+}
+
+impl PositionSource {
+    /// The fixed word the change that feeds telemetry publishes.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::Default => "default",
+            Self::Unsourced => "unsourced",
+        }
+    }
+}
+
+/// The fixed word a clip position channel with no source at all is refused
+/// with.
+pub const POSITION_CHANNEL_UNSOURCED: &str = "position-channel-unsourced";
+
 #[derive(Debug, Clone, Copy)]
 enum Val {
     I32(V),
@@ -61,6 +95,10 @@ pub(crate) struct Shape {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    /// The clip position's per-channel provenance, when a vertex program
+    /// exports one: what the program supplies, what D3D's input assembler
+    /// fills, and what nothing supplies ([`PositionSource`]).
+    pub position_sources: Option<[PositionSource; 4]>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -124,6 +162,11 @@ pub(crate) struct Lowered {
     /// title-memory page table, one entry per load.
     #[cfg(test)]
     pub raw_loads: [Vec<usize>; 2],
+    /// The written `storeOutput` calls as (output element, channel, the
+    /// constant the stored channel holds): a channel the program computes
+    /// has none. Structural tests of the stage-in fills read it.
+    #[cfg(test)]
+    pub stores: Vec<(u32, u8, Option<i64>)>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -325,6 +368,16 @@ struct Lower<'a> {
     scalar: Map<Site, Address>,
     exports: Map<Site, &'a Export>,
     interps: Map<Site, &'a Interp>,
+    /// Per input value: whether the program or D3D's fill supplies it
+    /// ([`PositionSource`]).
+    io_provenance: Map<Value, PositionSource>,
+    /// Input registers no instruction writes and no stage-in input loads:
+    /// their reads are hardware leftovers, not program values.
+    unsourced: Set<Value>,
+    /// The clip position's per-channel provenance over the exports lowered so
+    /// far, and whether one was exported at all.
+    position_sources: [PositionSource; 4],
+    has_position: bool,
     /// The lists of `x.res.waterfall` as sets: they are tested for every
     /// VALU instruction, and a bindless shader has hundreds of compares.
     waterfall_compares: Set<Site>,
@@ -1021,6 +1074,21 @@ impl<'a> Lower<'a> {
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
+            io_provenance: x
+                .io
+                .inputs
+                .iter()
+                .map(|&(v, input)| {
+                    let source = match input {
+                        Input::StageDefault { .. } => PositionSource::Default,
+                        _ => PositionSource::Program,
+                    };
+                    (v, source)
+                })
+                .collect(),
+            unsourced: Set::default(),
+            position_sources: [PositionSource::Unsourced; 4],
+            has_position: false,
             waterfall_compares: x.res.waterfall.compares.iter().copied().collect(),
             waterfall_reads: x.res.waterfall.reads.iter().copied().collect(),
             waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
@@ -1799,7 +1867,21 @@ impl<'a> Lower<'a> {
             };
             [m.written_call_blocks(name), table]
         };
+        #[cfg(test)]
+        let stores = self
+            .s
+            .m
+            .written_call_args("dx.op.storeOutput.f32")
+            .into_iter()
+            .filter_map(|args| {
+                // storeOutput(opcode, outputID, row, column, value)
+                let element = u32::try_from(args.first().copied().flatten()?).ok()?;
+                let col = u8::try_from(args.get(2).copied().flatten()?).ok()?;
+                Some((element, col, args.get(3).copied().flatten()))
+            })
+            .collect();
         Ok(Lowered {
+            position_sources: self.has_position.then_some(self.position_sources),
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -1855,6 +1937,8 @@ impl<'a> Lower<'a> {
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             raw_loads,
+            #[cfg(test)]
+            stores,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -1911,7 +1995,13 @@ impl<'a> Lower<'a> {
                     Some(&input) => self.input(input),
                     // Registers no one set read as zero (the validator
                     // refuses reads of undef).
-                    None => Val::I32(self.s.m.i32(0)),
+                    None => {
+                        // No instruction writes it and no input loads it: its
+                        // value is a leftover of the hardware, not a source
+                        // (`PositionSource::Unsourced`).
+                        self.unsourced.insert(v);
+                        Val::I32(self.s.m.i32(0))
+                    }
                 },
             };
             self.vals.insert(v, val);
@@ -1975,6 +2065,18 @@ impl<'a> Lower<'a> {
             Input::Attribute { row, channel } => {
                 return match self.find_input(row, channel) {
                     Some((id, col)) => self.load_input(id, col),
+                    None => Val::Missing("a vertex input the signature lacks"),
+                };
+            }
+            Input::StageDefault { row, channel, one } => {
+                return match self.find_input(row, channel) {
+                    // The row's element must still declare the channel: a read
+                    // of one past its width keeps the refusal above.
+                    Some((id, _)) if !self.s.inputs[id].half => {
+                        let comp = self.s.inputs[id].comp;
+                        self.stage_default(comp, one)
+                    }
+                    Some(_) => Val::Missing("a 16-bit input"),
                     None => Val::Missing("a vertex input the signature lacks"),
                 };
             }
@@ -2119,6 +2221,22 @@ impl<'a> Lower<'a> {
         } else {
             Val::I32(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32))
         }
+    }
+
+    /// D3D's input-assembler fill for a channel the fetched format does not
+    /// supply: `0` of the element's own type, and `1.0` for the clip
+    /// position's fourth channel (the fill is per channel, so a `w` the
+    /// program asks for on any other element stays `0`).
+    fn stage_default(&mut self, comp: u8, one: bool) -> Val {
+        // A float channel is carried as its bit pattern, as `loadInput`
+        // gives it: `1.0f` is 0x3f80_0000.
+        let bits = match (comp, one) {
+            (9, true) => 0x3f80_0000,
+            (9, false) => 0,
+            (_, true) => 1,
+            (_, false) => 0,
+        };
+        Val::I32(self.s.m.i32(bits))
     }
 
     /// The DXIL form of an IR value.
@@ -11132,6 +11250,45 @@ impl<'a> Lower<'a> {
             .unwrap_or(row)
     }
 
+    /// Records the provenance of the clip position's four channels and
+    /// refuses one no source supplies.
+    ///
+    /// A channel the export enables is one of three things: a value the program
+    /// computes or a stage-in element supplies
+    /// ([`PositionSource::Program`]), the input assembler's fill for a channel
+    /// the fetched format omits ([`PositionSource::Default`]), or a register no
+    /// instruction writes and no input loads — which the hardware leaves at
+    /// whatever the last wave had, so storing `0.0` there would be an invention
+    /// (refused as [`POSITION_CHANNEL_UNSOURCED`]).
+    fn note_position(&mut self, e: &Export) -> Result<(), Why> {
+        for ch in 0..4usize {
+            let source = match e.values[ch] {
+                Some(v) => match self.io_provenance.get(&v) {
+                    Some(&source) => source,
+                    None if self.unsourced.contains(&v) => return Err(POSITION_CHANNEL_UNSOURCED),
+                    // An instruction wrote it (or a constant did): the program
+                    // supplies the channel.
+                    None => PositionSource::Program,
+                },
+                // The export enables no channel: the store writes none, so
+                // this is the row's answer, not a refusal (as before).
+                None => PositionSource::Unsourced,
+            };
+            let slot = &mut self.position_sources[ch];
+            *slot = match (*slot, source) {
+                (PositionSource::Program, _) | (_, PositionSource::Program) => {
+                    PositionSource::Program
+                }
+                (PositionSource::Default, _) | (_, PositionSource::Default) => {
+                    PositionSource::Default
+                }
+                _ => PositionSource::Unsourced,
+            };
+        }
+        self.has_position = true;
+        Ok(())
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -11160,6 +11317,13 @@ impl<'a> Lower<'a> {
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
+        }
+        // A vertex program's clip position: record which channels the program
+        // supplies and which the input assembler fills, and refuse a channel
+        // nothing supplies (`position-channel-unsourced`) instead of storing
+        // the zero such a read produced.
+        if !self.s.pixel && !mesh && e.target == Target::Position(0) {
+            self.note_position(&e)?;
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
