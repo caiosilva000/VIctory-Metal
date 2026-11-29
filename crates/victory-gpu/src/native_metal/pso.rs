@@ -884,6 +884,123 @@ static PS_TRANSLATION_STATS: Mutex<PsTranslationStatsLog> = Mutex::new(PsTransla
     unavailable: 0,
 });
 
+/// One stage's bind metadata, taken from the same artifact its translation row
+/// states: the `HostShader` fields the root signature is built from.
+///
+/// Cycle 32: the direct answer to "did `p3`/`p5`/`p6` declare user-data dwords
+/// at all?", which the root-constants census cannot answer on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindFactsRow {
+    pipeline_id: u64,
+    stage: &'static str,
+    user_data_dwords: u32,
+    root_cbvs: Vec<u8>,
+    root_srvs: Vec<u8>,
+    root_uavs: Vec<u8>,
+    memory: bool,
+    memory_writes: bool,
+}
+
+impl BindFactsRow {
+    /// The row's fixed JSON shape. Slot lists are bounded to eight entries plus
+    /// a remainder count, so one row is a few dozen bytes.
+    fn json(&self) -> String {
+        fn slots(indices: &[u8]) -> String {
+            let mut out = String::from("[");
+            for (n, index) in indices.iter().take(8).enumerate() {
+                if n > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&index.to_string());
+            }
+            if indices.len() > 8 {
+                out.push_str(&format!(", \"+{}\"", indices.len() - 8));
+            }
+            out.push(']');
+            out
+        }
+        format!(
+            "{{\"pipeline_id\": {}, \"stage\": \"{}\", \"user_data_dwords\": {}, \
+             \"root_cbvs\": {}, \"root_srvs\": {}, \"root_uavs\": {}, \
+             \"memory\": {}, \"memory_writes\": {}}}",
+            self.pipeline_id,
+            self.stage,
+            self.user_data_dwords,
+            slots(&self.root_cbvs),
+            slots(&self.root_srvs),
+            slots(&self.root_uavs),
+            u8::from(self.memory),
+            u8::from(self.memory_writes),
+        )
+    }
+}
+
+/// Most bind-metadata rows the census retains (one per stage per pipeline).
+const MAX_BIND_FACTS: usize = 16;
+
+/// Byte budget of the rendered `pipeline_bind_facts` member.
+const MAX_BIND_FACTS_JSON_BYTES: usize = 1024;
+
+/// The bounded per-stage bind-metadata ledger.
+static BIND_FACTS: Mutex<Vec<BindFactsRow>> = Mutex::new(Vec::new());
+
+/// Records one stage's bind metadata beside its translation row: replaces the
+/// row for the same `(pipeline, stage)`, so a retried registration never
+/// duplicates output.
+fn publish_bind_facts(
+    pipeline_id: u64,
+    facts: &crate::pipeline::census::StageTranslation,
+) {
+    if pipeline_id == 0 {
+        return;
+    }
+    let row = BindFactsRow {
+        pipeline_id,
+        stage: facts.stage,
+        user_data_dwords: facts.bind.user_data_dwords,
+        root_cbvs: facts.bind.root_cbvs.clone(),
+        root_srvs: facts.bind.root_srvs.clone(),
+        root_uavs: facts.bind.root_uavs.clone(),
+        memory: facts.bind.memory,
+        memory_writes: facts.bind.memory_writes,
+    };
+    let mut rows = BIND_FACTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = rows
+        .iter_mut()
+        .find(|known| known.pipeline_id == pipeline_id && known.stage == row.stage)
+    {
+        *existing = row;
+    } else if rows.len() < MAX_BIND_FACTS {
+        rows.push(row);
+    }
+}
+
+/// The `pipeline_bind_facts` census member: bounded rows, whole rows while they
+/// fit the budget.
+fn bind_facts_json() -> String {
+    let rows = BIND_FACTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut out = String::from("[");
+    let mut rendered = 0usize;
+    for row in rows.iter() {
+        let piece = row.json();
+        let separator = if rendered > 0 { 2 } else { 0 };
+        if out.len() + separator + piece.len() + 1 > MAX_BIND_FACTS_JSON_BYTES {
+            break;
+        }
+        if rendered > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&piece);
+        rendered += 1;
+    }
+    out.push(']');
+    out
+}
+
 /// The vertex summary stage selection computed for one console payload, or the
 /// named class of the seam that refused it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1159,8 +1276,31 @@ fn remembered_translation(selected: &[u8], stage: PipelineStage) -> Option<Stage
 #[cfg(any(windows, test))]
 fn record_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
     for program in programs {
+        // Cycle 32: prefer the facts the emit path computed where the decoded
+        // program was still in memory. It is the only seam that can state a
+        // vertex program (the console stage envelope is not a container), and
+        // it carries the bind metadata the root signature was built from, so
+        // the row answers "did this stage declare user-data dwords at all?".
+        let emitted = crate::pipeline::census::translation_of(&program.dxil);
         match program.stage {
             PipelineStage::Vertex => {
+                if let Some(facts) = emitted.as_ref().filter(|facts| facts.stage == "vs") {
+                    publish_bind_facts(pipeline_id, facts);
+                    let outcome = match &facts.stats {
+                        Ok(stats) => VsTranslationOutcome {
+                            summary: Some(stats.stage_line(facts.source)),
+                            clip: stats.clip_eval,
+                            unavailable: None,
+                        },
+                        Err(reason) => VsTranslationOutcome {
+                            summary: None,
+                            clip: None,
+                            unavailable: Some(reason.name()),
+                        },
+                    };
+                    publish_vs_translation_stats(pipeline_id, outcome);
+                    continue;
+                }
                 let outcome = match remembered_translation(&program.dxil, program.stage) {
                     Some(StageTranslation::Vertex(outcome)) => outcome,
                     _ => VsTranslationOutcome::of(&program.dxil),
@@ -1168,6 +1308,21 @@ fn record_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
                 publish_vs_translation_stats(pipeline_id, outcome);
             }
             PipelineStage::Pixel => {
+                if let Some(facts) = emitted.as_ref().filter(|facts| facts.stage == "ps") {
+                    publish_bind_facts(pipeline_id, facts);
+                    let outcome = match &facts.stats {
+                        Ok(stats) => PsTranslationOutcome {
+                            stats: Some(pixel_stats(stats, facts.source)),
+                            unavailable: None,
+                        },
+                        Err(reason) => PsTranslationOutcome {
+                            stats: None,
+                            unavailable: Some(reason.name()),
+                        },
+                    };
+                    publish_ps_translation_stats(pipeline_id, outcome);
+                    continue;
+                }
                 let outcome = match remembered_translation(&program.dxil, program.stage) {
                     Some(StageTranslation::Pixel(outcome)) => outcome,
                     _ => PsTranslationOutcome::of(&program.dxil),
@@ -1176,6 +1331,25 @@ fn record_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
             }
             _ => {}
         }
+    }
+}
+
+/// The pixel counters one emit-path translation states, in the shape the
+/// existing per-pipeline row publishes.
+fn pixel_stats(
+    stats: &victory_shader::emit::TranslationStats,
+    source: victory_shader::emit::StatsSource,
+) -> PsTranslationStats {
+    PsTranslationStats {
+        source: source.name(),
+        instruction_count: stats.instruction_count,
+        unimplemented_op_count: stats.unimplemented_op_count,
+        zero_stub_reads: stats.zero_stub_reads,
+        exp_mrt0_compr: stats.exp_mrt0_compr,
+        exp_mrt0_mask: stats.exp_mrt0_en_mask,
+        reads_texture_count: stats.reads_texture_count,
+        reads_interp_count: stats.reads_interp_count,
+        reads_smem_count: stats.reads_smem_count,
     }
 }
 
@@ -1373,6 +1547,10 @@ impl PipelineCensusSnapshot {
                     .unwrap_or(u64::MAX)
             ),
         ));
+        // Cycle 32: the bind metadata of the same artifacts, so one census line
+        // answers whether a geometry pipeline declared user-data dwords (the
+        // root-constants input) rather than only how many writes were dropped.
+        text.push_str(&format!(" pipeline_bind_facts={}", bind_facts_json()));
         text
     }
 }
