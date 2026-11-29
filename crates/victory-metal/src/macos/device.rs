@@ -22,7 +22,7 @@ use crate::macos::msc::{self, MscUavDispatch};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::registry::{
     PipelineKey, PipelineRegistry, PipelineStage, RegistryError, StageLibrary, TextureDesc,
-    TextureFormat, TextureRegistry, TextureSubresource, TextureViewKind,
+    TextureRegistry, TextureSubresource, TextureViewKind,
 };
 use crate::macos::render::{
     GraphicsPipeline, IndexType, LoadAction, MTL_BARRIER_SCOPE_BUFFERS, MTL_BARRIER_SCOPE_TEXTURES,
@@ -8180,6 +8180,359 @@ pub fn root_argument_refusals() -> root_refusal_census::RootArgumentRefusals {
     root_refusal_census::snapshot()
 }
 
+/// Per-drawing-pipeline compatibility between the pipeline a draw binds and the
+/// render pass it is encoded into.
+///
+/// A `MTLRenderPipelineState` is built for one raster sample count and one set
+/// of attachment pixel formats. Encoding a draw into a pass with a different
+/// sample count or format cannot produce fragments, and on some hosts it is
+/// dropped without a named error. Boot telemetry published every rasterizer
+/// input a draw uses except this pair, so this always-on, bounded ledger
+/// records, per wire pipeline id, the pipeline's
+/// `MTLRenderPipelineDescriptor.rasterSampleCount`, its colour attachment pixel
+/// formats and depth format, the pass's corresponding facts, and one classified
+/// word. A pair that provably cannot rasterize is refused by name before any
+/// draw is encoded.
+///
+/// All values are host-side numbers (`MTLPixelFormat` values, sample counts) and
+/// fixed words: no guest name, path or payload. The ledger is bounded to
+/// [`MAX_PIPELINES`](pipeline_pass_census::MAX_PIPELINES) rows; a pipeline past
+/// the cap is counted, never silently dropped.
+pub(crate) mod pipeline_pass_census {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    /// The pipeline and pass agree; the draw can rasterize.
+    pub(crate) const COMPATIBLE: &str = "compatible";
+    /// The pipeline's raster sample count cannot serve the pass.
+    pub(crate) const SAMPLE_COUNT_MISMATCH: &str = "sample-count-mismatch";
+    /// The pipeline's colour attachment formats do not match the pass.
+    pub(crate) const COLOR_FORMAT_MISMATCH: &str = "color-format-mismatch";
+    /// The pipeline's depth attachment format does not match the pass.
+    pub(crate) const DEPTH_FORMAT_MISMATCH: &str = "depth-format-mismatch";
+    /// The facts could not be read; never treated as compatible.
+    pub(crate) const UNKNOWN: &str = "unknown";
+
+    /// Bounded rows this ledger retains.
+    pub(crate) const MAX_PIPELINES: usize = 16;
+    /// Colour formats published per pipeline; matches the Metal maximum.
+    pub(crate) const MAX_COLOR_FORMATS: usize = 8;
+    /// Stable refusal words. A refusal is a named reason, never guest text.
+    pub(crate) const REFUSAL_SAMPLE_COUNT: &str = "pipeline/pass sample-count-mismatch";
+    pub(crate) const REFUSAL_COLOR_FORMAT: &str = "pipeline/pass color-format-mismatch";
+    pub(crate) const REFUSAL_DEPTH_FORMAT: &str = "pipeline/pass depth-format-mismatch";
+    pub(crate) const REFUSAL_UNKNOWN: &str = "pipeline/pass compatibility-unknown";
+    /// Distinct rows whose first observation is logged to stderr.
+    const NOTES: usize = 8;
+
+    /// How one pipeline/pass pair is classified.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Class {
+        /// The pair can rasterize.
+        Compatible,
+        /// The pipeline was created for another raster sample count.
+        SampleCountMismatch,
+        /// The colour attachment formats differ.
+        ColorFormatMismatch,
+        /// The depth attachment formats differ.
+        DepthFormatMismatch,
+        /// A fact was missing or unreadable.
+        Unknown,
+    }
+
+    impl Class {
+        /// The fixed telemetry word.
+        pub(crate) fn word(self) -> &'static str {
+            match self {
+                Class::Compatible => COMPATIBLE,
+                Class::SampleCountMismatch => SAMPLE_COUNT_MISMATCH,
+                Class::ColorFormatMismatch => COLOR_FORMAT_MISMATCH,
+                Class::DepthFormatMismatch => DEPTH_FORMAT_MISMATCH,
+                Class::Unknown => UNKNOWN,
+            }
+        }
+
+        /// The named refusal word, or `None` when the pair is compatible.
+        pub(crate) fn refusal(self) -> Option<&'static str> {
+            match self {
+                Class::Compatible => None,
+                Class::SampleCountMismatch => Some(REFUSAL_SAMPLE_COUNT),
+                Class::ColorFormatMismatch => Some(REFUSAL_COLOR_FORMAT),
+                Class::DepthFormatMismatch => Some(REFUSAL_DEPTH_FORMAT),
+                Class::Unknown => Some(REFUSAL_UNKNOWN),
+            }
+        }
+    }
+
+    /// One published compatibility row.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Row {
+        /// Wire pipeline handle the draw named.
+        pub pipeline_id: u64,
+        /// `MTLRenderPipelineDescriptor.rasterSampleCount` the state was built
+        /// from (`0` for a compute pipeline; never selected as a draw).
+        pub pipeline_raster_sample_count: u32,
+        /// Colour attachment pixel formats, in slot order.
+        pub pipeline_color_formats: Vec<u32>,
+        /// Depth attachment pixel format, `0` when the pipeline declares none.
+        pub pipeline_depth_format: u32,
+        /// Raster sample count of the pass the draw was encoded into.
+        pub pass_raster_sample_count: u32,
+        /// Colour attachment pixel formats of that pass.
+        pub pass_color_formats: Vec<u32>,
+        /// Depth attachment pixel format of that pass, `0` when absent.
+        pub pass_depth_format: u32,
+        /// Classification word.
+        pub compatibility: &'static str,
+        /// Selections of this pipeline in a render pass.
+        pub selections: u64,
+        /// Draws encoded under it.
+        pub draws: u64,
+        /// Selections refused because the pair could not rasterize.
+        pub refused_selections: u64,
+    }
+
+    /// Process-wide rows plus the count that did not fit.
+    #[derive(Default)]
+    struct Ledger {
+        rows: Vec<Row>,
+        omitted: u64,
+    }
+
+    static LEDGER: OnceLock<Mutex<Ledger>> = OnceLock::new();
+    static FIRST_OBSERVATIONS: AtomicU64 = AtomicU64::new(0);
+
+    fn ledger() -> &'static Mutex<Ledger> {
+        LEDGER.get_or_init(|| Mutex::new(Ledger::default()))
+    }
+
+    /// Classifies one pipeline/pass pair from its numeric facts.
+    ///
+    /// Sample count is checked first: no attachment format can compensate for a
+    /// pipeline that rasterizes a different number of samples. Colour slots are
+    /// compared in order, then depth (`0` means "no depth attachment").
+    /// `Unknown` is returned when a required fact is missing rather than
+    /// assuming compatibility.
+    pub(crate) fn classify(
+        pipeline_sample_count: u32,
+        pipeline_colors: &[u32],
+        pipeline_depth: u32,
+        pass_sample_count: u32,
+        pass_colors: &[u32],
+        pass_depth: u32,
+    ) -> Class {
+        if pipeline_sample_count == 0
+            || pass_sample_count == 0
+            || pipeline_colors.is_empty()
+            || pass_colors.is_empty()
+        {
+            return Class::Unknown;
+        }
+        if pipeline_sample_count != pass_sample_count {
+            return Class::SampleCountMismatch;
+        }
+        if pipeline_colors != pass_colors {
+            return Class::ColorFormatMismatch;
+        }
+        if pipeline_depth != pass_depth {
+            return Class::DepthFormatMismatch;
+        }
+        Class::Compatible
+    }
+
+    /// Records one pipeline selection and returns its classification.
+    ///
+    /// Facts are stored bounded ([`MAX_COLOR_FORMATS`] slots). A pair past
+    /// [`MAX_PIPELINES`] is counted in `omitted`; the refusal decision is still
+    /// returned, so the bound never weakens validation.
+    pub(crate) fn note(
+        pipeline_id: u64,
+        pipeline_sample_count: u32,
+        pipeline_colors: &[u32],
+        pipeline_depth: u32,
+        pass_sample_count: u32,
+        pass_colors: &[u32],
+        pass_depth: u32,
+    ) -> Class {
+        let class = classify(
+            pipeline_sample_count,
+            pipeline_colors,
+            pipeline_depth,
+            pass_sample_count,
+            pass_colors,
+            pass_depth,
+        );
+        if pipeline_id == 0 {
+            return class;
+        }
+        let mut ledger = ledger().lock().unwrap_or_else(|poison| poison.into_inner());
+        match ledger
+            .rows
+            .iter_mut()
+            .find(|row| row.pipeline_id == pipeline_id)
+        {
+            Some(row) => {
+                // The latest pass is the one a following draw uses; keep its
+                // facts, and accumulate how often the pipeline was selected.
+                // Rewriting a stored format list is skipped while it is
+                // unchanged, so the per-pipeline-bind path does not allocate.
+                if row.pipeline_raster_sample_count != pipeline_sample_count
+                    || row.pipeline_color_formats.as_slice() != pipeline_colors
+                    || row.pipeline_depth_format != pipeline_depth
+                    || row.pass_raster_sample_count != pass_sample_count
+                    || row.pass_color_formats.as_slice() != pass_colors
+                    || row.pass_depth_format != pass_depth
+                {
+                    row.pipeline_raster_sample_count = pipeline_sample_count;
+                    if row.pipeline_color_formats.as_slice() != pipeline_colors {
+                        row.pipeline_color_formats = bounded_formats(pipeline_colors);
+                    }
+                    row.pipeline_depth_format = pipeline_depth;
+                    row.pass_raster_sample_count = pass_sample_count;
+                    if row.pass_color_formats.as_slice() != pass_colors {
+                        row.pass_color_formats = bounded_formats(pass_colors);
+                    }
+                    row.pass_depth_format = pass_depth;
+                }
+                row.compatibility = class.word();
+                row.selections = row.selections.saturating_add(1);
+                row.refused_selections = row.refused_selections.saturating_add(u64::from(
+                    class != Class::Compatible,
+                ));
+            }
+            None => {
+                if ledger.rows.len() >= MAX_PIPELINES {
+                    ledger.omitted = ledger.omitted.saturating_add(1);
+                } else {
+                    let next = Row {
+                        pipeline_id,
+                        pipeline_raster_sample_count: pipeline_sample_count,
+                        pipeline_color_formats: bounded_formats(pipeline_colors),
+                        pipeline_depth_format: pipeline_depth,
+                        pass_raster_sample_count: pass_sample_count,
+                        pass_color_formats: bounded_formats(pass_colors),
+                        pass_depth_format: pass_depth,
+                        compatibility: class.word(),
+                        selections: 1,
+                        draws: 0,
+                        refused_selections: u64::from(class != Class::Compatible),
+                    };
+                    let count = FIRST_OBSERVATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+                    // Bounded stderr so a boot log carries the pair even when
+                    // the telemetry writer is not wired. Numbers and one word.
+                    if count as usize <= NOTES {
+                        eprintln!(
+                            "victory-metal-host: pipeline_pass pipeline={pipeline_id} \
+                             pipeline_samples={pipeline_sample_count} \
+                             pipeline_colors={:?} pipeline_depth={pipeline_depth} \
+                             pass_samples={pass_sample_count} pass_colors={:?} \
+                             pass_depth={pass_depth} compatibility={}",
+                            next.pipeline_color_formats,
+                            next.pass_color_formats,
+                            class.word(),
+                        );
+                    }
+                    ledger.rows.push(next);
+                }
+            }
+        }
+        class
+    }
+
+    /// Counts one draw encoded under `pipeline_id`.
+    pub(crate) fn note_draw(pipeline_id: u64) {
+        if pipeline_id == 0 {
+            return;
+        }
+        let mut ledger = ledger().lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(row) = ledger
+            .rows
+            .iter_mut()
+            .find(|row| row.pipeline_id == pipeline_id)
+        {
+            row.draws = row.draws.saturating_add(1);
+        }
+    }
+
+    fn bounded_formats(formats: &[u32]) -> Vec<u32> {
+        formats.iter().take(MAX_COLOR_FORMATS).copied().collect()
+    }
+
+    /// Retained rows, sorted by pipeline id.
+    pub(crate) fn snapshot() -> (Vec<Row>, u64) {
+        let mut ledger = ledger().lock().unwrap_or_else(|poison| poison.into_inner());
+        ledger.rows.sort_by_key(|row| row.pipeline_id);
+        (ledger.rows.clone(), ledger.omitted)
+    }
+
+    /// The ledger as one bounded JSON array of rows.
+    pub(crate) fn json_value() -> String {
+        let (rows, omitted) = snapshot();
+        let body = rows
+            .iter()
+            .map(|row| {
+                let pipeline_colors = row
+                    .pipeline_color_formats
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pass_colors = row
+                    .pass_color_formats
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{\"pipeline_id\": {}, \"pipeline_raster_sample_count\": {}, \
+                     \"pipeline_color_formats\": [{pipeline_colors}], \
+                     \"pipeline_depth_format\": {}, \"pass_raster_sample_count\": {}, \
+                     \"pass_color_formats\": [{pass_colors}], \"pass_depth_format\": {}, \
+                     \"compatibility\": \"{}\", \"selections\": {}, \"draws\": {}, \
+                     \"refused_selections\": {}}}",
+                    row.pipeline_id,
+                    row.pipeline_raster_sample_count,
+                    row.pipeline_depth_format,
+                    row.pass_raster_sample_count,
+                    row.pass_depth_format,
+                    row.compatibility,
+                    row.selections,
+                    row.draws,
+                    row.refused_selections,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{{\"pipelines\": [{body}], \"bounded\": true, \"omitted\": {omitted}}}")
+    }
+
+    /// Drops every row (test-only).
+    pub(crate) fn reset() {
+        let mut ledger = ledger().lock().unwrap_or_else(|poison| poison.into_inner());
+        *ledger = Ledger::default();
+        FIRST_OBSERVATIONS.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Pipeline-versus-pass compatibility for every drawing pipeline, as telemetry
+/// members.
+///
+/// The member name and shape are stable (`pipeline_pass_compatibility`), numeric
+/// and asset-free. Reading it never allocates on the encode path and never waits
+/// on a submission.
+pub fn pipeline_pass_compatibility_json() -> String {
+    format!(
+        "\"pipeline_pass_compatibility\": {}",
+        pipeline_pass_census::json_value()
+    )
+}
+
+/// Drops the per-pipeline compatibility ledger (test-only).
+#[doc(hidden)]
+pub fn reset_pipeline_pass_compatibility() {
+    pipeline_pass_census::reset();
+}
+
 /// Resolves the wire root-parameter slot `wire_slot` of `site` against the
 /// selected pipeline.
 ///
@@ -10399,6 +10752,19 @@ enum ClearSpec {
 /// contiguous `Begin`..`EndRenderPass` range. Both are applied in recording
 /// order by the render encoder, and only `carried` state is replayed as state
 /// in a continuation sub-pass.
+/// Reads the raster sample count of a live attachment texture.
+///
+/// The pass's rasterization sample count is the `sampleCount` of its
+/// attachments; Metal requires every attachment of a pass to share it. The
+/// value is read from the texture object the pass descriptor names, so it is
+/// the host's real fact rather than a default.
+fn texture_sample_count(texture: objc::Id) -> u32 {
+    // SAFETY: `texture` is a live `MTLTexture`; `sampleCount` is an immutable
+    // documented `NSUInteger` property.
+    let count = unsafe { objc::msg_send_usize_0(texture, objc::sel(c"sampleCount")) };
+    u32::try_from(count).unwrap_or(0)
+}
+
 fn prepare_render_segment(
     state: &mut DeviceState,
     transport: &DirectMetalTransport,
@@ -10413,6 +10779,10 @@ fn prepare_render_segment(
     let mut colors = Vec::with_capacity(pass.colors.len());
     let mut color_formats = Vec::with_capacity(pass.colors.len());
     let mut extent: Option<(u32, u32)> = None;
+    // The pass's rasterization sample count: the first colour attachment's
+    // texture `sampleCount`. Metal requires every attachment of one pass to
+    // share it, so this is the pass's fact, read from the live object.
+    let mut pass_sample_count: u32 = 0;
     // ADR-053: the pass's first colour attachment is what the tracer samples.
     let mut trace_target: Option<crate::macos::trace::TraceTarget> = None;
     for color in &pass.colors {
@@ -10447,6 +10817,9 @@ fn prepare_render_segment(
             None => extent = Some((info.width, info.height)),
         }
         color_formats.push(info.format);
+        if pass_sample_count == 0 {
+            pass_sample_count = texture_sample_count(texture);
+        }
         if trace_target.is_none() {
             trace_target = Some(crate::macos::trace::TraceTarget {
                 texture: texture as usize,
@@ -10610,6 +10983,7 @@ fn prepare_render_segment(
             body.start,
             &color_formats,
             depth_format,
+            pass_sample_count,
             width,
             height,
             trace_target,
@@ -10649,6 +11023,7 @@ fn prepare_render_segment(
         last_clear_at,
         &color_formats,
         depth_format,
+        pass_sample_count,
         width,
         height,
         trace_target,
@@ -10869,6 +11244,59 @@ fn pipeline_rasterizer_op(
         })
 }
 
+/// Stable numeric form of a pipeline or pass colour formats, in slot order.
+fn pixel_format_numbers(formats: &[PixelFormat]) -> Vec<u32> {
+    formats
+        .iter()
+        .map(|format| format.mtl_pixel_format() as u32)
+        .collect()
+}
+
+/// Stable numeric form of an optional depth attachment format (`0` = none).
+fn depth_format_number(format: Option<PixelFormat>) -> u32 {
+    format.map_or(0, |format| format.mtl_pixel_format() as u32)
+}
+
+/// Raster sample count of a legacy [`crate::macos::render::GraphicsPipeline`].
+///
+/// `GraphicsPipeline::compile_mrt_with_state` builds its
+/// `MTLRenderPipelineDescriptor` without `setRasterSampleCount:`, so Metal's
+/// documented default (`1`) is the sample count the state was created with.
+/// The content-hashed path instead publishes the value it read back from its
+/// descriptor ([`crate::macos::registry::PipelineEntry::raster_sample_count`]).
+const LEGACY_RASTER_SAMPLE_COUNT: u32 = 1;
+
+/// Records and validates one pipeline selection against its pass.
+///
+/// `pipeline_colors` and `pass_colors` are stable `MTLPixelFormat` numbers, in
+/// slot order. A pair the pass cannot serve is refused by the stable word of its
+/// classification before any draw is prepared; a compatible pair is recorded
+/// and allowed.
+#[allow(clippy::too_many_arguments)]
+fn check_pipeline_pass(
+    pipeline_id: u64,
+    pipeline_sample_count: u32,
+    pipeline_colors: &[u32],
+    pipeline_depth_format: u32,
+    pass_sample_count: u32,
+    pass_color_numbers: &[u32],
+    pass_depth_number: u32,
+) -> Result<(), PrepareAbort> {
+    let class = pipeline_pass_census::note(
+        pipeline_id,
+        pipeline_sample_count,
+        pipeline_colors,
+        pipeline_depth_format,
+        pass_sample_count,
+        pass_color_numbers,
+        pass_depth_number,
+    );
+    match class.refusal() {
+        Some(word) => Err(MetalError::InvalidArg(word).into()),
+        None => Ok(()),
+    }
+}
+
 /// Builds the replayed ops of one render sub-pass.
 ///
 /// `carried` lists the graphics state commands recorded before `BeginRenderPass`
@@ -10893,11 +11321,20 @@ fn build_render_ops(
     work_from: usize,
     color_formats: &[PixelFormat],
     depth_format: Option<PixelFormat>,
+    pass_sample_count: u32,
     width: u32,
     height: u32,
     trace_target: Option<crate::macos::trace::TraceTarget>,
     root_plan: Option<&RootParameterPlan>,
 ) -> Result<Vec<PreparedRenderOp>, PrepareAbort> {
+    // The pass's attachment facts do not change inside one sub-pass, so their
+    // stable numeric form is computed once and compared against each pipeline
+    // the pass selects.
+    let pass_color_numbers = pixel_format_numbers(color_formats);
+    let pass_depth_number = depth_format_number(depth_format);
+    // Reused per pipeline selection so the per-pipeline-bind path does not
+    // allocate once per Set command; it only ever holds <= 8 format numbers.
+    let mut pipeline_color_numbers: Vec<u32> = Vec::with_capacity(pass_color_numbers.len());
     let mut ops = Vec::new();
     let mut mesh_pipeline: Option<u64> = None;
     let mut current_pipeline = false;
@@ -10961,18 +11398,22 @@ fn build_render_ops(
                 let state_raw;
                 active_layout = None;
                 if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
-                    if graphics.color_formats() != color_formats {
-                        return Err(MetalError::InvalidArg(
-                            "graphics pipeline colour formats do not match the render pass",
-                        )
-                        .into());
-                    }
-                    if graphics.depth_format() != depth_format {
-                        return Err(MetalError::InvalidArg(
-                            "graphics pipeline depth format does not match the render pass",
-                        )
-                        .into());
-                    }
+                    pipeline_color_numbers.clear();
+                    pipeline_color_numbers.extend(
+                        graphics
+                            .color_formats()
+                            .iter()
+                            .map(|format| format.mtl_pixel_format() as u32),
+                    );
+                    check_pipeline_pass(
+                        pipeline.pipeline_id,
+                        LEGACY_RASTER_SAMPLE_COUNT,
+                        &pipeline_color_numbers,
+                        depth_format_number(graphics.depth_format()),
+                        pass_sample_count,
+                        &pass_color_numbers,
+                        pass_depth_number,
+                    )?;
                     check_blend_state(
                         current_blend.as_ref(),
                         PipelineBlend::Legacy(graphics.blend_state()),
@@ -10990,7 +11431,25 @@ fn build_render_ops(
                         pipeline.pipeline_id,
                         PipelineStage::Graphics,
                     )?;
-                    check_pipeline_attachments(entry, color_formats, depth_format)?;
+                    let declared = entry.state();
+                    pipeline_color_numbers.clear();
+                    pipeline_color_numbers.extend(
+                        declared
+                            .color_formats
+                            .iter()
+                            .map(|format| format.mtl_pixel_format() as u32),
+                    );
+                    check_pipeline_pass(
+                        pipeline.pipeline_id,
+                        entry.raster_sample_count(),
+                        &pipeline_color_numbers,
+                        declared
+                            .depth_format
+                            .map_or(0, |format| format.mtl_pixel_format() as u32),
+                        pass_sample_count,
+                        &pass_color_numbers,
+                        pass_depth_number,
+                    )?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     // The content key's carried rasterizer is authoritative for
                     // this pipeline; it is queued after the pipeline bind.
@@ -11059,18 +11518,22 @@ fn build_render_ops(
                 let state_raw;
                 active_layout = None;
                 if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
-                    if graphics.color_formats() != color_formats {
-                        return Err(MetalError::InvalidArg(
-                            "graphics pipeline colour formats do not match the render pass",
-                        )
-                        .into());
-                    }
-                    if graphics.depth_format() != depth_format {
-                        return Err(MetalError::InvalidArg(
-                            "graphics pipeline depth format does not match the render pass",
-                        )
-                        .into());
-                    }
+                    pipeline_color_numbers.clear();
+                    pipeline_color_numbers.extend(
+                        graphics
+                            .color_formats()
+                            .iter()
+                            .map(|format| format.mtl_pixel_format() as u32),
+                    );
+                    check_pipeline_pass(
+                        pipeline.pipeline_id,
+                        LEGACY_RASTER_SAMPLE_COUNT,
+                        &pipeline_color_numbers,
+                        depth_format_number(graphics.depth_format()),
+                        pass_sample_count,
+                        &pass_color_numbers,
+                        pass_depth_number,
+                    )?;
                     check_blend_state(
                         current_blend.as_ref(),
                         PipelineBlend::Legacy(graphics.blend_state()),
@@ -11088,7 +11551,25 @@ fn build_render_ops(
                         pipeline.pipeline_id,
                         PipelineStage::Graphics,
                     )?;
-                    check_pipeline_attachments(entry, color_formats, depth_format)?;
+                    let declared = entry.state();
+                    pipeline_color_numbers.clear();
+                    pipeline_color_numbers.extend(
+                        declared
+                            .color_formats
+                            .iter()
+                            .map(|format| format.mtl_pixel_format() as u32),
+                    );
+                    check_pipeline_pass(
+                        pipeline.pipeline_id,
+                        entry.raster_sample_count(),
+                        &pipeline_color_numbers,
+                        declared
+                            .depth_format
+                            .map_or(0, |format| format.mtl_pixel_format() as u32),
+                        pass_sample_count,
+                        &pass_color_numbers,
+                        pass_depth_number,
+                    )?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     // The content key's carried rasterizer is authoritative for
                     // this pipeline; it is queued after the pipeline bind.
@@ -11179,7 +11660,25 @@ fn build_render_ops(
                 } else {
                     let entry =
                         resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Mesh)?;
-                    check_pipeline_attachments(entry, color_formats, depth_format)?;
+                    let declared = entry.state();
+                    pipeline_color_numbers.clear();
+                    pipeline_color_numbers.extend(
+                        declared
+                            .color_formats
+                            .iter()
+                            .map(|format| format.mtl_pixel_format() as u32),
+                    );
+                    check_pipeline_pass(
+                        pipeline.pipeline_id,
+                        entry.raster_sample_count(),
+                        &pipeline_color_numbers,
+                        declared
+                            .depth_format
+                            .map_or(0, |format| format.mtl_pixel_format() as u32),
+                        pass_sample_count,
+                        &pass_color_numbers,
+                        pass_depth_number,
+                    )?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     selected_blend = Some(None);
                     state_raw = entry.raw();
@@ -11711,6 +12210,7 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw();
+                pipeline_pass_census::note_draw(current_pipeline_id);
                 crate::macos::draw_probe::note_draw_size(
                     current_pipeline_id,
                     u64::from(draw.vertex_count),
@@ -11770,6 +12270,7 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw();
+                pipeline_pass_census::note_draw(current_pipeline_id);
                 crate::macos::draw_probe::note_draw_size(
                     current_pipeline_id,
                     u64::from(draw.vertex_count_per_instance),
@@ -11833,6 +12334,7 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw_indexed();
+                pipeline_pass_census::note_draw(current_pipeline_id);
                 crate::macos::draw_probe::note_draw_size(
                     current_pipeline_id,
                     u64::from(draw.index_count),
@@ -11912,6 +12414,7 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw_indexed();
+                pipeline_pass_census::note_draw(current_pipeline_id);
                 crate::macos::draw_probe::note_draw_size(
                     current_pipeline_id,
                     u64::from(draw.index_count_per_instance),
@@ -11988,6 +12491,7 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_indirect();
+                pipeline_pass_census::note_draw(current_pipeline_id);
                 trace_encoded_work(
                     state,
                     "draw_indirect",
@@ -12039,6 +12543,7 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_indirect();
+                pipeline_pass_census::note_draw(current_pipeline_id);
                 trace_encoded_work(
                     state,
                     "draw_indexed_indirect",
@@ -12085,6 +12590,7 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_indirect();
+                pipeline_pass_census::note_draw(current_pipeline_id);
                 trace_encoded_work(
                     state,
                     "mesh_dispatch_indirect",
@@ -12526,38 +13032,6 @@ fn prepare_blit_segment(
         }
     }
     Ok(ops)
-}
-
-/// Compares a content-hashed pipeline's declared attachment state with a pass.
-///
-/// A mismatch is an explicit error: the registry never rebuilds the pipeline
-/// with a different entry point or attachment layout to make a submission fit.
-fn check_pipeline_attachments(
-    entry: &crate::macos::registry::PipelineEntry,
-    color_formats: &[PixelFormat],
-    depth_format: Option<PixelFormat>,
-) -> Result<(), PrepareAbort> {
-    let declared = entry.state();
-    if declared.color_formats.len() != color_formats.len()
-        || declared
-            .color_formats
-            .iter()
-            .zip(color_formats)
-            .any(|(declared, pass)| declared.mtl_pixel_format() != pass.mtl_pixel_format())
-    {
-        return Err(MetalError::InvalidArg(
-            "content-hashed pipeline colour formats do not match the render pass",
-        )
-        .into());
-    }
-    let declared_depth = declared.depth_format.map(TextureFormat::mtl_pixel_format);
-    if declared_depth != depth_format.map(PixelFormat::mtl_pixel_format) {
-        return Err(MetalError::InvalidArg(
-            "content-hashed pipeline depth format does not match the render pass",
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Resolves one wire handle through the content-hashed pipeline registry.
@@ -20310,5 +20784,153 @@ mod vertex_decode_tests {
         let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
         let mantissa = ((bits >> 13) & 0x3FF) as u16;
         (sign | ((exponent as u16) << 10) | mantissa).to_le_bytes()
+    }
+}
+
+#[cfg(test)]
+mod pipeline_pass_compatibility_tests {
+    use super::pipeline_pass_census::{
+        COLOR_FORMAT_MISMATCH, COMPATIBLE, Class, DEPTH_FORMAT_MISMATCH, REFUSAL_COLOR_FORMAT,
+        REFUSAL_DEPTH_FORMAT, REFUSAL_SAMPLE_COUNT, SAMPLE_COUNT_MISMATCH, UNKNOWN, classify,
+        json_value, note, note_draw, reset, snapshot,
+    };
+
+    /// `MTLPixelFormatRGBA8Unorm` / `MTLPixelFormatBGRA8Unorm`, the two colour
+    /// formats this host can render to.
+    const RGBA8: u32 = 70;
+    const BGRA8: u32 = 80;
+
+    #[test]
+    fn a_sample_count_mismatch_is_classified_and_refused_by_name() {
+        // The pair a 1-sample pipeline and a 4-sample pass make. This is the
+        // mismatch a draw can be encoded into and still produce no fragments.
+        let class = classify(1, &[RGBA8], 0, 4, &[RGBA8], 0);
+        assert_eq!(class, Class::SampleCountMismatch);
+        assert_eq!(class.word(), SAMPLE_COUNT_MISMATCH);
+        assert_eq!(class.refusal(), Some(REFUSAL_SAMPLE_COUNT));
+        assert_eq!(class.refusal(), Some("pipeline/pass sample-count-mismatch"));
+    }
+
+    #[test]
+    fn format_mismatches_are_classified_and_named() {
+        let colors = classify(1, &[RGBA8], 0, 1, &[BGRA8], 0);
+        assert_eq!(colors, Class::ColorFormatMismatch);
+        assert_eq!(colors.word(), COLOR_FORMAT_MISMATCH);
+        assert_eq!(colors.refusal(), Some(REFUSAL_COLOR_FORMAT));
+
+        let depth = classify(1, &[RGBA8], 0, 1, &[RGBA8], 250);
+        assert_eq!(depth, Class::DepthFormatMismatch);
+        assert_eq!(depth.word(), DEPTH_FORMAT_MISMATCH);
+        assert_eq!(depth.refusal(), Some(REFUSAL_DEPTH_FORMAT));
+    }
+
+    #[test]
+    fn an_agreeing_pair_is_compatible_and_missing_facts_are_unknown() {
+        assert_eq!(
+            classify(1, &[RGBA8, BGRA8], 250, 1, &[RGBA8, BGRA8], 250),
+            Class::Compatible
+        );
+        assert_eq!(classify(1, &[RGBA8], 0, 1, &[RGBA8], 0), Class::Compatible);
+        // A zero sample count is not a fact, so it is never "compatible".
+        assert_eq!(classify(0, &[RGBA8], 0, 1, &[RGBA8], 0), Class::Unknown);
+        assert_eq!(Class::Unknown.word(), UNKNOWN);
+        assert!(Class::Unknown.refusal().is_some());
+        assert_eq!(Class::Compatible.refusal(), None);
+        assert_eq!(Class::Compatible.word(), COMPATIBLE);
+    }
+
+    #[test]
+    fn the_selection_check_refuses_a_sample_count_mismatch_by_name() {
+        use super::{PrepareAbort, check_pipeline_pass};
+        use crate::transport::MetalError;
+
+        reset();
+        assert!(check_pipeline_pass(7, 1, &[RGBA8], 0, 1, &[RGBA8], 0).is_ok());
+
+        let error = check_pipeline_pass(7, 1, &[RGBA8], 0, 4, &[RGBA8], 0)
+            .expect_err("a 4-sample pass cannot use a 1-sample pipeline");
+        match error {
+            PrepareAbort::Error(MetalError::InvalidArg(word)) => {
+                assert_eq!(word, REFUSAL_SAMPLE_COUNT, "a stable named refusal");
+            }
+            _other => panic!("expected a named InvalidArg refusal, got another abort"),
+        }
+        // The refused selection is counted on the same pipeline row.
+        let (rows, _) = snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row.pipeline_id == 7)
+            .expect("row");
+        assert_eq!(row.compatibility, SAMPLE_COUNT_MISMATCH);
+        assert_eq!(row.refused_selections, 1);
+        reset();
+    }
+
+    #[test]
+    fn every_drawing_pipeline_publishes_the_four_facts_and_a_class_word() {
+        reset();
+        assert_eq!(note(5, 1, &[RGBA8], 0, 1, &[RGBA8], 0), Class::Compatible);
+        note_draw(5);
+        note_draw(5);
+        assert_eq!(
+            note(6, 1, &[RGBA8], 0, 4, &[RGBA8], 0),
+            Class::SampleCountMismatch
+        );
+        note_draw(6);
+
+        let (rows, omitted) = snapshot();
+        assert_eq!(rows.len(), 2, "one row per drawing pipeline: {rows:?}");
+        assert_eq!(omitted, 0);
+        assert_eq!(rows[0].pipeline_id, 5);
+        assert_eq!(rows[0].pipeline_raster_sample_count, 1);
+        assert_eq!(rows[0].pipeline_color_formats, vec![RGBA8]);
+        assert_eq!(rows[0].pipeline_depth_format, 0);
+        assert_eq!(rows[0].pass_raster_sample_count, 1);
+        assert_eq!(rows[0].pass_color_formats, vec![RGBA8]);
+        assert_eq!(rows[0].pass_depth_format, 0);
+        assert_eq!(rows[0].compatibility, COMPATIBLE);
+        assert_eq!(rows[0].draws, 2);
+        assert_eq!(rows[0].refused_selections, 0);
+        assert_eq!(rows[1].compatibility, SAMPLE_COUNT_MISMATCH);
+        assert_eq!(rows[1].draws, 1);
+        assert_eq!(rows[1].refused_selections, 1);
+
+        let json = json_value();
+        for member in [
+            "\"pipeline_id\": 5",
+            "\"pipeline_raster_sample_count\": 1",
+            "\"pipeline_color_formats\": [70]",
+            "\"pipeline_depth_format\": 0",
+            "\"pass_raster_sample_count\": 1",
+            "\"pass_color_formats\": [70]",
+            "\"pass_depth_format\": 0",
+            "\"compatibility\": \"compatible\"",
+            "\"compatibility\": \"sample-count-mismatch\"",
+            "\"bounded\": true",
+            "\"omitted\": 0",
+        ] {
+            assert!(json.contains(member), "missing {member} in {json}");
+        }
+        reset();
+    }
+
+    #[test]
+    fn the_ledger_is_bounded_and_counts_what_it_omits() {
+        reset();
+        for pipeline_id in 1..=20u64 {
+            note(pipeline_id, 1, &[RGBA8], 0, 1, &[RGBA8], 0);
+        }
+        let (rows, omitted) = snapshot();
+        assert_eq!(rows.len(), super::pipeline_pass_census::MAX_PIPELINES);
+        assert_eq!(
+            omitted,
+            20 - super::pipeline_pass_census::MAX_PIPELINES as u64
+        );
+        // Rows stay sorted by pipeline id.
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].pipeline_id < pair[1].pipeline_id)
+        );
+        reset();
     }
 }
