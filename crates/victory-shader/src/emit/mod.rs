@@ -298,7 +298,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use lower::{POSITION_CHANNEL_UNSOURCED, PositionSource};
+pub use lower::{POSITION_CHANNEL_UNSOURCED, PositionRow, PositionSource};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
@@ -755,8 +755,22 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
+    translate_with_row(container, options).map(|(shader, _)| shader)
+}
+
+/// [`translate_with`] beside the clip position's provenance
+/// ([`PositionRow`]): both come from the one lowering, so the row describes
+/// exactly the DXIL the returned shader carries, and a caller that needs the
+/// row never translates the container a second time (ADR-111).
+///
+/// `None` for a program that exports no clip position (a pixel, compute or
+/// mesh program, or a vertex program without `exp pos0`).
+pub fn translate_with_row(
+    container: &[u8],
+    options: Options,
+) -> Result<(HostShader, Option<PositionRow>), ShaderError> {
     let prep = prepare(container)?;
-    emit_pruned(
+    emit_pruned_row(
         &EmitInput {
             c: &prep.c,
             native: &prep.native,
@@ -879,13 +893,13 @@ fn emit_pruned(
     emit_pruned_row(input, options, keep).map(|(shader, _)| shader)
 }
 
-/// [`emit_pruned`], with the clip position's per-channel provenance beside
-/// the translated payload ([`position_sources`]).
+/// [`emit_pruned`], with the clip position's provenance beside the translated
+/// payload ([`PositionRow`]).
 fn emit_pruned_row(
     input: &EmitInput<'_>,
     options: Options,
     keep: Option<&lower::KeptOutputs>,
-) -> Result<(HostShader, Option<[lower::PositionSource; 4]>), ShaderError> {
+) -> Result<(HostShader, Option<PositionRow>), ShaderError> {
     // ADR-025a: refuse an unsound host-width pair before any work, so no
     // path (translate, translate_linked, emit) reaches the lowering with it.
     // `lower_pruned` repeats the check for direct lowering.
@@ -1000,6 +1014,7 @@ fn emit_pruned_row(
         }
         l => l?,
     };
+    let row = l.position_row();
     Ok((
         HostShader {
             stage: native.stage,
@@ -1029,7 +1044,7 @@ fn emit_pruned_row(
             heap_writes: l.heap_writes,
             view_marks: l.view_marks,
         },
-        l.position_sources,
+        row,
     ))
 }
 
@@ -1040,7 +1055,8 @@ fn emit_pruned_row(
 ///
 /// `None` for a container that is not a vertex program, or one whose program
 /// exports no clip position. It re-runs the translation, so a caller publishes
-/// it from a container it already keeps rather than on a draw path.
+/// it from a container it already keeps rather than on a draw path; a caller
+/// that wants the row beside the payload uses [`translate_with_row`] instead.
 pub fn position_sources(
     container: &[u8],
 ) -> Result<Option<[lower::PositionSource; 4]>, ShaderError> {
@@ -1060,7 +1076,7 @@ pub fn position_sources(
         Options::default(),
         None,
     )?;
-    Ok(row)
+    Ok(row.map(|row| row.sources))
 }
 
 /// The rows of an `ISG1`/`OSG1` part.

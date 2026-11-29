@@ -65,6 +65,32 @@ impl PositionSource {
 /// with.
 pub const POSITION_CHANNEL_UNSOURCED: &str = "position-channel-unsourced";
 
+/// Everything one vertex translation says about its clip position: the
+/// per-channel tags beside the facts a receiver cannot read back out of the
+/// DXIL (ADR-111).
+///
+/// The tags are the [`PositionSource`] values of the lowering that produced
+/// the DXIL, never a reading of the DXIL itself. The two booleans are the
+/// lowering's own observations about the program, so a consumer that only
+/// holds the translated payload can still tell a vertexless draw's program
+/// from one fed by fetched attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionRow {
+    /// Per channel (x, y, z, w): where the stored value comes from.
+    pub sources: [PositionSource; 4],
+    /// Bit n: channel n is the input assembler's `1.0` fill, not its `0.0`
+    /// one. Only meaningful where `sources[n]` is [`PositionSource::Default`];
+    /// D3D fills the clip position's fourth channel with `1.0`.
+    pub fill_one: u8,
+    /// The program reads the vertex id, which a vertexless draw supplies in
+    /// place of stage-in.
+    pub reads_vertex_id: bool,
+    /// The program's own signature declares a fetched (`ISG1`) attribute: the
+    /// input assembler supplies its vertices, rather than the vertex id
+    /// alone. A vertex id's `SV_VertexID` element is no such input.
+    pub reads_stage_in: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Val {
     I32(V),
@@ -99,6 +125,13 @@ pub(crate) struct Lowered {
     /// exports one: what the program supplies, what D3D's input assembler
     /// fills, and what nothing supplies ([`PositionSource`]).
     pub position_sources: Option<[PositionSource; 4]>,
+    /// Bit n: channel n's [`PositionSource::Default`] is the assembler's
+    /// `1.0` fill rather than its `0.0` one.
+    pub position_fill_one: u8,
+    /// The program reads the vertex id rather than stage-in.
+    pub reads_vertex_id: bool,
+    /// The program's own signature declares a fetched (`ISG1`) attribute.
+    pub reads_stage_in: bool,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -167,6 +200,20 @@ pub(crate) struct Lowered {
     /// has none. Structural tests of the stage-in fills read it.
     #[cfg(test)]
     pub stores: Vec<(u32, u8, Option<i64>)>,
+}
+
+impl Lowered {
+    /// The clip position row this lowering produced: [`Lowered::position_sources`]
+    /// beside the facts about the program that are not channels (ADR-111).
+    /// `None` when the program exports no clip position.
+    pub fn position_row(&self) -> Option<PositionRow> {
+        self.position_sources.map(|sources| PositionRow {
+            sources,
+            fill_one: self.position_fill_one,
+            reads_vertex_id: self.reads_vertex_id,
+            reads_stage_in: self.reads_stage_in,
+        })
+    }
 }
 
 pub(crate) struct Parts<'a> {
@@ -369,15 +416,21 @@ struct Lower<'a> {
     exports: Map<Site, &'a Export>,
     interps: Map<Site, &'a Interp>,
     /// Per input value: whether the program or D3D's fill supplies it
-    /// ([`PositionSource`]).
-    io_provenance: Map<Value, PositionSource>,
+    /// ([`PositionSource`]), and whether that fill is `1.0`.
+    io_provenance: Map<Value, (PositionSource, bool)>,
     /// Input registers no instruction writes and no stage-in input loads:
     /// their reads are hardware leftovers, not program values.
     unsourced: Set<Value>,
     /// The clip position's per-channel provenance over the exports lowered so
-    /// far, and whether one was exported at all.
+    /// far, whether one was exported at all, and which of its fills are `1.0`.
     position_sources: [PositionSource; 4],
+    position_fill_one: u8,
     has_position: bool,
+    /// The program reads the vertex id (the vertexless draws' only input).
+    reads_vertex_id: bool,
+    /// The program's own signature declares a fetched (`ISG1`) attribute:
+    /// the input assembler supplies its vertices.
+    reads_stage_in: bool,
     /// The lists of `x.res.waterfall` as sets: they are tested for every
     /// VALU instruction, and a bindless shader has hundreds of compares.
     waterfall_compares: Set<Site>,
@@ -837,6 +890,10 @@ impl<'a> Lower<'a> {
             .collect();
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
+        // The program's own signature decides this, not the signature the
+        // emitter ends up with: a vertex id's `SV_VertexID` element is added
+        // to the latter, and it is no stage-in the input assembler fetches.
+        let reads_stage_in = x.inputs.iter().any(|e| e.kind == 0);
         s.outputs = x.outputs.clone();
         let mut row_map = HashMap::new();
         if let Some(keep) = keep {
@@ -1080,15 +1137,18 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|&(v, input)| {
                     let source = match input {
-                        Input::StageDefault { .. } => PositionSource::Default,
-                        _ => PositionSource::Program,
+                        Input::StageDefault { one, .. } => (PositionSource::Default, one),
+                        _ => (PositionSource::Program, false),
                     };
                     (v, source)
                 })
                 .collect(),
             unsourced: Set::default(),
             position_sources: [PositionSource::Unsourced; 4],
+            position_fill_one: 0,
             has_position: false,
+            reads_vertex_id: false,
+            reads_stage_in,
             waterfall_compares: x.res.waterfall.compares.iter().copied().collect(),
             waterfall_reads: x.res.waterfall.reads.iter().copied().collect(),
             waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
@@ -1882,6 +1942,9 @@ impl<'a> Lower<'a> {
             .collect();
         Ok(Lowered {
             position_sources: self.has_position.then_some(self.position_sources),
+            position_fill_one: self.position_fill_one,
+            reads_vertex_id: self.reads_vertex_id,
+            reads_stage_in: self.reads_stage_in,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -2058,6 +2121,12 @@ impl<'a> Lower<'a> {
     }
 
     fn input(&mut self, input: Input) -> Val {
+        // A vertexless draw's program has no stage-in: the vertex id is its
+        // only input, and a receiver of the translated payload needs to know
+        // the program read it (ADR-111).
+        if matches!(input, Input::VertexId) {
+            self.reads_vertex_id = true;
+        }
         let (kind, col) = match input {
             Input::VertexId => (1, 0),
             Input::InstanceId => (2, 0),
@@ -11262,20 +11331,19 @@ impl<'a> Lower<'a> {
     /// (refused as [`POSITION_CHANNEL_UNSOURCED`]).
     fn note_position(&mut self, e: &Export) -> Result<(), Why> {
         for ch in 0..4usize {
-            let source = match e.values[ch] {
+            let (source, one) = match e.values[ch] {
                 Some(v) => match self.io_provenance.get(&v) {
-                    Some(&source) => source,
+                    Some(&known) => known,
                     None if self.unsourced.contains(&v) => return Err(POSITION_CHANNEL_UNSOURCED),
                     // An instruction wrote it (or a constant did): the program
                     // supplies the channel.
-                    None => PositionSource::Program,
+                    None => (PositionSource::Program, false),
                 },
                 // The export enables no channel: the store writes none, so
                 // this is the row's answer, not a refusal (as before).
-                None => PositionSource::Unsourced,
+                None => (PositionSource::Unsourced, false),
             };
-            let slot = &mut self.position_sources[ch];
-            *slot = match (*slot, source) {
+            let merged = match (self.position_sources[ch], source) {
                 (PositionSource::Program, _) | (_, PositionSource::Program) => {
                     PositionSource::Program
                 }
@@ -11284,6 +11352,12 @@ impl<'a> Lower<'a> {
                 }
                 _ => PositionSource::Unsourced,
             };
+            // The fill's value is a fact of the fetched format, not of the
+            // DXIL: only the assembler's `1.0` fill (the position's fourth
+            // channel) carries it.
+            let one = merged == PositionSource::Default && one;
+            self.position_sources[ch] = merged;
+            self.position_fill_one = self.position_fill_one & !(1 << ch) | u8::from(one) << ch;
         }
         self.has_position = true;
         Ok(())
