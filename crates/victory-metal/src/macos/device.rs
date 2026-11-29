@@ -5241,23 +5241,47 @@ fn half_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// Maximum visibility-counter slots one traced submission may arm.
+/// Maximum per-draw visibility-counter slots one traced submission may arm.
 ///
 /// One 8-byte slot per armed draw, capped so a long submission cannot grow the
-/// buffer or the published row without a bound. The whole window belongs to the
-/// one drawing pass the submission measures (see [`visibility_turn`]), so a pass
-/// that encodes hundreds of draws cannot run past the bound.
-const VISIBILITY_MAX_SLOTS: usize = 32;
-/// Which drawing pass the next submission measures.
+/// buffer without a bound: 256 slots is 2 KiB of shared memory per traced
+/// submission and matches [`MAX_PROBE_VISIBILITY_ROWS`], the per-draw row the
+/// publisher retains, so the one submission that fills this window is still
+/// published whole. Draws past the bound are counted by
+/// [`visibility_draws_omitted`] and left unmeasured; they are never published
+/// under another draw's count.
+pub const VISIBILITY_SLOTS_PER_SUBMISSION: usize = 256;
+
+/// Draws the probe could not arm: its submission filled the window, or the
+/// counter buffer could not be allocated.
+static VISIBILITY_DRAWS_OMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Records `draws` armable draws that no counter slot could measure.
+fn note_visibility_omitted(draws: u64) {
+    let total =
+        VISIBILITY_DRAWS_OMITTED.fetch_add(draws, std::sync::atomic::Ordering::Relaxed) + draws;
+    if total.is_power_of_two() {
+        tracing::warn!(
+            visibility_draws_omitted = total,
+            "draws left unmeasured by the per-draw visibility window"
+        );
+    }
+}
+
+/// Armable draws the probe left unmeasured since the last reset.
 ///
-/// One counter can only serve one pass (see [`VisibilityProbe`]), so the choice
-/// rotates: a frame that encodes the same six drawing passes every submission
-/// measures pass `n`, `n+1`, ... in turn, and every pass is measured within
-/// `passes` submissions. The counter is process-wide and monotonic, so it never
-/// depends on which pass the draw tracer happens to sample.
-fn visibility_turn() -> usize {
-    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    usize::try_from(TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).unwrap_or(0)
+/// A non-zero value means a submission encoded more draws than
+/// [`VISIBILITY_SLOTS_PER_SUBMISSION`] (or its counter buffer was refused), so
+/// the per-draw rows cover only the first draws of that submission.
+pub fn visibility_draws_omitted() -> u64 {
+    VISIBILITY_DRAWS_OMITTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clears the omission census (test-only).
+#[doc(hidden)]
+pub fn reset_visibility_draws_omitted() {
+    VISIBILITY_DRAWS_OMITTED.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `MTLVisibilityResultModeDisabled`.
@@ -5270,26 +5294,34 @@ const MTL_VISIBILITY_RESULT_MODE_COUNTING: usize = 2;
 
 /// One submission's hardware visibility-counter buffer.
 ///
-/// The buffer is attached to one drawing `MTLRenderPassDescriptor`, before that
-/// pass's render encoder is created, so the encoder can count samples into one
-/// 8-byte slot per armed draw. `arm` is called immediately before the draw and
-/// the caller disables counting immediately after it, so each slot belongs to
-/// exactly one draw.
+/// The buffer is attached to every drawing `MTLRenderPassDescriptor` of the
+/// submission, before that pass's render encoder is created, so each encoder can
+/// count samples into one 8-byte slot per armed draw. `arm` is called
+/// immediately before the draw and the caller disables counting immediately
+/// after it, so each slot belongs to exactly one draw.
+///
+/// Metal resets the counter at the start of each draw whose
+/// `setVisibilityResultMode:offset:` enables counting and writes that draw's own
+/// count at the chosen offset, so draws never add into one another's slot and a
+/// shared buffer serves every pass of the submission. Measured on Apple M4 Max
+/// against a 64x64 target (4,096 coverage samples):
+///
+/// - two covering draws in one pass, counting at offsets 0 and 8, read back
+///   `4,096, 4,096` — not `4,096, 8,192`, so the counter resets per draw;
+/// - two passes sharing one buffer, counting four draws at offsets 0..32, read
+///   back `4,096, 4,096, 0, 4,096` — the second pass's `0` was a scissor-rejected
+///   draw and the first pass's counts survived, so one buffer per submission is
+///   enough and no pass rotates;
+/// - the same submission whose last pass encodes one draw read back
+///   `0, 4,096` when each draw was disarmed with
+///   `setVisibilityResultMode:Disabled` at offset **0**, and
+///   `4,096, 4,096` when it was disarmed at its own offset. The encoder
+///   therefore always passes `slot * 8` to both calls, never `0`.
 ///
 /// ADR-104: this is **one** counter per command buffer. It is allocated once,
 /// retained here across `commit` and the completion wait, and read exactly once
 /// by the completion handler; there is never a second counter, a second retain
 /// or a second wait.
-///
-/// The same counter cannot serve two passes of one command buffer. Measured on
-/// Apple M4 Max with this exact API: two passes, one `visibilityResultBuffer`
-/// attached to both, counting enabled at offset 0 in the first pass and offset 8
-/// in the second, read back `slot0 = 0, slot1 = 64`, while two buffers read back
-/// `64` and `64`. The buffer is cleared when a pass that attaches it begins, so
-/// only the last attaching pass's counts survive. The counter is therefore
-/// attached to **one** drawing pass per submission, and the pass it serves
-/// rotates across submissions (see [`visibility_turn`]) so every drawing pass of
-/// a repeated frame shape is measured over a boot instead of only the first.
 struct VisibilityProbe {
     /// `MTLBuffer` with `slots * 8` shared bytes; +1 retained.
     buffer: objc::Id,
@@ -5297,13 +5329,11 @@ struct VisibilityProbe {
     slots: usize,
     /// Next slot to arm.
     next: usize,
-    /// Exclusive end of the window the current pass may arm.
-    window_end: usize,
     /// Armed draws as `(counter slot, wire pipeline handle)`, in encode order.
     ///
     /// The slot is kept beside the handle instead of being inferred from the
-    /// vector position, so a read never depends on how many slots a pass
-    /// consumed before it.
+    /// vector position, so a read never depends on how many slots an earlier
+    /// pass consumed.
     armed: Vec<(usize, u64)>,
 }
 
@@ -5312,7 +5342,7 @@ impl VisibilityProbe {
     /// allocation; the caller then counts nothing for this submission rather
     /// than failing the draw.
     fn new(device: objc::Id) -> Option<Self> {
-        let slots = VISIBILITY_MAX_SLOTS;
+        let slots = VISIBILITY_SLOTS_PER_SUBMISSION;
         let len = slots.checked_mul(8)?;
         // SAFETY: `device` is live and `len` is a positive multiple of 8;
         // storage mode `0` is shared, so the CPU can read the counters once the
@@ -5326,7 +5356,6 @@ impl VisibilityProbe {
             buffer,
             slots,
             next: 0,
-            window_end: 0,
             armed: Vec::with_capacity(slots),
         })
     }
@@ -5347,14 +5376,13 @@ impl VisibilityProbe {
         }
     }
 
-    /// Opens the measured pass's window of `slots` counter slots.
-    fn begin_pass(&mut self, slots: usize) {
-        self.window_end = self.next.saturating_add(slots).min(self.slots);
-    }
-
     /// Arms the next slot for one draw and returns its index.
+    ///
+    /// `None` means the submission's window is full: this draw is counted by
+    /// [`visibility_draws_omitted`] and encoded without a counter.
     fn arm(&mut self, pipeline_id: u64) -> Option<usize> {
-        if self.next >= self.window_end {
+        if self.next >= self.slots {
+            note_visibility_omitted(1);
             return None;
         }
         let slot = self.next;
@@ -5400,7 +5428,7 @@ impl PendingVisibility {
         // SAFETY: the command buffer that counts into `buffer` completed before
         // this call (the completion handler runs the publish), so the shared
         // contents are stable; every armed slot index is below the buffer's
-        // `VISIBILITY_MAX_SLOTS` slots.
+        // `VISIBILITY_SLOTS_PER_SUBMISSION` slots.
         unsafe {
             let ptr = objc::msg_send_ptr_0(buffer, objc::sel(c"contents"));
             if !ptr.is_null() {
@@ -5416,6 +5444,27 @@ impl PendingVisibility {
             }
         }
         // `self.buffer`'s `Drop` is the single release of the +1 retain.
+    }
+}
+
+/// Arms one draw's own counter slot, or counts the draw as omitted.
+///
+/// `wanted` is the submission's trace decision, so a submission whose counter
+/// buffer could not be allocated still reports every draw it left unmeasured
+/// instead of publishing nothing and looking complete.
+fn arm_draw(
+    visibility: &mut Option<VisibilityProbe>,
+    wanted: bool,
+    pipeline_id: u64,
+) -> Option<usize> {
+    match visibility.as_mut() {
+        Some(probe) => probe.arm(pipeline_id),
+        None => {
+            if wanted {
+                note_visibility_omitted(1);
+            }
+            None
+        }
     }
 }
 
@@ -13459,45 +13508,22 @@ impl DirectMetalTransport {
         }
         stats.command_buffers = 1;
         let mut staged: Vec<ObjcObject> = Vec::new();
-        // Cycle 28: every drawing pass is armable, indexed or not, and the
-        // counter rotates between them because one counter can only serve one
-        // pass per command buffer ([`VisibilityProbe`]). The pre-scan is over the
-        // same `segments` the encoding loop consumes.
-        let armed_passes = if visibility_wanted {
-            segments
-                .iter()
-                .filter(|segment| match segment {
-                    PreparedSegment::Render { passes, .. } => {
-                        passes.iter().any(|pass| {
-                            // The same predicate the encoding loop applies: a
-                            // pass that needs the indirect executor never
-                            // attaches this counter.
-                            !pass.ops.iter().any(PreparedRenderOp::is_indirect)
-                                && pass.ops.iter().any(PreparedRenderOp::arms_visibility)
-                        })
-                    }
-                    _ => false,
-                })
-                .count()
-        } else {
-            0
-        };
-        let measured_pass = if armed_passes == 0 {
-            None
-        } else {
-            Some(visibility_turn() % armed_passes)
-        };
+        // Cycle 28: every draw of every drawing pass arms its own slot, indexed
+        // or not, so the counter no longer rotates between passes. One buffer
+        // per submission holds all of them, because Metal resets the counter at
+        // each counting draw and writes that draw's own count at its offset, and
+        // a later pass attaching the same buffer leaves the earlier counts
+        // intact (see [`VisibilityProbe`]).
+        //
         // ADR-104: one visibility counter per command buffer. It is allocated
-        // once here, attached to the one drawing pass this submission measures,
-        // and read once after the command buffer completes — never a second
-        // counter, never a second wait.
-        let mut visibility = if measured_pass.is_some() {
+        // once here and read once after the command buffer completes — never a
+        // second counter, never a second wait.
+        let mut visibility = if visibility_wanted {
             VisibilityProbe::new(self.device_raw())
         } else {
             None
         };
         let mut visibility_pending: Option<PendingVisibility> = None;
-        let mut pass_ordinal = 0usize;
 
         for segment in segments {
             match segment {
@@ -13681,30 +13707,18 @@ impl DirectMetalTransport {
                         //
                         // The counter is attached here, before the render encoder
                         // exists, because `visibilityResultBuffer` is a
-                        // render-pass descriptor property. Only one pass per
-                        // command buffer may attach it, so the submission measures
-                        // the pass `measured_pass` names. A pass with no armable
-                        // draw is skipped, and an indirect pass keeps its own
-                        // executor.
+                        // render-pass descriptor property. Every drawing pass of
+                        // this submission attaches the same buffer and arms its
+                        // own draws at their own offsets; a pass with no armable
+                        // draw stays untouched, and an indirect pass keeps its
+                        // own executor and encodes no per-draw arm point.
                         let indirect_pass = ops.iter().any(PreparedRenderOp::is_indirect);
                         let pass_arms = ops.iter().any(PreparedRenderOp::arms_visibility);
-                        if let Some(probe) = visibility.as_mut()
-                            && pass_arms
+                        if pass_arms
                             && !indirect_pass
+                            && let Some(probe) = visibility.as_ref()
                         {
-                            // This submission measures one drawing pass; the
-                            // rest of the frame is measured by later
-                            // submissions, never by a second counter.
-                            let measured = measured_pass == Some(pass_ordinal);
-                            pass_ordinal = pass_ordinal.saturating_add(1);
-                            // A pass the counter is not attached to must arm
-                            // nothing: Metal traps when counting is enabled on a
-                            // pass whose descriptor has no visibility buffer.
-                            probe.begin_pass(if measured { VISIBILITY_MAX_SLOTS } else { 0 });
-
-                            if measured {
-                                probe.attach(descriptor);
-                            }
+                            probe.attach(descriptor);
                         }
                         if indirect_pass {
                             encode_indirect_render_segment(
@@ -13862,10 +13876,11 @@ impl DirectMetalTransport {
                                     // Cycle 28: a non-indexed draw arms its own
                                     // slot exactly like an indexed one, so its
                                     // pipeline publishes a measured sample count
-                                    // instead of an unmeasured zero.
-                                    let slot = visibility
-                                        .as_mut()
-                                        .and_then(|probe| probe.arm(*pipeline_id));
+                                    // instead of an unmeasured zero. This one
+                                    // op also encodes an instanced draw: the
+                                    // counter covers every instance's samples.
+                                    let slot =
+                                        arm_draw(&mut visibility, visibility_wanted, *pipeline_id);
                                     if let Some(slot) = slot {
                                         encoder.set_visibility_result_mode(
                                             MTL_VISIBILITY_RESULT_MODE_COUNTING,
@@ -13879,10 +13894,14 @@ impl DirectMetalTransport {
                                         *instance_count,
                                         *base_instance,
                                     )?;
-                                    if slot.is_some() {
+                                    // Disable at this draw's own offset, never
+                                    // at 0: measured on Apple M4 Max, a trailing
+                                    // `Disabled` at offset 0 erases slot 0's
+                                    // earlier count in a later pass.
+                                    if let Some(slot) = slot {
                                         encoder.set_visibility_result_mode(
                                             MTL_VISIBILITY_RESULT_MODE_DISABLED,
-                                            0,
+                                            slot * 8,
                                         );
                                     }
                                 }
@@ -13897,9 +13916,8 @@ impl DirectMetalTransport {
                                 } => {
                                     // The expansion encodes its own triangles, so
                                     // the counter covers whatever it draws.
-                                    let armed = visibility
-                                        .as_mut()
-                                        .and_then(|probe| probe.arm(*pipeline_id));
+                                    let armed =
+                                        arm_draw(&mut visibility, visibility_wanted, *pipeline_id);
                                     if let Some(armed) = armed {
                                         encoder.set_visibility_result_mode(
                                             MTL_VISIBILITY_RESULT_MODE_COUNTING,
@@ -13922,10 +13940,10 @@ impl DirectMetalTransport {
                                     // A refusal is counted under its own name inside
                                     // the encoder and encodes no GPU work.
                                     let _ = outcome;
-                                    if armed.is_some() {
+                                    if let Some(armed) = armed {
                                         encoder.set_visibility_result_mode(
                                             MTL_VISIBILITY_RESULT_MODE_DISABLED,
-                                            0,
+                                            armed * 8,
                                         );
                                     }
                                 }
@@ -13942,10 +13960,11 @@ impl DirectMetalTransport {
                                 } => {
                                     // Arm this draw's own visibility slot, then
                                     // stop counting so the next draw cannot add
-                                    // to it. Both calls are encoder state only.
-                                    let slot = visibility
-                                        .as_mut()
-                                        .and_then(|probe| probe.arm(*pipeline_id));
+                                    // to it. This op also encodes an instanced
+                                    // indexed draw. Both calls are encoder state
+                                    // only.
+                                    let slot =
+                                        arm_draw(&mut visibility, visibility_wanted, *pipeline_id);
                                     if let Some(slot) = slot {
                                         encoder.set_visibility_result_mode(
                                             MTL_VISIBILITY_RESULT_MODE_COUNTING,
@@ -13967,10 +13986,10 @@ impl DirectMetalTransport {
                                             *base_instance,
                                         )?;
                                     }
-                                    if slot.is_some() {
+                                    if let Some(slot) = slot {
                                         encoder.set_visibility_result_mode(
                                             MTL_VISIBILITY_RESULT_MODE_DISABLED,
-                                            0,
+                                            slot * 8,
                                         );
                                     }
                                 }
