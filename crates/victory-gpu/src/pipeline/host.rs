@@ -414,77 +414,68 @@ impl GraphicsState {
 
     /// The input elements with their byte offsets worked out.
     fn elements(&self) -> Vec<Input> {
-        let mut next = [0u32; 32];
-        self.inputs
+        // An appended element starts at the next multiple of min(4, its size)
+        // after the previous element *in its slot*, where D3D12 (and vkd3d)
+        // place it; the host pipeline gets the title's descriptions, so the
+        // offsets read here must match. `state::resolve_element_offsets` is
+        // the one implementation, and its unit tests run off Windows.
+        let declarations: Vec<(u8, u32, u32)> = self
+            .inputs
             .iter()
             .map(|e| {
-                let slot = e.InputSlot.min(31) as usize;
-                let format = e.Format.0 as u32;
-                let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                // An appended element starts at the next multiple of
-                // min(4, its size) after the previous one, where D3D12 (and
-                // vkd3d) place it; the host pipeline gets the title's
-                // descriptions, so the offsets read here must match.
-                let offset = if e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT {
-                    next[slot]
-                        .checked_next_multiple_of(bytes.clamp(1, 4))
-                        .unwrap_or(u32::MAX)
-                } else {
-                    e.AlignedByteOffset
-                };
-                next[slot] = offset.saturating_add(bytes);
-                Input {
-                    slot: slot as u32,
-                    offset,
-                    format,
-                    per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
-                    step_rate: e.InstanceDataStepRate,
-                }
+                (
+                    e.InputSlot.min(31) as u8,
+                    e.Format.0 as u32,
+                    e.AlignedByteOffset,
+                )
+            })
+            .collect();
+        let offsets = crate::native_metal::state::resolve_element_offsets(&declarations);
+        self.inputs
+            .iter()
+            .zip(offsets)
+            .map(|(e, offset)| Input {
+                slot: e.InputSlot.min(31),
+                offset,
+                format: e.Format.0 as u32,
+                per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                step_rate: e.InstanceDataStepRate,
             })
             .collect()
     }
 
-    /// The title's `D3D12_INPUT_LAYOUT_DESC` in VMVD v2 form, using the most
-    /// recent `IASetVertexBuffers` stride per slot when one is known.
+    /// The title's `D3D12_INPUT_LAYOUT_DESC` in `VMVD` version 3 form.
     ///
     /// Element order is preserved and the Metal attribute index is
-    /// `11 + order` (the converter's measured numbering). A stride the title
-    /// has not set yet is left unknown: the encode marks that slot zero and
-    /// counts it, and the host derives the packed stride for that slot only.
+    /// `11 + order` (the converter's measured numbering). Every slot's stride is
+    /// encoded as zero, which version 3 defines as *dynamic*: the authoritative
+    /// stride is the draw's `IASetVertexBuffers`. The process-global table of
+    /// the most recent strides is therefore never consulted here — a 24-byte
+    /// bind cannot change what a later 16-byte pipeline declares. A format Metal
+    /// has no vertex attribute for is an explicit refusal whose message ends in
+    /// [`crate::native_metal::state::VERTEX_FORMAT_UNSUPPORTED`].
     pub(crate) fn guest_input_layout(
         &self,
     ) -> Result<
         Option<crate::native_metal::state::GuestInputLayout>,
         crate::native_metal::state::GuestLayoutError,
     > {
-        use crate::native_metal::state::{
-            self, GuestInputElement, GuestInputLayout, GuestLayoutError,
-        };
+        use crate::native_metal::state::{self, GuestInputSpec};
         if self.inputs.is_empty() {
             return Ok(None);
         }
-        let strides = state::vertex_strides();
-        let elements = self.elements();
-        let mut guest = Vec::with_capacity(elements.len());
-        for (order, input) in elements.iter().enumerate() {
-            let format = state::vertex_format_code(input.format).ok_or(
-                GuestLayoutError::UnsupportedFormat {
-                    element: order,
-                    format: input.format,
-                },
-            )?;
-            let order_u8 = u8::try_from(order)
-                .map_err(|_| GuestLayoutError::TooManyElements(elements.len()))?;
-            guest.push(GuestInputElement {
-                index: state::FIRST_VERTEX_ATTRIBUTE.saturating_add(order_u8),
-                format,
-                offset: input.offset,
+        let specs: Vec<GuestInputSpec> = self
+            .elements()
+            .iter()
+            .map(|input| GuestInputSpec {
                 slot: u8::try_from(input.slot).unwrap_or(u8::MAX),
+                format: input.format,
+                offset: input.offset,
                 per_instance: input.per_instance,
                 step_rate: input.step_rate,
-            });
-        }
-        GuestInputLayout::from_elements(guest, &strides).map(Some)
+            })
+            .collect();
+        state::layout_for_inputs(&specs)
     }
 }
 
@@ -1433,6 +1424,13 @@ mod tests {
             element(DXGI_FORMAT_R8_UNORM, APPEND),
         ];
         assert_eq!(offsets(&b), [0, 2, 4]);
+        // An explicit offset, then appends continue from it in the same slot.
+        let d = [
+            element(DXGI_FORMAT_R32G32_FLOAT, 8),
+            element(DXGI_FORMAT_R8_UNORM, APPEND),
+            element(DXGI_FORMAT_R16G16_UNORM, APPEND),
+        ];
+        assert_eq!(offsets(&d), [8, 16, 20]);
         // Already aligned layouts are unchanged.
         let c = [
             element(DXGI_FORMAT_R8G8B8A8_UNORM, 0),
@@ -1440,6 +1438,62 @@ mod tests {
             element(DXGI_FORMAT_R32G32B32_FLOAT, APPEND),
         ];
         assert_eq!(offsets(&c), [0, 4, 12]);
+    }
+
+    /// ADR-102: a 24-byte `IASetVertexBuffers` bind cannot poison a later
+    /// 16-byte pipeline's `VMVD`, and the Metal attribute index follows element
+    /// order (`11 + order`) so reordering swaps both indices.
+    #[test]
+    fn a_guest_layout_is_dynamic_and_follows_element_order() {
+        use crate::native_metal::state;
+        state::reset_vertex_layout_telemetry();
+        state::note_vertex_buffer_strides(0, &[Some(24)]);
+        let position = element(DXGI_FORMAT_R32G32B32A32_FLOAT, 0);
+        let colour = element(DXGI_FORMAT_R8G8B8A8_UNORM, 16);
+        let with = |inputs: Vec<D3D12_INPUT_ELEMENT_DESC>| GraphicsState {
+            inputs,
+            ..GraphicsState::default()
+        };
+        let forward = with(vec![position, colour])
+            .guest_input_layout()
+            .expect("both formats map")
+            .expect("two elements");
+        assert_eq!(
+            forward
+                .elements()
+                .iter()
+                .map(|e| (e.index, e.offset, e.format))
+                .collect::<Vec<_>>(),
+            vec![(11, 0, 4), (12, 16, 20)]
+        );
+        let chunk = forward.encode();
+        assert_eq!(chunk[4], state::VMVD_VERSION);
+        // Six-byte header, eleven bytes per attribute: the stride is at +7.
+        assert_eq!(
+            u32::from_le_bytes(chunk[6 + 7..6 + 11].try_into().unwrap()),
+            0,
+            "the attribute stride is dynamic, never the observed 24"
+        );
+        let slots_at = 6 + 11 * 2 + 1;
+        assert_eq!(
+            u32::from_le_bytes(chunk[slots_at + 1..slots_at + 5].try_into().unwrap()),
+            0,
+            "the slot stride is dynamic, never the observed 24"
+        );
+
+        let reverse = with(vec![colour, position])
+            .guest_input_layout()
+            .expect("both formats map")
+            .expect("two elements");
+        assert_eq!(
+            reverse
+                .elements()
+                .iter()
+                .map(|e| (e.index, e.offset))
+                .collect::<Vec<_>>(),
+            vec![(11, 16), (12, 0)]
+        );
+        state::reset_vertex_layout_telemetry();
     }
 
     /// An explicit offset near 4 GiB overflowed the next appended offset

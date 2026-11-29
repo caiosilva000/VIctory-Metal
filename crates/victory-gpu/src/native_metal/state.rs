@@ -654,15 +654,38 @@ pub const VERTEX_SLOTS: usize = 32;
 pub const FIRST_VERTEX_ATTRIBUTE: u8 = 11;
 /// Largest Metal attribute index the descriptor holds.
 pub const MAX_VERTEX_ATTRIBUTE_INDEX: u8 = 30;
+/// `D3D12_APPEND_ALIGNED_ELEMENT` (`UINT` `0xFFFF_FFFF`).
+///
+/// D3D12 resolves it per slot: the element starts at the previous element's end
+/// in that slot, rounded up to `min(4, the element's byte size)`.
+pub const APPEND_ALIGNED_ELEMENT: u32 = 0xFFFF_FFFF;
+/// Largest number of elements one layout diagnostic record names.
+pub const LAYOUT_SUMMARY_ELEMENTS: usize = 16;
 
 /// Magic that starts the vertex-layout chunk appended to a pipeline state.
 pub const VMVD_MAGIC: [u8; 4] = *b"VMVD";
-/// Chunk version this guest writes.
-pub const VMVD_VERSION: u8 = 2;
+/// Chunk version this guest writes: every guest-derived slot carries stride 0.
+///
+/// `0` means *dynamic*: the authoritative stride is the draw's
+/// `IASetVertexBuffers` `StrideInBytes`, never a value observed when the
+/// pipeline was created. A pipeline is legal for several streams, so a stride
+/// belongs to the draw's binding; a Metal vertex descriptor built from version
+/// 3 installs `MTLBufferLayoutStrideDynamic` and the host binds the wire stride
+/// per draw.
+pub const VMVD_VERSION: u8 = 3;
+/// Chunk version 2: the same bytes as version 3, with resolved strides.
+///
+/// It is decoded byte-compatibly ([`GuestInputLayout::decode`]) and the host
+/// still accepts it, but this guest no longer writes it.
+pub const VMVD_VERSION_2: u8 = 2;
 const VMVD_HEADER_LEN: usize = 6;
 const VMVD_ATTRIBUTE_LEN: usize = 11;
 const VMVD_SLOT_TRAILER_LEN: usize = 1;
 const VMVD_SLOT_LEN: usize = 10;
+
+/// Fixed refusal word: an element names a DXGI format no Metal vertex format
+/// represents (ten-bit packed, BGR-packed, typeless, depth, block-compressed).
+pub const VERTEX_FORMAT_UNSUPPORTED: &str = "vertex-format-unsupported";
 
 /// Why a guest input layout could not be built or encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -685,6 +708,20 @@ pub enum GuestLayoutError {
     ZeroStepRate(u8),
     /// Elements of one slot disagree on per-vertex/per-instance or step rate.
     MixedSlotClass(u8),
+    /// A `VMVD` chunk is not shaped like this module's encoder wrote it. The
+    /// payload is a fixed word, never formatted values.
+    Malformed(&'static str),
+    /// A `VMVD` chunk names a version this producer cannot decode.
+    UnsupportedVersion(u8),
+    /// An attribute in a version 2 chunk disagrees with its slot's stride.
+    StrideMismatch {
+        /// D3D12 `InputSlot`.
+        slot: u8,
+        /// The slot table's stride (0 when dynamic).
+        slot_stride: u32,
+        /// The attribute's own stride.
+        attribute: u32,
+    },
 }
 
 impl fmt::Display for GuestLayoutError {
@@ -700,7 +737,7 @@ impl fmt::Display for GuestLayoutError {
             Self::UnsupportedFormat { element, format } => {
                 write!(
                     f,
-                    "guest input element {element} has unmappable DXGI format {format}"
+                    "guest input element {element} has unmappable DXGI format {format} ({VERTEX_FORMAT_UNSUPPORTED})"
                 )
             }
             Self::UnknownFormatCode(code) => {
@@ -728,6 +765,18 @@ impl fmt::Display for GuestLayoutError {
                     "guest input slot {slot} mixes per-vertex and per-instance elements"
                 )
             }
+            Self::Malformed(word) => write!(f, "the VMVD chunk is malformed: {word}"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "VMVD chunk version {version} is not decodable")
+            }
+            Self::StrideMismatch {
+                slot,
+                slot_stride,
+                attribute,
+            } => write!(
+                f,
+                "guest input slot {slot} declares stride {slot_stride} but its attribute declares {attribute}"
+            ),
         }
     }
 }
@@ -756,7 +805,12 @@ pub struct GuestInputElement {
 pub struct GuestInputSlot {
     /// D3D12 `InputSlot`.
     pub slot: u8,
-    /// The most recent `IASetVertexBuffers` stride, or `None` when unknown.
+    /// The slot's stream stride when one was resolved at encoding time.
+    ///
+    /// `None` is *dynamic* and encodes as zero: the authoritative stride is the
+    /// draw's `IASetVertexBuffers`. Every slot of a host pipeline layout is
+    /// dynamic; only a version 2 chunk (or the verification-only
+    /// [`GuestInputLayout::from_elements`]) carries a concrete value.
     pub stride: Option<u32>,
     /// D3D12 `InputSlotClass == PER_INSTANCE_DATA`.
     pub per_instance: bool,
@@ -764,7 +818,12 @@ pub struct GuestInputSlot {
     pub step_rate: u32,
 }
 
-/// The guest's `D3D12_INPUT_LAYOUT_DESC` in VMVD v2 wire form.
+/// The guest's `D3D12_INPUT_LAYOUT_DESC` in VMVD wire form.
+///
+/// Version 3 is what this guest writes and expresses strides as *dynamic*: it
+/// carries the elements (index, format, offset, slot, class, step rate) and the
+/// slot table (class, step rate) but never a stride that belonged to some other
+/// draw's binding.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuestInputLayout {
     elements: Vec<GuestInputElement>,
@@ -772,15 +831,31 @@ pub struct GuestInputLayout {
 }
 
 impl GuestInputLayout {
-    /// Builds a layout from elements in declaration order and the most recent
-    /// per-slot strides. Element order is preserved: the converter numbers
-    /// attributes from [`FIRST_VERTEX_ATTRIBUTE`] in that order.
+    /// Builds a layout from elements in declaration order and the per-slot
+    /// strides a verification caller resolved itself.
+    ///
+    /// Element order is preserved: the converter numbers attributes from
+    /// [`FIRST_VERTEX_ATTRIBUTE`] in that order.
+    ///
+    /// **A host pipeline must not use this constructor.** A stride belongs to
+    /// the draw's binding, so a pipeline layout is built with
+    /// [`Self::from_elements_dynamic`] and encodes every slot as zero; the
+    /// `strides` argument here exists only so a test can produce a version 2
+    /// chunk and prove it still decodes.
     pub fn from_elements(
         elements: Vec<GuestInputElement>,
         strides: &[Option<u32>; VERTEX_SLOTS],
     ) -> Result<Self, GuestLayoutError> {
         if elements.is_empty() || elements.len() > usize::from(MAX_VERTEX_ATTRIBUTE_INDEX) + 1 {
             return Err(GuestLayoutError::TooManyElements(elements.len()));
+        }
+        // D3D12 ignores `InstanceDataStepRate` for a per-vertex element; a
+        // canonical layout stores zero so a decoded chunk equals an encoded one.
+        let mut elements = elements;
+        for element in &mut elements {
+            if !element.per_instance {
+                element.step_rate = 0;
+            }
         }
         let mut seen = [false; MAX_VERTEX_ATTRIBUTE_INDEX as usize + 1];
         let mut slots: Vec<GuestInputSlot> = Vec::new();
@@ -834,6 +909,16 @@ impl GuestInputLayout {
         Ok(Self { elements, slots })
     }
 
+    /// Builds the layout a host pipeline carries: every slot is dynamic.
+    ///
+    /// No process-global "most recent stride" is consulted, so a bind of a
+    /// 24-byte stream cannot change what a later 16-byte pipeline declares.
+    pub fn from_elements_dynamic(
+        elements: Vec<GuestInputElement>,
+    ) -> Result<Self, GuestLayoutError> {
+        Self::from_elements(elements, &[None; VERTEX_SLOTS])
+    }
+
     /// Whether the guest declared no input elements.
     pub fn is_empty(&self) -> bool {
         self.elements.is_empty()
@@ -849,10 +934,29 @@ impl GuestInputLayout {
         &self.slots
     }
 
-    /// Encodes the VMVD v2 chunk. An unknown slot stride is encoded as zero
-    /// and counted in [`ia_stride_unknown`]; the host then derives the packed
-    /// stride for that slot only.
+    /// Encodes the `VMVD` chunk.
+    ///
+    /// A layout with only dynamic slots (every host pipeline layout) is written
+    /// as version 3, where stride 0 means *dynamic*: the draw's
+    /// `IASetVertexBuffers` is authoritative. A layout carrying a concrete
+    /// stride (a verification layout built by [`Self::from_elements`]) can only
+    /// say so in version 2, so it is written as version 2; the two versions
+    /// share every record and differ only in that meaning.
+    ///
+    /// The count in [`ia_stride_unknown`] is the number of slots that delegated
+    /// their stride to the draw, so it is nonzero whenever a guest layout is
+    /// encoded.
     pub fn encode(&self) -> Vec<u8> {
+        let version = if self.slots.iter().any(|slot| slot.stride.is_some()) {
+            VMVD_VERSION_2
+        } else {
+            VMVD_VERSION
+        };
+        self.encode_version(version)
+    }
+
+    /// Encodes the chunk as `version` (3 or 2).
+    fn encode_version(&self, version: u8) -> Vec<u8> {
         if self.elements.is_empty() {
             return Vec::new();
         }
@@ -863,7 +967,7 @@ impl GuestInputLayout {
                 + VMVD_SLOT_LEN * self.slots.len(),
         );
         out.extend_from_slice(&VMVD_MAGIC);
-        out.push(VMVD_VERSION);
+        out.push(version);
         out.push(u8::try_from(self.elements.len()).expect("element count is bounded"));
         for element in &self.elements {
             let stride = self
@@ -907,52 +1011,212 @@ impl GuestInputLayout {
     pub fn append_to(&self, state: &mut Vec<u8>) {
         state.extend_from_slice(&self.encode());
     }
+
+    /// Decodes one complete `VMVD` chunk, version 3 or version 2.
+    ///
+    /// This is the producer's own check of the bytes it emits (the host's
+    /// decoder in `victory-metal` stays authoritative for what a draw does).
+    /// Version 3 carries stride 0 on every slot and decodes to [`None`]
+    /// (dynamic); version 2 carries concrete strides and decodes to
+    /// [`Some`]. The same 11-byte attribute and 10-byte slot records describe
+    /// both, so a version 2 blob a previous guest wrote still round-trips.
+    pub fn decode(bytes: &[u8]) -> Result<Self, GuestLayoutError> {
+        use GuestLayoutError as E;
+        if bytes.len() < VMVD_HEADER_LEN {
+            return Err(E::Malformed("vertex-layout-truncated"));
+        }
+        if bytes[..4] != VMVD_MAGIC {
+            return Err(E::Malformed("vertex-layout-bad-magic"));
+        }
+        let version = bytes[4];
+        if version != VMVD_VERSION && version != VMVD_VERSION_2 {
+            return Err(E::UnsupportedVersion(version));
+        }
+        let count = usize::from(bytes[5]);
+        let attributes_end = VMVD_HEADER_LEN + VMVD_ATTRIBUTE_LEN * count;
+        if bytes.len() < attributes_end {
+            return Err(E::Malformed("vertex-layout-truncated"));
+        }
+        let mut elements = Vec::with_capacity(count);
+        let mut attribute_strides = Vec::with_capacity(count);
+        for index in 0..count {
+            let at = VMVD_HEADER_LEN + VMVD_ATTRIBUTE_LEN * index;
+            let offset = u32::from_le_bytes(
+                bytes[at + 2..at + 6]
+                    .try_into()
+                    .expect("four offset bytes are present"),
+            );
+            let stride = u32::from_le_bytes(
+                bytes[at + 7..at + 11]
+                    .try_into()
+                    .expect("four stride bytes are present"),
+            );
+            elements.push(GuestInputElement {
+                index: bytes[at],
+                format: bytes[at + 1],
+                offset,
+                slot: bytes[at + 6],
+                per_instance: false,
+                step_rate: 0,
+            });
+            attribute_strides.push(stride);
+        }
+        let slots_at = attributes_end;
+        let slot_count = usize::from(
+            *bytes
+                .get(slots_at)
+                .ok_or(E::Malformed("vertex-layout-truncated"))?,
+        );
+        if slot_count == 0 || slot_count > VERTEX_SLOTS {
+            return Err(E::Malformed("vertex-layout-slot-count"));
+        }
+        let expected = slots_at + VMVD_SLOT_TRAILER_LEN + VMVD_SLOT_LEN * slot_count;
+        if bytes.len() < expected {
+            return Err(E::Malformed("vertex-layout-truncated"));
+        }
+        if bytes.len() > expected {
+            return Err(E::Malformed("vertex-layout-trailing-bytes"));
+        }
+        let mut strides = [None; VERTEX_SLOTS];
+        let mut classes = [None; VERTEX_SLOTS];
+        for index in 0..slot_count {
+            let at = slots_at + VMVD_SLOT_TRAILER_LEN + VMVD_SLOT_LEN * index;
+            let slot = usize::from(bytes[at]);
+            if slot >= VERTEX_SLOTS {
+                return Err(E::InvalidSlot(bytes[at]));
+            }
+            let stride = u32::from_le_bytes(
+                bytes[at + 1..at + 5]
+                    .try_into()
+                    .expect("four stride bytes are present"),
+            );
+            if version == VMVD_VERSION && stride != 0 {
+                // Version 3 defines a nonzero slot stride nowhere: the number
+                // would contradict "the draw is authoritative".
+                return Err(E::Malformed("vertex-layout-version-three-stride"));
+            }
+            let step_rate = u32::from_le_bytes(
+                bytes[at + 6..at + 10]
+                    .try_into()
+                    .expect("four step-rate bytes are present"),
+            );
+            strides[slot] = (stride != 0).then_some(stride);
+            classes[slot] = Some((bytes[at + 5] != 0, step_rate));
+        }
+        for (element, &stride) in elements.iter_mut().zip(&attribute_strides) {
+            let slot = usize::from(element.slot);
+            if slot >= VERTEX_SLOTS {
+                return Err(E::InvalidSlot(element.slot));
+            }
+            let slot_stride = strides[slot].unwrap_or(0);
+            if stride != 0 && stride != slot_stride {
+                return Err(E::StrideMismatch {
+                    slot: element.slot,
+                    slot_stride,
+                    attribute: stride,
+                });
+            }
+            let Some((per_instance, step_rate)) = classes[slot] else {
+                return Err(E::Malformed("vertex-layout-missing-slot"));
+            };
+            // The slot table is authoritative for how the stream advances.
+            element.per_instance = per_instance;
+            element.step_rate = if per_instance { step_rate } else { 0 };
+        }
+        // `from_elements` re-runs every range, duplicate, class and format
+        // check, so a decoded layout is exactly what an encoder may emit.
+        Self::from_elements(elements, &strides)
+    }
 }
 
-/// Maps a DXGI format number to the VMVD format code (a mirror of the host's
-/// `VertexFormat`). Vertex formats only: typeless, depth and packed formats
-/// have no Metal vertex attribute mapping here and return `None`.
+/// Maps a DXGI format number to a VMVD format code (a mirror of the host's
+/// `VertexFormat`, twelve groups of x1..x4: float32, half, uint8, sint8,
+/// unorm8, snorm8, uint16, sint16, unorm16, snorm16, uint32, sint32).
+///
+/// The DXGI numbers are the stock enum values (`dxgiformat.h`), which is what
+/// `crate::resource::pc_format` leaves in place and what
+/// `crate::resource::element` sizes. An earlier table skipped the
+/// `R24G8`/`R8G8`/`R16`/`R8` rows that precede each family, so its keys were
+/// shifted: `R8G8_UNORM` (49) and `R8_UNORM` (61) were unmapped, `R8G8_UINT`
+/// (50) decoded as `R16_FLOAT`, `R16_FLOAT` (54) as `R16_SNORM`, `R16_UNORM`
+/// (56) as `R8_SINT` and `R16_UINT` (57) as `R8_UNORM`; `45`..`48`
+/// (`D24_UNORM_S8_UINT`, `R24_UNORM_X8_TYPELESS`, `X24_TYPELESS_G8_UINT`,
+/// `R8G8_TYPELESS`) decoded as 8-bit colours. Every one of those is fixed.
+///
+/// `None` is an explicit refusal, never a guessed format. A console title may
+/// legally declare these on a vertex stream and Metal's vertex descriptor has
+/// no format for them: `R10G10B10A2_UNORM` (24), `R10G10B10A2_UINT` (25),
+/// `R11G11B10_FLOAT` (26), `R9G9B9E5_SHAREDEXP` (67), `B8G8R8A8_UNORM` (87)
+/// and the packed `B5G6R5` (85), `B5G5R5A1` (86), `B4G4R4A4` (115) family.
+/// Typeless (`1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60`), depth/stencil
+/// and `A8_UNORM` (65) are not legal vertex formats at all. The caller turns
+/// `None` into [`GuestLayoutError::UnsupportedFormat`], whose message ends in
+/// [`VERTEX_FORMAT_UNSUPPORTED`].
 pub fn vertex_format_code(dxgi_format: u32) -> Option<u8> {
+    const FLOAT32: u8 = 1;
+    const HALF: u8 = 5;
+    const UINT8: u8 = 9;
+    const SINT8: u8 = 13;
+    const UNORM8: u8 = 17;
+    const SNORM8: u8 = 21;
+    const UINT16: u8 = 25;
+    const SINT16: u8 = 29;
+    const UNORM16: u8 = 33;
+    const SNORM16: u8 = 37;
+    const UINT32: u8 = 41;
+    const SINT32: u8 = 45;
     let (base, components) = match dxgi_format {
-        2 => (1, 4),   // R32G32B32A32_FLOAT
-        6 => (1, 3),   // R32G32B32_FLOAT
-        16 => (1, 2),  // R32G32_FLOAT
-        41 => (1, 1),  // R32_FLOAT
-        3 => (41, 4),  // R32G32B32A32_UINT
-        7 => (41, 3),  // R32G32B32_UINT
-        17 => (41, 2), // R32G32_UINT
-        42 => (41, 1), // R32_UINT
-        4 => (45, 4),  // R32G32B32A32_SINT
-        8 => (45, 3),  // R32G32B32_SINT
-        18 => (45, 2), // R32G32_SINT
-        43 => (45, 1), // R32_SINT
-        10 => (5, 4),  // R16G16B16A16_FLOAT
-        34 => (5, 2),  // R16G16_FLOAT
-        50 => (5, 1),  // R16_FLOAT
-        11 => (33, 4), // R16G16B16A16_UNORM
-        35 => (33, 2), // R16G16_UNORM
-        52 => (33, 1), // R16_UNORM
-        12 => (25, 4), // R16G16B16A16_UINT
-        36 => (25, 2), // R16G16_UINT
-        53 => (25, 1), // R16_UINT
-        13 => (37, 4), // R16G16B16A16_SNORM
-        37 => (37, 2), // R16G16_SNORM
-        54 => (37, 1), // R16_SNORM
-        14 => (29, 4), // R16G16B16A16_SINT
-        38 => (29, 2), // R16G16_SINT
-        55 => (29, 1), // R16_SINT
-        28 => (17, 4), // R8G8B8A8_UNORM
-        45 => (17, 2), // R8G8_UNORM
-        57 => (17, 1), // R8_UNORM
-        30 => (9, 4),  // R8G8B8A8_UINT
-        46 => (9, 2),  // R8G8_UINT
-        58 => (9, 1),  // R8_UINT
-        31 => (21, 4), // R8G8B8A8_SNORM
-        47 => (21, 2), // R8G8_SNORM
-        59 => (21, 1), // R8_SNORM
-        32 => (13, 4), // R8G8B8A8_SINT
-        48 => (13, 2), // R8G8_SINT
-        56 => (13, 1), // R8_SINT
+        // 32-bit float: R32G32B32A32_FLOAT, R32G32B32_FLOAT, R32G32_FLOAT, R32_FLOAT.
+        2 => (FLOAT32, 4),
+        6 => (FLOAT32, 3),
+        16 => (FLOAT32, 2),
+        41 => (FLOAT32, 1),
+        // 16-bit float: R16G16B16A16_FLOAT, R16G16_FLOAT, R16_FLOAT.
+        10 => (HALF, 4),
+        34 => (HALF, 2),
+        54 => (HALF, 1),
+        // unorm16: R16G16B16A16_UNORM, R16G16_UNORM, R16_UNORM.
+        11 => (UNORM16, 4),
+        35 => (UNORM16, 2),
+        56 => (UNORM16, 1),
+        // uint16: R16G16B16A16_UINT, R16G16_UINT, R16_UINT.
+        12 => (UINT16, 4),
+        36 => (UINT16, 2),
+        57 => (UINT16, 1),
+        // snorm16: R16G16B16A16_SNORM, R16G16_SNORM, R16_SNORM.
+        13 => (SNORM16, 4),
+        37 => (SNORM16, 2),
+        58 => (SNORM16, 1),
+        // sint16: R16G16B16A16_SINT, R16G16_SINT, R16_SINT.
+        14 => (SINT16, 4),
+        38 => (SINT16, 2),
+        59 => (SINT16, 1),
+        // unorm8: R8G8B8A8_UNORM, R8G8_UNORM, R8_UNORM.
+        28 => (UNORM8, 4),
+        49 => (UNORM8, 2),
+        61 => (UNORM8, 1),
+        // uint8: R8G8B8A8_UINT, R8G8_UINT, R8_UINT.
+        30 => (UINT8, 4),
+        50 => (UINT8, 2),
+        62 => (UINT8, 1),
+        // snorm8: R8G8B8A8_SNORM, R8G8_SNORM, R8_SNORM.
+        31 => (SNORM8, 4),
+        51 => (SNORM8, 2),
+        63 => (SNORM8, 1),
+        // sint8: R8G8B8A8_SINT, R8G8_SINT, R8_SINT.
+        32 => (SINT8, 4),
+        52 => (SINT8, 2),
+        64 => (SINT8, 1),
+        // uint32: R32G32B32A32_UINT, R32G32B32_UINT, R32G32_UINT, R32_UINT.
+        3 => (UINT32, 4),
+        7 => (UINT32, 3),
+        17 => (UINT32, 2),
+        42 => (UINT32, 1),
+        // sint32: R32G32B32A32_SINT, R32G32B32_SINT, R32G32_SINT, R32_SINT.
+        4 => (SINT32, 4),
+        8 => (SINT32, 3),
+        18 => (SINT32, 2),
+        43 => (SINT32, 1),
         _ => return None,
     };
     Some(base + components - 1)
@@ -960,14 +1224,14 @@ pub fn vertex_format_code(dxgi_format: u32) -> Option<u8> {
 
 /// The most recent `IASetVertexBuffers` stride per slot.
 ///
-/// A title may create a PSO before it binds a vertex buffer, so these are
-/// advisory: a slot that has never been bound stays `None` and its layout
-/// encode counts it in [`ia_stride_unknown`] rather than inventing a packed
-/// stride silently.
+/// **This table is telemetry and verification only.** It is recorded from the
+/// title's bindings and read by reports; no layout, Metal vertex descriptor or
+/// draw binding is derived from it. A stride is a property of the draw's
+/// binding, so a pipeline layout encodes zero (dynamic) instead.
 static LAST_VERTEX_STRIDES: std::sync::Mutex<[Option<u32>; VERTEX_SLOTS]> =
     std::sync::Mutex::new([None; VERTEX_SLOTS]);
 
-/// Slots whose stride was unknown when a pipeline layout was encoded.
+/// Slots an encoded layout sent with stride 0 (dynamic).
 static IA_STRIDE_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Records the strides of one `IASetVertexBuffers` call; `None` clears a slot
@@ -991,24 +1255,162 @@ pub fn note_vertex_buffer_strides(start_slot: u32, strides: &[Option<u32>]) {
     }
 }
 
-/// The most recent stride per slot.
+/// The most recent stride per slot, as observed from the title's bindings.
+///
+/// Telemetry only: layouts never consult it. A slot the title has not bound is
+/// [`None`].
 pub fn vertex_strides() -> [Option<u32>; VERTEX_SLOTS] {
     *LAST_VERTEX_STRIDES
         .lock()
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// How many slots an encoded layout had to send with an unknown stride.
+/// How many slots an encoded layout sent as stride 0.
+///
+/// In version 3 that is every slot: the number is the total of slot encodings
+/// that delegated their stride to the draw's `IASetVertexBuffers`. It is never
+/// "unknown" in the sense of a missing decision, so the counter is nonzero
+/// whenever a guest layout is encoded and zero only before the first one.
 pub fn ia_stride_unknown() -> u64 {
     IA_STRIDE_UNKNOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Clears the stride table and the unknown-stride counter (tests).
+/// Clears the stride table and the dynamic-slot counter (tests).
 pub fn reset_vertex_layout_telemetry() {
     *LAST_VERTEX_STRIDES
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = [None; VERTEX_SLOTS];
     IA_STRIDE_UNKNOWN.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One input element as the title declared it: slot, DXGI format and the
+/// declared `AlignedByteOffset` (which may be [`APPEND_ALIGNED_ELEMENT`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestInputSpec {
+    /// D3D12 `InputSlot`.
+    pub slot: u8,
+    /// D3D12 `Format` as a stock DXGI number.
+    pub format: u32,
+    /// D3D12 `AlignedByteOffset`.
+    pub offset: u32,
+    /// D3D12 `InputSlotClass == PER_INSTANCE_DATA`.
+    pub per_instance: bool,
+    /// D3D12 `InstanceDataStepRate`.
+    pub step_rate: u32,
+}
+
+/// Resolves every element's byte offset, in declaration order.
+///
+/// `D3D12_APPEND_ALIGNED_ELEMENT` (`0xFFFF_FFFF`) advances per slot: the element
+/// starts at the previous element's end in *that* slot, rounded up to
+/// `min(4, its byte size)` — the rule the runtime applies, so these offsets are
+/// the guest's own packed layout. An explicit offset becomes the slot's new
+/// end. A format [`crate::resource::element`] does not size contributes zero
+/// bytes to the cursor and is refused later by
+/// [`vertex_format_code`], never guessed here.
+pub fn resolve_element_offsets(declarations: &[(u8, u32, u32)]) -> Vec<u32> {
+    let mut next = [0u32; VERTEX_SLOTS];
+    declarations
+        .iter()
+        .map(|&(slot, format, declared)| {
+            let slot = usize::from(slot).min(VERTEX_SLOTS - 1);
+            let bytes = crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32);
+            let offset = if declared == APPEND_ALIGNED_ELEMENT {
+                next[slot]
+                    .checked_next_multiple_of(bytes.clamp(1, 4))
+                    .unwrap_or(u32::MAX)
+            } else {
+                declared
+            };
+            next[slot] = offset.saturating_add(bytes);
+            offset
+        })
+        .collect()
+}
+
+/// Builds the version 3 layout for a title's input elements, in declaration
+/// order.
+///
+/// Metal's attribute index is `11 + order` (the converter's measured
+/// numbering), so a reordering changes both elements' indices and a duplicate
+/// is impossible: the numbering is strictly increasing and the layout refuses a
+/// repeated index anyway. Every slot's stride is dynamic (0); no global
+/// "most recent stride" is read. One bounded numbers-only record per call
+/// (that is, per created graphics PSO) lets a boot log verify the guest layout:
+/// element count, DXGI format codes, byte offsets, slots, step classes, step
+/// rates, each element's end offset and the packed vertex size.
+pub fn layout_for_inputs(
+    specs: &[GuestInputSpec],
+) -> Result<Option<GuestInputLayout>, GuestLayoutError> {
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    let mut elements = Vec::with_capacity(specs.len());
+    for (order, spec) in specs.iter().enumerate() {
+        let format = vertex_format_code(spec.format).ok_or(GuestLayoutError::UnsupportedFormat {
+            element: order,
+            format: spec.format,
+        })?;
+        let order = u8::try_from(order).map_err(|_| GuestLayoutError::TooManyElements(specs.len()))?;
+        elements.push(GuestInputElement {
+            index: FIRST_VERTEX_ATTRIBUTE.saturating_add(order),
+            format,
+            offset: spec.offset,
+            slot: spec.slot,
+            per_instance: spec.per_instance,
+            step_rate: spec.step_rate,
+        });
+    }
+    let layout = GuestInputLayout::from_elements_dynamic(elements)?;
+    note_layout_record(specs, &layout);
+    Ok(Some(layout))
+}
+
+/// Emits the one bounded layout record for a created graphics PSO.
+///
+/// Numbers only: at most [`LAYOUT_SUMMARY_ELEMENTS`] elements are named, and a
+/// field is a fixed array, so the record allocates nothing of its own and a
+/// per-draw path never sees it. Each element's `end` is its resolved offset plus
+/// its DXGI byte size; `packed_bytes` is the widest end, the packed vertex size
+/// of an interleaved slot.
+fn note_layout_record(specs: &[GuestInputSpec], layout: &GuestInputLayout) {
+    let shown = layout.elements().len().min(LAYOUT_SUMMARY_ELEMENTS);
+    let mut formats = [0u32; LAYOUT_SUMMARY_ELEMENTS];
+    let mut offsets = [0u32; LAYOUT_SUMMARY_ELEMENTS];
+    let mut slots = [0u8; LAYOUT_SUMMARY_ELEMENTS];
+    let mut classes = [0u8; LAYOUT_SUMMARY_ELEMENTS];
+    let mut step_rates = [0u32; LAYOUT_SUMMARY_ELEMENTS];
+    let mut ends = [0u32; LAYOUT_SUMMARY_ELEMENTS];
+    for (index, (spec, element)) in specs
+        .iter()
+        .zip(layout.elements())
+        .take(LAYOUT_SUMMARY_ELEMENTS)
+        .enumerate()
+    {
+        let bytes = crate::resource::element(spec.format).map_or(0, |(bytes, _)| bytes as u32);
+        formats[index] = spec.format;
+        offsets[index] = element.offset;
+        slots[index] = element.slot;
+        classes[index] = u8::from(element.per_instance);
+        step_rates[index] = element.step_rate;
+        ends[index] = element.offset.saturating_add(bytes);
+    }
+    let packed = ends[..shown].iter().copied().max().unwrap_or(0);
+    tracing::info!(
+        version = VMVD_VERSION,
+        elements = layout.elements().len(),
+        shown,
+        formats = ?&formats[..shown],
+        offsets = ?&offsets[..shown],
+        slots = ?&slots[..shown],
+        classes = ?&classes[..shown],
+        step_rates = ?&step_rates[..shown],
+        ends = ?&ends[..shown],
+        packed_bytes = packed,
+        slots_total = layout.slots().len(),
+        dynamic_slots = layout.slots().iter().filter(|slot| slot.stride.is_none()).count(),
+        "guest vertex layout"
+    );
 }
 
 #[cfg(test)]
@@ -1317,26 +1719,392 @@ mod tests {
         }
     }
 
+    /// (DXGI format, VMVD code, components, group) for every format a console
+    /// title may legally declare on a vertex stream and Metal can represent.
+    ///
+    /// The group order is the VMVD base order: float32, half, uint8, sint8,
+    /// unorm8, snorm8, uint16, sint16, unorm16, snorm16, uint32, sint32.
+    fn mapped_vertex_formats() -> &'static [(u32, u8, u8, u8)] {
+        &[
+            (2, 4, 4, 0),  // R32G32B32A32_FLOAT
+            (6, 3, 3, 0),  // R32G32B32_FLOAT
+            (16, 2, 2, 0), // R32G32_FLOAT
+            (41, 1, 1, 0), // R32_FLOAT
+            (10, 8, 4, 1), // R16G16B16A16_FLOAT
+            (34, 6, 2, 1), // R16G16_FLOAT
+            (54, 5, 1, 1), // R16_FLOAT
+            (30, 12, 4, 2), // R8G8B8A8_UINT
+            (50, 10, 2, 2), // R8G8_UINT
+            (62, 9, 1, 2),  // R8_UINT
+            (32, 16, 4, 3), // R8G8B8A8_SINT
+            (52, 14, 2, 3), // R8G8_SINT
+            (64, 13, 1, 3), // R8_SINT
+            (28, 20, 4, 4), // R8G8B8A8_UNORM
+            (49, 18, 2, 4), // R8G8_UNORM
+            (61, 17, 1, 4), // R8_UNORM
+            (31, 24, 4, 5), // R8G8B8A8_SNORM
+            (51, 22, 2, 5), // R8G8_SNORM
+            (63, 21, 1, 5), // R8_SNORM
+            (12, 28, 4, 6), // R16G16B16A16_UINT
+            (36, 26, 2, 6), // R16G16_UINT
+            (57, 25, 1, 6), // R16_UINT
+            (14, 32, 4, 7), // R16G16B16A16_SINT
+            (38, 30, 2, 7), // R16G16_SINT
+            (59, 29, 1, 7), // R16_SINT
+            (11, 36, 4, 8), // R16G16B16A16_UNORM
+            (35, 34, 2, 8), // R16G16_UNORM
+            (56, 33, 1, 8), // R16_UNORM
+            (13, 40, 4, 9), // R16G16B16A16_SNORM
+            (37, 38, 2, 9), // R16G16_SNORM
+            (58, 37, 1, 9), // R16_SNORM
+            (3, 44, 4, 10), // R32G32B32A32_UINT
+            (7, 43, 3, 10), // R32G32B32_UINT
+            (17, 42, 2, 10), // R32G32_UINT
+            (42, 41, 1, 10), // R32_UINT
+            (4, 48, 4, 11), // R32G32B32A32_SINT
+            (8, 47, 3, 11), // R32G32B32_SINT
+            (18, 46, 2, 11), // R32G32_SINT
+            (43, 45, 1, 11), // R32_SINT
+        ]
+    }
+
     #[test]
-    fn household_dxgi_vertex_formats_map_to_vmvd_codes() {
-        assert_eq!(vertex_format_code(2), Some(4), "R32G32B32A32_FLOAT");
-        assert_eq!(vertex_format_code(6), Some(3), "R32G32B32_FLOAT");
-        assert_eq!(vertex_format_code(16), Some(2), "R32G32_FLOAT");
-        assert_eq!(vertex_format_code(41), Some(1), "R32_FLOAT");
-        assert_eq!(vertex_format_code(28), Some(20), "R8G8B8A8_UNORM");
-        assert_eq!(vertex_format_code(45), Some(18), "R8G8_UNORM");
-        assert_eq!(vertex_format_code(11), Some(36), "R16G16B16A16_UNORM");
-        assert_eq!(vertex_format_code(10), Some(8), "R16G16B16A16_FLOAT");
-        // Packed, depth and typeless formats have no vertex mapping.
-        for unsupported in [1, 5, 24, 26, 27, 40, 87, 115] {
+    fn every_legal_vertex_format_maps_to_the_right_components_and_type() {
+        const COMPONENT_BYTES: [u64; 12] = [4, 2, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4];
+        let mapped = mapped_vertex_formats();
+        for &(dxgi, code, components, group) in mapped {
+            assert_eq!(vertex_format_code(dxgi), Some(code), "DXGI {dxgi}");
+            assert_eq!((code - 1) % 4 + 1, components, "DXGI {dxgi} components");
+            assert_eq!((code - 1) / 4, group, "DXGI {dxgi} group");
+            // The APPEND cursor sizes an element from the same table, so a
+            // wrong size would misplace every following element of the slot.
+            assert_eq!(
+                crate::resource::element(dxgi).map(|(bytes, _)| bytes),
+                Some(COMPONENT_BYTES[usize::from(group)] * u64::from(components)),
+                "DXGI {dxgi} byte size"
+            );
+        }
+        let mut codes: Vec<u8> = mapped.iter().map(|entry| entry.1).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), mapped.len(), "no two formats share a code");
+        assert_eq!(codes.iter().copied().max(), Some(48));
+    }
+
+    /// A legal vertex format Metal cannot represent is refused with the fixed
+    /// word, never mapped to a neighbouring format. The ten-bit packed and
+    /// BGR family have no `MTLVertexFormat`; typeless, depth and `A8` are not
+    /// legal vertex formats.
+    #[test]
+    fn unrepresentable_vertex_formats_are_explicit_refusals() {
+        for unsupported in [
+            1, 5, 9, 15, 19, 23, 24, 25, 26, 27, 33, 39, 40, 44, 45, 46, 47, 48, 53, 60, 65, 67,
+            85, 86, 87, 115,
+        ] {
             assert_eq!(
                 vertex_format_code(unsupported),
                 None,
-                "format {unsupported}"
+                "DXGI {unsupported}"
+            );
+            let specs = [GuestInputSpec {
+                slot: 0,
+                format: unsupported,
+                offset: 0,
+                per_instance: false,
+                step_rate: 0,
+            }];
+            let error = layout_for_inputs(&specs).unwrap_err();
+            assert_eq!(
+                error,
+                GuestLayoutError::UnsupportedFormat {
+                    element: 0,
+                    format: unsupported
+                }
+            );
+            assert!(
+                error.to_string().contains(VERTEX_FORMAT_UNSUPPORTED),
+                "{error}"
             );
         }
     }
 
+    /// Boot #52's `p5`/`p6`: a pipeline created while a 24-byte stream was the
+    /// most recent bind declared stride 24 while every draw bound 16 bytes. A
+    /// stride is the draw's, so the layout must encode 0 (dynamic) whatever the
+    /// table says.
+    #[test]
+    fn a_24_byte_bind_cannot_poison_a_16_byte_pipeline_layout() {
+        reset_vertex_layout_telemetry();
+        note_vertex_buffer_strides(0, &[Some(24)]);
+        // One R32G32B32A32_FLOAT element: 16 bytes per vertex.
+        let specs = [GuestInputSpec {
+            slot: 0,
+            format: 2,
+            offset: 0,
+            per_instance: false,
+            step_rate: 0,
+        }];
+        let layout = layout_for_inputs(&specs)
+            .expect("the format maps")
+            .expect("one element");
+        assert_eq!(
+            layout.slots()[0].stride, None,
+            "the slot delegates its stride to the draw"
+        );
+        let chunk = layout.encode();
+        assert_eq!(chunk[4], VMVD_VERSION);
+        assert_eq!(
+            u32::from_le_bytes(chunk[6 + 7..6 + 11].try_into().unwrap()),
+            0,
+            "the attribute's stride is dynamic, never the observed 24"
+        );
+        let slots_at = VMVD_HEADER_LEN + VMVD_ATTRIBUTE_LEN;
+        assert_eq!(
+            u32::from_le_bytes(chunk[slots_at + 2..slots_at + 6].try_into().unwrap()),
+            0,
+            "the slot's stride is dynamic, never the observed 24"
+        );
+        // The observation survives for telemetry, not for encoding.
+        assert_eq!(vertex_strides()[0], Some(24));
+        reset_vertex_layout_telemetry();
+    }
+
+    /// A slot that was never bound and a slot bound only by an earlier,
+    /// unrelated pipeline both encode dynamic.
+    #[test]
+    fn never_bound_and_stale_slots_encode_dynamic() {
+        reset_vertex_layout_telemetry();
+        note_vertex_buffer_strides(0, &[Some(48)]);
+        let specs = [
+            GuestInputSpec {
+                slot: 0,
+                format: 16,
+                offset: 0,
+                per_instance: false,
+                step_rate: 0,
+            },
+            GuestInputSpec {
+                slot: 1,
+                format: 2,
+                offset: 0,
+                per_instance: false,
+                step_rate: 0,
+            },
+        ];
+        let layout = layout_for_inputs(&specs)
+            .expect("both formats map")
+            .expect("two elements");
+        assert!(
+            layout.slots().iter().all(|slot| slot.stride.is_none()),
+            "stale slot 0 and never-bound slot 1 are both dynamic"
+        );
+        let _ = layout.encode();
+        assert_eq!(ia_stride_unknown(), 2, "both slots delegated their stride");
+        reset_vertex_layout_telemetry();
+    }
+
+    #[test]
+    fn a_version_three_blob_round_trips_and_a_version_two_blob_still_decodes() {
+        reset_vertex_layout_telemetry();
+        let specs = [
+            GuestInputSpec {
+                slot: 0,
+                format: 2,
+                offset: 0,
+                per_instance: false,
+                step_rate: 0,
+            },
+            GuestInputSpec {
+                slot: 1,
+                format: 28,
+                offset: 8,
+                per_instance: true,
+                step_rate: 2,
+            },
+        ];
+        let layout = layout_for_inputs(&specs)
+            .expect("both formats map")
+            .expect("two elements");
+        let chunk = layout.encode();
+        assert_eq!(chunk[4], VMVD_VERSION);
+        assert_eq!(chunk[4], 3);
+        assert_eq!(
+            GuestInputLayout::decode(&chunk).expect("version 3 decodes"),
+            layout
+        );
+
+        // A version 2 chunk a previous guest wrote: the same records with
+        // concrete strides.
+        let mut strides = [None; VERTEX_SLOTS];
+        strides[0] = Some(16);
+        strides[1] = Some(16);
+        let v2_layout = GuestInputLayout::from_elements(layout.elements().to_vec(), &strides)
+            .expect("version 2 layout");
+        let v2 = v2_layout.encode();
+        assert_eq!(v2[4], VMVD_VERSION_2, "a resolved stride is a version 2 chunk");
+        let decoded = GuestInputLayout::decode(&v2).expect("version 2 decodes");
+        assert_eq!(decoded, v2_layout);
+        assert_eq!(decoded.slots()[0].stride, Some(16));
+        assert!(decoded.elements()[1].per_instance);
+        assert_eq!(decoded.elements()[1].step_rate, 2);
+
+        assert!(matches!(
+            GuestInputLayout::decode(&chunk[..chunk.len() - 1]),
+            Err(GuestLayoutError::Malformed(_))
+        ));
+        let mut unknown = chunk.clone();
+        unknown[4] = 4;
+        assert_eq!(
+            GuestInputLayout::decode(&unknown),
+            Err(GuestLayoutError::UnsupportedVersion(4))
+        );
+        reset_vertex_layout_telemetry();
+    }
+
+    /// D3D12's `APPEND_ALIGNED_ELEMENT` rule: the element starts at the
+    /// previous element's end *in its slot*, rounded up to `min(4, its size)`.
+    /// The mixed explicit/implicit layout is the guest's own packed layout, so
+    /// these offsets are what the host pipeline's element descriptions mean.
+    #[test]
+    fn appended_elements_align_per_slot_with_mixed_explicit_offsets() {
+        let declarations = [
+            (0u8, 16u32, 0u32),          // R32G32_FLOAT explicit 0 -> end 8
+            (0, 61, APPEND_ALIGNED_ELEMENT), // R8_UNORM -> 8, end 9
+            (0, 35, APPEND_ALIGNED_ELEMENT), // R16G16_UNORM -> 12, end 16
+            (0, 41, APPEND_ALIGNED_ELEMENT), // R32_FLOAT -> 16, end 20
+            (0, 61, 24),                 // R8_UNORM explicit 24 -> end 25
+            (0, 16, APPEND_ALIGNED_ELEMENT), // R32G32_FLOAT -> 28, end 36
+            (1, 41, APPEND_ALIGNED_ELEMENT), // other slot starts at 0
+            (1, 2, APPEND_ALIGNED_ELEMENT),  // R32G32B32A32_FLOAT -> 4, end 20
+        ];
+        assert_eq!(
+            resolve_element_offsets(&declarations),
+            [0, 8, 12, 16, 24, 28, 0, 4]
+        );
+        // An element after a 3-byte end is aligned to the next multiple of its
+        // own alignment, not to the previous element's.
+        assert_eq!(
+            resolve_element_offsets(&[(0, 61, 0), (0, 61, 5), (0, 41, APPEND_ALIGNED_ELEMENT)]),
+            [0, 5, 8]
+        );
+        // A format the size table cannot size contributes no bytes and is
+        // refused later by `vertex_format_code`, never guessed here.
+        assert_eq!(
+            resolve_element_offsets(&[(0, 0, 0), (0, 61, APPEND_ALIGNED_ELEMENT)]),
+            [0, 0]
+        );
+    }
+
+    #[test]
+    fn reordering_two_elements_changes_both_attribute_indices() {
+        let position = GuestInputSpec {
+            slot: 0,
+            format: 41,
+            offset: 0,
+            per_instance: false,
+            step_rate: 0,
+        };
+        let uv = GuestInputSpec {
+            slot: 0,
+            format: 16,
+            offset: 4,
+            per_instance: false,
+            step_rate: 0,
+        };
+        let forward = layout_for_inputs(&[position, uv])
+            .expect("formats map")
+            .expect("two elements");
+        let reverse = layout_for_inputs(&[uv, position])
+            .expect("formats map")
+            .expect("two elements");
+        assert_eq!(
+            forward
+                .elements()
+                .iter()
+                .map(|e| (e.index, e.format))
+                .collect::<Vec<_>>(),
+            vec![(11, 1), (12, 2)]
+        );
+        assert_eq!(
+            reverse
+                .elements()
+                .iter()
+                .map(|e| (e.index, e.format))
+                .collect::<Vec<_>>(),
+            vec![(11, 2), (12, 1)]
+        );
+        for layout in [&forward, &reverse] {
+            let indices: Vec<u8> = layout.elements().iter().map(|e| e.index).collect();
+            assert_eq!(indices, (11..11 + indices.len() as u8).collect::<Vec<_>>());
+            let mut unique = indices.clone();
+            unique.dedup();
+            assert_eq!(unique, indices, "attribute indices never repeat");
+        }
+        // A duplicate cannot be constructed at all.
+        assert_eq!(
+            GuestInputLayout::from_elements_dynamic(vec![
+                element(11, 2, 0, 0),
+                element(11, 2, 8, 0)
+            ])
+            .unwrap_err(),
+            GuestLayoutError::DuplicateIndex(11)
+        );
+    }
+
+    #[test]
+    fn the_attribute_index_ceiling_is_enforced() {
+        let specs = |count: usize| -> Vec<GuestInputSpec> {
+            (0..count)
+                .map(|index| GuestInputSpec {
+                    slot: (index % 4) as u8,
+                    format: 41,
+                    offset: (index * 4) as u32,
+                    per_instance: false,
+                    step_rate: 0,
+                })
+                .collect()
+        };
+        let twenty = specs(20);
+        let layout = layout_for_inputs(&twenty)
+            .expect("twenty elements are legal")
+            .expect("non-empty");
+        assert_eq!(layout.elements().last().map(|e| e.index), Some(30));
+        assert_eq!(
+            layout_for_inputs(&specs(21)).unwrap_err(),
+            GuestLayoutError::AttributeIndexOutOfRange {
+                element: 20,
+                index: 31
+            }
+        );
+    }
+
+    #[test]
+    fn recorded_strides_are_telemetry_only() {
+        reset_vertex_layout_telemetry();
+        note_vertex_buffer_strides(0, &[Some(32), Some(48)]);
+        let strides = vertex_strides();
+        assert_eq!(strides[0], Some(32));
+        assert_eq!(strides[1], Some(48));
+        note_vertex_buffer_strides(1, &[Some(0), None]);
+        let strides = vertex_strides();
+        assert_eq!(strides[1], None, "a zero stride is not adopted");
+        assert_eq!(strides[0], Some(32));
+        let layout = layout_for_inputs(&[GuestInputSpec {
+            slot: 0,
+            format: 2,
+            offset: 0,
+            per_instance: false,
+            step_rate: 0,
+        }])
+        .expect("the format maps")
+        .expect("one element");
+        assert_eq!(layout.slots()[0].stride, None);
+        reset_vertex_layout_telemetry();
+        assert_eq!(vertex_strides()[0], None);
+    }
+
+    /// A layout with concrete strides is a version 2 layout: the two versions
+    /// share every record and differ only in the stride's meaning.
     #[test]
     fn a_two_slot_layout_encodes_element_order_slots_and_strides() {
         let mut strides = [None; VERTEX_SLOTS];
@@ -1349,7 +2117,7 @@ mod tests {
             .expect("two-slot layout");
         let chunk = layout.encode();
         assert_eq!(&chunk[..4], &VMVD_MAGIC);
-        assert_eq!(chunk[4], VMVD_VERSION);
+        assert_eq!(chunk[4], VMVD_VERSION_2);
         assert_eq!(chunk[5], 2, "two elements");
         // Element order preserved: 11 then 12.
         assert_eq!(chunk[6], 11);
@@ -1400,21 +2168,6 @@ mod tests {
         assert_eq!(ia_stride_unknown(), 1);
         reset_vertex_layout_telemetry();
         assert_eq!(ia_stride_unknown(), 0);
-    }
-
-    #[test]
-    fn recorded_strides_feed_the_next_layout() {
-        reset_vertex_layout_telemetry();
-        note_vertex_buffer_strides(0, &[Some(32), Some(48)]);
-        let strides = vertex_strides();
-        assert_eq!(strides[0], Some(32));
-        assert_eq!(strides[1], Some(48));
-        note_vertex_buffer_strides(1, &[Some(0), None]);
-        let strides = vertex_strides();
-        assert_eq!(strides[1], None, "a zero stride is not adopted");
-        assert_eq!(strides[0], Some(32));
-        reset_vertex_layout_telemetry();
-        assert_eq!(vertex_strides()[0], None);
     }
 
     #[test]
