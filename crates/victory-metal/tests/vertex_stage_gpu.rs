@@ -864,23 +864,72 @@ fn three_slot_vertex_stage_and_root_cbv_rasterize_and_the_flipped_winding_does_n
     assert_eq!(vmvd.formats, vec!["float2", "float2", "float2"]);
     assert_eq!(positive.index_min, Some(0));
     assert_eq!(positive.index_max, Some(2));
-    // This fixture's position is a two-component corner (`float2`), which the
-    // decoder does not accept as a position: only a three- or four-component
-    // attribute is one, so a title's `float2` UV is never published as geometry.
-    // The decode therefore reports its fixed reason instead of an extent, and
-    // the per-slot descriptor summary above still proves the binding.
-    assert!(
-        positive.vertex_bounds.is_none(),
-        "a two-component position is not published as an extent: {positive:?}"
-    );
+    // ADR-112 supersedes ADR-105 here: the decode accepts a two-component
+    // float as a 2D position (`(x, y, 0, 1)`) and publishes one extent per
+    // declared attribute. This fixture's position is exactly that shape, so the
+    // decode reports an extent instead of the old "no geometry" reason.
     let decode = device_probe::vertex_decode(HANDLE_POSITIVE).expect("a decode report exists");
-    assert_eq!(decode.reason, device_probe::VERTEX_DECODE_NO_POSITION);
-    assert_eq!(decode.decoded, 0);
+    assert_eq!(decode.reason, device_probe::VERTEX_DECODE_OK);
     assert_eq!(
-        decode.attributes.len(),
-        3,
-        "every attribute was examined, none claimed as a position"
+        decode.position_index,
+        Some(11),
+        "attribute 11 (the position stream) is the first position-capable attribute"
     );
+    assert_eq!(decode.decoded, 3, "the three reached vertices decoded");
+    assert_eq!(decode.min, [-1.0, -1.0, 0.0], "decoded position minimum");
+    assert_eq!(decode.max, [3.0, 3.0, 0.0], "decoded position maximum");
+
+    // One extent per declared attribute, in descriptor order, each carrying the
+    // values of the stream its slot names: attribute 11 is the triangle's own
+    // corners `[-1,-1]..[3,3]`, attribute 12 the constant `+0.125` shift and
+    // attribute 13 the all-zero shift. The all-zero row is real decoded data,
+    // not a missing extent: three finite vertices were read.
+    const EXPECTED_EXTENTS: [([f32; 4], [f32; 4]); 3] = [
+        ([-1.0, -1.0, 0.0, 0.0], [3.0, 3.0, 0.0, 0.0]),
+        ([0.125, 0.125, 0.0, 0.0], [0.125, 0.125, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]),
+    ];
+    assert_eq!(decode.attributes.len(), 3, "one extent per declared attribute");
+    for (order, (min, max)) in EXPECTED_EXTENTS.iter().enumerate() {
+        let extent = decode.attributes.get(order).expect("an extent per attribute");
+        assert_eq!(extent.attribute_index, 11 + order as u8, "attribute index");
+        assert_eq!(extent.format, "float2", "attribute {order} format");
+        assert_eq!(extent.components, 2, "attribute {order} component count");
+        assert_eq!(extent.reason, device_probe::VERTEX_DECODE_OK);
+        assert_eq!(extent.decoded, 3, "attribute {order} decoded every vertex");
+        assert_eq!(extent.min, *min, "attribute {order} minimum");
+        assert_eq!(extent.max, *max, "attribute {order} maximum");
+    }
+
+    // The published rows are that same decode: one per declared attribute, with
+    // the descriptor's index and component count and `finite` only because at
+    // least one vertex decoded and every component was finite.
+    assert_eq!(
+        positive.attribute_extents.len(),
+        3,
+        "one published extent per declared attribute: {positive:?}"
+    );
+    for (order, (min, max)) in EXPECTED_EXTENTS.iter().enumerate() {
+        let extent = positive
+            .attribute_extents
+            .get(order)
+            .expect("a published extent per attribute");
+        assert_eq!(extent.attribute, 11 + order as u32, "published attribute index");
+        assert_eq!(extent.components, 2, "published component count");
+        assert!(extent.finite, "attribute {order} is a finite extent: {extent:?}");
+        assert_eq!(extent.vertices, 3, "published attribute {order} vertices");
+        assert_eq!(extent.min, *min, "published attribute {order} minimum");
+        assert_eq!(extent.max, *max, "published attribute {order} maximum");
+    }
+
+    // `vertex_bounds` comes from the first position-capable attribute, so it is
+    // attribute 11's x/y extent with z still 0.
+    let bounds = positive
+        .vertex_bounds
+        .expect("a two-component position is published as an extent");
+    assert_eq!(bounds.min, [-1.0, -1.0, 0.0], "vertex minimum");
+    assert_eq!(bounds.max, [3.0, 3.0, 0.0], "vertex maximum");
+    assert_eq!(bounds.vertices, 3, "the three reached vertices");
     assert_eq!(
         (positive.bound_roots, positive.nonzero_roots),
         (Some(0), Some(0)),

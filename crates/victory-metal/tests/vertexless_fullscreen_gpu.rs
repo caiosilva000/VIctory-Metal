@@ -18,15 +18,17 @@
 //!    exactly `0` samples, so visibility `0` is meaningful once the draw size
 //!    and the vertexless flag are published;
 //! 3. a non-indexed `Draw` of the same pipeline (the shape Boot #53's `p1`
-//!    encodes) also covers every pixel, proving the vertexless path is not
-//!    specific to an index buffer.
+//!    encodes) also covers every pixel, and since Cycle 28B that `Draw`-only
+//!    pass arms its own visibility slot too, so it reports one sample per
+//!    covered pixel instead of going unmeasured.
 //!
 //! The visibility counter is armed through the production device path with
 //! `VICTORY_METAL_DRAW_TRACE=1`, exactly as `draw_probe_truth_gpu` does. The
-//! device arms it on the first pass that encodes a `DrawIndexed`, which is why
-//! cases 1 and 2 use an index buffer that names only vertex ids: the pipeline
-//! still reads no vertex buffer, and the counter gets a slot. Case 3 records
-//! that a `Draw`-only pass arms nothing today.
+//! device arms it on the first pass that encodes an indexed *or* non-indexed
+//! draw, which is why cases 1 and 2 use an index buffer that names only vertex
+//! ids: the pipeline still reads no vertex buffer, and the counter gets a slot.
+//! Case 3 arms the counter on a `Draw`-only pass, which Cycle 28B made armable
+//! so a vertexless draw could be measured at all.
 //!
 //! No title asset, path or payload appears here: one small MSL program, one
 //! synthetic index buffer and one constant colour.
@@ -561,8 +563,9 @@ fn a_vertexless_converted_pipeline_covers_every_pixel_and_a_clipped_viewport_cov
     );
 
     // Case 3: Boot #53's `p1` shape, a non-indexed `Draw` with no vertex
-    // buffer. It must also cover every pixel. The device arms no visibility
-    // slot for a `Draw`-only pass today, so no sample count is asserted here.
+    // buffer. It must also cover every pixel, and since Cycle 28B the device
+    // arms a visibility slot for a `Draw`-only pass exactly as it does for an
+    // indexed one, so this vertexless draw is measured instead of skipped.
     draw_probe::reset();
     device::reset_draw_visibility();
     let control_commands = draw_commands(ALLOC_DRAW_CONTROL);
@@ -572,9 +575,25 @@ fn a_vertexless_converted_pipeline_covers_every_pixel_and_a_clipped_viewport_cov
         .read_registered_texture_rgba8(TARGET_DRAW_CONTROL)
         .expect("draw control target readback");
     let control_covered = assert_uniform(&control_pixels, COVER_COLOR, "draw control");
-    assert!(
-        armed_samples().is_empty(),
-        "a Draw-only pass arms no visibility slot on this host"
+    let control_row =
+        draw_probe::pipeline(PIPELINE).expect("the Draw-only pass publishes a row");
+    assert_eq!(
+        control_row.visibility_draws, 1,
+        "one non-indexed draw was armed: {control_row:?}"
+    );
+    // The full-screen triangle covers every pixel, so the armed counter must
+    // report exactly one sample per pixel. A pass that armed no slot would
+    // publish zero draws, and a boolean `MTLVisibilityResultMode` would publish
+    // a count unrelated to the target size.
+    let control_samples = control_row.visibility_samples_passed;
+    assert_eq!(
+        control_samples, PIXELS as u64,
+        "a Draw-only pass passes one visibility sample per covered pixel: {control_row:?}"
+    );
+    assert_eq!(
+        armed_samples(),
+        vec![PIXELS as u64],
+        "the per-draw count for the Draw-only pass is the pixel count"
     );
 
     transport
@@ -590,7 +609,7 @@ fn a_vertexless_converted_pipeline_covers_every_pixel_and_a_clipped_viewport_cov
     eprintln!(
         "vertexless proof detail: excluded_clear={excluded_covered} of {PIXELS} \
          excluded_samples=0 draw_control_covered={control_covered} of {PIXELS} \
-         elapsed_ms={}",
+         draw_control_samples={control_samples} elapsed_ms={}",
         elapsed.as_millis()
     );
     assert!(
