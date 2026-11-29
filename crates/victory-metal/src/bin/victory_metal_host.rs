@@ -1777,6 +1777,10 @@ fn write_telemetry(
     // the bound vertex stream, and the fragment stage's own inputs. An
     // unmeasured field is `null` with a reason word, never a zero.
     let fragment_probe = victory_metal::macos::trace::fragment_probe_member();
+    // Cycle 31: every drawing pipeline's last encoded draw as telemetry
+    // members. The P3 worker's per-draw row already existed in the device but
+    // no emitter published it; this is the one that does.
+    let dynamic_slot_bindings = victory_metal::macos::device::dynamic_slot_bindings_json();
     // Cycle 29: the bounded numeric summary of each pipeline's bound vertex
     // root view. Numbers and one shape word only; no payload.
     let root_view_probe = victory_metal::macos::trace::root_view_words_member();
@@ -1898,6 +1902,7 @@ fn write_telemetry(
             "  \"pipeline_census\": {pipeline_census},\n",
             "  {draw_probe},\n",
             "  {fragment_probe},\n",
+            "  {dynamic_slot_bindings},\n",
             "  \"root_view_probe\": {root_view_probe},\n  {pipeline_pass_compatibility},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
@@ -2007,6 +2012,7 @@ fn write_telemetry(
         pipeline_census = pipeline_census,
         draw_probe = draw_probe,
         fragment_probe = fragment_probe,
+        dynamic_slot_bindings = dynamic_slot_bindings,
         root_view_probe = root_view_probe,
         pipeline_pass_compatibility = pipeline_pass_compatibility,
         present_trace = present_trace,
@@ -2810,6 +2816,7 @@ mod draw_trace_json_tests {
             "pipeline_census",
             "draw_probe",
             "fragment_probe",
+            "dynamic_slot_bindings",
             "root_view_probe",
             "pipeline_pass_compatibility",
             "present_trace",
@@ -3114,6 +3121,28 @@ mod cycle_24_telemetry_tests {
             json.contains("\"root_argument_census\": {"),
             "the census sits beside the descriptor-table census: {json}"
         );
+    }
+
+    /// Cycle 31: the P3 per-draw row existed in the device but no emitter
+    /// published it. `dynamic_slot_bindings` is now a top-level member beside
+    /// `draw_probe`, bounded, with the counter that must stay `0`.
+    #[test]
+    fn telemetry_publishes_the_dynamic_slot_bindings_object() {
+        victory_metal::macos::device::reset_dynamic_slot_rows();
+        let json = read_telemetry("dynamic-slots", &Stats::default());
+        assert!(
+            json.contains("  \"dynamic_slot_bindings\": {"),
+            "the member is a nested object: {json}"
+        );
+        for expected in [
+            "\"dynamic_slots_bound_without_stride\": 0",
+            "\"dynamic_slot_rows_omitted\": 0",
+            "\"bounded\": true",
+            "\"max_rows\": ",
+        ] {
+            assert!(json.contains(expected), "{expected} missing from {json}");
+        }
+        victory_metal::macos::device::reset_dynamic_slot_rows();
     }
 
     /// Cycle 31: `fragment_probe` reaches `telemetry.json` as a bounded nested
