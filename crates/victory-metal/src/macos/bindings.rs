@@ -2447,6 +2447,105 @@ mod tests {
         assert!(!compute_layout().supports(EncoderKind::Render));
     }
 
+    /// The converter's reflection for this repository's own synthetic vertex
+    /// program that reads a four-dword user-data block at `b0` of the
+    /// user-data space (`USER_DATA_SPACE`, 0) and maps a pixel-space rect into
+    /// NDC. Captured from the real converter through `victory-irconverter`, so
+    /// this is the document the host parses in production, not a made-up one.
+    const USER_DATA_VERTEX_REFLECTION: &str = r#"{"ConstantBufferIndices":[],"EntryPoint":"main","Features":0,"FunctionConstants":[],"HasYieldLoop":false,"NeedsFunctionConstants":false,"ResourceCount":3,"ResourceUsages":0,"SamplerIndices":[],"ShaderID":"1312324420268198738016453121658487405624","ShaderResourceViewIndices":[],"ShaderType":"Vertex","TopLevelArgumentBuffer":[{"EltOffset":0,"Name":"","Size":16,"Slot":0,"Space":0,"Type":"Constant"}],"UnorderedAccessViewIndices":[],"UsedResources":[{"bindingIndex":0,"isInGRS":true,"tableLength":1,"tableStartIndex":4294967295}],"UsesRayQuery":false,"state":{"instance_id_index":2,"max_primitives_per_mesh_threadgroup":0,"needs_draw_params":false,"vertex_id_index":1,"vertex_inputs":[{"columnCount":2,"elementType":"Float","index":0,"name":"position0"}],"vertex_output_size_in_bytes":16,"vertex_outputs":[{"columnCount":4,"elementType":"Float","index":1,"name":"sv_position0"}]}}"#;
+
+    /// The same pipeline's fragment stage, captured the same way. The fragment
+    /// program reads nothing (`UsedResources` is empty) yet the converter still
+    /// lays the pipeline's user-data block out in its top-level argument
+    /// buffer: the embedded signature's root parameters are laid out per stage,
+    /// not filtered by use. The host therefore sees the same identity, offset
+    /// and size in both stages, and writes it in both.
+    const USER_DATA_FRAGMENT_REFLECTION: &str = r#"{"ConstantBufferIndices":[],"EntryPoint":"main","Features":0,"FunctionConstants":[],"HasYieldLoop":false,"NeedsFunctionConstants":false,"ResourceCount":3,"ResourceUsages":0,"SamplerIndices":[],"ShaderID":"1653628805189639514616453121658487405624","ShaderResourceViewIndices":[],"ShaderType":"Fragment","TopLevelArgumentBuffer":[{"EltOffset":0,"Name":"","Size":16,"Slot":0,"Space":0,"Type":"Constant"}],"UnorderedAccessViewIndices":[],"UsedResources":[],"UsesRayQuery":false,"state":{"discards":false,"num_render_targets":1,"rt_index_int":0}}"#;
+
+    /// A user-data `Constant` entry is exactly one `RootParameterKind::Constants`
+    /// parameter at its reflected offset and size, for the vertex and fragment
+    /// stages independently.
+    #[test]
+    fn a_user_data_constants_entry_is_one_constants_parameter_per_stage() {
+        for (text, stage) in [
+            (USER_DATA_VERTEX_REFLECTION, ReflectedStage::Vertex),
+            (USER_DATA_FRAGMENT_REFLECTION, ReflectedStage::Fragment),
+        ] {
+            let layout = RootSignatureLayout::from_converter_reflection_json(text)
+                .expect("the observed user-data reflection must parse");
+            assert_eq!(layout.stage(), stage);
+            assert_eq!(
+                layout.parameters().len(),
+                1,
+                "{stage:?}: the block is the only parameter"
+            );
+            let parameter = layout.parameter(0).expect("the parameter exists");
+            assert_eq!(
+                parameter.kind(),
+                RootParameterKind::Constants,
+                "{stage:?}: the entry is a root-constants block, not a view or a table"
+            );
+            assert_eq!(
+                parameter.argument_offset(),
+                0,
+                "{stage:?}: reflected offset"
+            );
+            assert_eq!(parameter.size(), 16, "{stage:?}: four dwords");
+            assert_eq!(
+                (parameter.space(), parameter.register()),
+                (0, 0),
+                "{stage:?}: b0 of the user-data space"
+            );
+            assert_eq!(layout.argument_buffer_len(), 16);
+            assert_eq!(
+                layout
+                    .parameters()
+                    .iter()
+                    .filter(|parameter| parameter.kind() == RootParameterKind::Constants)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    /// A reflected constants block keeps its own argument-buffer offset: a
+    /// `Constant` entry that follows a reflected root CBV is written where the
+    /// converter put it, never at the buffer's first byte.
+    #[test]
+    fn a_reflected_constants_block_keeps_its_argument_buffer_offset() {
+        const FRAGMENT_VIEW_THEN_CONSTANTS: &str = r#"{"EntryPoint":"main","ShaderType":"Fragment","TopLevelArgumentBuffer":[
+            {"EltOffset":0,"Name":"","Size":8,"Slot":1,"Space":1,"Type":"CBV"},
+            {"EltOffset":8,"Name":"","Size":16,"Slot":0,"Space":0,"Type":"Constant"}
+        ]}"#;
+        let layout =
+            RootSignatureLayout::from_converter_reflection_json(FRAGMENT_VIEW_THEN_CONSTANTS)
+                .expect("a view followed by the user-data block parses");
+        assert_eq!(layout.stage(), ReflectedStage::Fragment);
+        assert_eq!(layout.parameters().len(), 2);
+        assert_eq!(layout.argument_buffer_len(), 24);
+        let constants = layout.parameter(1).expect("the constants parameter");
+        assert_eq!(constants.kind(), RootParameterKind::Constants);
+        assert_eq!(constants.argument_offset(), 8);
+        assert_eq!(constants.size(), 16);
+
+        let block: Vec<u8> = [1u32, 2, 3, 4]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let mut builder = ArgumentBufferBuilder::new(&layout);
+        builder
+            .set_root_constants(1, &block)
+            .expect("the block fits its reflected extent");
+        let bytes = builder.bytes();
+        assert_eq!(
+            &bytes[constants.argument_offset()..constants.argument_offset() + 16],
+            block.as_slice(),
+            "the block is written at its reflected offset"
+        );
+        assert_eq!(&bytes[0..8], &[0u8; 8], "the view's field is untouched");
+        assert_eq!(builder.written_extent(1), Some((8, 24)));
+    }
+
     #[test]
     fn unspecified_table_kinds_are_attached_in_declaration_order() {
         let layout =
