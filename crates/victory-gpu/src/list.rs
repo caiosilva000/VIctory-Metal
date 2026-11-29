@@ -4955,6 +4955,10 @@ fn set_native_pipeline(list: This, pipeline: This) {
                         crate::native_metal::producer::RootSignatureStage::Compute,
                         &merged,
                     );
+                    producer.declare_root_constant_block_size(
+                        crate::native_metal::producer::RootSignatureStage::Compute,
+                        constants.compute_user_data_dwords,
+                    );
                     crate::native_metal::pso::note_declared_constants(
                         id,
                         "compute",
@@ -4988,6 +4992,10 @@ fn set_native_pipeline(list: This, pipeline: This) {
                 producer.declare_root_constant_layout(
                     crate::native_metal::producer::RootSignatureStage::Graphics,
                     &merged,
+                );
+                producer.declare_root_constant_block_size(
+                    crate::native_metal::producer::RootSignatureStage::Graphics,
+                    constants.graphics_user_data_dwords,
                 );
                 crate::native_metal::pso::note_declared_constants(
                     id,
@@ -5038,6 +5046,10 @@ fn set_native_pipeline(list: This, pipeline: This) {
 struct NativeConstantsLayout {
     graphics: Vec<Vec<crate::native_metal::bindings::ConstantsSlot>>,
     compute: Vec<Vec<crate::native_metal::bindings::ConstantsSlot>>,
+    /// Widest user-data dword count the emitted graphics stages declared.
+    graphics_user_data_dwords: u32,
+    /// Widest user-data dword count the emitted compute stages declared.
+    compute_user_data_dwords: u32,
 }
 
 #[cfg(windows)]
@@ -5095,7 +5107,14 @@ fn native_constants_layout(pipeline: This) -> NativeConstantsLayout {
     if let Ok(programs) = crate::pipeline::native_stages(pipeline) {
         for program in programs {
             let slots = crate::native_metal::pso::stage_constants_layout(&program);
-            let target = if program.stage == crate::native_metal::pso::PipelineStage::Compute {
+            let compute = program.stage == crate::native_metal::pso::PipelineStage::Compute;
+            let dwords = crate::native_metal::pso::stage_user_data_dwords(&program);
+            if compute {
+                layout.compute_user_data_dwords = layout.compute_user_data_dwords.max(dwords);
+            } else {
+                layout.graphics_user_data_dwords = layout.graphics_user_data_dwords.max(dwords);
+            }
+            let target = if compute {
                 &mut layout.compute
             } else {
                 &mut layout.graphics

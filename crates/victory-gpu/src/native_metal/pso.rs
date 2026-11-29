@@ -3608,9 +3608,16 @@ pub fn select_stage_program(
     // translated container, so the translation facts must be computed from
     // `raw` now and published once registration names the pipeline id.
     remember_translation(&program.dxil, raw, stage);
-    // The packed user-data positions are only in the console payload's own
-    // root table; the emitter's module no longer carries them.
-    remember_stage_constants(&program, console_constants_layout(raw));
+    // The packed user-data positions come from the console payload's own root
+    // table. The emitted artifact's `HostShader` records the ranges it actually
+    // reads, including a title slot the console table omits (the `p6` shape),
+    // so it fills the gaps and the block size is carried beside the layout.
+    let (emitted, emitted_dwords) = emitted_declaration(raw);
+    remember_stage_constants(
+        &program,
+        merge_constants_layout(console_constants_layout(raw), emitted),
+    );
+    remember_stage_user_data_dwords(&program, emitted_dwords);
     note_stage_translated_locally();
     Ok(program)
 }
@@ -3658,6 +3665,156 @@ pub fn console_constants_layout(container: &[u8]) -> Vec<ConstantsSlot> {
     match victory_shader::native_programs(part.data) {
         Ok(programs) => crate::native_metal::bindings::constants_layout(&programs),
         Err(_) => Vec::new(),
+    }
+}
+
+/// The title root-constant ranges the **emitted** artifact declares, from the
+/// `HostShader`'s own user-data reads.
+///
+/// The console root table is the historical source, but it need not name every
+/// parameter the translated shader reads: a title slot the table does not
+/// describe (`p6`'s 481 writes in Boot #64) has no `ConstantsSlot` there even
+/// though the emitted block covers its dwords. The emitter records, for every
+/// user-data dword it reads, the title root parameter (`slot`), the dword in the
+/// shared block (`index`) and the dword within the parameter (`dword`), so the
+/// parameter's first block dword is `index - dword` and its extent is the
+/// largest `dword + 1`. Only `Constants` root parameters are title 32-bit
+/// constants: a `Table` or `Descriptor` root parameter's user-data dwords are
+/// its metadata, never a `Set*Root32BitConstant(s)` target.
+///
+/// A container that does not translate has no emitted artifact and declares no
+/// slot; the caller then keeps the console table's answer.
+pub fn emitted_constants_layout(container: &[u8]) -> Vec<ConstantsSlot> {
+    emitted_declaration(container).0
+}
+
+/// The emitted artifact's title ranges and the declared user-data dword count,
+/// from one translation lookup.
+///
+/// The shader cache and the emitter are the Win64 guest's translation path, so
+/// a non-Windows build has no emitted artifact to read: it keeps the console
+/// table's answer rather than inventing one.
+#[cfg(windows)]
+fn emitted_declaration(container: &[u8]) -> (Vec<ConstantsSlot>, u32) {
+    let (translated, _) = crate::shader_cache::host_shader(container);
+    let Ok(translated) = translated else {
+        return (Vec::new(), 0);
+    };
+    (
+        constants_layout_from_user_data(&translated.host.user_data),
+        translated.host.user_data_dwords(),
+    )
+}
+
+/// A non-Windows build has no in-process emitter: the console table is the
+/// only declaration.
+#[cfg(not(windows))]
+fn emitted_declaration(_container: &[u8]) -> (Vec<ConstantsSlot>, u32) {
+    (Vec::new(), 0)
+}
+
+/// [`emitted_constants_layout`] over the emitter's user-data records alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn constants_layout_from_user_data(
+    user_data: &[victory_shader::emit::UserData],
+) -> Vec<ConstantsSlot> {
+    // `(slot, first block dword, dwords)` accumulated per title root parameter.
+    let mut ranges: Vec<(u16, u32, u32)> = Vec::new();
+    for entry in user_data {
+        if entry.root != victory_shader::native::RootType::Constants {
+            continue;
+        }
+        // `index = parameter's first dword + dword within it`; a record that
+        // cannot subtract names no honest base and is skipped, never guessed.
+        let Some(base) = entry.index.checked_sub(entry.dword) else {
+            continue;
+        };
+        let dwords = entry.dword.saturating_add(1);
+        match ranges
+            .iter_mut()
+            .find(|(slot, _, _)| *slot == u16::from(entry.slot))
+        {
+            Some(known) => {
+                known.1 = known.1.min(base);
+                known.2 = known.2.max(dwords);
+            }
+            None => ranges.push((u16::from(entry.slot), base, dwords)),
+        }
+    }
+    let mut layout: Vec<ConstantsSlot> = ranges
+        .into_iter()
+        .map(|(slot, base, dwords)| ConstantsSlot::new(slot, base, dwords))
+        .collect();
+    layout.sort_by_key(|entry| entry.slot);
+    layout
+}
+
+/// The console table's answer with the emitted artifact's ranges added for
+/// every title slot the table does not name.
+///
+/// The console table stays authoritative where it speaks (it is the declared
+/// parameter extent, including dwords the shader does not read), and the
+/// emitted artifact supplies the slots it omits. That is exactly the `p6`
+/// shape: a table with no entry for the written slot and an emitted block that
+/// does name it. Two disagreeing entries for the same slot keep the console
+/// range, never a merge.
+fn merge_constants_layout(
+    console: Vec<ConstantsSlot>,
+    emitted: Vec<ConstantsSlot>,
+) -> Vec<ConstantsSlot> {
+    let mut merged = console;
+    for entry in emitted {
+        if !merged.iter().any(|known| known.slot == entry.slot) {
+            merged.push(entry);
+        }
+    }
+    merged.sort_by_key(|entry| entry.slot);
+    merged
+}
+
+/// The most emitted user-data dword counts kept beside the stage layouts.
+///
+/// One bounded map, same keying and cap as [`STAGE_CONSTANTS_LAYOUTS`].
+static STAGE_USER_DATA_DWORDS: LazyLock<Mutex<HashMap<[u8; 32], u32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records the widest user-data dword count the emitted stage declared.
+///
+/// It answers "did the artifact declare a block at all?" for a slot the console
+/// table omits, so the producer can distinguish a drop with a block from a drop
+/// with no declaration. The first measurement wins, exactly as the layout does.
+pub fn remember_stage_user_data_dwords(program: &StageProgram, dwords: u32) {
+    let key = stage_program_key(program);
+    let mut known = STAGE_USER_DATA_DWORDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if known.len() >= MAX_STAGE_CONSTANTS_LAYOUTS {
+        known.clear();
+    }
+    known.entry(key).or_insert(dwords);
+}
+
+/// The emitted stage's declared user-data dword count, or `0` when the stage
+/// was never measured (no declaration is never fabricated).
+pub fn stage_user_data_dwords(program: &StageProgram) -> u32 {
+    let key = stage_program_key(program);
+    if let Some(&dwords) = STAGE_USER_DATA_DWORDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return dwords;
+    }
+    // A program built outside `select_stage_program` (a prebuilt stage, a test)
+    // carries its own container; derive the count from it rather than claim 0.
+    #[cfg(windows)]
+    {
+        let (translated, _) = crate::shader_cache::host_shader(&program.dxil);
+        translated.map_or(0, |translated| translated.host.user_data_dwords())
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 
@@ -4157,6 +4314,68 @@ pub const HOST_STAGE_DIR: &str = "stages";
 /// Largest DXIL stage the host translator accepts, matching the pool's limit.
 pub const MAX_HOST_STAGE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// One `DXBC` container from parts.
+///
+/// `victory_shader::dxbc::build` is test-only, and the shipping guest must add
+/// the translated root signature to the containers it uploads, so the header
+/// layout it documents is written here: magic, digest, version, total size,
+/// part count, offsets, then `fourcc + size + data` per part.
+fn build_dxbc_container(parts: &[(victory_shader::FourCC, Vec<u8>)]) -> Vec<u8> {
+    const HEADER: usize = 0x20;
+    let table = HEADER + 4 * parts.len();
+    let total = table + parts.iter().map(|(_, data)| 8 + data.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    let mut offset = table;
+    for (_, data) in parts {
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += 8 + data.len();
+    }
+    for (fourcc, data) in parts {
+        out.extend_from_slice(&fourcc.0);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// `container` with its `RTS0` part replaced by `root_signature`.
+///
+/// The converter takes the translated root signature from the DXIL container
+/// itself (`victory-irconverter` never overrides an embedded one), and the
+/// emitter's containers carry no `RTS0`. Without this part the converter
+/// reflects the reconstructed shader with no root-parameter declaration, so the
+/// host's per-stage layout has no constants parameter and every title 32-bit
+/// write is unreadable. Every other part, including `DXIL`, is carried through
+/// byte-identically.
+///
+/// An empty `root_signature` is the caller's explicit "no witness", which
+/// uploads the container unchanged rather than fabricating a signature.
+#[cfg(any(windows, test))]
+fn embed_translated_root_signature(
+    container: &[u8],
+    root_signature: &[u8],
+) -> Result<Vec<u8>, PipelineError> {
+    if root_signature.is_empty() {
+        return Ok(container.to_vec());
+    }
+    let parsed = victory_shader::Container::parse(container)
+        .map_err(|error| PipelineError::Container(error.to_string()))?;
+    let mut parts: Vec<(victory_shader::FourCC, Vec<u8>)> = parsed
+        .parts
+        .iter()
+        .filter(|part| part.fourcc.0 != *b"RTS0")
+        .map(|part| (part.fourcc, part.data.to_vec()))
+        .collect();
+    parts.push((victory_shader::FourCC(*b"RTS0"), root_signature.to_vec()));
+    Ok(build_dxbc_container(&parts))
+}
+
 /// Uploads one stage's DXIL to `stages/<blake3>.bin`, idempotently.
 ///
 /// The name is derived only from the bytes, so a repeat upload of the same
@@ -4269,9 +4488,18 @@ fn register_with_host_translation(
     for program in programs {
         validate_stage_program(program)?;
     }
+    // The host converter reads the root signature from the DXIL container's
+    // `RTS0` part; a `--stdio` job cannot carry one beside the DXIL, and the
+    // emitter's containers have none. Embed the translated witness in every
+    // uploaded stage, or the converter reflects no root-parameter declaration
+    // and the host's constants parameter is absent (`declared_constants = 0`).
+    let stage_bytes: Vec<Vec<u8>> = programs
+        .iter()
+        .map(|program| embed_translated_root_signature(&program.dxil, details.root_signature))
+        .collect::<Result<_, _>>()?;
     let mut uploaded: Vec<(u8, String, &str)> = Vec::with_capacity(programs.len());
-    for program in programs {
-        let file = upload_host_stage(&share, &program.dxil)?;
+    for (program, bytes) in programs.iter().zip(&stage_bytes) {
+        let file = upload_host_stage(&share, bytes)?;
         uploaded.push((program.stage.wire_code(), file, program.entry.as_str()));
     }
     let root_signature_file = if details.root_signature.is_empty() {
@@ -4364,7 +4592,21 @@ fn register_with_details_inner(
     let mut translated: Vec<(PipelineStage, CompiledShader, &str)> =
         Vec::with_capacity(programs.len());
     for program in programs {
-        let (compiled, serving) = match translate_with_reflection(program) {
+        // A caller-supplied witness must reach this converter too: it reads the
+        // root signature from the container, and an embedded one is the only
+        // form a per-job conversion accepts.
+        let embedded;
+        let compile_program = if details.root_signature.is_empty() {
+            program
+        } else {
+            embedded = StageProgram {
+                stage: program.stage,
+                dxil: embed_translated_root_signature(&program.dxil, details.root_signature)?,
+                entry: program.entry.clone(),
+            };
+            &embedded
+        };
+        let (compiled, serving) = match translate_with_reflection(compile_program) {
             Ok(translated_stage) => translated_stage,
             // The Win64 Wine guest cannot run the x86_64 macOS converter. The
             // ARM64 host can, so hand it the DXIL through the share directory
@@ -7971,5 +8213,151 @@ mod tests {
         let json = row.json();
         assert!(json.contains("\"declared_constants\":2"), "{json}");
         assert!(json.contains("\"slot\":1"), "{json}");
+    }
+
+    /// The emitted artifact's own user-data records are the authority for a
+    /// title slot the console table does not name: slot 0's four words are
+    /// dwords 8..12 of a 12-dword block, and a descriptor's metadata dwords are
+    /// never mistaken for title constants.
+    #[test]
+    fn an_emitted_user_data_block_names_a_title_slot_at_a_non_zero_dword_base() {
+        use victory_shader::emit::UserData;
+        use victory_shader::native::RootType;
+
+        let user_data = vec![
+            UserData {
+                index: 8,
+                slot: 0,
+                root: RootType::Constants,
+                dword: 0,
+            },
+            UserData {
+                index: 9,
+                slot: 0,
+                root: RootType::Constants,
+                dword: 1,
+            },
+            UserData {
+                index: 10,
+                slot: 0,
+                root: RootType::Constants,
+                dword: 2,
+            },
+            UserData {
+                index: 11,
+                slot: 0,
+                root: RootType::Constants,
+                dword: 3,
+            },
+            // A root descriptor's metadata dword: not a 32-bit-constant write.
+            UserData {
+                index: 0,
+                slot: 1,
+                root: RootType::Descriptor,
+                dword: 0,
+            },
+        ];
+        assert_eq!(
+            constants_layout_from_user_data(&user_data),
+            vec![ConstantsSlot::new(0, 8, 4)],
+            "title slot 0 fills dwords 8..12 of the block"
+        );
+
+        // The console table stays authoritative where it speaks; the emitted
+        // range fills only the gap the table leaves.
+        assert_eq!(
+            merge_constants_layout(
+                vec![ConstantsSlot::new(1, 4, 2)],
+                vec![ConstantsSlot::new(0, 8, 4), ConstantsSlot::new(1, 4, 4)],
+            ),
+            vec![ConstantsSlot::new(0, 8, 4), ConstantsSlot::new(1, 4, 2)],
+        );
+    }
+
+    /// The live wire path: the stage container uploaded to the host converter
+    /// carries the translated root signature as its `RTS0` part, and that blob
+    /// declares the 12-dword user-data constants parameter. Without the part
+    /// the converter reflects a shader with no declaration (`declared_constants
+    /// = 0`); with it, the host can bind the block at the reflected offset.
+    #[test]
+    fn the_uploaded_stage_carries_the_translated_root_signature() {
+        use victory_shader::emit::{HostShader, SignatureFlags, UserData};
+        use victory_shader::native::RootType;
+        use victory_shader::FourCC;
+
+        let user_data: Vec<UserData> = (0..12u32)
+            .map(|dword| UserData {
+                index: dword,
+                slot: 0,
+                root: RootType::Constants,
+                dword,
+            })
+            .collect();
+        let host = HostShader {
+            stage: victory_shader::HwStage::Vs,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: false,
+            heap_writes: false,
+            view_marks: false,
+        };
+        assert_eq!(host.user_data_dwords(), 12);
+        let blob = victory_shader::emit::translated_pipeline_root_signature(
+            &[&host],
+            SignatureFlags::default(),
+        )
+        .expect("the translated signature is described")
+        .to_versioned_blob()
+        .expect("the signature serializes");
+
+        // The blob's documented layout: version, count, array offset; the first
+        // parameter is `D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS` (1), and its
+        // record names register 0, space USER_DATA_SPACE, 12 values.
+        let word =
+            |at: usize| u32::from_le_bytes(blob[at..at + 4].try_into().expect("four bytes"));
+        assert_eq!(word(0), 2, "D3D_ROOT_SIGNATURE_VERSION_1_1");
+        assert!(word(4) >= 1, "the signature declares a parameter");
+        assert_eq!(word(8), 24, "the parameter array follows the header");
+        assert_eq!(word(24), 1, "the first parameter is root constants");
+        let record = word(24 + 8) as usize;
+        assert_eq!(word(record), 0, "register b0");
+        assert_eq!(
+            word(record + 4),
+            u32::from(victory_shader::emit::USER_DATA_SPACE),
+            "the block is in the user-data space"
+        );
+        assert_eq!(word(record + 8), 12, "twelve dwords");
+
+        // A minimal emitted-shaped container: the DXIL part is carried through
+        // byte-identically and the signature is appended as `RTS0`.
+        let container = build_dxbc_container(&[(FourCC::DXIL, b"DXIL module bytes".to_vec())]);
+        let uploaded =
+            embed_translated_root_signature(&container, &blob).expect("the signature embeds");
+        let parsed = victory_shader::Container::parse(&uploaded).expect("the upload parses");
+        assert_eq!(
+            parsed.part(FourCC::DXIL).map(|part| part.data),
+            Some(b"DXIL module bytes".as_slice()),
+            "the program part is unchanged"
+        );
+        assert_eq!(
+            parsed.part(FourCC(*b"RTS0")).map(|part| part.data.to_vec()),
+            Some(blob),
+            "the uploaded container carries the translated signature verbatim"
+        );
+
+        // A caller with no witness uploads the container unchanged.
+        assert_eq!(
+            embed_translated_root_signature(&container, &[]).expect("no witness"),
+            container
+        );
     }
 }
