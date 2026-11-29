@@ -1,0 +1,1103 @@
+//! Numeric, asset-free translation diagnostics (task C30).
+//!
+//! Five translated drawing pipelines pass zero visibility samples while every
+//! synthetic fixture of this repository covers its target, so the open question
+//! is what this translator actually did with the console vertex programs. A
+//! [`TranslationStats`] is that report: **counts and public AMD RDNA2/GCN ISA
+//! mnemonic classes only**, never instruction bytes, never a decoded listing,
+//! never a path. [`translation_stats`] summarises a container; a caller that
+//! only holds the decoded program uses [`program_translation_stats`].
+//!
+//! # Where the numbers come from
+//!
+//! The instruction census is the decoder's (`gfx10::decode`: what the program
+//! holds, all classes). Everything about the *translation* is the tree's own
+//! classification rather than a second one:
+//!
+//! * the export facts ([`TranslationStats::exp_pos0_count`], `compr`, `en`,
+//!   `done`) are the `exp` fields `io::raise` reads (`Fields::Exp`, target 12
+//!   for `pos0`: `io`, "Vertex shaders ... `exp pos0` is the position");
+//! * the input registers ([`TranslationStats::vertex_id_vgpr`],
+//!   `instance_id_vgpr`, `reads_sgpr_mask`) are `Io::inputs` (`io::raise`'s
+//!   vertex arm: the vertex id in v0, the instance id in v3) and the live-in
+//!   registers `ir::Program::inputs`, which is also what
+//!   `lower::Lower::inputs` reads;
+//! * "unimplemented" is the set of classes `Lower::inst` has no arm for, which
+//!   it answers with `Err` and a stub: the instruction's writes become
+//!   `Val::Missing` (`emit/lower.rs`, `Lower::inst`'s `Err(why) if effect`
+//!   split). See [`unimplemented`] for the exact classes and the site that
+//!   refuses them;
+//! * "zero stub" is a read of one of the load classes whose value the
+//!   translation cannot take from any resource: `Lower::inst` leaves it
+//!   `Val::Missing` (a root-signature dword no parameter holds,
+//!   `Lower::user_data_smem`; an untracked descriptor, `Lower::smem`) or writes
+//!   it as the constant zero (`Lower::sop`'s `s_getpc_b64` arm writes the code
+//!   offset with a zero high dword). What the host's null view or absent root
+//!   constant supplies in that case is 0; see [`zero_stub`].
+//!
+//! # The clip-space evaluator
+//!
+//! [`TranslationStats::clip_eval`] answers the question the visibility counter
+//! could not: for a vertex program whose only external input is the vertex id
+//! (`p1`'s shape: no vertex buffer, no descriptor table, no root constant),
+//! what clip-space `(x, y, z, w)` does the *translated arithmetic* produce for
+//! `vid = 0, 1, 2`? The pass interprets the decoded IR itself ([`Machine`])
+//! over a bounded set of arithmetic classes, with the console vertex ABI as the
+//! initial register state (v0 the vertex id, v3 the instance id, `io::raise`'s
+//! `StageIo::Vs` arm). Every value it cannot state exactly is a bounded blocker
+//! name — `"sgpr"`, `"memory"`, `"fetch"`, `"undefined_vgpr"`,
+//! `"control_flow"`, ... — never a guess.
+//!
+//! A read the pass cannot take from any resource blocks the evaluator
+//! (`"sgpr"`, `"memory"`, `"fetch"`) rather than standing in a value for it,
+//! so a clip position is never reported from data the translator did not have.
+//! The same reads are what [`TranslationStats::zero_stub_reads`] counts.
+//!
+//! A program with more than one basic block, a phi, or a class the evaluator
+//! does not model yields [`TranslationStats::clip_eval_blocker`] instead of a
+//! number.
+//!
+//! # Cost
+//!
+//! [`translation_stats`] mirrors [`super::position_sources`]: it re-runs the
+//! decoder, the resource tracker and I/O raising, so a caller publishes it from
+//! a container it already keeps rather than on a draw path.
+
+use crate::ShaderError;
+use crate::dxbc::{self, FourCC};
+use crate::gfx10::{self, Fields, Instruction, Operand};
+use crate::io;
+use crate::ir::{Inst, Program, Reg};
+use crate::native::{HwStage, RootParam, RootType};
+use crate::resource::{self, Resources};
+
+/// The most mnemonics [`TranslationStats::unimplemented_mnemonics`] keeps.
+const MAX_MNEMONICS: usize = 8;
+
+/// The longest [`TranslationStats::summary_line`] may be.
+const MAX_SUMMARY: usize = 240;
+
+/// Numeric, asset-free summary of what the translator did to one shader
+/// container. Counts and public ISA mnemonic classes only — never bytes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TranslationStats {
+    /// "vs" | "ps" | "cs" | "gs" | "hs" | "ds" | "ms" | "as".
+    pub stage: Option<&'static str>,
+    /// Decoded instructions (all classes).
+    pub instruction_count: usize,
+    /// Instructions lowered to a constant stub: a class `Lower::inst` has no
+    /// arm for, whose writes become `Val::Missing`.
+    pub unimplemented_op_count: usize,
+    /// The same by mnemonic class, bounded to [`MAX_MNEMONICS`], descending.
+    pub unimplemented_mnemonics: Vec<(&'static str, usize)>,
+    /// `s_load*`/`s_buffer_load*`/`buffer_load*`/`tbuffer_load*`/`s_getpc*`
+    /// reads the translation gives the constant 0 instead of data.
+    pub zero_stub_reads: usize,
+    /// The number of `exp pos0` instructions.
+    pub exp_pos0_count: usize,
+    /// Any `exp pos0` with `compr = 1` (fp16-packed export).
+    pub exp_pos0_compr: bool,
+    /// OR of the `en` field across every `exp pos0`.
+    pub exp_pos0_en_mask: u8,
+    /// Any `exp pos0` with `done = 1`.
+    pub exp_pos0_done: bool,
+    /// The VGPR the program reads the vertex id from.
+    pub vertex_id_vgpr: Option<u8>,
+    /// The VGPR the program reads the instance id from.
+    pub instance_id_vgpr: Option<u8>,
+    /// Bit n set = the program reads `s<n>`, n in 0..32.
+    pub reads_sgpr_mask: u32,
+    /// `(x, y, z, w)` for `vid = 0, 1, 2` of a pure `SV_VertexID` program.
+    pub clip_eval: Option<[[f32; 4]; 3]>,
+    /// Why it is not constant; bounded, asset-free.
+    pub clip_eval_blocker: Option<String>,
+}
+
+impl TranslationStats {
+    /// One bounded single-line, asset-free rendering, e.g.
+    /// `inst=41 unimpl=0 zero=3 exp0=1 compr=0 mask=15 vid=v0 iid=- sgpr=0x00000000 clip=eval`.
+    ///
+    /// Never longer than [`MAX_SUMMARY`] characters, never a newline, and never
+    /// more than eight hex digits after a `0x` (the SGPR mask is the only hex
+    /// number and is not a byte or a word of code).
+    pub fn summary_line(&self) -> String {
+        let vgpr = |r: Option<u8>| match r {
+            Some(r) => format!("v{r}"),
+            None => "-".to_string(),
+        };
+        let clip = match (&self.clip_eval, &self.clip_eval_blocker) {
+            (Some(_), _) => "eval".to_string(),
+            (None, Some(why)) => format!("none:{why}"),
+            (None, None) => "none".to_string(),
+        };
+        let mut line = format!(
+            "inst={} unimpl={} zero={} exp0={} compr={} mask={} vid={} iid={} sgpr=0x{:08x} clip={}",
+            self.instruction_count,
+            self.unimplemented_op_count,
+            self.zero_stub_reads,
+            self.exp_pos0_count,
+            u8::from(self.exp_pos0_compr),
+            self.exp_pos0_en_mask,
+            vgpr(self.vertex_id_vgpr),
+            vgpr(self.instance_id_vgpr),
+            self.reads_sgpr_mask,
+            clip,
+        );
+        line.truncate(MAX_SUMMARY);
+        line
+    }
+}
+
+/// `None` when the container is not a shader this crate translates, or is not a
+/// vertex program. Mirrors [`super::position_sources`] in shape and cost model.
+pub fn translation_stats(container: &[u8]) -> Result<Option<TranslationStats>, ShaderError> {
+    let c = dxbc::Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
+            )
+        })
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a vertex, pixel, compute, mesh or amplification program",
+        })?;
+    if native.stage != HwStage::Vs {
+        return Ok(None);
+    }
+    // The same three passes `emit::prepare` runs, in the same order.
+    let code = native.patched_code();
+    let (p, st) = crate::range::build(&code, native.wave64, native.vgprs)?;
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let decoded = gfx10::decode(&code)?;
+    let ctx = Ctx {
+        layout: &native.layout,
+        res: Some(&res),
+        io: Some(&io),
+        stage: stage_name(native.stage),
+        wave64: native.wave64,
+    };
+    Ok(Some(collect(&decoded, &p, &ctx)))
+}
+
+/// The same summary for a console program that has not been packed into a
+/// container yet, for callers that only hold the decoded program.
+///
+/// No root signature, descriptor table or stage data is known here, so nothing
+/// the program loads is bound: every root-signature or descriptor read is
+/// counted in [`TranslationStats::zero_stub_reads`] and blocks the evaluator
+/// with `"sgpr"`/`"memory"`/`"fetch"`. Pass the container to
+/// [`translation_stats`] when its layout is available.
+pub fn program_translation_stats(program: &[u32], stage: &'static str) -> TranslationStats {
+    let code: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let Ok(decoded) = gfx10::decode(&code) else {
+        return TranslationStats {
+            stage: Some(stage),
+            ..TranslationStats::default()
+        };
+    };
+    let p = crate::ir::build(&code, false, 256).ok();
+    let ctx = Ctx {
+        layout: &[],
+        res: None,
+        io: None,
+        stage,
+        wave64: false,
+    };
+    match &p {
+        Some(p) => collect(&decoded, p, &ctx),
+        None => collect(&decoded, &EMPTY, &ctx),
+    }
+}
+
+/// A program with no instructions, for a decode that produced IR the pass
+/// cannot read: the census, the exports and the stage facts are still reported.
+static EMPTY: Program = Program {
+    wave64: false,
+    blocks: Vec::new(),
+    inputs: Vec::new(),
+};
+
+/// The stage tag the container's [`HwStage`] publishes.
+fn stage_name(stage: HwStage) -> &'static str {
+    match stage {
+        HwStage::Vs => "vs",
+        HwStage::Ps => "ps",
+        HwStage::Cs => "cs",
+        HwStage::Gs => "gs",
+        HwStage::Hs => "hs",
+        HwStage::Ms => "ms",
+        HwStage::As => "as",
+        HwStage::Ls => "ls",
+        HwStage::Es => "es",
+    }
+}
+
+/// What the pass knows about the program's surroundings.
+struct Ctx<'a> {
+    /// The root signature's parameters (`NativeProgram::layout`); empty when
+    /// unknown.
+    layout: &'a [RootParam],
+    /// The tracked addresses and descriptors; `None` when no layout is known,
+    /// which is "nothing is bound".
+    res: Option<&'a Resources>,
+    io: Option<&'a io::Io>,
+    stage: &'static str,
+    wave64: bool,
+}
+
+fn collect(decoded: &[Instruction], p: &Program, ctx: &Ctx<'_>) -> TranslationStats {
+    let mut stats = TranslationStats {
+        stage: Some(ctx.stage),
+        instruction_count: decoded.len(),
+        ..TranslationStats::default()
+    };
+
+    // Exports: the `exp` fields `io::raise` reads (`Fields::Exp`, target 12).
+    for inst in decoded {
+        let fields = inst.fields(ctx.wave64);
+        if let Fields::Exp {
+            target,
+            src,
+            compr,
+            done,
+            ..
+        } = fields
+            && target == 12
+        {
+            stats.exp_pos0_count += 1;
+            stats.exp_pos0_compr |= compr;
+            stats.exp_pos0_done |= done;
+            for (channel, source) in src.iter().enumerate() {
+                if source.is_some() {
+                    stats.exp_pos0_en_mask |= 1 << channel;
+                }
+            }
+        }
+    }
+
+    // Unimplemented classes: what `Lower::inst` answers with a stub.
+    for inst in decoded {
+        let Some(name) = inst.name() else { continue };
+        let fields = inst.fields(ctx.wave64);
+        if unimplemented(name, &fields) {
+            stats.unimplemented_op_count += 1;
+            record(&mut stats.unimplemented_mnemonics, name);
+        }
+    }
+    stats
+        .unimplemented_mnemonics
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    // Inputs: the live-in registers and the I/O raising's meaning for them.
+    stats.vertex_id_vgpr = input_vgpr(p, ctx, Input::VertexId);
+    stats.instance_id_vgpr = input_vgpr(p, ctx, Input::InstanceId);
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for &(reg, _) in &inst.reads {
+                if let Reg::S(n) = reg
+                    && n < 32
+                {
+                    stats.reads_sgpr_mask |= 1 << n;
+                }
+            }
+        }
+    }
+
+    // Zero stubs: reads the translation gives no source.
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if zero_stub(inst, (b, i), ctx) {
+                stats.zero_stub_reads += 1;
+            }
+        }
+    }
+
+    // The evaluator: only a vertex program exports a clip position.
+    if ctx.stage == "vs" {
+        let mut rows = Vec::with_capacity(3);
+        let mut blocker = None;
+        for vid in 0..3u32 {
+            match Machine::new(ctx, vid).run(p) {
+                Ok(values) => rows.push(values),
+                // No `exp pos0`: there is no clip position to evaluate.
+                Err("no_pos0") => {
+                    rows.clear();
+                    break;
+                }
+                Err(why) => blocker = blocker.or(Some(why)),
+            }
+        }
+        match (rows.len(), blocker) {
+            (3, _) => stats.clip_eval = Some([rows[0], rows[1], rows[2]]),
+            (0, None) => {}
+            (_, why) => stats.clip_eval_blocker = why.map(str::to_string),
+        }
+    }
+
+    stats
+}
+
+/// The I/O meaning the pass asks about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    VertexId,
+    InstanceId,
+}
+
+/// The VGPR the program reads `input` from: `Io::inputs`' meaning when the
+/// container's stage data is known, else the console vertex ABI `io::raise`
+/// uses (v0 the vertex id, v3 the instance id).
+fn input_vgpr(p: &Program, ctx: &Ctx<'_>, input: Input) -> Option<u8> {
+    let wanted = |meaning: io::Input| match input {
+        Input::VertexId => matches!(meaning, io::Input::VertexId),
+        Input::InstanceId => matches!(meaning, io::Input::InstanceId),
+    };
+    let known = ctx.io.and_then(|io| {
+        io.inputs.iter().find_map(|&(value, meaning)| {
+            if !wanted(meaning) {
+                return None;
+            }
+            p.inputs
+                .iter()
+                .find(|&&(_, v)| v == value)
+                .and_then(|&(reg, _)| match reg {
+                    Reg::V(n) => Some(n),
+                    _ => None,
+                })
+        })
+    });
+    if known.is_some() {
+        return known;
+    }
+    // Without stage data the console vertex ABI is the classification
+    // (`io::raise`'s vertex arm). A register that is not live in is not read.
+    let abi = match input {
+        Input::VertexId => 0,
+        Input::InstanceId => 3,
+    };
+    (ctx.stage == "vs" && p.inputs.iter().any(|&(r, _)| r == Reg::V(abi))).then_some(abi)
+}
+
+/// The ISA classes `Lower::inst` has no arm for: their writes are lowered to a
+/// constant stub (`Val::Missing`), and the program is refused where the stub
+/// reaches an export or a store.
+///
+/// Only classes the lowering refuses *as a whole* are listed, so the census
+/// cannot drift from the emitter's behaviour on a name it does handle:
+///
+/// * `Fields::Flat` without a `global_` name: `Lower::inst` refuses with
+///   `"flat memory"` (`flat_load_*`, `flat_store_*`, `scratch_*`: private
+///   memory, which the host has no address space for);
+/// * `Fields::Smem` other than `s_load_dword*`/`s_buffer_load_dword*`:
+///   `Lower::smem` falls through to `Lower::descriptor_data`, which answers
+///   `"a scalar memory read as data"` for these (`s_store_*`, `s_memtime`,
+///   `s_atc_probe`, `s_dcache_*`, ...);
+/// * `Fields::Vintrp` forms other than the three `Lower::interp` handles
+///   (`v_interp_p1_f32`, `v_interp_p2_f32`, `v_interp_mov_f32`).
+///
+/// Every other class decodes to an arm of `Lower::inst`; a *name* that arm
+/// still refuses is a refusal of the program (`ShaderError::Unsupported`), not
+/// a silent stub, and is deliberately not counted here.
+fn unimplemented(name: &str, fields: &Fields) -> bool {
+    match fields {
+        Fields::Flat { .. } => !name.starts_with("global_"),
+        Fields::Smem { .. } => {
+            !(name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword"))
+        }
+        Fields::Vintrp { .. } => !matches!(
+            name,
+            "v_interp_p1_f32" | "v_interp_p2_f32" | "v_interp_mov_f32"
+        ),
+        _ => false,
+    }
+}
+
+/// Adds one to `name`'s count, keeping at most [`MAX_MNEMONICS`] classes.
+fn record(mnemonics: &mut Vec<(&'static str, usize)>, name: &'static str) {
+    if let Some(entry) = mnemonics.iter_mut().find(|e| e.0 == name) {
+        entry.1 += 1;
+        return;
+    }
+    if mnemonics.len() < MAX_MNEMONICS {
+        mnemonics.push((name, 1));
+    }
+}
+
+/// Whether the read at `site` resolves to the constant 0 instead of data.
+///
+/// The three sites `emit/lower.rs` has:
+///
+/// * `s_getpc_b64`: `Lower::sop` writes the code offset in the low dword and
+///   the constant 0 above it (`self.set(hi, Val::I32(zero))`), which is
+///   correct on a 32-bit code address and is still a zero the program reads;
+/// * `s_load_dword*`/`s_buffer_load_dword*`: `Lower::user_data_smem` writes
+///   `Val::Missing("a root-signature dword no parameter holds")` for a dword no
+///   root parameter covers, and `Lower::smem`/`Lower::descriptor_data` do the
+///   same for an untracked descriptor; a root parameter of a descriptor heap
+///   reads a literal 0 (`Lower::user`);
+/// * `buffer_load_*`/`tbuffer_load_format_*`: `Lower::buffer` has no descriptor
+///   for an untracked site.
+///
+/// In every case the host supplies nothing for the read (no root constant, no
+/// view), whose value is 0.
+fn zero_stub(inst: &Inst, site: resource::Site, ctx: &Ctx<'_>) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Sop { .. } => name == "s_getpc_b64",
+        Fields::Smem { .. } if is_scalar_read(name) => {
+            let Some(res) = ctx.res else { return true };
+            match res.scalar.iter().find(|(s, _)| *s == site).map(|(_, a)| a) {
+                None => true,
+                Some(address) => match address.param {
+                    resource::CODE => false,
+                    resource::USER_DATA => true,
+                    resource::MEMORY => false,
+                    param => match ctx.layout.get(param) {
+                        Some(p) => {
+                            matches!(p.root, RootType::ResourceHeap | RootType::SamplerHeap)
+                        }
+                        None => true,
+                    },
+                },
+            }
+        }
+        Fields::Buffer { .. } => {
+            let Some(res) = ctx.res else { return true };
+            !res.descriptors.iter().any(|d| d.site == site)
+        }
+        _ => false,
+    }
+}
+
+/// `s_load_dword*` or `s_buffer_load_dword*`: a scalar read with a result.
+fn is_scalar_read(name: &str) -> bool {
+    name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")
+}
+
+// --- the evaluator -------------------------------------------------------
+
+/// The translated value of one register dword in the pass's evaluation.
+#[derive(Clone, Copy, PartialEq)]
+enum Ev {
+    /// The program's own arithmetic on known inputs.
+    Known(u32),
+    /// The translator's constant 0: the upper dword of `s_getpc_b64`, and an
+    /// export channel an instruction leaves disabled (the assembler's fill).
+    Stub,
+    /// Not constant: the bounded name of the first thing it needs.
+    Needs(&'static str),
+}
+
+impl Ev {
+    fn int(self) -> Result<u32, &'static str> {
+        match self {
+            Ev::Known(x) => Ok(x),
+            Ev::Stub => Ok(0),
+            Ev::Needs(why) => Err(why),
+        }
+    }
+
+    fn float(self) -> Result<f32, &'static str> {
+        self.int().map(f32::from_bits)
+    }
+
+    /// The value of a pair of `and`/`or`/... sources.
+    fn bin(self, other: Ev, op: fn(u32, u32) -> u32) -> Ev {
+        match (self.int(), other.int()) {
+            (Ok(a), Ok(b)) => Ev::Known(op(a, b)),
+            (Err(why), _) | (_, Err(why)) => Ev::Needs(why),
+        }
+    }
+}
+
+/// A shift kind for [`Ev::shift`].
+#[derive(Clone, Copy)]
+enum Shift {
+    Left,
+    Right,
+    Arithmetic,
+}
+
+impl Ev {
+    /// `self` shifted by `amount`'s low five bits. The hardware masks the count
+    /// the same way.
+    fn shift(self, amount: Ev, kind: Shift) -> Ev {
+        match (self.int(), amount.int()) {
+            (Ok(x), Ok(n)) => {
+                let n = n & 31;
+                Ev::Known(match kind {
+                    Shift::Left => x << n,
+                    Shift::Right => x >> n,
+                    Shift::Arithmetic => ((x as i32) >> n) as u32,
+                })
+            }
+            (Err(why), _) | (_, Err(why)) => Ev::Needs(why),
+        }
+    }
+}
+
+/// The evaluator's register state, and the clip position it exports.
+struct Machine {
+    vgpr: [Ev; 256],
+    sgpr: [Ev; 128],
+    /// The last `exp pos0`'s four channel values (`None`: the program exports
+    /// no clip position).
+    pos0: Option<[Ev; 4]>,
+}
+
+impl Machine {
+    fn new(ctx: &Ctx<'_>, vid: u32) -> Self {
+        let undefined = Ev::Needs("undefined_vgpr");
+        let mut m = Machine {
+            vgpr: [undefined; 256],
+            sgpr: [Ev::Needs("sgpr"); 128],
+            pos0: None,
+        };
+        if ctx.stage == "vs" {
+            // `io::raise`'s vertex arm: the vertex id in v0, the primitive id
+            // in v2, the instance id in v3.
+            m.vgpr[0] = Ev::Known(vid);
+            m.vgpr[2] = Ev::Needs("primitive_id");
+            m.vgpr[3] = Ev::Needs("instance_id");
+        }
+        m
+    }
+
+    /// Runs the program and returns the clip position it exports.
+    fn run(mut self, p: &Program) -> Result<[f32; 4], &'static str> {
+        if p.blocks.len() > 1 || p.blocks.first().is_some_and(|b| !b.phis.is_empty()) {
+            return Err("control_flow");
+        }
+        if let Some(block) = p.blocks.first() {
+            for inst in &block.insts {
+                self.exec(inst);
+            }
+        }
+        let Some(pos0) = self.pos0 else {
+            return Err("no_pos0");
+        };
+        // `PositionSource::Default`: D3D's assembler fills a clip-position
+        // channel the program does not export with 0, and the fourth with 1
+        // (`lower::PositionRow::fill_one`).
+        let mut out = [0.0f32; 4];
+        for (channel, value) in pos0.iter().enumerate() {
+            out[channel] = match value {
+                Ev::Known(bits) => f32::from_bits(*bits),
+                // A channel the export disables: the assembler's fill.
+                Ev::Stub if channel == 3 => 1.0,
+                Ev::Stub => 0.0,
+                Ev::Needs(why) => return Err(why),
+            };
+        }
+        Ok(out)
+    }
+
+    fn write_operand(&mut self, dst: Option<&Operand>, value: Ev) {
+        match dst {
+            Some(&Operand::Vector { reg, dwords }) => {
+                for k in 0..u16::from(dwords) {
+                    self.vgpr[usize::from(reg.saturating_add(k as u8))] = value;
+                }
+            }
+            Some(&Operand::Scalar { code, dwords }) => {
+                for k in 0..u16::from(dwords) {
+                    self.write_scalar(code.wrapping_add(k as u8), value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_scalar(&mut self, code: u8, value: Ev) {
+        if usize::from(code) < 128 {
+            self.sgpr[usize::from(code)] = value;
+        }
+    }
+
+    fn operand(&self, op: &Operand) -> Ev {
+        match *op {
+            Operand::Const(code) => match resource::inline(code) {
+                Some(x) => Ev::Known(x),
+                // A read-only special source (vccz, execz, scc, ...).
+                None => Ev::Needs("special_operand"),
+            },
+            Operand::Literal(x) => Ev::Known(x),
+            Operand::Vector { reg, .. } => self.vgpr[usize::from(reg)],
+            Operand::Scalar { code, .. } => self.scalar(code),
+            Operand::Attr { .. } => Ev::Needs("interpolation"),
+        }
+    }
+
+    fn scalar(&self, code: u8) -> Ev {
+        match code {
+            gfx10::NULL => Ev::Known(0),
+            0..=105 => self.sgpr[usize::from(code)],
+            _ => Ev::Needs("sgpr"),
+        }
+    }
+
+    /// `src[k]`, negated and absolute-valued as the encoding says (VOP3).
+    fn float_src(&self, v: &gfx10::Valu, k: usize) -> Result<f32, &'static str> {
+        let op = v.src.get(k).ok_or("a missing operand")?;
+        let mut x = self.operand(op).float()?;
+        if v.abs >> k & 1 != 0 {
+            x = x.abs();
+        }
+        if v.neg >> k & 1 != 0 {
+            x = -x;
+        }
+        Ok(x)
+    }
+
+    fn int_src(&self, v: &gfx10::Valu, k: usize) -> Ev {
+        v.src
+            .get(k)
+            .map(|op| self.operand(op))
+            .unwrap_or(Ev::Needs("a missing operand"))
+    }
+
+    /// The float value of `src[k]`, or the blocker that stops it.
+    fn float_of(&self, v: &gfx10::Valu, k: usize) -> Ev {
+        match self.float_src(v, k) {
+            Ok(x) => Ev::Known(x.to_bits()),
+            Err(why) => Ev::Needs(why),
+        }
+    }
+
+    fn exec(&mut self, inst: &Inst) {
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Sopp { .. } => {}
+            Fields::Sop { dst, src, imm } => self.sop(name, dst, src, *imm),
+            Fields::Smem { .. } => self.smem(inst),
+            Fields::Valu(v) => self.valu(name, v),
+            Fields::Vintrp { dst, .. } => {
+                self.write_operand(Some(dst), Ev::Needs("interpolation"));
+            }
+            Fields::Exp {
+                target, src, compr, ..
+            } => self.export(*target, src, *compr),
+            Fields::Buffer { data, .. } => {
+                // A store's `data` is its value, not a destination.
+                if name.contains("load") || name.contains("atomic") {
+                    self.write_operand(data.as_ref(), Ev::Needs("fetch"));
+                }
+            }
+            Fields::Image { data, .. } => {
+                self.write_operand(Some(data), Ev::Needs("memory"));
+            }
+            Fields::Ds { dst, .. } | Fields::Flat { dst, .. } => {
+                self.write_operand(dst.as_ref(), Ev::Needs("memory"));
+            }
+        }
+    }
+
+    fn sop(&mut self, name: &str, dst: &Option<Operand>, src: &[Operand], imm: Option<u16>) {
+        let word = |m: &Self, k: usize| -> Ev {
+            src.get(k)
+                .map(|op| m.operand(op))
+                .unwrap_or(Ev::Needs("a missing operand"))
+        };
+        let value = match name {
+            "s_getpc_b64" => {
+                // The code address is not modelled (the constant table it
+                // reaches is data); the high dword is the translator's 0
+                // (`Lower::sop`).
+                if let Some(&Operand::Scalar { code, .. }) = dst.as_ref() {
+                    self.write_scalar(code, Ev::Needs("pc"));
+                    self.write_scalar(code.wrapping_add(1), Ev::Stub);
+                }
+                return;
+            }
+            "s_mov_b32" => word(self, 0),
+            "s_movk_i32" => Ev::Known(imm.unwrap_or(0) as i16 as i32 as u32),
+            "s_not_b32" => word(self, 0).bin(Ev::Known(u32::MAX), |a, b| a ^ b),
+            "s_and_b32" => word(self, 0).bin(word(self, 1), |a, b| a & b),
+            "s_or_b32" => word(self, 0).bin(word(self, 1), |a, b| a | b),
+            "s_xor_b32" => word(self, 0).bin(word(self, 1), |a, b| a ^ b),
+            "s_lshl_b32" => word(self, 0).shift(word(self, 1), Shift::Left),
+            "s_lshr_b32" => word(self, 0).shift(word(self, 1), Shift::Right),
+            "s_ashr_i32" => word(self, 0).shift(word(self, 1), Shift::Arithmetic),
+            "s_add_i32" | "s_add_u32" => word(self, 0).bin(word(self, 1), u32::wrapping_add),
+            "s_sub_i32" | "s_sub_u32" => word(self, 0).bin(word(self, 1), u32::wrapping_sub),
+            "s_mul_i32" => word(self, 0).bin(word(self, 1), u32::wrapping_mul),
+            _ => Ev::Needs("sgpr"),
+        };
+        self.write_operand(dst.as_ref(), value);
+    }
+
+    fn smem(&mut self, inst: &Inst) {
+        let Fields::Smem { data, .. } = &inst.fields else {
+            return;
+        };
+        let Some(&Operand::Scalar { code, .. }) = data.as_ref() else {
+            return;
+        };
+        // A store's SDATA is its data, not a destination.
+        if !is_scalar_read(inst.name()) {
+            return;
+        }
+        let count = match inst.name().strip_prefix("s_load_dword") {
+            Some("") => 1u8,
+            Some("x2") => 2,
+            Some("x4") => 4,
+            Some("x8") => 8,
+            Some("x16") => 16,
+            // A scalar buffer load is one dword (or the `_x2`/`_x4` forms).
+            _ => match inst.name().strip_prefix("s_buffer_load_dword") {
+                Some("") | None => 1,
+                Some("x2") => 2,
+                Some("x4") => 4,
+                Some("x8") => 8,
+                Some("x16") => 16,
+                Some(_) => 1,
+            },
+        };
+        // The pass holds no descriptor or constant-table contents: a scalar
+        // load's value is data it does not have. (The unbound ones are counted
+        // by `zero_stub`.)
+        let why = if inst.name().starts_with("s_buffer_load") {
+            "memory"
+        } else {
+            "sgpr"
+        };
+        for k in 0..count {
+            self.write_scalar(code.wrapping_add(k), Ev::Needs(why));
+        }
+    }
+
+    fn valu(&mut self, name: &str, v: &gfx10::Valu) {
+        if v.sdwa.is_some() || v.dpp.is_some() || v.opsel != 0 || v.omod != 0 || v.clamp {
+            self.write_operand(v.dst.as_ref(), Ev::Needs("packed"));
+            return;
+        }
+        let value = match name {
+            "v_mov_b32" => self.int_src(v, 0),
+            // A compare's destination is a lane mask; reading one as data is
+            // what `Lower::mask_dword` refuses.
+            "v_cndmask_b32" => Ev::Needs("lane_mask"),
+            "v_cvt_f32_i32" => self
+                .int_src(v, 0)
+                .bin(Ev::Known(0), |x, _| (x as i32 as f32).to_bits()),
+            "v_cvt_f32_u32" => self
+                .int_src(v, 0)
+                .bin(Ev::Known(0), |x, _| (x as f32).to_bits()),
+            "v_cvt_i32_f32" => self
+                .float_of(v, 0)
+                .float()
+                .map(|x| Ev::Known((x as i32) as u32))
+                .unwrap_or_else(Ev::Needs),
+            "v_cvt_u32_f32" => self
+                .float_of(v, 0)
+                .float()
+                .map(|x| Ev::Known(x as u32))
+                .unwrap_or_else(Ev::Needs),
+            "v_not_b32" => self.int_src(v, 0).bin(Ev::Known(u32::MAX), |a, b| a ^ b),
+            "v_add_f32" => self
+                .float_of(v, 0)
+                .bin_f32(self.float_of(v, 1), |a, b| a + b),
+            "v_sub_f32" => self
+                .float_of(v, 0)
+                .bin_f32(self.float_of(v, 1), |a, b| a - b),
+            "v_subrev_f32" => self
+                .float_of(v, 0)
+                .bin_f32(self.float_of(v, 1), |a, b| b - a),
+            "v_mul_f32" | "v_mul_legacy_f32" => self
+                .float_of(v, 0)
+                .bin_f32(self.float_of(v, 1), |a, b| a * b),
+            "v_min_f32" => self.float_of(v, 0).bin_f32(self.float_of(v, 1), f32::min),
+            "v_max_f32" => self.float_of(v, 0).bin_f32(self.float_of(v, 1), f32::max),
+            "v_fma_f32" | "v_mad_f32" => fma(
+                self.float_of(v, 0),
+                self.float_of(v, 1),
+                self.float_of(v, 2),
+            ),
+            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+                let dst = match v.dst.as_ref() {
+                    Some(op) => self.operand(op),
+                    None => Ev::Needs("a missing operand"),
+                };
+                fma(self.float_of(v, 0), self.float_of(v, 1), dst)
+            }
+            "v_and_b32" => self.int_src(v, 0).bin(self.int_src(v, 1), |a, b| a & b),
+            "v_or_b32" => self.int_src(v, 0).bin(self.int_src(v, 1), |a, b| a | b),
+            "v_xor_b32" => self.int_src(v, 0).bin(self.int_src(v, 1), |a, b| a ^ b),
+            "v_xnor_b32" => self.int_src(v, 0).bin(self.int_src(v, 1), |a, b| !(a ^ b)),
+            "v_add_u32" | "v_add_i32" | "v_add_nc_u32" => self
+                .int_src(v, 0)
+                .bin(self.int_src(v, 1), u32::wrapping_add),
+            "v_sub_u32" | "v_sub_i32" | "v_sub_nc_u32" => self
+                .int_src(v, 0)
+                .bin(self.int_src(v, 1), u32::wrapping_sub),
+            "v_subrev_nc_u32" => self
+                .int_src(v, 0)
+                .bin(self.int_src(v, 1), |a, b| b.wrapping_sub(a)),
+            "v_mul_lo_u32" => self
+                .int_src(v, 0)
+                .bin(self.int_src(v, 1), u32::wrapping_mul),
+            "v_mul_i32_i24" => self.int_src(v, 0).bin(self.int_src(v, 1), |a, b| {
+                (a as i32 as i64 * b as i32 as i64) as u32
+            }),
+            "v_mul_u32_u24" => self.int_src(v, 0).bin(self.int_src(v, 1), |a, b| {
+                (a & 0xFF_FFFF).wrapping_mul(b & 0xFF_FFFF)
+            }),
+            "v_min_u32" => self.int_src(v, 0).bin(self.int_src(v, 1), u32::min),
+            "v_max_u32" => self.int_src(v, 0).bin(self.int_src(v, 1), u32::max),
+            "v_min_i32" => self
+                .int_src(v, 0)
+                .bin(self.int_src(v, 1), |a, b| (a as i32).min(b as i32) as u32),
+            "v_max_i32" => self
+                .int_src(v, 0)
+                .bin(self.int_src(v, 1), |a, b| (a as i32).max(b as i32) as u32),
+            // The reverse forms take the shift amount in src0.
+            "v_lshlrev_b32" => self.int_src(v, 1).shift(self.int_src(v, 0), Shift::Left),
+            "v_lshrrev_b32" => self.int_src(v, 1).shift(self.int_src(v, 0), Shift::Right),
+            "v_ashrrev_i32" => self
+                .int_src(v, 1)
+                .shift(self.int_src(v, 0), Shift::Arithmetic),
+            "v_lshl_b32" => self.int_src(v, 0).shift(self.int_src(v, 1), Shift::Left),
+            "v_lshr_b32" => self.int_src(v, 0).shift(self.int_src(v, 1), Shift::Right),
+            "v_ashr_i32" => self
+                .int_src(v, 0)
+                .shift(self.int_src(v, 1), Shift::Arithmetic),
+            _ => Ev::Needs("unsupported"),
+        };
+        self.write_operand(v.dst.as_ref(), value);
+    }
+
+    fn export(&mut self, target: u8, src: &[Option<Operand>; 4], compr: bool) {
+        if target != 12 {
+            return;
+        }
+        if compr {
+            // Two channels per VGPR, as fp16 pairs: the pass does not unpack
+            // them, so the clip position is not stated.
+            self.pos0 = Some([Ev::Needs("compr"); 4]);
+            return;
+        }
+        let mut values = [Ev::Stub; 4];
+        for (i, source) in src.iter().enumerate() {
+            // `en` clear: the export carries no value there (the assembler
+            // fills the clip position's channels).
+            if let Some(operand) = source {
+                values[i] = self.operand(operand);
+            }
+        }
+        self.pos0 = Some(values);
+    }
+}
+
+impl Ev {
+    /// `self op other` on the f32 both hold.
+    fn bin_f32(self, other: Ev, op: fn(f32, f32) -> f32) -> Ev {
+        match (self.float(), other.float()) {
+            (Ok(a), Ok(b)) => Ev::Known(op(a, b).to_bits()),
+            (Err(why), _) | (_, Err(why)) => Ev::Needs(why),
+        }
+    }
+}
+
+/// `a * b + c` in f32 (`v_fma_f32`/`v_mad_f32`, whose fusion the host's own
+/// `fma` is).
+fn fma(a: Ev, b: Ev, c: Ev) -> Ev {
+    match (a.float(), b.float(), c.float()) {
+        (Ok(a), Ok(b), Ok(c)) => Ev::Known(a.mul_add(b, c).to_bits()),
+        (Err(why), _, _) | (_, Err(why), _) | (_, _, Err(why)) => Ev::Needs(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A VOP1 word: `op vdst, src0`.
+    fn vop1(op: u16, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | u32::from(op) << 9 | vdst << 17 | src0
+    }
+
+    /// A VOP2 word: `op vdst, src0, v<vsrc1>`. The second source is always a
+    /// VGPR (its 8-bit field), so only `src0` may be an inline constant.
+    fn vop2(op: u16, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        u32::from(op) << 25 | vdst << 17 | vsrc1 << 9 | src0
+    }
+
+    /// A SOP1 word: `op sdst, ssrc0`.
+    fn sop1(op: u16, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | u32::from(op) << 8 | sdst << 16 | ssrc0
+    }
+
+    /// `exp target, v<src0>-v<src3>` with the given `en` bits, `compr` and
+    /// `done`. The source fields are plain VGPR indices (each is one byte).
+    fn exp(target: u8, en: u32, compr: bool, done: bool, src: [u32; 4]) -> [u32; 2] {
+        let w0 = 0xF800_0000
+            | u32::from(target) << 4
+            | en
+            | u32::from(compr) << 10
+            | u32::from(done) << 11
+            | 1 << 12;
+        let w1 = src[0] | src[1] << 8 | src[2] << 16 | src[3] << 24;
+        [w0, w1]
+    }
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    /// The operand code of `v0`; add the VGPR index.
+    const V: u32 = 256;
+    /// Inline constants 1 and 2 (`128 + n`), and the floats 1.0 and 4.0.
+    const K1: u32 = 129;
+    const K2: u32 = 130;
+    const F1: u32 = 242;
+
+    /// `flat_load_dword v<vdst>, v0` (a FLAT-encoded private load).
+    fn flat_load_dword(vdst: u32) -> [u32; 2] {
+        [0xDC00_0000u32 | 0x00c << 18, vdst << 24]
+    }
+
+    /// `scratch_load_dword v<vdst>, off, s0` (a SCRATCH-encoded private load).
+    fn scratch_load_dword(vdst: u32) -> [u32; 2] {
+        [0xDC00_0000u32 | 1 << 14 | 0x00c << 18, vdst << 24]
+    }
+
+    /// `s_load_dword s<sdst>, s[0:1], 0` with the null `soffset`.
+    fn s_load_dword(sdst: u32) -> [u32; 2] {
+        [0xF400_0000 | sdst << 6, 0xFA00_0000]
+    }
+
+    /// A full-screen-triangle vertex program from the vertex id alone: a
+    /// three-channel `exp pos0`, so the fourth channel is the assembler's 1.0
+    /// fill. The position for vid = 0, 1, 2 is (-1,-1), (3,-1), (-1,3).
+    fn fullscreen_vs() -> Vec<u32> {
+        let mut w = vec![
+            vop2(0x01b, 1, K1, 0), // v_and_b32 v1, 1, v0
+            vop2(0x01a, 1, K2, 1), // v_lshlrev_b32 v1, 2, v1
+            vop1(0x005, 1, V + 1), // v_cvt_f32_i32 v1, v1
+            vop2(0x005, 1, F1, 1), // v_subrev_f32 v1, 1.0, v1
+            vop2(0x016, 2, K1, 0), // v_lshrrev_b32 v2, 1, v0
+            vop2(0x01a, 2, K2, 2), // v_lshlrev_b32 v2, 2, v2
+            vop1(0x005, 2, V + 2), // v_cvt_f32_i32 v2, v2
+            vop2(0x005, 2, F1, 2), // v_subrev_f32 v2, 1.0, v2
+            vop1(0x001, 3, 128),   // v_mov_b32 v3, 0
+        ];
+        // exp pos0 v1, v2, v3, (w disabled) — three channels enabled, so the
+        // fourth is the assembler's 1.0 fill.
+        w.extend(exp(12, 0b0111, false, true, [1, 2, 3, 4]));
+        w.push(S_ENDPGM);
+        w
+    }
+
+    #[test]
+    fn a_compressed_three_channel_pos0_export_reports_compr_and_en() {
+        let mut words = vec![vop1(0x001, 1, 128), vop1(0x001, 2, 128)];
+        words.extend(exp(12, 0b0111, true, true, [1, 1, 2, 0]));
+        words.push(S_ENDPGM);
+        let stats = program_translation_stats(&words, "vs");
+        assert_eq!(stats.stage, Some("vs"));
+        assert_eq!(stats.exp_pos0_count, 1);
+        assert!(stats.exp_pos0_compr, "compr=1 is an fp16-packed export");
+        assert_eq!(stats.exp_pos0_en_mask, 0b0111, "three channels enabled");
+        assert!(stats.exp_pos0_done);
+        // The fp16 pair packing is not unpacked, so no clip position is
+        // claimed from it.
+        assert_eq!(stats.clip_eval, None);
+        assert_eq!(stats.clip_eval_blocker.as_deref(), Some("compr"));
+    }
+
+    #[test]
+    fn an_unimplemented_class_is_counted_by_mnemonic() {
+        let mut words = vec![vop1(0x001, 1, 128)];
+        words.extend(flat_load_dword(2));
+        words.extend(scratch_load_dword(3));
+        words.extend(flat_load_dword(4));
+        words.push(S_ENDPGM);
+        let stats = program_translation_stats(&words, "vs");
+        assert_eq!(stats.unimplemented_op_count, 3);
+        assert_eq!(
+            stats.unimplemented_mnemonics,
+            vec![("flat_load_dword", 2), ("scratch_load_dword", 1)]
+        );
+    }
+
+    #[test]
+    fn an_unbound_scalar_load_and_a_code_pc_are_zero_stubs() {
+        let mut words = vec![sop1(0x01f, 0, 0)]; // s_getpc_b64 s[0:1]
+        words.extend(s_load_dword(2)); // s_load_dword s2, s[0:1], 0
+        words.push(S_ENDPGM);
+        let stats = program_translation_stats(&words, "vs");
+        assert_eq!(
+            stats.zero_stub_reads, 2,
+            "the pc's high dword and the unbound root-signature read"
+        );
+    }
+
+    #[test]
+    fn a_pure_vertex_id_program_evaluates_to_the_three_corners() {
+        let stats = program_translation_stats(&fullscreen_vs(), "vs");
+        assert_eq!(stats.vertex_id_vgpr, Some(0));
+        assert_eq!(stats.reads_sgpr_mask, 0, "the vertex id alone");
+        assert_eq!(stats.zero_stub_reads, 0);
+        assert_eq!(stats.clip_eval_blocker, None);
+        assert_eq!(
+            stats.clip_eval,
+            Some([
+                [-1.0, -1.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0]
+            ]),
+            "three-channel SV_Position: w is the assembler's 1.0 fill"
+        );
+    }
+
+    #[test]
+    fn a_program_that_reads_a_descriptor_blocks_with_its_class() {
+        let mut words = fullscreen_vs();
+        let at = words.len() - 3; // before the export
+        words.splice(at..at, flat_load_dword(1)); // overwrites the exported x
+        let stats = program_translation_stats(&words, "vs");
+        assert_eq!(stats.clip_eval, None);
+        assert_eq!(stats.clip_eval_blocker.as_deref(), Some("memory"));
+    }
+
+    #[test]
+    fn a_pixel_program_evaluates_no_clip_position() {
+        let stats = program_translation_stats(&fullscreen_vs(), "ps");
+        assert_eq!(stats.clip_eval, None);
+        assert_eq!(stats.vertex_id_vgpr, None);
+        assert_eq!(stats.exp_pos0_count, 1);
+    }
+
+    #[test]
+    fn summary_line_is_bounded_asset_free_and_stable() {
+        let stats = program_translation_stats(&fullscreen_vs(), "vs");
+        let line = stats.summary_line();
+        assert_eq!(line, stats.summary_line(), "stable");
+        assert!(line.len() <= MAX_SUMMARY, "{line}");
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('/'), "no path separator");
+        // The SGPR mask is the only hex number: eight digits, not a word dump.
+        for (at, _) in line.match_indices("0x") {
+            let digits = line[at + 2..]
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .count();
+            assert!(digits <= 8, "{line}");
+        }
+        assert!(line.contains("vid=v0"), "{line}");
+        assert!(line.contains("mask=7"), "{line}");
+        assert!(line.contains("clip=eval"), "{line}");
+    }
+
+    #[test]
+    fn a_container_that_is_not_a_shader_is_an_error() {
+        assert_eq!(
+            translation_stats(b"not a container").unwrap_err(),
+            ShaderError::NotDxbc
+        );
+    }
+}
