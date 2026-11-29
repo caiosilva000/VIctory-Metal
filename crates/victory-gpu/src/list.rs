@@ -4950,8 +4950,14 @@ fn set_native_pipeline(list: This, pipeline: This) {
         match crate::pipeline::native_pipeline(pipeline) {
             Ok(id) => {
                 with_metal(list, |producer| {
+                    let merged = NativeConstantsLayout::merged(&constants.compute);
                     producer.declare_root_constant_layout(
                         crate::native_metal::producer::RootSignatureStage::Compute,
+                        &merged,
+                    );
+                    crate::native_metal::pso::note_declared_constants(
+                        id,
+                        "compute",
                         &constants.compute,
                     );
                     producer.set_compute_pipeline(id)
@@ -4978,8 +4984,14 @@ fn set_native_pipeline(list: This, pipeline: This) {
         Ok(id) => {
             tracing::info!(?pipeline, stage, id, "native pipeline registered");
             with_metal(list, |producer| {
+                let merged = NativeConstantsLayout::merged(&constants.graphics);
                 producer.declare_root_constant_layout(
                     crate::native_metal::producer::RootSignatureStage::Graphics,
+                    &merged,
+                );
+                crate::native_metal::pso::note_declared_constants(
+                    id,
+                    "graphics",
                     &constants.graphics,
                 );
                 if stage == "mesh" {
@@ -5016,11 +5028,39 @@ fn set_native_pipeline(list: This, pipeline: This) {
 }
 
 /// The root-constant layout of a title pipeline's stages, per domain.
+///
+/// Each entry is one stage's translated root-constant parameters: the title
+/// slot, the first dword of the stage's packed user-data block, and how many
+/// dwords the parameter spans. A stage that declares none contributes nothing,
+/// which is different from a stage whose layout was never read.
 #[cfg(windows)]
 #[derive(Debug, Default, Clone)]
 struct NativeConstantsLayout {
-    graphics: Vec<crate::native_metal::bindings::ConstantsSlot>,
-    compute: Vec<crate::native_metal::bindings::ConstantsSlot>,
+    graphics: Vec<Vec<crate::native_metal::bindings::ConstantsSlot>>,
+    compute: Vec<Vec<crate::native_metal::bindings::ConstantsSlot>>,
+}
+
+#[cfg(windows)]
+impl NativeConstantsLayout {
+    /// One merged `(title slot -> base, dwords)` table for the producer.
+    ///
+    /// The first stage to declare a title slot wins; a later stage's
+    /// disagreement is logged by the caller, because one packed block cannot
+    /// honour two ranges for one slot.
+    fn merged(
+        stages: &[Vec<crate::native_metal::bindings::ConstantsSlot>],
+    ) -> Vec<crate::native_metal::bindings::ConstantsSlot> {
+        let mut merged: Vec<crate::native_metal::bindings::ConstantsSlot> = Vec::new();
+        for stage in stages {
+            for entry in stage {
+                if !merged.iter().any(|known| known.slot == entry.slot) {
+                    merged.push(*entry);
+                }
+            }
+        }
+        merged.sort_by_key(|entry| entry.slot);
+        merged
+    }
 }
 
 /// Layouts already read from a title pipeline, keyed by its object address.
@@ -5034,12 +5074,13 @@ static NATIVE_CONSTANTS_LAYOUTS: LazyLock<Mutex<HashMap<usize, NativeConstantsLa
 /// The `(title slot -> base user-data dword, dword count)` table of every
 /// constant root parameter a title pipeline's stages read.
 ///
-/// It comes from the console program's own root layout
-/// ([`victory_shader::native_programs`]) inside each registered stage
-/// container: a [`victory_shader::RootParam`] of kind `Constants` records the
-/// first user-data dword it fills and how many dwords it spans. The first
-/// stage to define a slot wins; stages that disagree are logged, because one
-/// packed block cannot honour two ranges.
+/// It comes from the console program's own root layout, which
+/// [`crate::native_metal::pso::select_stage_program`] reads from the raw
+/// stage payload before the converter sees the translated module. The
+/// translated module carries no hardware root table, so re-parsing it (as an
+/// earlier cycle did) always declared nothing. The first stage to define a
+/// slot wins; stages that disagree are logged, because one packed block cannot
+/// honour two ranges.
 #[cfg(windows)]
 fn native_constants_layout(pipeline: This) -> NativeConstantsLayout {
     let key = pipeline as usize;
@@ -5053,16 +5094,22 @@ fn native_constants_layout(pipeline: This) -> NativeConstantsLayout {
     let mut layout = NativeConstantsLayout::default();
     if let Ok(programs) = crate::pipeline::native_stages(pipeline) {
         for program in programs {
-            let Ok(container) = victory_shader::Container::parse(&program.dxil) else {
-                continue;
+            let slots = crate::native_metal::pso::stage_constants_layout(&program);
+            let target = if program.stage == crate::native_metal::pso::PipelineStage::Compute {
+                &mut layout.compute
+            } else {
+                &mut layout.graphics
             };
-            let Some(part) = container.part(victory_shader::FourCC::DXIL) else {
-                continue;
-            };
-            let Ok(natives) = victory_shader::native_programs(part.data) else {
-                continue;
-            };
-            let conflicts = crate::native_metal::bindings::constants_layout_conflicts(&natives);
+            let conflicts: Vec<u16> = slots
+                .iter()
+                .filter(|entry| {
+                    target
+                        .iter()
+                        .flatten()
+                        .any(|known| known.slot == entry.slot && known != *entry)
+                })
+                .map(|entry| entry.slot)
+                .collect();
             if !conflicts.is_empty() {
                 tracing::warn!(
                     ?conflicts,
@@ -5070,21 +5117,10 @@ fn native_constants_layout(pipeline: This) -> NativeConstantsLayout {
                      the first range is packed"
                 );
             }
-            let slots = crate::native_metal::bindings::constants_layout(&natives);
-            let target = if program.stage == crate::native_metal::pso::PipelineStage::Compute {
-                &mut layout.compute
-            } else {
-                &mut layout.graphics
-            };
-            for entry in slots {
-                if !target.iter().any(|known| known.slot == entry.slot) {
-                    target.push(entry);
-                }
+            if !slots.is_empty() {
+                target.push(slots);
             }
         }
-    }
-    for slots in [&mut layout.graphics, &mut layout.compute] {
-        slots.sort_by_key(|entry| entry.slot);
     }
     let mut cached = NATIVE_CONSTANTS_LAYOUTS
         .lock()
