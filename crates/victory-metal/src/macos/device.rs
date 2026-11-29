@@ -11588,6 +11588,12 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw();
+                crate::macos::draw_probe::note_draw_size(
+                    current_pipeline_id,
+                    u64::from(draw.vertex_count),
+                    u64::from(draw.instance_count),
+                    draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
+                );
                 trace_encoded_work(
                     state,
                     "draw",
@@ -11640,6 +11646,12 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw();
+                crate::macos::draw_probe::note_draw_size(
+                    current_pipeline_id,
+                    u64::from(draw.vertex_count_per_instance),
+                    u64::from(draw.instance_count),
+                    draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
+                );
                 trace_encoded_work(
                     state,
                     "draw",
@@ -11696,6 +11708,12 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw_indexed();
+                crate::macos::draw_probe::note_draw_size(
+                    current_pipeline_id,
+                    u64::from(draw.index_count),
+                    u64::from(draw.instance_count),
+                    draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
+                );
                 trace_encoded_work(
                     state,
                     "draw_indexed",
@@ -11769,6 +11787,12 @@ fn build_render_ops(
                     true,
                 )?;
                 transport.encode_counters.bump_draw_indexed();
+                crate::macos::draw_probe::note_draw_size(
+                    current_pipeline_id,
+                    u64::from(draw.index_count_per_instance),
+                    u64::from(draw.instance_count),
+                    draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
+                );
                 trace_encoded_work(
                     state,
                     "draw_indexed",
@@ -15373,6 +15397,24 @@ fn encode_indirect_render_segment(
     // SAFETY: `enc` is a live render encoder awaiting its end.
     unsafe { objc::msg_send_void_0(enc, objc::sel(c"endEncoding")) };
     Ok(())
+}
+
+/// Whether a draw binds no stream at all for the slots its layout reads.
+///
+/// A vertexless draw synthesises its geometry from the draw's own identifiers,
+/// so its coverage is evidence about the raster path rather than about a vertex
+/// stream. Published per pipeline by [`draw_probe::note_draw_size`].
+fn draw_is_vertexless(
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    bound: &[ProbeVertexBuffer],
+) -> bool {
+    layout.map_or(true, |layout| {
+        layout.slots().iter().all(|slot| {
+            !bound
+                .iter()
+                .any(|binding| binding.slot == usize::from(slot.buffer_index))
+        })
+    })
 }
 
 /// `-[MTLRenderCommandEncoder setViewport:]`.
