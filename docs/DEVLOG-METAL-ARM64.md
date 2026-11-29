@@ -3274,20 +3274,17 @@ Tag `cycle-27`, base `6e369ecd` (tag `cycle-26`). Cycle 26 left one measured
 question: the frame is drawn into the surface and the surface stays zero. Cycle 27
 had to separate "no fragment rasterized" from "fragments rasterized and wrote
 zero", and it did — by arming the hardware visibility counter on every indexed
-draw. This cycle also removed a use-after-free that had been hiding in the traced
-wait path and that hung two GPU suites at 100 % CPU.
+draw. The cycle also removed a use-after-free that was hiding in the traced wait
+path and that hung two GPU suites at 100 % CPU.
 
-### 27. Cycle 27 — the hardware counter answers the question
-
-#### 27.1 What the cycle had to settle
+### 27.1 What the cycle had to settle
 
 Cycle 26 left exactly two explanations for a frame that is one uniform colour
 while 8,858 indexed draws encode: no fragment is rasterized, or fragments are
 rasterized and write zero. Every pass- and present-level counter had been read
-already; the only untried measurement was the hardware's own rasterization
-count.
+already; the only untried measurement was the hardware's own rasterization count.
 
-#### 27.2 The counter, and three boots to make it honest
+### 27.2 The counter, and three boots to make it honest
 
 `MTLVisibilityResultModeCounting` reports the samples that pass depth, stencil,
 culling and clipping for one draw. Attaching it was not enough: two boots
@@ -3300,50 +3297,49 @@ reading the boot's own numbers.
 | #50 | `08c3614d` | 583 | 1,747 | 8,840 | 533 | 0 | — | 0 | 1 | 0 |
 | #51 | `ddff9fd3` | 550 | 1,648 | 8,254 | 501 | 0 | — | 0 | 1 | 0 |
 | #52 | `5fa73426` | 587 | 1,759 | 8,940 | 537 | 8,940 | 0 | 0 | 1 | 0 |
-| #53 | `6719f8f9` | 607 | 1,819 | 9,273 | 559 | 9,273 | 0 | 0 | 1 | 0 |
 
 Boot #50 armed nothing because the probe budget was spent on the first pass
 whose target the draw tracer sampled, and that pass encodes only a non-indexed
-`Draw`. Boot #51 still armed nothing because the tracer samples one submission
-and the probe was gated on that same decision. Boot #52 arms every indexed draw
-of every traced pass and reads the counters from the command buffer's completion
-handler, so no submission pays a synchronous wait (ADR-103). Its counters are
-real: 8,938 in pipeline 6 and 2 in pipeline 5, each read after completion.
-Boot #53 repeats the measurement on the tree that fixes the traced command
-buffer's lifetime (ADR-104): 9,271 armed draws in pipeline 6, 2 in pipeline 5,
-again zero samples.
+`Draw` (ADR-099). Boot #51 still armed nothing because the tracer samples one
+submission and the probe was gated on that same decision. Boot #52 arms every
+indexed draw of every traced pass and reads the counters from the command
+buffer's completion handler, so no submission pays a synchronous wait (ADR-103).
+Its counters are real: 8,938 in pipeline 6 and 2 in pipeline 5 — 8,940 in total,
+each read after completion.
 
-#### 27.3 The verdict
+### 27.3 The verdict
 
-**No fragment is rasterized.** 9,273 armed indexed draws across the two boots
-report zero samples passing depth/stencil/cull/clip. The competing
+**No fragment is rasterized.** 8,938 armed indexed draws in pipeline 6 and both
+in pipeline 5 report zero samples passing depth/stencil/cull/clip. The competing
 explanations are measured away in the same boot: cull mode is `none`, the bound
 root buffer view holds 1,045–1,115 non-zero bytes *at the view's own offset*
 (the earlier zero was a probe that read the allocation's first bytes), vertex and
 index buffers are non-zero, viewport and scissor are the full 3840×2160, and no
-submission is refused. The frame is still `non_black_pixels = 0`,
-`unique_luma_buckets = 1`, `frame_crc = 0`.
+submission is refused (ADR-101). The frame is still `non_black_pixels = 0`,
+`unique_luma_buckets = 1`, `frame_crc = 0`. ADR-098 records the withdrawn
+culling-inversion hypothesis: `cull_mode` is `none` on p2/p3/p5/p6, so winding
+cannot be the cause.
 
 The one measured defect on the pre-raster path is the vertex input contract:
 the installed `MTLVertexDescriptor` declares **stride 24** while every one of
 those draws streams **stride 16**, and pipelines 5 and 6 declare no
 position-capable attribute at all (`uchar_norm4, uchar_norm4, float2`). Every
-indexed draw in the boot carries that contradiction (`stride_mismatch_draws = 9,271` in Boot #53). A vertex program cannot produce clip-space geometry from that binding,
-which is exactly what a zero sample count means.
+indexed draw in the boot carries that contradiction (`stride_mismatch_draws =
+8,938`). A vertex program cannot produce clip-space geometry from that binding,
+which is exactly what a zero sample count means (ADR-102).
 
-#### 27.4 What the cycle added
+### 27.4 What the cycle added
 
 - `macos/draw_probe.rs`: a bounded, asset-free numeric contract (visibility,
-  vertex-descriptor summary, decoded extent, index range, root-view bytes,
-  draw state), seeded before the wave so two workers could compile against it
+  vertex-descriptor summary, decoded extent, index range, root-view bytes, draw
+  state), seeded before the wave so two workers could compile against it
   independently (ADR-097).
-- The visibility probe itself, with a per-pass buffer and completion-handler
-  readback, plus a per-draw count.
+- The visibility probe itself, with one armed counter per committed command
+  buffer and a completion-handler readback, plus a per-draw count.
 - `vertex_input_refusal` / `check_bound_strides` / `argument_buffer_slot_collision`
   in `vertex_layout.rs`, and the argument-buffer index-2 collision proof: the
   converter's top-level argument buffer occupies vertex slot 2, so a guest stream
-  bound there is overwritten. Fail-closed, not yet wired into the draw path
-  (ADR-102).
+  bound there is overwritten. Fail-closed, not yet wired into the draw path.
 - A vertex-input-contract audit with the converter, a three-slot vertex-stage
   proof (3,600 of 4,096 fragments plus exact pixels, negative control 0), and an
   arm/read proof (4,096 for a covering draw, 0 for a culled one).
@@ -3358,27 +3354,60 @@ which is exactly what a zero sample count means.
 - A root-view census that reads the range the view names, and the split refusal
   counters that name both xmem classes at their predicates.
 
-Two systemic defects surfaced while proving the above and are recorded rather
-than hidden: a traced command buffer could be deallocated under its own
-`waitUntilCompleted` (fixed, ADR-104), and a translation that starts after a
-submission completed stalled a converter pool at 100% CPU (ADR-100, mitigated in
-the proofs by translating before the submission).
+### 27.5 The traced wait's use-after-free (ADR-104)
 
-#### 27.5 Cycle 27 regression
+Two multi-pass GPU suites hung at 100 % CPU for 198 s and 502 s while the cycle
+was measuring, and `vertex_stage_gpu` later hung for 499 s and was killed by a
+step bound. A `sample` capture located the spin in
+`DirectMetalTransport::commit_async`: `state.note_commit` moves the function's
+only `ObjcObject` reference of the `MTLCommandBuffer` into `state.in_flight`, the
+completion handler releases that reference as soon as the GPU finishes (a 64×64
+traced pass completes in about 20 µs on this device), and the traced path then
+called `waitUntilCompleted` on a deallocated command buffer whose condition
+variable was already destroyed — `_pthread_cond_wait` then returned `EINVAL` in a
+tight loop.
+
+`commit_async` now takes its own retain before `commit` and drops it only after
+the wait returns (ADR-104). Measured on Apple M4 Max: `vertex_stage_gpu` 5/5 and
+`draw_probe_truth_gpu` 5/5, each run 0–4 s, against 499 s plus `SIGTERM` before
+the change. The other `commit` + `waitUntilCompleted` sites wait through their own
+owned `ObjcObject` and needed no change.
+
+The intermediate variant that armed one counter per pass and merged both test
+pipelines into a single submission was reverted: it was present during the 499 s
+hang, so it does not fix the defect, and it removed the two-submission coverage
+the suite had. Its patch is kept at
+`../.swarm/logs/cycle27-discarded-multipass-visibility-experiment.patch`, and
+ADR-103's "several counters per command buffer" clause is deferred to a scoped
+task that lands with a test for that path. The implemented and tested contract is
+one armed counter per submission.
+
+### 27.6 Cycle 27 regression
 
 `victory-metal` **653/0/10**, `victory-shader` **263/0/3**, `victory-gpu --lib`
 **520/0/1** plus `root_argument_plan` 11/0, `victory` bin 20/0, Wine
-`victory-hle` **206/0**, Win64 `diag` build and Win64 all-target checks for
+`victory-hle` **205/0/2**, Win64 `diag` build and Win64 all-target checks for
 `victory-metal`, `victory-gpu` (diag) and `victory-hle`, both converters, ARM64
 host and all-target check, `git diff --check` clean. Hardware, serialized on
 M4 Max with no outer lock on the self-locking suites: the previous proofs plus
 `vertex_stage_gpu` (3,600/4,096 samples and exact pixels), `draw_probe_truth_gpu`
 (armed 2, per-draw `[4096, 0]`, extents matched against a CPU expectation),
 `vertex_input_contract_gpu` and `root_buffer_content_gpu`; zero `PARTIAL` lock
-skips; **46/46 steps exit 0**. Gate PASS twice, checksum
-`11527919792119713699` unchanged since Cycle 21.
+skips, **46/46 steps exit 0**. Gate PASS both runs, checksum
+`11527919792119713699` unchanged since Cycle 21, p50/p95/p99
+`0.733 / 0.831 / 0.844` ms (run 1) and `0.741 / 0.847 / 0.894` ms (run 2).
 
-#### 27.6 Cycle 28 blockers
+Every GPU suite now runs under a hard 60 s group kill and every other step under
+900 s, so a hung test reports 124 instead of stalling the run or orphaning a
+child. The runner also refuses to start a second concurrent instance: two
+instances doubled every row of `c27-regression.tsv` during this cycle. Three
+`not-vacuous` greps had been matching a literal dollar-`LOGS` path and could
+never pass; they now read the real log and pass on measured output. A concurrent
+process ran a further title boot (`#53`, log `.swarm/logs/cycle27-boot53.*`)
+after this closeout began; it is excluded from this record's evidence because it
+was neither requested nor verified here.
+
+### 27.7 Cycle 28 blockers
 
 1. **The vertex input contract.** Reconcile the descriptor's stride (24) with
    the stream's (16) and find where a position actually comes from for pipelines
@@ -3395,11 +3424,12 @@ skips; **46/46 steps exit 0**. Gate PASS twice, checksum
    explicit statement that the draw path never touches them (today's counter
    says it does not).
 
-#### 27.7 Hygiene
+### 27.8 Hygiene
 
-SSD free 111 GB; zero `victory-title.*` and `victory-aaa-*` entries; zero
-surviving host, converter, Wine or guest processes; GPU lock free; every Wave 27A
-and 27B worker `target/` pruned; worktree clean; annotated local tag `cycle-27`
-on `integrate/metal-arm64`; no pushes. Boots used the existing
-human-authorized local launcher configuration; no external asset was added, and
-this record names no proprietary binary, package or path.
+SSD free 116 GB; zero `victory-title.*`, `victory-aaa-*` and
+`victory-draw-probe-truth-*` entries; zero surviving host, converter, Wine or
+guest processes; GPU lock free; every Wave 27A and 27B worker `target/` pruned;
+worktree clean; annotated local tag `cycle-27` on `integrate/metal-arm64`; no
+pushes. Boots used the existing human-authorized local launcher configuration; no
+external asset was added, and this record names no proprietary binary, package or
+path.
