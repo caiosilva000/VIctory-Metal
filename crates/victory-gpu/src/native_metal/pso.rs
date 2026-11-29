@@ -1323,10 +1323,19 @@ fn record_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
                 if let Some(facts) = emitted.as_ref().filter(|facts| facts.stage == "ps") {
                     publish_bind_facts(pipeline_id, facts);
                     let outcome = match &facts.stats {
-                        Ok(stats) => PsTranslationOutcome {
-                            stats: Some(pixel_stats(stats, facts.source)),
-                            unavailable: None,
-                        },
+                        Ok(stats) => {
+                            if stats.zero_stub_reads > 0 {
+                                tracing::info!(
+                                    target: "victory_pso_census",
+                                    "ps_zero_stub_sites pipeline={pipeline_id}{}",
+                                    stats.zero_stub_summary(),
+                                );
+                            }
+                            PsTranslationOutcome {
+                                stats: Some(pixel_stats(stats, facts.source)),
+                                unavailable: None,
+                            }
+                        }
                         Err(reason) => PsTranslationOutcome {
                             stats: None,
                             unavailable: Some(reason.name()),

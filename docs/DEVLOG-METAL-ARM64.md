@@ -4235,3 +4235,53 @@ Cycle 35 regression passed 73 of 73 steps, including both preboot runs and
 the all-target checks, with zero failed steps and zero PARTIAL skips.
 Top-level test harnesses reported 1,943 passes and 21 baseline ignores.
 The A8 and RGBA32Float GPU copy proof also passed with Metal API validation.
+
+## Cycle 36 — Startup draw audit and setup transition
+
+**ADR-140.** Keep full-surface capture opt-in and allow up to eight extra
+frame numbers through `VICTORY_METAL_FRAME_PROBE_FULL_FRAMES`. The probe
+counts exact differing pixels in the rightmost column. Its default capture
+frames and one-readback-in-flight limit are preserved. The synthetic 4K
+Metal readback test distinguishes a one-pixel mark inside the surface from
+a mark on the rightmost column.
+
+**ADR-141.** In an opted-in frame audit, decode the complete CPU-readable
+index range for draws of up to 8,192 indices. Report unique indices and an
+extent for each installed vertex attribute. The ordinary draw probe
+continues to sample at most 64 indices. The guest also logs the translator's
+pixel zero-stub classification where available. Cached statistics can
+retain the total while yielding `zclass=unknown`.
+
+Boot #80 reproduced the Boot #79 startup frame exactly. Frame 180 had
+49,100 pixels differing from the mode, 326 distinct RGBA values, bounds
+`[2461,2044,3839,2104]` and CRC `16236237352620583503`. The new counter
+measured 39 differing pixels in column 3839. Work 19 covered indices
+0–565 and work 20 covered indices 0–945. All referenced vertices decoded
+through the three Metal attributes in dynamic slot 3 with stride 16:
+normalized uchar4 at offsets 0 and 4, and float2 at offset 8. Both
+position extents reached −32,765 to 32,764 on both axes. These CPU-side
+bounds exclude a failed buffer read in the audit and leave transformed
+coverage and fragment interpolation to be isolated. The recorded pipeline
+state had depth disabled, full viewport and scissor, and source-alpha
+blending. No root cause or rendering fix for the text or checkbox
+appearance was verified.
+
+| Windowed boot | Presents | Window p50 / p95 / p99 (ms) | Host pipelines compiled | Host submission refusals | Peak guest registration failures |
+| --- | ---: | --- | ---: | ---: | ---: |
+| #79 baseline | 3,528 | 33.429 / 67.493 / 70.986 | 19 | 0 | 29 |
+| #79 adjusted input | 3,401 | 33.435 / 78.075 / 84.673 | 20 | 0 | 29 |
+| #80 diagnostic build, adjusted input | 3,393 | 33.457 / 77.565 / 81.353 | 20 | 0 | 29 |
+
+All three live runs reached the launcher timeout with zero D3DMetal modules
+or fallbacks, zero host texture registration refusals and zero crashes. The
+adjusted runs advanced beyond the original policy swatch and settled at
+sparse mean RGBA `[85,58,92,255]`. Boot #80 full-surface frame 2820 was
+non-uniform with 4,772 RGBA values and 7,556,614 pixels differing from the
+mode. No event identified that screen as loading or confirmed activation of
+the final control. The reported post-confirmation crash was not reproduced
+and its cause remains open. Pipeline 11's single zero-stub read was
+reported with `zclass=unknown` from cached translation stats.
+
+The full regression passed 74 of 74 steps, including both 120-frame
+preboot runs. Top-level harnesses reported 1,944 passes, zero failures
+and 21 baseline ignores. The regression logged zero PARTIAL skips.

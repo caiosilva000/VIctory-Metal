@@ -4919,7 +4919,7 @@ struct ProbeVertexBuffer {
 /// Only shared storage has a valid `contents` pointer on the CPU; any other
 /// storage mode, a null buffer or a range past the buffer length yields `None`
 /// so the probe reports "not decoded", never a fabricated value. The window is
-/// at most a few dozen bytes at every call site.
+/// bounded by each caller, including the one-frame full index audit.
 fn copy_readable_bytes(buffer: objc::Id, offset: usize, len: usize) -> Option<Vec<u8>> {
     if buffer.is_null() || len == 0 {
         return None;
@@ -5738,6 +5738,52 @@ fn note_indexed_draw_probe(
         eprintln!(
             "frame_audit_index {point} pipeline={pipeline_id} index_type={index_type:?} index_offset={index_offset} index_count={index_count} base_vertex={base_vertex} position_format={position_format:?}"
         );
+        // For an audited frame, measure every referenced vertex of small draws.
+        // Keep ordinary draw tracing on the cheaper bounded sample above.
+        const AUDIT_INDEX_LIMIT: usize = 8192;
+        if index_count <= AUDIT_INDEX_LIMIT
+            && let Some(bytes) = copy_readable_bytes(index_buffer, index_offset, index_count * width)
+        {
+            let mut indices: Vec<_> = bytes
+                .chunks_exact(width)
+                .map(|chunk| match index_type {
+                    IndexType::Uint16 => u32::from(u16::from_le_bytes([chunk[0], chunk[1]])),
+                    IndexType::Uint32 => u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                })
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            let vertices: Vec<_> = indices
+                .iter()
+                .filter_map(|&index| {
+                    usize::try_from(base_vertex.checked_add(index as isize)?).ok()
+                })
+                .collect();
+            eprintln!(
+                "frame_audit_index_range {point} pipeline={pipeline_id} min={:?} max={:?} unique={} invalid={}",
+                indices.first(), indices.last(), indices.len(), indices.len() - vertices.len(),
+            );
+            if let Some(layout) = layout {
+                for attribute in layout.attributes() {
+                    let slot = attribute.buffer_index;
+                    let dynamic = layout.is_dynamic_slot(slot);
+                    let stride = layout
+                        .slots()
+                        .iter()
+                        .find(|layout_slot| layout_slot.buffer_index == slot)
+                        .map_or(0, |layout_slot| layout_slot.stride);
+                    let bound = vertex_buffers.iter().find(|bound| bound.slot == usize::from(slot));
+                    let extent = decode_attribute_extent(
+                        *attribute, if dynamic { 0 } else { stride }, bound, &vertices,
+                    );
+                    eprintln!(
+                        "frame_audit_attribute {point} pipeline={pipeline_id} attribute={} slot={slot} format={} offset={} declared_stride={stride} dynamic={dynamic} bound_offset={:?} wire_stride={:?} decoded={} min={:?} max={:?} reason={}",
+                        attribute.index, extent.format, attribute.offset, bound.map(|b| b.offset),
+                        bound.map(|b| b.stride), extent.decoded, extent.min, extent.max, extent.reason,
+                    );
+                }
+            }
+        }
         let colour = report.attributes.iter().find(|extent| {
             extent.format == "uchar_norm4" && Some(extent.attribute_index) != report.position_index
         });

@@ -2693,6 +2693,15 @@ pub struct FrameProbeSample {
 
 const FULL_SURFACE_FRAMES: [u64; 3] = [60, 180, 600];
 
+// Bound retained full-surface reports and expensive readbacks per boot.
+fn extra_full_surface_frames(value: &str) -> Vec<u64> {
+    value
+        .split(',')
+        .take(8)
+        .filter_map(|frame| frame.trim().parse().ok())
+        .collect()
+}
+
 /// Exact statistics for one drawable, in row-major pixel order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullSurfaceSample {
@@ -2705,6 +2714,8 @@ pub struct FullSurfaceSample {
     pub diff_from_mode_pixels: usize,
     /// Inclusive bounds in the order [min x, min y, max x, max y].
     pub diff_bounds: Option<[usize; 4]>,
+    /// Pixels in the rightmost column whose RGBA differs from the frame mode.
+    pub right_edge_diff_pixels: usize,
     pub min_rgba: [u8; 4],
     pub max_rgba: [u8; 4],
     pub frame_crc: u64,
@@ -2721,7 +2732,8 @@ impl FullSurfaceSample {
                 "{{\"frame\":{},\"width\":{},\"height\":{},\"pixels\":{},",
                 "\"unique_rgba_count\":{},\"unique_luma_buckets\":{},",
                 "\"mode_rgba\":{:?},\"diff_from_mode_pixels\":{},\"diff_bounds\":{},",
-                "\"min_rgba\":{:?},\"max_rgba\":{:?},\"frame_crc\":{},\"fallback_clear\":{}}}"
+                "\"right_edge_diff_pixels\":{},\"min_rgba\":{:?},\"max_rgba\":{:?},",
+                "\"frame_crc\":{},\"fallback_clear\":{}}}"
             ),
             self.frame,
             self.width,
@@ -2732,6 +2744,7 @@ impl FullSurfaceSample {
             self.mode_rgba,
             self.diff_from_mode_pixels,
             bounds,
+            self.right_edge_diff_pixels,
             self.min_rgba,
             self.max_rgba,
             self.frame_crc,
@@ -2783,6 +2796,7 @@ fn analyze_full_surface(
     }
 
     let diff_from_mode_pixels = pixels.len() - mode_count;
+    let mut right_edge_diff_pixels = 0;
     let diff_bounds = if diff_from_mode_pixels > 0 {
         let mode = canonical_rgba(mode_rgba, order);
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (width as usize, height as usize, 0, 0);
@@ -2795,6 +2809,7 @@ fn analyze_full_surface(
                 min_x = min_x.min(first);
                 min_y = min_y.min(y);
                 max_x = max_x.max(last);
+                right_edge_diff_pixels += usize::from(last == row.len() - 1);
                 max_y = y;
             }
         }
@@ -2812,6 +2827,7 @@ fn analyze_full_surface(
         mode_rgba,
         diff_from_mode_pixels,
         diff_bounds,
+        right_edge_diff_pixels,
         min_rgba,
         max_rgba,
         frame_crc: crc,
@@ -3379,6 +3395,7 @@ struct StagingTexture {
 /// The GPU side of the probe; created only when the environment opts in.
 struct FrameProbe {
     every: u64,
+    extra_full_frames: Vec<u64>,
     device: ObjcObject,
     staging: Option<StagingTexture>,
     full_staging: Option<ObjcObject>,
@@ -3414,12 +3431,17 @@ impl FrameProbe {
         unsafe {
             objc::msg_send_void_u8(layer, objc::sel(c"setFramebufferOnly:"), 0);
         }
-        Some(Self::new(device, config.every))
+        let mut probe = Self::new(device, config.every);
+        if let Ok(value) = std::env::var("VICTORY_METAL_FRAME_PROBE_FULL_FRAMES") {
+            probe.extra_full_frames = extra_full_surface_frames(&value);
+        }
+        Some(probe)
     }
 
     fn new(device: ObjcObject, every: u64) -> Self {
         Self {
             every,
+            extra_full_frames: Vec::new(),
             device,
             staging: None,
             full_staging: None,
@@ -3434,6 +3456,10 @@ impl FrameProbe {
             },
             abandoned: false,
         }
+    }
+
+    fn full_due(&self, frame: u64) -> bool {
+        FULL_SURFACE_FRAMES.contains(&frame) || self.extra_full_frames.contains(&frame)
     }
 
     /// Called once per successful present. Returns whether this frame was
@@ -3476,7 +3502,7 @@ impl FrameProbe {
                 Err(_) => eprintln!("frame_probe_full_failure=analysis"),
             }
         }
-        let full_due = FULL_SURFACE_FRAMES.contains(&frame_index);
+        let full_due = self.full_due(frame_index);
         let due = full_due || probe_due(frame_index, self.every);
         if self.in_flight.is_some() {
             if self.in_flight_started.elapsed() > FRAME_PROBE_MAX_IN_FLIGHT {
@@ -3536,7 +3562,7 @@ impl FrameProbe {
         let layout = ProbeLayout::new(width, height).ok_or("probe_zero_extent".to_string())?;
         self.ensure_staging(format, layout)?;
         let staging = self.staging.as_ref().ok_or("probe_staging_missing")?;
-        if FULL_SURFACE_FRAMES.contains(&frame_index) {
+        if self.full_due(frame_index) {
             match create_probe_staging_texture(self.device.as_raw(), format, width, height) {
                 Ok(texture) => self.full_staging = Some(texture),
                 Err(reason) => eprintln!("frame_probe_full_failure={reason} frame={frame_index}"),
@@ -6084,6 +6110,14 @@ mod tests {
     }
 
     #[test]
+    fn frame_probe_extra_full_frames_accept_numbers_and_bound_the_schedule() {
+        assert_eq!(
+            extra_full_surface_frames(" 2700,invalid,2820,2940,3060,3180,3300,3420,3540 "),
+            [2700, 2820, 2940, 3060, 3180, 3300, 3420]
+        );
+    }
+
+    #[test]
     fn frame_probe_full_surface_gpu_sees_and_tracks_pixels_between_grid_blocks() {
         let (width, height) = (3840, 2160);
         let size = width as usize * height as usize;
@@ -6113,6 +6147,7 @@ mod tests {
         assert_eq!(uniform.mode_rgba, [32, 32, 44, 255]);
         assert_eq!(uniform.diff_from_mode_pixels, 0);
         assert_eq!(uniform.diff_bounds, None);
+        assert_eq!(uniform.right_edge_diff_pixels, 0);
         let sparse_crc = probe.report.frame_crc;
 
         let (x, y) = (2479, 2073);
@@ -6135,17 +6170,29 @@ mod tests {
         assert_eq!(marked.unique_luma_buckets, 2);
         assert_eq!(marked.diff_from_mode_pixels, 1);
         assert_eq!(marked.diff_bounds, Some([x, y, x, y]));
+        assert_eq!(marked.right_edge_diff_pixels, 0);
         assert_eq!(marked.min_rgba, [32, 32, 44, 255]);
         assert_eq!(marked.max_rgba, [235, 120, 54, 255]);
         assert_ne!(marked.frame_crc, uniform.frame_crc);
 
         source[first..first + 4].copy_from_slice(&bgra);
         source[first + 4..first + 8].copy_from_slice(&accent);
-        let moved = scan(&mut probe, 600, &source);
+        probe.extra_full_frames = extra_full_surface_frames("2700");
+        assert!(!probe.full_due(2699));
+        let moved = scan(&mut probe, 2700, &source);
+        assert_eq!(moved.frame, 2700);
         assert_eq!(probe.report.frame_crc, sparse_crc);
         assert_eq!(moved.diff_bounds, Some([x + 1, y, x + 1, y]));
         assert_eq!(moved.unique_rgba_count, 2);
         assert_ne!(moved.frame_crc, marked.frame_crc);
+
+        let right = width as usize - 1;
+        let edge = 4 * (y * width as usize + right);
+        source[edge..edge + 4].copy_from_slice(&accent);
+        let with_edge = scan(&mut probe, 600, &source);
+        assert_eq!(with_edge.diff_bounds, Some([x + 1, y, right, y]));
+        assert_eq!(with_edge.right_edge_diff_pixels, 1);
+        assert_eq!(with_edge.diff_from_mode_pixels, 2);
         eprintln!(
             "full-surface GPU proof pixels={size} off_grid=1 rgba=2 sparse_crc={sparse_crc:016x} full_crcs={:016x},{:016x},{:016x}",
             uniform.frame_crc, marked.frame_crc, moved.frame_crc
