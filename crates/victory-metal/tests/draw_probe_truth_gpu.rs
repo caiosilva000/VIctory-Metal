@@ -24,6 +24,12 @@
 //!    16) publishes `stride_mismatch = true` with `decoded = 0` and no extent,
 //!    instead of mixing the two strides.
 //!
+//! Cycle 28D adds the arming proof: one counter buffer per submission counts
+//! every draw of every pass, indexed or not, at that draw's own offset. The
+//! multi-pass test publishes four independent rows for one submission, the
+//! two-submission test shows no aliasing, a vertexless `Draw` arms, and a
+//! drawless submission reads nothing back.
+//!
 //! The per-draw numbers live in the producer ledgers
 //! [`victory_metal::macos::device::draw_visibility`] and
 //! [`victory_metal::macos::device::vertex_decode`]; the pipeline aggregate is
@@ -85,6 +91,9 @@ const INDICES: usize = 6;
 
 const HANDLE_CORRECT: u64 = 0x7A00;
 const HANDLE_MISMATCH: u64 = 0x7A01;
+/// A pipeline whose vertex function synthesizes its triangle from
+/// `[[vertex_id]]`, so a draw can be encoded with no vertex buffer bound.
+const HANDLE_VERTEXLESS: u64 = 0x7A02;
 
 /// `float3` clip-space position + `uchar_norm4` colour, one fragment output.
 const PROBE_MSL: &str = r#"
@@ -105,6 +114,16 @@ vertex VOut probe_vertex(VIn in [[stage_in]]) {
     VOut out;
     out.position = float4(in.position, 1.0);
     out.color = in.color;
+    return out;
+}
+
+// No vertex buffer and no attributes: the clip-space triangle comes from
+// `vertex_id`, which is what Boot #53's vertexless draws look like.
+vertex VOut probe_vertexless(uint vertex_id [[vertex_id]]) {
+    float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    VOut out;
+    out.position = float4(positions[vertex_id], 0.0, 1.0);
+    out.color = float4(1.0);
     return out;
 }
 
@@ -321,11 +340,23 @@ fn register_pipeline(
     handle: u64,
     layout: VertexLayout,
 ) {
+    register_pipeline_entry(transport, library, handle, "probe_vertex", Some(layout));
+}
+
+/// Registers one content-hashed pipeline with `vertex_entry` and an optional
+/// vertex descriptor; `None` is a vertex function that reads no attribute.
+fn register_pipeline_entry(
+    transport: &DirectMetalTransport,
+    library: &[u8],
+    handle: u64,
+    vertex_entry: &str,
+    layout: Option<VertexLayout>,
+) {
     let state = PipelineState {
         color_formats: vec![TextureFormat::Rgba8Unorm],
         depth_format: None,
         fragment_entry: Some("probe_fragment".to_string()),
-        vertex_layout: Some(layout),
+        vertex_layout: layout,
         ..PipelineState::default()
     }
     .encode(PipelineStage::Graphics);
@@ -333,7 +364,7 @@ fn register_pipeline(
         .register_content_hashed_graphics_pipeline(
             handle,
             library,
-            "probe_vertex",
+            vertex_entry,
             &state,
             PipelineAbi::default(),
         )
@@ -347,9 +378,22 @@ fn list(list_id: u64) -> ListIdentity {
     }
 }
 
-/// One pass that clears, binds the stream and encodes two indexed draws.
+/// One pass that clears, binds the stream and encodes two indexed draws. The
+/// scissor is the full attachment, so the covering draw passes one sample per
+/// texel and the off-screen draw passes none.
 fn two_draw_commands(handle: u64) -> Vec<CommandV3> {
-    vec![
+    indexed_pass_commands(handle, EDGE)
+}
+
+/// One pass whose two indexed draws are confined to a `scissor`-sized corner.
+fn indexed_pass_commands(handle: u64, scissor: u32) -> Vec<CommandV3> {
+    indexed_pass_with(handle, scissor, &[0, 3])
+}
+
+/// One pass whose indexed draws start at `starts`, confined to a `scissor`
+/// square. An empty `starts` encodes the pass with no draw.
+fn indexed_pass_with(handle: u64, scissor: u32, starts: &[u32]) -> Vec<CommandV3> {
+    let mut commands = vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![ColorAttachment {
                 allocation_id: ALLOC_COLOUR,
@@ -376,8 +420,8 @@ fn two_draw_commands(handle: u64) -> Vec<CommandV3> {
         CommandV3::SetScissor(ScissorRect {
             x: 0,
             y: 0,
-            width: EDGE,
-            height: EDGE,
+            width: scissor,
+            height: scissor,
         }),
         CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
         CommandV3::SetVertexBuffers(VertexBufferSet {
@@ -397,26 +441,23 @@ fn two_draw_commands(handle: u64) -> Vec<CommandV3> {
             length: (INDICES * 2) as u64,
             format: IndexFormat::Uint16,
         }),
-        CommandV3::DrawIndexed(DrawIndexedState {
+    ];
+    for start in starts {
+        commands.push(CommandV3::DrawIndexed(DrawIndexedState {
             index_count: 3,
             instance_count: 1,
-            start_index: 0,
+            start_index: *start,
             base_vertex: 0,
             start_instance: 0,
-        }),
-        CommandV3::DrawIndexed(DrawIndexedState {
-            index_count: 3,
-            instance_count: 1,
-            start_index: 3,
-            base_vertex: 0,
-            start_instance: 0,
-        }),
-        CommandV3::EndRenderPass,
-    ]
+        }));
+    }
+    commands.push(CommandV3::EndRenderPass);
+    commands
 }
 
-/// One pass that clears, binds the stream and encodes a single non-indexed
-/// draw. Boot #50 sampled a pass shaped like this one.
+/// One pass that clears and encodes a single non-indexed draw with no vertex
+/// buffer bound: the pipeline builds its triangle from `vertex_id`. Boot #50
+/// sampled a pass shaped like this one, and Boot #53 left such draws unmeasured.
 fn draw_only_commands(handle: u64) -> Vec<CommandV3> {
     vec![
         CommandV3::BeginRenderPass(BeginRenderPass {
@@ -449,21 +490,33 @@ fn draw_only_commands(handle: u64) -> Vec<CommandV3> {
             height: EDGE,
         }),
         CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
-        CommandV3::SetVertexBuffers(VertexBufferSet {
-            start_slot: 0,
-            buffers: vec![VertexBuffer {
-                allocation_id: ALLOC_STREAM,
-                generation: 1,
-                offset: 0,
-                stride: WIRE_STRIDE,
-                length: (VERTICES * WIRE_STRIDE as usize) as u64,
-            }],
-        }),
         CommandV3::Draw(DrawState {
             vertex_count: 3,
             instance_count: 1,
             start_vertex: 0,
             start_instance: 0,
+        }),
+        CommandV3::EndRenderPass,
+    ]
+}
+
+/// One pass that clears and encodes no draw at all.
+fn no_draw_commands(handle: u64) -> Vec<CommandV3> {
+    vec![
+        CommandV3::BeginRenderPass(BeginRenderPass {
+            colors: vec![ColorAttachment {
+                allocation_id: ALLOC_COLOUR,
+                generation: 1,
+                mip_level: 0,
+                slice: 0,
+                load: LoadOp::Clear,
+                store: StoreOp::Store,
+                clear_color: [0.0, 0.0, 0.0, 0.0],
+            }],
+            depth_stencil: None,
+        }),
+        CommandV3::SetGraphicsPipeline(PipelineRef {
+            pipeline_id: handle,
         }),
         CommandV3::EndRenderPass,
     ]
@@ -599,9 +652,11 @@ fn the_probe_arms_per_indexed_draw_and_decodes_by_declared_format() {
         "the counter reported samples: {row:?}"
     );
 
-    // 2. Per draw: the covering triangle passes, the off-screen one does not.
+    // 2. Per draw: the covering triangle passes, the off-screen one does not,
+    //    and the following pass's own draw is measured too — the counter is
+    //    armed per draw in every pass, not rotated onto one pass per submission.
     let per_draw: Vec<ProbeDrawVisibility> = device::draw_visibility();
-    assert_eq!(per_draw.len(), 2, "one count per armed draw: {per_draw:?}");
+    assert_eq!(per_draw.len(), 3, "one count per armed draw: {per_draw:?}");
     assert_eq!(per_draw[0].pipeline_id, HANDLE_CORRECT);
     assert!(
         per_draw[0].samples_passed > 0,
@@ -610,6 +665,14 @@ fn the_probe_arms_per_indexed_draw_and_decodes_by_declared_format() {
     assert_eq!(
         per_draw[1].samples_passed, 0,
         "the off-screen draw passes none: {per_draw:?}"
+    );
+    assert_eq!(per_draw[2].pipeline_id, HANDLE_MISMATCH);
+    let mismatch_draws = draw_probe::pipeline(HANDLE_MISMATCH)
+        .expect("the mismatch row exists")
+        .visibility_draws;
+    assert_eq!(
+        mismatch_draws, 1,
+        "the second pass's own draw is armed: {per_draw:?}"
     );
 
     // 3. The decoded extent is the stream's real extent, not a constant.
@@ -683,13 +746,18 @@ fn the_probe_arms_per_indexed_draw_and_decodes_by_declared_format() {
     );
 }
 
-/// Boot #50's shape: the first drawn pass encodes only a non-indexed `Draw`, so
-/// the tracer samples that pass. The visibility probe must skip it and arm on
-/// the following pass that actually encodes indexed draws, instead of spending
-/// its one buffer on a pass with no slots.
+/// Cycle 28D: one counter buffer serves every draw of every pass of a
+/// submission, so the per-draw rows must cover a multi-pass submission, two
+/// submissions back to back, a non-indexed draw-only submission, and nothing at
+/// all for a submission that encodes no draw.
+///
+/// The multi-pass submission's two passes draw the same two triangles under
+/// different scissors. A rotation that measured only one pass would publish two
+/// rows, or the same pair twice; the only way to see four rows
+/// `[4096, 0, 1024, 0]` is both passes arming each of their draws.
 #[test]
-fn a_draw_only_sampled_pass_does_not_spend_the_visibility_probe() {
-    let dir = TempDir::new("draw-probe-boot-shape");
+fn per_draw_counters_cover_every_pass_and_submission() {
+    let dir = TempDir::new("draw-probe-per-draw");
     let Some(library) = compile_metallib(dir.path(), "draw_probe_truth", PROBE_MSL) else {
         eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
         return;
@@ -704,36 +772,202 @@ fn a_draw_only_sampled_pass_does_not_spend_the_visibility_probe() {
     draw_probe::reset();
     device::reset_draw_visibility();
     device::reset_vertex_decode();
+    device::reset_visibility_draws_omitted();
     register_pipeline(
         &transport,
         &library,
         HANDLE_CORRECT,
         stream_layout(WIRE_STRIDE),
     );
+    register_pipeline_entry(
+        &transport,
+        &library,
+        HANDLE_VERTEXLESS,
+        "probe_vertexless",
+        None,
+    );
 
-    let mut commands = draw_only_commands(HANDLE_CORRECT);
-    commands.extend(two_draw_commands(HANDLE_CORRECT));
-    submit(&transport, &allocations, 503, 83, commands);
+    let full = u64::from(EDGE) * u64::from(EDGE);
+    let quarter = u64::from(EDGE / 2) * u64::from(EDGE / 2);
 
-    let row = draw_probe::pipeline(HANDLE_CORRECT).expect("the probe row exists");
+    // 1. A non-indexed, vertexless `Draw` arms its own slot. Boot #53's
+    //    vertexless draws published no sample because only an indexed op armed.
+    submit(
+        &transport,
+        &allocations,
+        601,
+        91,
+        draw_only_commands(HANDLE_VERTEXLESS),
+    );
+    let rows = device::draw_visibility();
+    assert_eq!(rows.len(), 1, "the draw-only pass armed one slot: {rows:?}");
+    assert_eq!(rows[0].pipeline_id, HANDLE_VERTEXLESS);
     assert_eq!(
-        row.visibility_draws, 2,
-        "the probe armed the two indexed draws, not the draw-only pass: {row:?}"
+        rows[0].samples_passed, full,
+        "the vertexless full-screen triangle covers every texel: {rows:?}"
+    );
+    let nonindexed = 1u64;
+
+    // 2. One submission with two drawing passes, two indexed draws each. The
+    //    second pass is scissored to a quarter of the target, so its counts
+    //    cannot be the first pass's counts read twice.
+    let mut commands = indexed_pass_commands(HANDLE_CORRECT, EDGE);
+    commands.extend(indexed_pass_commands(HANDLE_CORRECT, EDGE / 2));
+    submit(&transport, &allocations, 602, 92, commands);
+    let per_draw = device::draw_visibility();
+    assert_eq!(
+        per_draw.len(),
+        5,
+        "one count per draw of every pass: {per_draw:?}"
+    );
+    let multi: Vec<u64> = per_draw[1..5]
+        .iter()
+        .map(|row| row.samples_passed)
+        .collect();
+    assert_eq!(
+        multi,
+        vec![full, 0, quarter, 0],
+        "both passes, each draw's own coverage: {per_draw:?}"
     );
     assert!(
-        row.visibility_samples_passed > 0,
-        "the indexed pass still counted samples: {row:?}"
+        per_draw[1..5]
+            .iter()
+            .all(|row| row.pipeline_id == HANDLE_CORRECT),
+        "{per_draw:?}"
+    );
+
+    // 3. Two submissions back to back: each pays its own counter, so neither
+    //    overwrites the other's rows.
+    submit(
+        &transport,
+        &allocations,
+        603,
+        93,
+        two_draw_commands(HANDLE_CORRECT),
+    );
+    submit(
+        &transport,
+        &allocations,
+        604,
+        94,
+        two_draw_commands(HANDLE_CORRECT),
     );
     let per_draw = device::draw_visibility();
-    assert_eq!(per_draw.len(), 2, "two slots armed: {per_draw:?}");
-    assert!(per_draw[0].samples_passed > 0, "{per_draw:?}");
-    assert_eq!(per_draw[1].samples_passed, 0, "{per_draw:?}");
+    assert_eq!(per_draw.len(), 9, "two more pairs of rows: {per_draw:?}");
+    let back_to_back: Vec<u64> = per_draw[5..9]
+        .iter()
+        .map(|row| row.samples_passed)
+        .collect();
+    assert_eq!(
+        back_to_back,
+        vec![full, 0, full, 0],
+        "both submissions measured, no aliasing: {per_draw:?}"
+    );
+    let row = draw_probe::pipeline(HANDLE_CORRECT).expect("the probe row exists");
+    assert_eq!(
+        row.visibility_draws, 8,
+        "four draws from the two-pass submission and four from the two later ones: {row:?}"
+    );
 
+    // 4. A submission with no draw arms no slot, publishes no row and performs
+    //    no readback.
+    let rows_before = device::draw_visibility().len();
+    let draws_before = draw_probe::pipeline(HANDLE_CORRECT)
+        .expect("the probe row exists")
+        .visibility_draws;
+    submit(
+        &transport,
+        &allocations,
+        605,
+        95,
+        no_draw_commands(HANDLE_CORRECT),
+    );
+    assert_eq!(
+        device::draw_visibility().len(),
+        rows_before,
+        "a drawless submission publishes no per-draw row"
+    );
+    let row = draw_probe::pipeline(HANDLE_CORRECT).expect("the probe row exists");
+    assert_eq!(
+        row.visibility_draws, draws_before,
+        "a drawless submission arms no counter: {row:?}"
+    );
+
+    let omitted = device::visibility_draws_omitted();
+    assert_eq!(omitted, 0, "every draw fit the submission's window");
     eprintln!(
-        "draw-only-first-pass proof on {}: visibility_draws=2 per_draw=[{},0]",
+        "per-draw visibility: rows={} pass_draws=[2,2] nonindexed={} omitted={omitted}",
+        per_draw.len(),
+        nonindexed
+    );
+}
+
+/// The per-submission window is bounded: a pass with more draws than slots arms
+/// the first [`device::VISIBILITY_SLOTS_PER_SUBMISSION`] and counts the rest as
+/// omitted, so a long submission can neither grow the counter without a bound
+/// nor publish one draw's count under another draw's slot.
+#[test]
+fn the_submission_window_counts_draws_it_cannot_arm() {
+    const DRAWS: usize = 300;
+    let dir = TempDir::new("draw-probe-window");
+    let Some(library) = compile_metallib(dir.path(), "draw_probe_truth", PROBE_MSL) else {
+        eprintln!("PARTIAL: Apple Metal toolchain (metal/metallib) not found; proof skipped");
+        return;
+    };
+    let Some((transport, colour, stream)) = open_armed() else {
+        return;
+    };
+    let mut allocations = HashMap::new();
+    allocations.insert((ALLOC_COLOUR, 1), colour);
+    allocations.insert((ALLOC_STREAM, 1), stream);
+
+    draw_probe::reset();
+    device::reset_draw_visibility();
+    device::reset_vertex_decode();
+    device::reset_visibility_draws_omitted();
+    register_pipeline(
+        &transport,
+        &library,
+        HANDLE_CORRECT,
+        stream_layout(WIRE_STRIDE),
+    );
+    let starts = vec![0u32; DRAWS];
+    submit(
+        &transport,
+        &allocations,
+        606,
+        96,
+        indexed_pass_with(HANDLE_CORRECT, EDGE, &starts),
+    );
+
+    let rows = device::draw_visibility();
+    assert_eq!(
+        rows.len(),
+        device::VISIBILITY_SLOTS_PER_SUBMISSION,
+        "one row per armed draw, no more"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.samples_passed == u64::from(EDGE) * u64::from(EDGE)),
+        "every armed draw keeps its own coverage"
+    );
+    let omitted = device::visibility_draws_omitted();
+    assert_eq!(
+        omitted,
+        (DRAWS - device::VISIBILITY_SLOTS_PER_SUBMISSION) as u64,
+        "draws past the window are counted, not silently dropped"
+    );
+    let row = draw_probe::pipeline(HANDLE_CORRECT).expect("the probe row exists");
+    assert_eq!(
+        row.visibility_draws,
+        device::VISIBILITY_SLOTS_PER_SUBMISSION as u64,
+        "the pipeline aggregate counts only the armed draws: {row:?}"
+    );
+    eprintln!(
+        "visibility window on {}: armed={} omitted={omitted} of {DRAWS} draws",
         transport
             .device_info()
             .map_or_else(|_| "Metal device".to_string(), |info| info.name_str()),
-        per_draw[0].samples_passed
+        rows.len()
     );
 }
