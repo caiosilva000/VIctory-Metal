@@ -9040,10 +9040,18 @@ pub(crate) mod dynamic_slot_census {
     /// publishes.
     pub(crate) const MAX_ROWS: usize = MAX_PIPELINES;
 
-    static LEDGER: OnceLock<Mutex<Vec<DynamicSlotRow>>> = OnceLock::new();
+    /// Rows plus the count of pipelines past [`MAX_ROWS`], which is published
+    /// so a bound never looks like full coverage.
+    #[derive(Default)]
+    struct Ledger {
+        rows: Vec<DynamicSlotRow>,
+        omitted: u64,
+    }
 
-    fn ledger() -> &'static Mutex<Vec<DynamicSlotRow>> {
-        LEDGER.get_or_init(|| Mutex::new(Vec::new()))
+    static LEDGER: OnceLock<Mutex<Ledger>> = OnceLock::new();
+
+    fn ledger() -> &'static Mutex<Ledger> {
+        LEDGER.get_or_init(|| Mutex::new(Ledger::default()))
     }
 
     /// Records (or replaces) the row of one pipeline.
@@ -9054,8 +9062,9 @@ pub(crate) mod dynamic_slot_census {
         if row.pipeline_id == 0 {
             return;
         }
-        let mut rows = ledger().lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(existing) = rows
+        let mut ledger = ledger().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = ledger
+            .rows
             .iter_mut()
             .find(|existing| existing.pipeline_id == row.pipeline_id)
         {
@@ -9064,24 +9073,25 @@ pub(crate) mod dynamic_slot_census {
             existing.draws = draws;
             return;
         }
-        if rows.len() >= MAX_ROWS {
+        if ledger.rows.len() >= MAX_ROWS {
+            ledger.omitted = ledger.omitted.saturating_add(1);
             return;
         }
-        rows.push(row);
-        rows.sort_by_key(|row| row.pipeline_id);
+        ledger.rows.push(row);
+        ledger.rows.sort_by_key(|row| row.pipeline_id);
     }
 
-    /// Retained rows, sorted by pipeline id.
-    pub(crate) fn snapshot() -> Vec<DynamicSlotRow> {
-        let mut rows = ledger().lock().unwrap_or_else(|error| error.into_inner());
-        rows.sort_by_key(|row| row.pipeline_id);
-        rows.clone()
+    /// Retained rows (sorted by pipeline id) and the omitted count.
+    pub(crate) fn snapshot() -> (Vec<DynamicSlotRow>, u64) {
+        let mut ledger = ledger().lock().unwrap_or_else(|error| error.into_inner());
+        ledger.rows.sort_by_key(|row| row.pipeline_id);
+        (ledger.rows.clone(), ledger.omitted)
     }
 
     /// Drops every row (test-only).
     pub(crate) fn reset() {
-        let mut rows = ledger().lock().unwrap_or_else(|error| error.into_inner());
-        rows.clear();
+        let mut ledger = ledger().lock().unwrap_or_else(|error| error.into_inner());
+        *ledger = Ledger::default();
     }
 
     fn slots_json(slots: &[DynamicSlotBindingRow]) -> String {
@@ -9121,7 +9131,7 @@ pub(crate) mod dynamic_slot_census {
     /// The ledger as one bounded JSON array plus the process counter that must
     /// stay `0`.
     pub(crate) fn json_value() -> String {
-        let rows = snapshot();
+        let (rows, omitted) = snapshot();
         let body = rows
             .iter()
             .map(|row| {
@@ -9159,9 +9169,8 @@ pub(crate) mod dynamic_slot_census {
         format!(
             "{{\"rows\": [{body}], \"bounded\": true, \"max_rows\": {MAX_ROWS}, \
              \"dynamic_slots_bound_without_stride\": {}, \
-             \"dynamic_slot_rows_omitted\": {}}}",
+             \"dynamic_slot_rows_omitted\": {omitted}}}",
             crate::macos::vertex_layout::dynamic_slots_bound_without_stride(),
-            rows.len().saturating_sub(MAX_ROWS),
         )
     }
 }
@@ -9183,7 +9192,7 @@ pub fn dynamic_slot_bindings_json() -> String {
 
 /// The retained draw rows, sorted by pipeline id.
 pub fn dynamic_slot_rows() -> Vec<DynamicSlotRow> {
-    dynamic_slot_census::snapshot()
+    dynamic_slot_census::snapshot().0
 }
 
 /// Drops the per-pipeline draw ledger (test-only).

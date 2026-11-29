@@ -1807,11 +1807,11 @@ fn note_dynamic_slot_without_stride(buffer: u8, wire_stride: u32) {
             wire_stride,
             "a dynamic vertex slot was bound without a draw-time attribute stride"
         );
+        eprintln!(
+            "victory-metal-host: dynamic_slots_bound_without_stride={count} slot={buffer} \
+             wire_stride={wire_stride}"
+        );
     }
-    eprintln!(
-        "victory-metal-host: dynamic_slots_bound_without_stride={count} slot={buffer} \
-         wire_stride={wire_stride}"
-    );
 }
 
 /// How many dynamic vertex slots this process bound with no stride at all.
