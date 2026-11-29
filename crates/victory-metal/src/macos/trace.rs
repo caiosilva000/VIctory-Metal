@@ -3559,38 +3559,110 @@ fn probe_row_members(probe: &PipelineProbe) -> String {
     out
 }
 
+/// The opening bytes of [`crate::macos::draw_probe::json_fields`].
+///
+/// The fallback in [`bounded_draw_probe`] recognises only this prefix; it never
+/// names a per-row field, so a producer field added later is retained inside
+/// every row the truncation keeps.
+const DRAW_PROBE_PREFIX: &str = "\"draw_probe\":{\"pipelines\":[";
+
 /// The bounded `"draw_probe": { ... }` telemetry member.
 ///
 /// [`crate::macos::draw_probe::json_fields`] is the single source: the producer
-/// notes hardware visibility counts there and no second registry exists. The
-/// member is embedded whole while it fits [`MAX_DRAW_PROBE_JSON_BYTES`]. The
-/// probe's own row, layout and format caps make that the normal path; if a
-/// pathological format word ever pushed the member past the cap, only the
-/// per-pipeline visibility numbers are republished, marked `bounded: true`, so
-/// the decisive Cycle 27 number always survives inside a hard bound.
+/// notes hardware visibility counts and, from Cycle 28, the vertex-input
+/// contract there, and no second registry exists. The member is embedded
+/// **verbatim** while it fits [`MAX_DRAW_PROBE_JSON_BYTES`], so a field the
+/// producer adds later reaches the boot telemetry without an edit here.
+///
+/// The probe's own row, layout, format and extent caps make the verbatim path
+/// the normal one. If a pathological row ever pushed the member past the cap,
+/// [`bounded_draw_probe`] keeps the longest prefix of *complete* producer rows,
+/// drops whole rows (never bytes inside one), and marks the object
+/// `"bounded": true` with the number of dropped rows in `"omitted"`. The result
+/// is always one valid JSON object under the cap.
 pub fn draw_probe_member() -> String {
     let member = crate::macos::draw_probe::json_fields();
     if member.len() <= MAX_DRAW_PROBE_JSON_BYTES {
         return member;
     }
-    let rows: Vec<String> = crate::macos::draw_probe::snapshot()
-        .into_iter()
-        .take(crate::macos::draw_probe::MAX_PIPELINES)
-        .map(|(id, probe)| {
-            format!(
-                "{{\"pipeline\":{id},\"visibility_samples_passed\":{},\
-                 \"visibility_draws\":{},\"visibility_samples_max\":{},\
-                 \"visibility_scope\":\"{VISIBILITY_SCOPE_PIPELINE}\"}}",
-                probe.visibility_samples_passed,
-                probe.visibility_draws,
-                probe.visibility_samples_max
-            )
-        })
-        .collect();
-    format!(
-        "\"draw_probe\":{{\"pipelines\":[{}],\"bounded\":true}}",
-        rows.join(",")
-    )
+    bounded_draw_probe(&member)
+}
+
+/// Trims [`crate::macos::draw_probe::json_fields`] at a pipeline-row boundary.
+///
+/// Only whole `{...}` rows are kept, and the array is closed before the fixed
+/// `"bounded": true, "omitted": N` marker, so the shortened member is still a
+/// valid JSON object and never a fragment. If the producer's top-level shape is
+/// not the expected `"draw_probe": {"pipelines": [...]}` prefix, the contract's
+/// empty object plus the marker is published instead of guessing.
+fn bounded_draw_probe(member: &str) -> String {
+    let Some(rest) = member.strip_prefix(DRAW_PROBE_PREFIX) else {
+        return format!("{DRAW_PROBE_PREFIX}],\"bounded\":true}}");
+    };
+    let rows = complete_probe_rows(rest);
+    let total = rows.len();
+    for keep in (0..=total).rev() {
+        let body = rows[..keep].join(",");
+        let bounded = format!(
+            "{DRAW_PROBE_PREFIX}{body}],\"bounded\":true,\"omitted\":{}}}",
+            total - keep
+        );
+        if bounded.len() <= MAX_DRAW_PROBE_JSON_BYTES {
+            return bounded;
+        }
+    }
+    // `keep = 0` is the bare prefix plus the marker and always fits.
+    format!("{DRAW_PROBE_PREFIX}],\"bounded\":true,\"omitted\":{total}}}")
+}
+
+/// Every complete top-level row of a `"pipelines": [ ... ]` body.
+///
+/// Rows are JSON objects; nested objects and arrays keep the depth above zero,
+/// and a quoted `}` or `,` (a format word, a fixed word) is ignored. Bytes after
+/// the closing `]`, or a row cut short by a malformed producer string, are not
+/// returned, so a caller can only keep whole rows.
+fn complete_probe_rows(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let mut rows = Vec::new();
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut row_start = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' => {
+                    if depth == 0 {
+                        row_start = Some(index);
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if let Some(start) = row_start.take() {
+                            rows.push(&body[start..=index]);
+                        }
+                    }
+                }
+                b']' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    rows
 }
 
 /// The bounded visibility members one traced `DrawIndexed` row publishes.
@@ -4078,8 +4150,9 @@ pub struct PipelineCensusEntry {
     /// Cycle 27: the shared numeric draw-probe row the producer recorded for
     /// this pipeline, read through
     /// [`crate::macos::draw_probe::pipeline`]. `None` when the producer noted no
-    /// visibility observation, so the JSON publishes `null` and
-    /// `visibility_scope: "none"` rather than an invented zero.
+    /// visibility observation; the JSON then publishes explicit
+    /// `visibility_armed: false` with `0/0` and `visibility_scope: "none"`
+    /// rather than an invented measurement.
     pub probe: Option<PipelineProbe>,
 }
 
@@ -4094,16 +4167,29 @@ impl PipelineCensusEntry {
         // Cycle 27: the same numbers the top-level `draw_probe` member carries.
         // The producer records visibility counts per pipeline, so the scope word
         // is always `pipeline` on a census row.
+        //
+        // Cycle 28: every census row publishes `visibility_armed`,
+        // `visibility_armed_draws` and `visibility_samples_passed` as explicit
+        // numbers. A drawing pipeline with no probe row (for example one that
+        // encodes only non-indexed draws, which the probe does not arm) says
+        // `0/0` with `visibility_armed: false` and keeps
+        // `probe_known: false`/`visibility_scope: "none"`, so an unmeasured zero
+        // is never presented as a measured one and the pipeline is never
+        // silently absent from the census.
         let probe = match &self.probe {
             Some(probe) => format!(
-                "\"probe_known\": true, \"visibility_scope\": \"{}\", {}",
+                "\"probe_known\": true, \"visibility_scope\": \"{}\", \
+                 \"visibility_armed\": {}, \"visibility_armed_draws\": {}, {}",
                 VISIBILITY_SCOPE_PIPELINE,
+                probe.visibility_draws > 0,
+                probe.visibility_draws,
                 probe_row_members(probe)
             ),
             None => format!(
                 "\"probe_known\": false, \"visibility_scope\": \"{}\", \
-                 \"visibility_samples_passed\": null, \"visibility_draws\": null, \
-                 \"visibility_samples_max\": null",
+                 \"visibility_armed\": false, \"visibility_armed_draws\": 0, \
+                 \"visibility_samples_passed\": 0, \"visibility_draws\": 0, \
+                 \"visibility_samples_max\": 0",
                 VISIBILITY_SCOPE_NONE
             ),
         };
@@ -4128,6 +4214,44 @@ impl PipelineCensusEntry {
             self.rt_nonzero_bytes_max,
             self.distinct_pixels_max,
             self.rt_sampled
+        )
+    }
+}
+
+/// Cycle 28: the aggregate numbers the boot verdict reads from one object.
+///
+/// The verdict needs one total per question, not one row per pipeline:
+/// "did any armed draw pass a sample", "which pipeline produced the most
+/// non-zero RT bytes", and "how many drawing pipelines were even measured".
+/// Every field is derived from the bounded [`PipelineCensus`] entries only, so
+/// the aggregate cannot outgrow the census and carries no asset content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipelineVerdict {
+    /// Retained census rows that encoded a draw or had an RT sample taken, i.e.
+    /// the drawing pipelines of this boot.
+    pub drawing_pipelines: u64,
+    /// Drawing pipelines whose probe row armed at least one draw.
+    pub drawing_pipelines_armed: u64,
+    /// Sum of `visibility_draws` over the retained probe rows.
+    pub visibility_armed_draws: u64,
+    /// Sum of `visibility_samples_passed` over the retained probe rows.
+    pub visibility_samples_passed: u64,
+    /// Maximum `rt_nonzero_bytes_max` over the retained census rows.
+    pub rt_nonzero_bytes_max: u64,
+}
+
+impl PipelineVerdict {
+    /// The aggregate as telemetry members (no surrounding braces).
+    pub fn json_members(&self) -> String {
+        format!(
+            "\"drawing_pipelines\": {}, \"drawing_pipelines_armed\": {}, \
+             \"visibility_armed_draws\": {}, \"visibility_samples_passed\": {}, \
+             \"rt_nonzero_bytes_max\": {}",
+            self.drawing_pipelines,
+            self.drawing_pipelines_armed,
+            self.visibility_armed_draws,
+            self.visibility_samples_passed,
+            self.rt_nonzero_bytes_max
         )
     }
 }
@@ -4161,6 +4285,36 @@ impl PipelineCensus {
     /// The census as the `pipeline_census` telemetry member.
     pub fn json_fields(&self) -> String {
         format!("\"pipeline_census\": {}", self.json_value())
+    }
+
+    /// Cycle 28: the bounded aggregate the boot verdict reads.
+    ///
+    /// It is derived from the retained entries only (never from the raw wire
+    /// scan), so it can never exceed what [`Self::json_value`] publishes. A
+    /// row whose probe is absent contributes `0` to the visibility sums, which
+    /// is why the census row itself also publishes `visibility_armed: false`:
+    /// the aggregate says "nothing measured", the row says why.
+    pub fn verdict(&self) -> PipelineVerdict {
+        let mut verdict = PipelineVerdict::default();
+        for entry in self.entries.iter().take(MAX_PIPELINE_CENSUS) {
+            let (armed_draws, samples) = entry.probe.as_ref().map_or((0, 0), |probe| {
+                (probe.visibility_draws, probe.visibility_samples_passed)
+            });
+            verdict.visibility_armed_draws =
+                verdict.visibility_armed_draws.saturating_add(armed_draws);
+            verdict.visibility_samples_passed =
+                verdict.visibility_samples_passed.saturating_add(samples);
+            verdict.rt_nonzero_bytes_max =
+                verdict.rt_nonzero_bytes_max.max(entry.rt_nonzero_bytes_max);
+            if entry.draws.saturating_add(entry.draw_indexed) > 0 || entry.rt_sampled {
+                verdict.drawing_pipelines = verdict.drawing_pipelines.saturating_add(1);
+                if armed_draws > 0 {
+                    verdict.drawing_pipelines_armed =
+                        verdict.drawing_pipelines_armed.saturating_add(1);
+                }
+            }
+        }
+        verdict
     }
 
     /// The census as one bounded JSON object, sorted by `pipeline_id`.
@@ -4530,6 +4684,16 @@ pub fn reset_pipeline_census() {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     *log = PipelineCensusLog::default();
+}
+
+/// Cycle 28: the bounded verdict aggregate as `telemetry.json` members.
+///
+/// The host binary interpolates these next to the flat `render_output` object,
+/// so a boot reads `rt_nonzero_bytes_max`, the armed-draw count and the passed
+/// sample total without walking `pipeline_census` itself. It is read once, when
+/// telemetry is written (never on an encode path), and it arms nothing.
+pub fn pipeline_verdict_fields() -> String {
+    pipeline_census().verdict().json_members()
 }
 
 /// Process-wide bounded detail log. Only written while [`enabled`] is true.
@@ -9475,5 +9639,301 @@ mod draw_probe_publish_tests {
         assert!(json.contains("\"visibility_scope\": \"none\""), "{json}");
         reset();
         draw_probe::reset();
+    }
+
+    // ---- Cycle 28: the member is the producer's own string ------------------
+
+    /// The emitted member is byte-identical to the producer's own object.
+    ///
+    /// This is the containment contract: nothing here enumerates a probe field,
+    /// so a field added to `draw_probe.rs` later arrives without an edit in this
+    /// file. It is also the regression guard for the old field-by-field
+    /// re-serialisation: that code could not reproduce an unknown field (the
+    /// `root_view_nonzero_bytes` and `stride_mismatch_draws` rows below are
+    /// published by the producer and never enumerated here), so replacing the
+    /// pass-through makes this assertion fail.
+    #[test]
+    fn the_probe_member_is_the_producers_own_string() {
+        draw_probe::reset();
+        draw_probe::note_visibility(6, 12);
+        draw_probe::note_stride_mismatch(6, 24, 16);
+        draw_probe::note_root_view_prefix(6, 18);
+        let producer = draw_probe::json_fields();
+        let member = draw_probe_member();
+        assert_eq!(member, producer, "the member is never re-serialised");
+        assert!(member.contains("\"stride_mismatch_draws\":1"), "{member}");
+        assert!(
+            member.contains("\"root_view_nonzero_bytes\":18"),
+            "{member}"
+        );
+        let json = WorkTraceEvidence::default().json_value();
+        assert!(json.contains(&producer), "{json}");
+        draw_probe::reset();
+    }
+
+    /// The verbatim member is still one balanced object under the hard cap with
+    /// every pipeline row present, and the evidence object stays balanced.
+    #[test]
+    fn the_verbatim_member_is_valid_and_bounded() {
+        draw_probe::reset();
+        for pipeline_id in 1..=MAX_PIPELINES as u64 {
+            draw_probe::note_visibility(pipeline_id, u64::MAX);
+            draw_probe::note_vmvd(
+                pipeline_id,
+                VmvdSummary {
+                    attributes: u32::MAX,
+                    slots: (0..MAX_VMVD_SLOTS)
+                        .map(|buffer_index| VmvdSlot {
+                            buffer_index: buffer_index as u32,
+                            stride: u32::MAX,
+                            step: StepFunction::PerVertex,
+                            attributes: u32::MAX,
+                        })
+                        .collect(),
+                    formats: vec!["uint4x4"; MAX_VMVD_FORMATS],
+                },
+            );
+        }
+        let member = draw_probe_member();
+        assert!(
+            member.len() <= MAX_DRAW_PROBE_JSON_BYTES,
+            "{}",
+            member.len()
+        );
+        assert_eq!(member, draw_probe::json_fields());
+        assert_eq!(member.matches("\"pipeline\":").count(), MAX_PIPELINES);
+        assert_structural_json(&member);
+        let json = WorkTraceEvidence::default().json_value();
+        assert_structural_json(&json);
+        assert!(json.contains(&member), "the member is embedded whole");
+        draw_probe::reset();
+    }
+
+    /// The over-cap fallback keeps whole producer rows only, closes the array,
+    /// and marks the truncation with the fixed `bounded` word.
+    #[test]
+    fn an_over_cap_probe_is_truncated_at_a_row_boundary() {
+        // A synthetic producer string: the real probe cannot exceed the cap with
+        // its own row/layout/format bounds, so the boundary scanner is exercised
+        // directly with two oversized rows.
+        let row = format!(
+            "{{\"pipeline\":1,\"blob\":\"{}{}\"}}",
+            "x".repeat(9000),
+            "}]}"
+        );
+        let producer = format!("{DRAW_PROBE_PREFIX}{row},{row}]}}");
+        assert!(producer.len() > MAX_DRAW_PROBE_JSON_BYTES);
+        let bounded = bounded_draw_probe(&producer);
+        assert!(
+            bounded.len() <= MAX_DRAW_PROBE_JSON_BYTES,
+            "{} bytes",
+            bounded.len()
+        );
+        assert!(bounded.contains("\"bounded\":true"), "{bounded}");
+        assert!(bounded.contains("\"omitted\":1"), "{bounded}");
+        assert_eq!(
+            bounded.matches("\"pipeline\":").count(),
+            1,
+            "one whole row is kept"
+        );
+        assert!(bounded.contains("\"blob\":\"xxx"), "{bounded}");
+        assert!(
+            !bounded.contains("\"blob\":\"x}}"),
+            "no row is cut mid-string"
+        );
+        assert!(
+            bounded.starts_with("\"draw_probe\":{\"pipelines\":[{\"pipeline\":1,"),
+            "{bounded}"
+        );
+        assert!(
+            bounded.ends_with("],\"bounded\":true,\"omitted\":1}"),
+            "{bounded}"
+        );
+        assert_structural_json(&bounded);
+    }
+
+    // ---- Cycle 28: per-pipeline visibility on every drawing pipeline --------
+
+    fn drawing_commands(pipeline_id: u64) -> Vec<CommandV3> {
+        vec![
+            CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: 3,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }),
+        ]
+    }
+
+    /// Structural JSON check for the generated, numbers-only members.
+    ///
+    /// The crate has no JSON-parser dependency and this task may not add one, so
+    /// the test walks the bytes outside string literals and requires every
+    /// bracket and brace to close, nothing to remain inside a string, and no
+    /// non-finite token. That is exactly the malformation a hand-built
+    /// serialiser can introduce here; a full parse would need a new dependency.
+    fn assert_structural_json(json: &str) {
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for byte in json.bytes() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+            assert!(depth >= 0, "a closing bracket has no opener: {json}");
+        }
+        assert_eq!(depth, 0, "unbalanced brackets: {json}");
+        assert!(!in_string, "unterminated string: {json}");
+        assert!(!json.contains("NaN") && !json.contains("inf"), "{json}");
+    }
+
+    /// One census row's text, from its `pipeline_id` to the next row or the end.
+    fn census_row(json: &str, pipeline_id: u64) -> &str {
+        let marker = format!("\"pipeline_id\": {pipeline_id},");
+        let start = json
+            .find(&marker)
+            .unwrap_or_else(|| panic!("{marker} missing from {json}"));
+        let rest = &json[start..];
+        let end = rest[1..]
+            .find("{\"pipeline_id\":")
+            .map_or(rest.len(), |offset| offset + 1);
+        &rest[..end]
+    }
+
+    /// Every drawing pipeline publishes explicit visibility numbers, including
+    /// the pipelines the probe never armed: `0/0` with
+    /// `visibility_armed: false`, never a missing row and never `null`.
+    #[test]
+    fn every_drawing_pipeline_publishes_explicit_visibility_numbers() {
+        reset_censuses();
+        draw_probe::reset();
+        for pipeline_id in [1u64, 2, 3, 5, 6] {
+            note_pipeline_work(&drawing_commands(pipeline_id));
+        }
+        let census = pipeline_census();
+        assert_eq!(census.verdict().drawing_pipelines, 5);
+        assert_eq!(census.verdict().drawing_pipelines_armed, 0);
+        let json = census.json_value();
+        for pipeline_id in [1u64, 2, 3, 5, 6] {
+            let row = census_row(&json, pipeline_id);
+            assert!(
+                row.contains("\"visibility_armed\": false"),
+                "pipeline {pipeline_id}: {row}"
+            );
+            assert!(
+                row.contains("\"visibility_armed_draws\": 0"),
+                "pipeline {pipeline_id}: {row}"
+            );
+            assert!(
+                row.contains("\"visibility_samples_passed\": 0"),
+                "pipeline {pipeline_id}: {row}"
+            );
+            assert!(
+                !row.contains("\"visibility_armed_draws\": null")
+                    && !row.contains("\"visibility_samples_passed\": null"),
+                "explicit numbers: pipeline {pipeline_id}: {row}"
+            );
+        }
+        assert!(
+            census_row(&json, 1).contains(
+                "\"probe_known\": false, \"visibility_scope\": \"none\", \
+                 \"visibility_armed\": false, \"visibility_armed_draws\": 0, \
+                 \"visibility_samples_passed\": 0"
+            ),
+            "{}",
+            census_row(&json, 1)
+        );
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// A pipeline that armed and read `0` is a different row from one that armed
+    /// and read samples: the census carries the distinction, not only the
+    /// top-level probe.
+    #[test]
+    fn a_census_row_distinguishes_measured_zero_from_measured_passes() {
+        reset_censuses();
+        draw_probe::reset();
+        note_pipeline_work(&drawing_commands(5));
+        note_pipeline_work(&drawing_commands(6));
+        draw_probe::note_visibility(5, 0);
+        draw_probe::note_visibility(6, 2);
+        let json = pipeline_census().json_value();
+        let five = json
+            .split("\"pipeline_id\": 5,")
+            .nth(1)
+            .expect("pipeline 5 row");
+        let six = json
+            .split("\"pipeline_id\": 6,")
+            .nth(1)
+            .expect("pipeline 6 row");
+        assert!(
+            five.contains(
+                "\"visibility_armed\": true, \"visibility_armed_draws\": 1, \
+                 \"visibility_samples_passed\":0"
+            ),
+            "{five}"
+        );
+        assert!(
+            six.contains(
+                "\"visibility_armed\": true, \"visibility_armed_draws\": 1, \
+                 \"visibility_samples_passed\":2"
+            ),
+            "{six}"
+        );
+        let verdict = pipeline_census().verdict();
+        assert_eq!(verdict.drawing_pipelines, 2);
+        assert_eq!(verdict.drawing_pipelines_armed, 2);
+        assert_eq!(verdict.visibility_armed_draws, 2);
+        assert_eq!(verdict.visibility_samples_passed, 2);
+        draw_probe::reset();
+        reset_censuses();
+    }
+
+    /// The aggregate publishes the one number per verdict question and stays
+    /// bounded and asset-free.
+    #[test]
+    fn the_verdict_aggregate_folds_the_retained_rows() {
+        reset_censuses();
+        draw_probe::reset();
+        note_pipeline_work(&drawing_commands(6));
+        note_pipeline_work(&drawing_commands(5));
+        note_pipeline_work(&drawing_commands(2));
+        draw_probe::note_visibility(6, 0);
+        draw_probe::note_visibility(5, 3);
+        note_pipeline_rt_sample(6, 4_096, 64);
+        note_pipeline_rt_sample(5, 2_048, 32);
+        let fields = pipeline_verdict_fields();
+        for expected in [
+            "\"drawing_pipelines\": 3",
+            "\"drawing_pipelines_armed\": 2",
+            "\"visibility_armed_draws\": 2",
+            "\"visibility_samples_passed\": 3",
+            "\"rt_nonzero_bytes_max\": 4096",
+        ] {
+            assert!(
+                fields.contains(expected),
+                "{expected} missing from {fields}"
+            );
+        }
+        assert!(fields.len() < 512, "{} bytes", fields.len());
+        assert!(!fields.contains("null"), "{fields}");
+        draw_probe::reset();
+        reset_censuses();
     }
 }
