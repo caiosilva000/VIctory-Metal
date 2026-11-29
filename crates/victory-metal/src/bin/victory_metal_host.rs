@@ -1774,6 +1774,11 @@ fn write_telemetry(
     // Cycle 29: the bounded numeric summary of each pipeline's bound vertex
     // root view. Numbers and one shape word only; no payload.
     let root_view_probe = victory_metal::macos::trace::root_view_words_member();
+    // Cycle 29: whether each drawing pipeline's own state can serve the pass it
+    // draws into. A pipeline made for another sample count or attachment format
+    // is the class of mismatch that produces no fragments and no refusal.
+    let pipeline_pass_compatibility =
+        victory_metal::macos::device::pipeline_pass_compatibility_json();
     // Cycle 26 wave 26B: which pipeline rendered into which attachment class.
     let pass_classes = victory_metal::macos::render::state_trace::pass_classes_json();
     let snapshot_reasons = {
@@ -1886,7 +1891,7 @@ fn write_telemetry(
             "  \"root_argument_census\": {root_argument_census},\n",
             "  \"pipeline_census\": {pipeline_census},\n",
             "  {draw_probe},\n",
-            "  \"root_view_probe\": {root_view_probe},\n",
+            "  \"root_view_probe\": {root_view_probe},\n  {pipeline_pass_compatibility},\n",
             "  \"present_trace\": {present_trace},\n",
             "  \"draw_trace\": {draw_trace},\n",
             "  \"state_trace\": {state_trace},\n",
@@ -1995,6 +2000,7 @@ fn write_telemetry(
         pipeline_census = pipeline_census,
         draw_probe = draw_probe,
         root_view_probe = root_view_probe,
+        pipeline_pass_compatibility = pipeline_pass_compatibility,
         present_trace = present_trace,
         images = images,
         loaded = !d3dmetal.is_empty(),
@@ -2796,6 +2802,7 @@ mod draw_trace_json_tests {
             "pipeline_census",
             "draw_probe",
             "root_view_probe",
+            "pipeline_pass_compatibility",
             "present_trace",
             "draw_trace",
             "state_trace",

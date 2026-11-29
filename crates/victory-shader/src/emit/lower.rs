@@ -11495,18 +11495,23 @@ impl<'a> Lower<'a> {
         if ch >= col && ch < col + cols {
             return Ok((id, ch - col));
         }
-        let value = e.values[usize::from(ch)].ok_or(POSITION_CHANNEL_UNSTORED)?;
-        let fill = matches!(
-            self.io_provenance.get(&value),
-            Some(&(PositionSource::Default, _))
-        );
+        let _value = e.values[usize::from(ch)].ok_or(POSITION_CHANNEL_UNSTORED)?;
         // Widening must not claim another element's columns: a register row
         // carries the elements' masks side by side (`mesh_pack` packs rows).
         let free = !self.s.outputs.iter().enumerate().any(|(j, o)| {
             j != id && o.row == row && o.col < ch + 1 && col < o.col + o.cols
         });
-        if fill && free && ch >= col && ch < 4 {
-            self.s.outputs[id].cols = ch + 1 - col;
+        // The clip position is the one output whose width is not the console's
+        // to narrow. DXIL declares `SV_Position` as a `float4` with mask `0xF`,
+        // and D3D12 links a vertex output to a pixel input by subset, so a
+        // producer element wider than the console's export mask is legal while
+        // a narrower one is not: a channel the program supplies but the element
+        // omits leaves `w` at its zero initialiser, and a zero `w` clips every
+        // vertex of every draw. Measured on this host: a four-channel export
+        // emitted with three declared columns covers **0** of 4,096 samples,
+        // and the identical geometry with four columns covers all 4,096.
+        if free && ch >= col && ch < 4 {
+            self.s.outputs[id].cols = self.s.outputs[id].cols.max(ch + 1 - col);
             return Ok((id, ch - col));
         }
         Err(POSITION_CHANNEL_UNSTORED)

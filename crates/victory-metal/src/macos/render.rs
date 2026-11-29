@@ -1490,6 +1490,10 @@ pub(crate) fn new_less_depth_state(
             enabled: true,
             write: true,
             func: "less",
+            stencil_enabled: false,
+            stencil_func: "none",
+            stencil_read_mask: 0,
+            stencil_write_mask: 0,
         },
     );
     Ok(state)
@@ -1790,6 +1794,10 @@ impl<'a> RenderEncoder<'a> {
                 enabled: false,
                 write: false,
                 func: "invented_suppressed",
+                stencil_enabled: false,
+                stencil_func: "none",
+                stencil_read_mask: 0,
+                stencil_write_mask: 0,
             })
         } else {
             depth_state.map(|raw| {
@@ -1798,6 +1806,10 @@ impl<'a> RenderEncoder<'a> {
                         enabled: true,
                         write: false,
                         func: "unknown",
+                        stencil_enabled: false,
+                        stencil_func: "unknown",
+                        stencil_read_mask: 0,
+                        stencil_write_mask: 0,
                     },
                 )
             })
@@ -1819,6 +1831,10 @@ impl<'a> RenderEncoder<'a> {
                 enabled: true,
                 write: false,
                 func: "unknown",
+                stencil_enabled: false,
+                stencil_func: "unknown",
+                stencil_read_mask: 0,
+                stencil_write_mask: 0,
             },
         ));
         Ok(())
@@ -1831,6 +1847,10 @@ impl<'a> RenderEncoder<'a> {
                 enabled: false,
                 write: false,
                 func: "invented_suppressed",
+                stencil_enabled: false,
+                stencil_func: "none",
+                stencil_read_mask: 0,
+                stencil_write_mask: 0,
             })
         } else if raw.is_null() {
             None
@@ -1840,6 +1860,10 @@ impl<'a> RenderEncoder<'a> {
                     enabled: true,
                     write: false,
                     func: "unknown",
+                    stencil_enabled: false,
+                    stencil_func: "unknown",
+                    stencil_read_mask: 0,
+                    stencil_write_mask: 0,
                 },
             ))
         };
@@ -1856,12 +1880,20 @@ impl<'a> RenderEncoder<'a> {
                 write: params.write,
                 func: params.func,
                 attachment_bound: self.depth_attachment,
+                stencil_enabled: params.stencil_enabled,
+                stencil_func: params.stencil_func,
+                stencil_read_mask: params.stencil_read_mask,
+                stencil_write_mask: params.stencil_write_mask,
             },
             None => crate::macos::trace::DrawDepth {
                 enabled: false,
                 write: false,
                 func: "always",
                 attachment_bound: self.depth_attachment,
+                stencil_enabled: false,
+                stencil_func: "none",
+                stencil_read_mask: 0,
+                stencil_write_mask: 0,
             },
         };
         crate::macos::trace::note_draw_depth(decision);

@@ -151,28 +151,31 @@ fn stored_columns(lowered: &lower::Lowered, element: u32) -> Vec<u8> {
 }
 
 #[test]
-fn a_program_channel_with_no_column_is_refused_by_name() {
+fn a_console_element_narrower_than_the_export_is_widened_to_the_export() {
     // The console's signature declares three columns for the clip position
-    // while the export enables four values the fetch shader supplies. The
-    // fourth has no column, so storing it would write past the declared
-    // element and dropping it would leave the row claiming a value the DXIL
-    // never writes: the export refuses it by name, storing no `0.0` instead.
-    let err = match lower_vertex(
+    // while the export enables four values. DXIL declares `SV_Position` as a
+    // `float4` with mask `0xF`, so the emitted element carries four columns and
+    // all four stores land: a `w` the element omitted would keep its zero
+    // initialiser, and a zero `w` clips every vertex of every draw. Measured on
+    // this host, the narrow element covers none of 4,096 samples.
+    let lowered = lower_vertex(
         vec![record(Usage::Other(0), 0, 0b1111, 4)],
         vec![element("POSITION", 0, 0, 0, 4)],
         vec![position(3)],
         &POSITION_ONLY,
         8,
-    ) {
-        Ok(_) => panic!("a channel with no column is refused"),
-        Err(err) => err,
-    };
+    )
+    .expect("a narrower console element is widened, not refused");
+    let emitted = osg1(&lowered);
+    let position = emitted
+        .iter()
+        .find(|e| e.kind == 3)
+        .expect("the emitted signature declares a clip position");
+    assert_eq!(position.cols, 4, "the clip position declares four columns");
     assert_eq!(
-        err,
-        ShaderError::Unsupported {
-            offset: 0,
-            what: POSITION_CHANNEL_UNSTORED,
-        }
+        stored_columns(&lowered, 0),
+        vec![0, 1, 2, 3],
+        "all four channels are stored, `w` included"
     );
 
     // Without any `SV_Position` element at all, the same channel is the same

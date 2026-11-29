@@ -254,6 +254,18 @@ pub(crate) struct DepthTestParams {
     pub write: bool,
     /// Fixed name of the compare function the state was built with.
     pub func: &'static str,
+    /// `DepthStencilState::stencil_enable`. A disabled stencil test compares
+    /// `Always` with both masks zero (see `apply_stencil_face`), so publishing
+    /// this is what tells "the stencil plane kills every fragment" apart from
+    /// "the vertex stage produced none": a boot where every draw passes zero
+    /// samples cannot decide between them from the depth fields alone.
+    pub stencil_enabled: bool,
+    /// Fixed name of the front face's compare function.
+    pub stencil_func: &'static str,
+    /// The front face's stencil read mask.
+    pub stencil_read_mask: u8,
+    /// The front face's stencil write mask.
+    pub stencil_write_mask: u8,
 }
 
 /// `MTLDepthStencilState` handles whose build parameters are still known.
@@ -467,6 +479,10 @@ pub(crate) fn new_depth_stencil_state(
         enabled: state.depth_enable,
         write: state.depth_write,
         func: compare_function_name(state.depth_func),
+        stencil_enabled: state.stencil_enable,
+        stencil_func: compare_function_name(state.front.func),
+        stencil_read_mask: state.front.read_mask,
+        stencil_write_mask: state.front.write_mask,
     };
     // SAFETY: `descriptor` is a live depth-stencil descriptor. The device
     // selector returns a retained state or nil.

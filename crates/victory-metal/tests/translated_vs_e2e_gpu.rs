@@ -2051,10 +2051,16 @@ fn case_4_four_channel_export_into_a_three_column_clip_position() {
         probe.vmvd_slots,
     );
 
+    // Cycle 29: the container the emitter stores now declares four columns
+    // even when the console's own signature declares three, because DXIL
+    // declares `SV_Position` as a `float4` with mask `0xF` and a narrower
+    // element silently dropped the fourth channel: this file measured 0 of
+    // 4,096 samples for the three-column shape and 4,096 for the four-column
+    // one. The case stays because it is the regression guard for that drop.
     assert_eq!(
         position_mask,
-        Some(0x7),
-        "the container the emitter stored declares three SV_Position columns"
+        Some(0xF),
+        "the stored container declares four SV_Position columns"
     );
     assert_eq!(probe.draws, 1, "one traced indexed draw");
     if probe.samples == 0 {
@@ -2220,9 +2226,15 @@ fn case_5_unwritten_clip_distance_output() {
         probe.vmvd_slots,
     );
 
+    // Cycle 29: the lowering now omits a clip/cull distance element that no
+    // instruction writes, because a declared distance of zero clips a vertex.
+    // Measured before that change: a declared-but-unwritten row still covered
+    // every pixel (4,096 of 4,096), so it was not this build's blocker; the
+    // guard stays because the omission is what makes that true by construction
+    // rather than by luck.
     assert!(
-        clip_mask.is_some(),
-        "the container must declare the unwritten SV_ClipDistance row"
+        clip_mask.is_none(),
+        "an unwritten SV_ClipDistance row is omitted, never declared"
     );
     assert_eq!(position_mask, Some(0xF), "the position row keeps four columns");
     assert_eq!(probe.draws, 1, "one traced indexed draw");

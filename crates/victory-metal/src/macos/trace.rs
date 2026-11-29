@@ -2541,6 +2541,16 @@ pub struct DrawDepth {
     pub func: &'static str,
     /// Whether the pass carried a depth attachment.
     pub attachment_bound: bool,
+    /// The state's decoded `stencil_enable`. Enabling it on a plane the guest
+    /// never cleared is a way for every fragment of every draw to fail one
+    /// test while the depth fields still read `always`.
+    pub stencil_enabled: bool,
+    /// Fixed name of the front face's compare function.
+    pub stencil_func: &'static str,
+    /// The front face's stencil read mask.
+    pub stencil_read_mask: u8,
+    /// The front face's stencil write mask.
+    pub stencil_write_mask: u8,
 }
 
 impl Default for DrawDepth {
@@ -2550,6 +2560,10 @@ impl Default for DrawDepth {
             write: false,
             func: "none",
             attachment_bound: false,
+            stencil_enabled: false,
+            stencil_func: "none",
+            stencil_read_mask: 0,
+            stencil_write_mask: 0,
         }
     }
 }
@@ -2565,6 +2579,13 @@ impl DrawDepth {
             u8::from(self.write),
             self.func,
             u8::from(self.attachment_bound)
+        ) + &format!(
+            " draw_trace_stencil stencil_enable={} stencil_func={} stencil_read_mask={} \
+             stencil_write_mask={}",
+            u8::from(self.stencil_enabled),
+            self.stencil_func,
+            self.stencil_read_mask,
+            self.stencil_write_mask
         )
     }
 
@@ -2572,8 +2593,16 @@ impl DrawDepth {
     pub fn json_members(&self) -> String {
         format!(
             "\"depth_enable\": {}, \"depth_write\": {}, \"depth_func\": \"{}\", \
-             \"depth_attachment\": {}",
-            self.enabled, self.write, self.func, self.attachment_bound
+             \"depth_attachment\": {}, \"stencil_enable\": {}, \"stencil_func\": \"{}\", \
+             \"stencil_read_mask\": {}, \"stencil_write_mask\": {}",
+            self.enabled,
+            self.write,
+            self.func,
+            self.attachment_bound,
+            self.stencil_enabled,
+            self.stencil_func,
+            self.stencil_read_mask,
+            self.stencil_write_mask
         )
     }
 }
@@ -8798,6 +8827,10 @@ mod tests {
             write: true,
             func: "less",
             attachment_bound: true,
+            stencil_enabled: true,
+            stencil_func: "equal",
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0x7F,
         };
         let line = depth.line(3);
         for expected in [
@@ -8836,12 +8869,20 @@ mod tests {
                     write: true,
                     func: "less",
                     attachment_bound: true,
+                    stencil_enabled: true,
+                    stencil_func: "equal",
+                    stencil_read_mask: 0xFF,
+                    stencil_write_mask: 0x7F,
                 },
                 DrawDepth {
                     enabled: false,
                     write: false,
                     func: "always",
                     attachment_bound: true,
+                    stencil_enabled: false,
+                    stencil_func: "always",
+                    stencil_read_mask: 0,
+                    stencil_write_mask: 0,
                 },
             ],
             dropped: 4,
@@ -8874,6 +8915,10 @@ mod tests {
             write: true,
             func: "less",
             attachment_bound: true,
+            stencil_enabled: true,
+            stencil_func: "equal",
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0x7F,
         };
         assert_eq!(history.note_depth(0x5000, depth), Some(1));
         // An RT the history never retained is ignored, not published.
