@@ -604,7 +604,10 @@ fn state_trace_names_the_encoder_state_of_a_4k_draw() {
     assert_eq!(report.pass_sampled_passes, 1, "{report:?}");
     assert_eq!(report.pass_samples_pending, 0, "{report:?}");
     assert_eq!(report.pass_sample_failures, 0, "{report:?}");
-    assert_eq!(report.pass_sample_bytes, 128, "two 4x4 RGBA8 blocks");
+    // Cycle 32: the sample is the whole-frame grid, so the truthful byte count
+    // is 4,096 RGBA8 texels (16 KiB), not the old two 4x4 blocks (128 bytes).
+    assert_eq!(report.pass_sample_bytes, 16_384, "4,096 RGBA8 texels");
+    assert_eq!(report.pass_sample_pixels, 4_096, "{report:?}");
     assert!(
         report.pass_nonzero_after_draw > 0,
         "the draw wrote colour into the 4K attachment: {report:?}"
@@ -615,6 +618,18 @@ fn state_trace_names_the_encoder_state_of_a_4k_draw() {
     );
     assert!(report.pass_corner_nonzero > 0, "{report:?}");
     assert!(report.pass_centre_nonzero > 0, "{report:?}");
+    // Cycle 32: the colour verdict, not only a byte count. A full-viewport red
+    // triangle is one content luma class over the whole grid.
+    assert!(
+        report.pass_pixel_verdict_known,
+        "an RGBA8 attachment gets a pixel verdict: {report:?}"
+    );
+    assert_eq!(report.pass_nonzero_pixels, 4_096, "{report:?}");
+    assert!(
+        report.pass_sample_luma_buckets >= 1,
+        "a uniform red sample still reports its class: {report:?}"
+    );
+    assert_eq!(report.pass_max_rgba, [255, 0, 0, 255], "{report:?}");
 
     eprintln!(
         "state_trace_gpu: draws={} topology={:?} depth={:?} blend_zero_mask={} \

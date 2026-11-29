@@ -1730,9 +1730,16 @@ impl<'a> RenderEncoder<'a> {
         }
     }
 
-    /// Encodes one 4x4 corner and one 4x4 centre block of colour attachment 0
-    /// into a shared buffer, so the report can read it once the command buffer
-    /// completes without ever blocking the render thread.
+    /// Encodes a bounded whole-frame grid of colour attachment 0 into a shared
+    /// buffer, so the report can read it once the command buffer completes
+    /// without ever blocking the render thread.
+    ///
+    /// The grid is [`state_trace::sample_grid`]'s plan: up to 4,096 texels in
+    /// small blocks spread over the whole attachment (the first block at the
+    /// top-left corner, the last flush with the bottom-right corner, the rest
+    /// evenly spaced), and never more than
+    /// [`state_trace::MAX_SAMPLE_BYTES`] of readback per pass. Encoding one
+    /// blit per block keeps the cost bounded; nothing is allocated per draw.
     ///
     /// The read addresses the subresource the pass rendered into (mip level,
     /// array slice) and never reads multisample storage as single-sample
@@ -1780,18 +1787,14 @@ impl<'a> RenderEncoder<'a> {
                 return None;
             }
         };
-        let Some(row) = state_trace::sample_row_bytes(&source) else {
+        let Some(grid) =
+            state_trace::sample_grid(source.bytes_per_texel, source.width, source.height)
+        else {
             state_trace::note_sample_skip(state_trace::SAMPLE_SKIP_FORMAT);
             return None;
         };
-        let Some(block) = row.checked_mul(state_trace::SAMPLE_EDGE as usize) else {
-            state_trace::note_sample_failure("sample size overflows usize");
-            return None;
-        };
-        let Some(len) = block.checked_mul(state_trace::SAMPLE_BLOCKS) else {
-            state_trace::note_sample_failure("sample size overflows usize");
-            return None;
-        };
+        let len = grid.len;
+        let row = grid.row_bytes();
         // SAFETY: `device` is live; storage mode `0` is shared, so the CPU can
         // read the buffer after the command buffer completes.
         let buffer = unsafe { objc::msg_send_new_buffer(self.transport.device_raw(), len, 0) };
@@ -1810,47 +1813,54 @@ impl<'a> RenderEncoder<'a> {
             state_trace::note_sample_failure("blit encoder unavailable");
             return None;
         }
-        let edge = state_trace::SAMPLE_EDGE;
+        let block = grid.block;
         let size = objc::MTLSize {
-            width: edge as usize,
-            height: edge as usize,
+            width: block as usize,
+            height: block as usize,
             depth: 1,
         };
-        let corner = MTLOrigin { x: 0, y: 0, z: 0 };
-        let centre = MTLOrigin {
-            x: (source.width / 2 - edge / 2) as usize,
-            y: (source.height / 2 - edge / 2) as usize,
-            z: 0,
-        };
-        // SAFETY: `blit` is a live blit encoder, `source.texture` is a live
-        // attachment texture at least `SAMPLE_EDGE` square at the level/slice
-        // it names, and `buffer` holds two blocks with a row pitch that exactly
-        // covers one block row.
-        unsafe {
-            msg_send_copy_texture_to_buffer(
-                blit,
-                source.texture,
-                corner,
-                size,
-                buffer,
-                0,
-                row,
-                source.level,
-                source.slice,
+        for grid_row in 0..grid.grid {
+            let y = state_trace::sample_block_origin(
+                grid_row,
+                grid.grid,
+                source.height,
+                grid.block,
             );
-            msg_send_copy_texture_to_buffer(
-                blit,
-                source.texture,
-                centre,
-                size,
-                buffer,
-                block,
-                row,
-                source.level,
-                source.slice,
-            );
-            objc::msg_send_void_0(blit, objc::sel(c"endEncoding"));
+            for grid_column in 0..grid.grid {
+                let x = state_trace::sample_block_origin(
+                    grid_column,
+                    grid.grid,
+                    source.width,
+                    grid.block,
+                );
+                let offset = state_trace::sample_block_offset(grid, grid_column, grid_row);
+                // SAFETY: `blit` is a live blit encoder, `source.texture` is a
+                // live attachment texture at least one block square at the
+                // level/slice it names, the origin lies inside that subresource
+                // (`sample_block_origin` clamps to `extent - block`), and
+                // `offset + block * row` bytes stay inside the `len`-byte
+                // buffer (`sample_grid` sized it for exactly this grid).
+                unsafe {
+                    msg_send_copy_texture_to_buffer(
+                        blit,
+                        source.texture,
+                        MTLOrigin {
+                            x: x as usize,
+                            y: y as usize,
+                            z: 0,
+                        },
+                        size,
+                        buffer,
+                        offset,
+                        row,
+                        source.level,
+                        source.slice,
+                    );
+                }
+            }
         }
+        // SAFETY: `blit` is the live encoder opened above and has not ended.
+        unsafe { objc::msg_send_void_0(blit, objc::sel(c"endEncoding")) };
         // SAFETY: `cb` is live; the extra retain keeps it alive until the
         // deferred read in `state_trace::report`.
         let retained = unsafe { objc::msg_send_id_0(self.cb, objc::sel(c"retain")) };
@@ -1868,8 +1878,8 @@ impl<'a> RenderEncoder<'a> {
             cb: retained as usize,
             buffer: buffer as usize,
             scratch,
-            len,
-            block,
+            grid,
+            order: pixel_order(source.pixel_format),
             pipeline_id,
         })
     }
@@ -5137,6 +5147,21 @@ fn release_scratch(handle: usize) {
     unsafe { objc::msg_send_void_0(texture, objc::sel(c"release")) };
 }
 
+/// Byte order of a sampled colour attachment, for the pixel verdict.
+///
+/// `None` for a format the luma classifier cannot read (a depth attachment or
+/// a format [`PixelFormat`] does not model): the byte verdict still stands, the
+/// pixel verdict is then published as unavailable with a named reason instead
+/// of an invented zero.
+fn pixel_order(pixel_format: usize) -> Option<crate::macos::present::PixelOrder> {
+    use crate::macos::present::PixelOrder;
+    match PixelFormat::from_mtl_pixel_format(pixel_format) {
+        Some(PixelFormat::Bgra8Unorm) => Some(PixelOrder::Bgra),
+        Some(PixelFormat::Rgba8Unorm) => Some(PixelOrder::Rgba),
+        _ => None,
+    }
+}
+
 /// Opt-in, bounded trace of the encoder state a render pass runs with.
 ///
 /// `draw_trace` (ADR-053) describes the *work* of a draw (kind, counts,
@@ -5159,6 +5184,9 @@ pub mod state_trace {
     use std::sync::{Mutex, OnceLock};
 
     use crate::macos::objc;
+    // Cycle 32: the pixel verdict is the swapchain probe's own classifier, so
+    // "luma bucket" has exactly one definition in this crate.
+    use crate::macos::present::{PixelOrder, analyze_pixels};
     use crate::macos::render::{LoadAction, PixelFormat, PrimitiveType};
     use crate::macos::state::{METAL_DEFAULT_RASTERIZER, RasterizerSource};
     use crate::wire_v3::{BlendAttachment, CullMode, FrontFaceWinding, RasterizerState};
@@ -5185,10 +5213,30 @@ pub mod state_trace {
     const MAX_PIPELINE_RT_SAMPLED: usize = 32;
 
     /// Edge, in texels, of each bounded attachment sample block.
-    pub const SAMPLE_EDGE: u32 = 4;
+    ///
+    /// Cycle 32: the probe used to read two 4x4 blocks (one corner, one
+    /// centre), which could not see a centred logo, a HUD or any pixel outside
+    /// those two windows. It now reads a whole-frame grid of these blocks.
+    pub const SAMPLE_EDGE: u32 = 2;
 
-    /// Sample blocks per pass: one corner and one centre block.
-    pub(crate) const SAMPLE_BLOCKS: usize = 2;
+    /// Grid points per axis: at most `SAMPLE_GRID_EDGE^2` blocks of
+    /// [`SAMPLE_EDGE`]² texels, so at most 4,096 sampled texels for a 4-byte
+    /// format.
+    ///
+    /// A 4K attachment is 8.3 M texels. The blocks are spread over the whole
+    /// extent (first block at the top-left corner, last block flush with the
+    /// bottom-right corner, the rest evenly spaced), so a 32-wide grid samples
+    /// every ~124 texels in the first row and every ~68 rows: a 200-texel-wide
+    /// logo, a HUD band or a text run anywhere in the frame reaches at least
+    /// one window, while the old two-block plan could only see its two corners.
+    pub const SAMPLE_GRID_EDGE: u32 = 32;
+
+    /// Hard cap on the bytes one sampled pass reads back.
+    ///
+    /// Every plan is derived from it, so a pass can never allocate or copy more
+    /// than this and a boot's readback stays bounded by
+    /// [`MAX_SAMPLED_PASSES`] + [`MAX_PIPELINE_RT_SAMPLES`] passes.
+    pub const MAX_SAMPLE_BYTES: usize = 16 * 1024;
 
     /// Samples kept in flight before the oldest is dropped.
     const MAX_PENDING_SAMPLES: usize =
@@ -5458,6 +5506,212 @@ pub mod state_trace {
         }
     }
 
+    /// Skip word: the sampled subresource's format has no luma verdict.
+    ///
+    /// The byte verdict was still read (`pass_nonzero_after_draw`,
+    /// `pass_sample_bytes`); only the pixel fields are unavailable, and this
+    /// named reason stands beside `pass_pixel_verdict_known: false` instead of a
+    /// fabricated zero.
+    pub const SAMPLE_PIXEL_SKIP_FORMAT: &str = "pixel_format_not_rgba8";
+
+    /// One pass's bounded whole-frame sample plan.
+    ///
+    /// The plan is pure: `sample_grid` derives it from the subresource's byte
+    /// width alone, so the encoder, the reader and the unit tests agree on the
+    /// exact block count, byte count and destination layout.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct SampleGrid {
+        /// Texels per block edge.
+        pub(crate) block: u32,
+        /// Blocks per axis.
+        pub(crate) grid: u32,
+        /// Sampled texels (`block^2 * grid^2`).
+        pub(crate) pixels: u32,
+        /// Bytes per texel of the sampled format.
+        pub(crate) bytes_per_texel: u32,
+        /// Bytes the pass reads back (`pixels * bytes_per_texel`).
+        pub(crate) len: usize,
+    }
+
+    impl SampleGrid {
+        /// Bytes one block occupies in the readback buffer.
+        pub(crate) fn block_bytes(self) -> usize {
+            (self.block as usize) * (self.block as usize) * self.bytes_per_texel as usize
+        }
+
+        /// Destination row pitch, in bytes, of one block.
+        pub(crate) fn row_bytes(self) -> usize {
+            self.block as usize * self.bytes_per_texel as usize
+        }
+
+        /// Index of the block whose origin is nearest the attachment centre.
+        pub(crate) fn centre_block(self) -> usize {
+            let middle = (self.grid / 2) as usize;
+            middle * self.grid as usize + middle
+        }
+    }
+
+    /// The bounded whole-frame grid for one colour subresource.
+    ///
+    /// `None` when the subresource is smaller than one block or its format has
+    /// no cheap 4-byte/8-byte-per-texel readback: the caller turns that into a
+    /// named skip, never a zero byte count. Otherwise the grid is
+    /// `SAMPLE_GRID_EDGE` blocks per axis, shrunk until `MAX_SAMPLE_BYTES`
+    /// holds and never wider than the extent, so a small attachment cannot be
+    /// sampled with duplicated windows.
+    pub(crate) fn sample_grid(bytes_per_texel: u32, width: u32, height: u32) -> Option<SampleGrid> {
+        if width < SAMPLE_EDGE || height < SAMPLE_EDGE {
+            return None;
+        }
+        if !matches!(bytes_per_texel, 4 | 8) {
+            return None;
+        }
+        let block = SAMPLE_EDGE;
+        let block_bytes = (block as usize) * (block as usize) * bytes_per_texel as usize;
+        let budget_blocks = (MAX_SAMPLE_BYTES / block_bytes) as u32;
+        let grid = u32::isqrt(budget_blocks)
+            .min(SAMPLE_GRID_EDGE)
+            .min(width - block + 1)
+            .min(height - block + 1)
+            .max(1);
+        let pixels = grid * grid * block * block;
+        let len = pixels as usize * bytes_per_texel as usize;
+        (len <= MAX_SAMPLE_BYTES).then_some(SampleGrid {
+            block,
+            grid,
+            pixels,
+            bytes_per_texel,
+            len,
+        })
+    }
+
+    /// Source texel origin of block `index` along one axis.
+    ///
+    /// Index `0` is the low edge; index `grid - 1` is flush with the high edge
+    /// (`extent - block`), so the grid always reaches the opposite corner
+    /// instead of stopping short of it. The origins are evenly spaced in
+    /// between.
+    pub(crate) fn sample_block_origin(index: u32, grid: u32, extent: u32, block: u32) -> u32 {
+        let span = extent.saturating_sub(block);
+        if grid <= 1 || span == 0 {
+            return 0;
+        }
+        let offset = u64::from(index) * u64::from(span) / u64::from(grid - 1);
+        u32::try_from(offset).unwrap_or(span).min(span)
+    }
+
+    /// Destination byte offset of block `(column, row)` in the readback buffer.
+    ///
+    /// Blocks are packed contiguously in row-major grid order, so a block's own
+    /// rows use [`SampleGrid::row_bytes`] as the destination pitch.
+    pub(crate) fn sample_block_offset(grid: SampleGrid, column: u32, row: u32) -> usize {
+        let index = row as usize * grid.grid as usize + column as usize;
+        index * grid.block_bytes()
+    }
+
+    /// Gathers the same buffer the GPU blits fill, from a tightly packed CPU
+    /// image.
+    ///
+    /// This is the CPU mirror of [`Self::sample_block_origin`] plus
+    /// [`Self::sample_block_offset`]: the unit tests prove the frame coverage
+    /// (corners, centre, last row/column) against it without a device, and the
+    /// encoder uses the same origins to address its blits.
+    #[cfg(test)]
+    pub(crate) fn gather_sample_grid(
+        source: &[u8],
+        width: u32,
+        height: u32,
+        grid: SampleGrid,
+    ) -> Vec<u8> {
+        let row_bytes = width as usize * grid.bytes_per_texel as usize;
+        let mut out = vec![0u8; grid.len];
+        for row in 0..grid.grid {
+            let y = sample_block_origin(row, grid.grid, height, grid.block);
+            for column in 0..grid.grid {
+                let x = sample_block_origin(column, grid.grid, width, grid.block);
+                let offset = sample_block_offset(grid, column, row);
+                for line in 0..grid.block as usize {
+                    let src = (y as usize + line) * row_bytes
+                        + x as usize * grid.bytes_per_texel as usize;
+                    let dst = offset + line * grid.row_bytes();
+                    let len = grid.row_bytes();
+                    if let (Some(from), Some(to)) = (
+                        source.get(src..src + len),
+                        out.get_mut(dst..dst + len),
+                    ) {
+                        to.copy_from_slice(from);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The colour verdict of one sampled pass buffer.
+    ///
+    /// `unique_luma_buckets`, the per-channel min/max/mean and the byte counts
+    /// come from [`crate::macos::present::analyze_pixels`], the classifier the
+    /// swapchain probe already publishes, measured against transparent black
+    /// (class `0`). `nonzero_pixels` counts texels with at least one non-zero
+    /// byte, so an opaque-black pixel is non-zero storage but one luma class.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SampleColorVerdict {
+        /// Sampled texels.
+        pub pixels: u32,
+        /// Sampled texels with at least one non-zero byte.
+        pub nonzero_pixels: u32,
+        /// Distinct colour classes: class `0` is black, one class per content
+        /// luma bucket (see
+        /// [`crate::macos::present::FrameProbeSample::unique_luma_buckets`]).
+        pub unique_luma_buckets: u32,
+        /// Per-channel minimum, canonical RGBA.
+        pub min_rgba: [u8; 4],
+        /// Per-channel maximum, canonical RGBA.
+        pub max_rgba: [u8; 4],
+        /// Per-channel integer mean, canonical RGBA.
+        pub mean_rgba: [u8; 4],
+        /// Bytes in the sample that were non-zero.
+        pub nonzero_bytes: u64,
+        /// Distinct byte values in the sample.
+        pub distinct_values: u64,
+    }
+
+    /// Measures a sampled pass buffer, or `None` for a non-RGBA8 format.
+    ///
+    /// A half-float or depth subresource still yields a byte verdict through
+    /// the counters; only the pixel fields are unavailable, and the caller
+    /// publishes that as a named reason instead of a fabricated zero.
+    pub(crate) fn analyze_sample(
+        bytes: &[u8],
+        grid: SampleGrid,
+        order: Option<PixelOrder>,
+    ) -> Option<SampleColorVerdict> {
+        let order = order?;
+        if grid.bytes_per_texel != 4 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(grid.pixels as usize);
+        let mut nonzero_pixels = 0u32;
+        for texel in bytes.chunks_exact(4) {
+            let pixel = [texel[0], texel[1], texel[2], texel[3]];
+            if texel.iter().any(|byte| *byte != 0) {
+                nonzero_pixels = nonzero_pixels.saturating_add(1);
+            }
+            pixels.push(pixel);
+        }
+        let sample = analyze_pixels(&pixels, order, [0, 0, 0, 0], 0);
+        Some(SampleColorVerdict {
+            pixels: u32::try_from(sample.probe_pixels).unwrap_or(u32::MAX),
+            nonzero_pixels,
+            unique_luma_buckets: sample.unique_luma_buckets,
+            min_rgba: sample.min_rgba,
+            max_rgba: sample.max_rgba,
+            mean_rgba: sample.mean_rgba,
+            nonzero_bytes: sample.nonzero_bytes,
+            distinct_values: count_bytes(bytes).1,
+        })
+    }
+
     /// Encoder state accumulated for one pass.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct PassState {
@@ -5481,15 +5735,19 @@ pub mod state_trace {
     pub(crate) struct PendingSample {
         /// Retained `MTLCommandBuffer` whose completion gates the read.
         pub(crate) cb: usize,
-        /// Retained shared `MTLBuffer` holding the two sample blocks.
+        /// Retained shared `MTLBuffer` holding the whole sample grid.
         pub(crate) buffer: usize,
         /// Retained single-sample resolve scratch the sample read from, or `0`
         /// when the attachment was read in place.
         pub(crate) scratch: usize,
-        /// Bytes in `buffer` (`SAMPLE_BLOCKS * SAMPLE_EDGE^2 * bytes_per_texel`).
-        pub(crate) len: usize,
-        /// Bytes of one block.
-        pub(crate) block: usize,
+        /// The pass's bounded grid: block size, block count and exact byte
+        /// count (`SAMPLE_EDGE`, `SAMPLE_GRID_EDGE` and `MAX_SAMPLE_BYTES`
+        /// bound every field).
+        pub(crate) grid: SampleGrid,
+        /// Byte order of the sampled format, `None` when it is not an RGBA8
+        /// colour format (the byte verdict still stands, the pixel verdict is
+        /// then unavailable and named).
+        pub(crate) order: Option<PixelOrder>,
         /// Wire pipeline handle the sampled pass encoded with.
         pub(crate) pipeline_id: u64,
     }
@@ -5621,10 +5879,36 @@ pub mod state_trace {
         pub pass_sample_bytes: u64,
         /// Distinct byte values in that sample.
         pub pass_sample_distinct_values: u64,
-        /// Non-zero bytes in the 4x4 corner block.
+        /// Non-zero bytes in the sample's top-left window (block `0`).
+        ///
+        /// Cycle 32 kept the key: with the whole-frame grid it names the block
+        /// whose origin is the attachment's `(0,0)` corner.
         pub pass_corner_nonzero: u64,
-        /// Non-zero bytes in the 4x4 centre block.
+        /// Non-zero bytes in the window nearest the attachment centre.
+        ///
+        /// Cycle 32 kept the key: it names the grid block whose origin is the
+        /// middle of the grid, not a second fixed 4x4 patch.
         pub pass_centre_nonzero: u64,
+        /// Cycle 32: sampled texels in the last completed pass sample.
+        pub pass_sample_pixels: u32,
+        /// Cycle 32: sampled texels with at least one non-zero byte.
+        pub pass_nonzero_pixels: u32,
+        /// Cycle 32: distinct colour classes of the last sample (class `0` is
+        /// black, one class per content luma bucket).
+        pub pass_sample_luma_buckets: u32,
+        /// Cycle 32: per-channel minimum of the last sample, canonical RGBA.
+        pub pass_min_rgba: [u8; 4],
+        /// Cycle 32: per-channel maximum of the last sample, canonical RGBA.
+        pub pass_max_rgba: [u8; 4],
+        /// Cycle 32: per-channel mean of the last sample, canonical RGBA.
+        pub pass_mean_rgba: [u8; 4],
+        /// Cycle 32: whether the pixel fields above are a measurement. `false`
+        /// means no sample completed or its format has no luma verdict; the
+        /// reason word is then [`Self::pass_pixel_skip_reason`], never a zero.
+        pub pass_pixel_verdict_known: bool,
+        /// Cycle 32: fixed reason word when the pixel verdict is unavailable
+        /// (`none` when it is known).
+        pub pass_pixel_skip_reason: &'static str,
         /// Samples encoded but not complete at report time.
         pub pass_samples_pending: u64,
         /// Samples that could not be encoded or read.
@@ -5702,6 +5986,14 @@ pub mod state_trace {
                     "\"pass_sample_distinct_values\": {}, ",
                     "\"pass_corner_nonzero\": {}, ",
                     "\"pass_centre_nonzero\": {}, ",
+                    "\"pass_sample_pixels\": {}, ",
+                    "\"pass_nonzero_pixels\": {}, ",
+                    "\"pass_sample_luma_buckets\": {}, ",
+                    "\"pass_min_rgba\": [{}, {}, {}, {}], ",
+                    "\"pass_max_rgba\": [{}, {}, {}, {}], ",
+                    "\"pass_mean_rgba\": [{}, {}, {}, {}], ",
+                    "\"pass_pixel_verdict_known\": {}, ",
+                    "\"pass_pixel_skip_reason\": \"{}\", ",
                     "\"pass_samples_pending\": {}, ",
                     "\"pass_sample_failures\": {}, ",
                     "\"pass_sample_skips\": {}, ",
@@ -5753,6 +6045,23 @@ pub mod state_trace {
                 self.pass_sample_distinct_values,
                 self.pass_corner_nonzero,
                 self.pass_centre_nonzero,
+                self.pass_sample_pixels,
+                self.pass_nonzero_pixels,
+                self.pass_sample_luma_buckets,
+                self.pass_min_rgba[0],
+                self.pass_min_rgba[1],
+                self.pass_min_rgba[2],
+                self.pass_min_rgba[3],
+                self.pass_max_rgba[0],
+                self.pass_max_rgba[1],
+                self.pass_max_rgba[2],
+                self.pass_max_rgba[3],
+                self.pass_mean_rgba[0],
+                self.pass_mean_rgba[1],
+                self.pass_mean_rgba[2],
+                self.pass_mean_rgba[3],
+                self.pass_pixel_verdict_known,
+                self.pass_pixel_skip_reason,
                 self.pass_samples_pending,
                 self.pass_sample_failures,
                 self.pass_sample_skips,
@@ -5795,6 +6104,11 @@ pub mod state_trace {
         pass_sample_distinct_values: u64,
         pass_corner_nonzero: u64,
         pass_centre_nonzero: u64,
+        /// Cycle 32: the colour verdict of the last completed pass sample.
+        pass_pixel_verdict: Option<SampleColorVerdict>,
+        /// Why the last completed sample has no colour verdict, when it has
+        /// none. A named reason, never a fabricated zero.
+        pass_pixel_skip: Option<&'static str>,
         pass_sample_failures: u64,
         pass_sample_skips: u64,
         last_skip: Option<&'static str>,
@@ -6203,22 +6517,6 @@ pub mod state_trace {
         })
     }
 
-    /// Destination row pitch, in bytes, of one sample block for `target`.
-    ///
-    /// `None` when the attachment is smaller than one block or its format has
-    /// no cheap 4-byte/8-byte-per-texel representation.
-    pub(crate) fn sample_row_bytes(target: &SampleTarget) -> Option<usize> {
-        let edge = SAMPLE_EDGE as usize;
-        if target.width < SAMPLE_EDGE || target.height < SAMPLE_EDGE {
-            return None;
-        }
-        let bytes_per_texel = target.bytes_per_texel as usize;
-        if !matches!(bytes_per_texel, 4 | 8) {
-            return None;
-        }
-        Some(edge * bytes_per_texel)
-    }
-
     /// Registers a retained sample for later, non-blocking readback.
     pub(crate) fn record_sample(sample: PendingSample) {
         with_global(|global| {
@@ -6318,31 +6616,54 @@ pub mod state_trace {
                 // contents are stable for the CPU read below.
                 let ptr = unsafe { objc::msg_send_ptr_0(buffer, objc::sel(c"contents")) };
                 if !ptr.is_null() {
-                    // SAFETY: the buffer holds exactly `len` bytes.
-                    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), sample.len) };
+                    // SAFETY: the buffer holds exactly `grid.len` bytes.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), sample.grid.len) };
                     let (nonzero, distinct) = count_bytes(bytes);
-                    let corner = bytes.get(..sample.block).map_or(0, |block| {
-                        block.iter().filter(|byte| **byte != 0).count() as u64
-                    });
-                    let centre = bytes.get(sample.block..).map_or(0, |block| {
-                        block.iter().filter(|byte| **byte != 0).count() as u64
-                    });
+                    let block_bytes = sample.grid.block_bytes();
+                    // Cycle 32: the buffer is a row-major grid of blocks, so
+                    // block 0 is the top-left window and the window at the
+                    // middle of the grid is the centre window. Both counters
+                    // stay meaningful on the wider plan.
+                    let corner = nonzero_in_block(bytes, 0, block_bytes);
+                    let centre =
+                        nonzero_in_block(bytes, sample.grid.centre_block(), block_bytes);
                     global.pass_sampled_passes += 1;
                     global.pass_nonzero_after_draw = nonzero;
-                    global.pass_sample_bytes = sample.len as u64;
+                    global.pass_sample_bytes = sample.grid.len as u64;
                     global.pass_sample_distinct_values = distinct;
                     global.pass_corner_nonzero = corner;
                     global.pass_centre_nonzero = centre;
+                    // Cycle 32: the colour verdict, measured with the swapchain
+                    // probe's own classifier. A format the classifier cannot
+                    // read keeps the byte verdict and names the pixel verdict
+                    // unavailable instead of publishing zeros.
+                    let verdict = analyze_sample(bytes, sample.grid, sample.order);
+                    global.pass_pixel_verdict = verdict;
+                    global.pass_pixel_skip = if verdict.is_none() {
+                        Some(SAMPLE_PIXEL_SKIP_FORMAT)
+                    } else {
+                        None
+                    };
                     // Per-pipeline RT evidence: name the pipeline whose pass was
                     // sampled and what its post-draw pixels actually are. The
                     // ledger is bounded (32 pipelines) and updates a cumulative
                     // maximum, so it names a geometry pipeline once per boot.
                     if sample.pipeline_id != 0 {
-                        let distinct_pixels = count_pixels(bytes);
-                        crate::macos::trace::note_pipeline_rt_sample(
+                        let distinct_pixels = verdict
+                            .map_or_else(|| count_pixels(bytes), |verdict| verdict.pixels);
+                        crate::macos::trace::note_pipeline_rt_sample_color(
                             sample.pipeline_id,
                             nonzero,
                             distinct_pixels,
+                            verdict.map(|verdict| crate::macos::trace::RtColorVerdict {
+                                pixels: verdict.pixels,
+                                nonzero_pixels: verdict.nonzero_pixels,
+                                unique_luma_buckets: verdict.unique_luma_buckets,
+                                min_rgba: verdict.min_rgba,
+                                max_rgba: verdict.max_rgba,
+                                mean_rgba: verdict.mean_rgba,
+                            }),
                         );
                     }
                 } else {
@@ -6353,6 +6674,17 @@ pub mod state_trace {
             }
             sample.release();
         }
+    }
+
+    /// Non-zero bytes in one block of a sample buffer, saturating at zero when
+    /// the block is past the buffer.
+    fn nonzero_in_block(bytes: &[u8], index: usize, block_bytes: usize) -> u64 {
+        let start = index.saturating_mul(block_bytes);
+        bytes
+            .get(start..start.saturating_add(block_bytes))
+            .map_or(0, |block| {
+                block.iter().filter(|byte| **byte != 0).count() as u64
+            })
     }
 
     fn count_bytes(bytes: &[u8]) -> (u64, u64) {
@@ -6371,24 +6703,26 @@ pub mod state_trace {
         (nonzero, distinct)
     }
 
-    /// Distinct RGBA texels in a bounded sample, without allocating.
+    /// Distinct RGBA texels in a bounded sample.
     ///
-    /// The sample is at most [`SAMPLE_BLOCKS`] blocks of
-    /// [`SAMPLE_EDGE`]² texels, so a fixed array holds every texel.
+    /// The sample is at most [`SAMPLE_GRID_EDGE`]² blocks of [`SAMPLE_EDGE`]²
+    /// texels, so the ledger stops at 4,096 entries. Only the byte-format
+    /// fallback needs it: a colour verdict carries the same count from the
+    /// shared classifier.
     fn count_pixels(bytes: &[u8]) -> u32 {
-        let mut seen = [[0u8; 4]; SAMPLE_BLOCKS * (SAMPLE_EDGE * SAMPLE_EDGE) as usize];
-        let mut count = 0usize;
+        let max_pixels =
+            (SAMPLE_GRID_EDGE * SAMPLE_EDGE) as usize * (SAMPLE_GRID_EDGE * SAMPLE_EDGE) as usize;
+        let mut seen: Vec<[u8; 4]> = Vec::new();
         for texel in bytes.chunks_exact(4) {
-            let pixel = [texel[0], texel[1], texel[2], texel[3]];
-            if seen[..count].contains(&pixel) {
-                continue;
+            if seen.len() >= max_pixels {
+                break;
             }
-            if count < seen.len() {
-                seen[count] = pixel;
-                count += 1;
+            let pixel = [texel[0], texel[1], texel[2], texel[3]];
+            if !seen.contains(&pixel) {
+                seen.push(pixel);
             }
         }
-        count as u32
+        seen.len() as u32
     }
 
     impl Global {
@@ -6528,6 +6862,20 @@ pub mod state_trace {
                 pass_sample_distinct_values: global.pass_sample_distinct_values,
                 pass_corner_nonzero: global.pass_corner_nonzero,
                 pass_centre_nonzero: global.pass_centre_nonzero,
+                pass_sample_pixels: global
+                    .pass_pixel_verdict
+                    .map_or(0, |verdict| verdict.pixels),
+                pass_nonzero_pixels: global
+                    .pass_pixel_verdict
+                    .map_or(0, |verdict| verdict.nonzero_pixels),
+                pass_sample_luma_buckets: global
+                    .pass_pixel_verdict
+                    .map_or(0, |verdict| verdict.unique_luma_buckets),
+                pass_min_rgba: global.pass_pixel_verdict.map_or([0; 4], |v| v.min_rgba),
+                pass_max_rgba: global.pass_pixel_verdict.map_or([0; 4], |v| v.max_rgba),
+                pass_mean_rgba: global.pass_pixel_verdict.map_or([0; 4], |v| v.mean_rgba),
+                pass_pixel_verdict_known: global.pass_pixel_verdict.is_some(),
+                pass_pixel_skip_reason: global.pass_pixel_skip.unwrap_or("none"),
                 pass_samples_pending: global.pending.len() as u64,
                 pass_sample_failures: global.pass_sample_failures,
                 pass_sample_skips: global.pass_sample_skips,
@@ -6906,13 +7254,119 @@ pub mod state_trace {
             );
             // An attachment smaller than one block, and an unreadable format.
             assert_eq!(
-                sample_plan(1, MTL_STORE_ACTION_STORE, false, 4, 2, 4),
+                sample_plan(1, MTL_STORE_ACTION_STORE, false, 4, 1, 4),
                 SamplePlan::Skip(SAMPLE_SKIP_EXTENT)
             );
             assert_eq!(
                 sample_plan(1, MTL_STORE_ACTION_STORE, false, 2, 64, 64),
                 SamplePlan::Skip(SAMPLE_SKIP_FORMAT)
             );
+        }
+
+        /// A 4K black target with one coloured quad at its centre: the `(0,0)`
+        /// corner reads zero, the whole-frame grid reads the quad. This is the
+        /// case the two-window probe could not see.
+        #[test]
+        fn a_centred_quad_in_a_black_4k_target_is_detected() {
+            let (width, height) = (3840u32, 2160u32);
+            let grid = sample_grid(4, width, height).expect("a 4K RGBA8 target is samplable");
+            assert_eq!(grid.len, 16_384, "4,096 RGBA8 texels");
+            // Transparent black with a 400x400 opaque green quad at the centre.
+            let mut image = vec![0u8; width as usize * height as usize * 4];
+            let quad = 400u32;
+            let left = width / 2 - quad / 2;
+            let top = height / 2 - quad / 2;
+            for y in top..top + quad {
+                for x in left..left + quad {
+                    let at = (y as usize * width as usize + x as usize) * 4;
+                    image[at..at + 4].copy_from_slice(&[0, 200, 0, 255]);
+                }
+            }
+            let sample = gather_sample_grid(&image, width, height, grid);
+            assert_eq!(sample.len(), grid.len);
+            assert!(
+                sample[..grid.block_bytes()].iter().all(|byte| *byte == 0),
+                "the (0,0) corner window is black"
+            );
+            let verdict = analyze_sample(&sample, grid, Some(PixelOrder::Rgba))
+                .expect("an RGBA8 sample is classifiable");
+            assert_eq!(verdict.pixels, 4_096, "{verdict:?}");
+            assert!(
+                verdict.nonzero_pixels > 0,
+                "the centred quad reached the grid: {verdict:?}"
+            );
+            assert!(
+                verdict.unique_luma_buckets > 1,
+                "black plus the quad is at least two luma classes: {verdict:?}"
+            );
+            assert_eq!(verdict.min_rgba, [0, 0, 0, 0], "{verdict:?}");
+            assert!(
+                verdict.max_rgba[1] > 0,
+                "the quad's green channel is the maximum: {verdict:?}"
+            );
+        }
+
+        /// An all-black target is a measured zero: no non-zero pixel and one
+        /// luma class (the classifier's class `0`).
+        #[test]
+        fn an_all_black_target_reports_a_measured_zero() {
+            let (width, height) = (3840u32, 2160u32);
+            let grid = sample_grid(4, width, height).expect("a 4K RGBA8 target is samplable");
+            let image = vec![0u8; width as usize * height as usize * 4];
+            let sample = gather_sample_grid(&image, width, height, grid);
+            let verdict = analyze_sample(&sample, grid, Some(PixelOrder::Rgba))
+                .expect("an RGBA8 sample is classifiable");
+            assert_eq!(verdict.pixels, 4_096, "{verdict:?}");
+            assert_eq!(verdict.nonzero_pixels, 0, "{verdict:?}");
+            assert_eq!(verdict.nonzero_bytes, 0, "{verdict:?}");
+            assert_eq!(
+                verdict.unique_luma_buckets, 1,
+                "one class, not an unmeasured zero: {verdict:?}"
+            );
+        }
+
+        /// The grid reaches the last row and column of the attachment, and the
+        /// plan never reads more than [`MAX_SAMPLE_BYTES`].
+        #[test]
+        fn the_grid_reaches_the_far_corner_and_stays_bounded() {
+            let (width, height) = (3840u32, 2160u32);
+            let grid = sample_grid(4, width, height).expect("a 4K RGBA8 target is samplable");
+            assert!(grid.pixels >= 4_000, "at least 4,000 sampled pixels");
+            assert!(grid.len <= MAX_SAMPLE_BYTES, "{} bytes", grid.len);
+            assert_eq!(sample_block_origin(0, grid.grid, width, grid.block), 0);
+            assert_eq!(
+                sample_block_origin(grid.grid - 1, grid.grid, width, grid.block),
+                width - grid.block,
+                "the last column window is flush with the right edge"
+            );
+            assert_eq!(
+                sample_block_origin(grid.grid - 1, grid.grid, height, grid.block),
+                height - grid.block,
+                "the last row window is flush with the bottom edge"
+            );
+
+            // A texel at the opposite corner really is in the grid.
+            let mut image = vec![0u8; width as usize * height as usize * 4];
+            let at = ((height - 1) as usize * width as usize + (width - 1) as usize) * 4;
+            image[at..at + 4].copy_from_slice(&[9, 9, 9, 9]);
+            let sample = gather_sample_grid(&image, width, height, grid);
+            assert!(
+                sample.chunks_exact(4).any(|texel| texel == [9, 9, 9, 9]),
+                "the bottom-right texel is sampled"
+            );
+
+            // An 8-byte format halves the plan to stay inside the byte budget.
+            let wide = sample_grid(8, width, height).expect("an 8-byte format is samplable");
+            assert!(wide.len <= MAX_SAMPLE_BYTES, "{} bytes", wide.len);
+            assert!(wide.pixels < grid.pixels, "{wide:?}");
+
+            // A tiny attachment is sampled no wider than its own extent, and
+            // anything smaller than one block is a named skip, not a sample.
+            let small = sample_grid(4, 8, 8).expect("an 8x8 target holds one block");
+            assert_eq!(small.grid, 7, "{small:?}");
+            assert!(small.len <= MAX_SAMPLE_BYTES, "{small:?}");
+            assert!(sample_grid(4, 1, 4).is_none(), "smaller than one block");
+            assert!(sample_grid(2, 64, 64).is_none(), "unreadable format");
         }
     }
 }

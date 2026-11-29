@@ -1638,6 +1638,16 @@ fn draw_trace_json_for_with_transport(
 /// `effective_wire_stride`, `dynamic_stride_active` and `attribute_extents` are
 /// not repeated here: they are published verbatim inside the `draw_probe`
 /// member, per pipeline, and duplicating them would create a second source.
+///
+/// Cycle 32 appends `root_constants_applied` / `root_constants_dropped` beside
+/// the RT verdict, with `root_constants_scope: "global"`: one line then answers
+/// "were the transform constants applied AND did the target get pixels". The
+/// pair is the transport's process-wide count (the wire scan does not attribute
+/// a constants write to a pipeline), so it is labelled global rather than
+/// presented as a per-pipeline number. The verdict's own pixel fields
+/// (`rt_sample_pixels`, `rt_nonzero_pixels`, `rt_unique_luma_buckets`,
+/// `rt_min_rgba`, `rt_max_rgba`, `rt_mean_rgba`) come from the sampled RT grid
+/// through [`victory_metal::macos::trace::RtColorVerdict`].
 #[cfg(target_os = "macos")]
 fn render_output_json_for(
     stats: &Stats,
@@ -1667,6 +1677,9 @@ fn render_output_json_for(
             "\"non_black_pixels\": {}, ",
             "\"frame_probe_sampled\": {}, ",
             "\"draw_trace_enabled\": {}, ",
+            "\"root_constants_applied\": {}, ",
+            "\"root_constants_dropped\": {}, ",
+            "\"root_constants_scope\": \"global\", ",
             "{}, ",
             "{}",
             "}}"
@@ -1680,6 +1693,8 @@ fn render_output_json_for(
         non_black_pixels,
         probe.is_some(),
         trace_enabled,
+        stats.root_constants_applied,
+        stats.root_constants_dropped_undeclared,
         verdict.json_members(),
         state_sample.json_members(),
     )
@@ -2303,6 +2318,12 @@ fn run(args: Args) -> Result<(), String> {
     // is in, `rt_max_pipeline` names the pipeline whose sampled target held the
     // most non-zero bytes, and the pass-sample counters say whether a skip or a
     // failure stood in for a measurement.
+    //
+    // Cycle 32 adds the colour verdict (pixels, non-zero pixels, luma buckets,
+    // min/max/mean RGBA) and the process-wide root-constants pair, labelled
+    // `global`: the same line now answers "were the transform constants applied
+    // AND did the target get pixels". A pixel field that was not classified is
+    // printed as `-` with `rt_pixels_known=false`, never as a zero.
     {
         let verdict = victory_metal::macos::trace::pipeline_census().verdict();
         let state_trace = victory_metal::macos::render::state_trace::report();
@@ -2316,11 +2337,29 @@ fn run(args: Args) -> Result<(), String> {
         let (non_black, frame_crc) = report
             .as_ref()
             .map_or((0, 0), |probe| (probe.non_black_pixels, probe.frame_crc));
+        let color = verdict.rt_color;
+        let pixels = color.map_or_else(|| "-".to_string(), |color| color.pixels.to_string());
+        let nonzero_pixels =
+            color.map_or_else(|| "-".to_string(), |color| color.nonzero_pixels.to_string());
+        let buckets = color.map_or_else(
+            || "-".to_string(),
+            |color| color.unique_luma_buckets.to_string(),
+        );
+        let rgba = |rgba: Option<[u8; 4]>| {
+            rgba.map_or_else(
+                || "-".to_string(),
+                |[red, green, blue, alpha]| format!("{red:02x}{green:02x}{blue:02x}{alpha:02x}"),
+            )
+        };
         eprintln!(
             "victory-metal-host: frame_verdict rt_sampled={} rt_verdict={} \
              rt_sampled_rows={} rt_max_pipeline={} rt_nonzero_bytes_max={} \
+             rt_pixels_known={} rt_sample_pixels={} rt_nonzero_pixels={} \
+             rt_unique_luma_buckets={} rt_min_rgba={} rt_max_rgba={} rt_mean_rgba={} \
+             root_constants_applied={} root_constants_dropped={} root_constants_scope=global \
              pass_sampled_passes={} pass_sample_failures={} pass_sample_skips={} \
-             pass_sample_skip_reason={} non_black_pixels={} frame_crc={:016x}",
+             pass_sample_skip_reason={} pass_sample_pixels={} pass_nonzero_pixels={} \
+             pass_sample_luma_buckets={} non_black_pixels={} frame_crc={:016x}",
             verdict.rt_sampled(),
             verdict.rt_verdict(),
             verdict.rt_sampled_rows,
@@ -2328,10 +2367,22 @@ fn run(args: Args) -> Result<(), String> {
                 .rt_max_pipeline
                 .map_or_else(|| "-1".to_string(), |id| id.to_string()),
             verdict.rt_nonzero_bytes_max,
+            color.is_some(),
+            pixels,
+            nonzero_pixels,
+            buckets,
+            rgba(color.map(|color| color.min_rgba)),
+            rgba(color.map(|color| color.max_rgba)),
+            rgba(color.map(|color| color.mean_rgba)),
+            transport.root_constants_applied_count(),
+            transport.root_constants_dropped_undeclared_count(),
             sample.sampled_passes,
             sample.sample_failures,
             sample.sample_skips,
             sample.skip_reason,
+            state_trace.pass_sample_pixels,
+            state_trace.pass_nonzero_pixels,
+            state_trace.pass_sample_luma_buckets,
             non_black,
             frame_crc,
         );
@@ -3066,6 +3117,14 @@ mod cycle_24_telemetry_tests {
             rt_nonzero_bytes_max: 4_096,
             rt_sampled_rows: 2,
             rt_max_pipeline: Some(2),
+            rt_color: Some(victory_metal::macos::trace::RtColorVerdict {
+                pixels: 4_096,
+                nonzero_pixels: 1_024,
+                unique_luma_buckets: 3,
+                min_rgba: [0, 0, 0, 255],
+                max_rgba: [255, 32, 0, 255],
+                mean_rgba: [12, 1, 0, 255],
+            }),
         };
         let state_sample = victory_metal::macos::trace::StateSampleVerdict {
             sampled_passes: 6,
@@ -3108,6 +3167,16 @@ mod cycle_24_telemetry_tests {
             "\"rt_sampled_rows\": 2",
             "\"rt_max_pipeline\": 2",
             "\"rt_verdict\": \"measured_nonzero\"",
+            "\"rt_pixels_known\": true",
+            "\"rt_sample_pixels\": 4096",
+            "\"rt_nonzero_pixels\": 1024",
+            "\"rt_unique_luma_buckets\": 3",
+            "\"rt_min_rgba\": [0, 0, 0, 255]",
+            "\"rt_max_rgba\": [255, 32, 0, 255]",
+            "\"rt_mean_rgba\": [12, 1, 0, 255]",
+            "\"root_constants_applied\": 0",
+            "\"root_constants_dropped\": 0",
+            "\"root_constants_scope\": \"global\"",
             "\"pass_sampled_passes\": 6",
             "\"pass_sample_failures\": 0",
             "\"pass_sample_skips\": 1",
@@ -3152,6 +3221,10 @@ mod cycle_24_telemetry_tests {
             "\"rt_sampled_rows\": 0",
             "\"rt_max_pipeline\": null",
             "\"rt_verdict\": \"unmeasured\"",
+            "\"rt_pixels_known\": false",
+            "\"rt_sample_pixels\": null",
+            "\"rt_unique_luma_buckets\": null",
+            "\"root_constants_scope\": \"global\"",
             "\"pass_sampled_passes\": 0",
             "\"pass_sample_failures\": 0",
             "\"pass_sample_skips\": 0",
@@ -3358,7 +3431,7 @@ mod state_trace_json_tests {
     };
 
     /// Every key `state_trace` carries, in the emitted order.
-    const STATE_TRACE_KEYS: [&str; 49] = [
+    const STATE_TRACE_KEYS: [&str; 57] = [
         "enabled",
         "passes",
         "draws",
@@ -3400,6 +3473,14 @@ mod state_trace_json_tests {
         "pass_sample_distinct_values",
         "pass_corner_nonzero",
         "pass_centre_nonzero",
+        "pass_sample_pixels",
+        "pass_nonzero_pixels",
+        "pass_sample_luma_buckets",
+        "pass_min_rgba",
+        "pass_max_rgba",
+        "pass_mean_rgba",
+        "pass_pixel_verdict_known",
+        "pass_pixel_skip_reason",
         "pass_samples_pending",
         "pass_sample_failures",
         "pass_sample_skips",
@@ -3494,11 +3575,19 @@ mod state_trace_json_tests {
             cull: [3, 0, 0],
             winding: [2, 1],
             pass_sampled_passes: 1,
-            pass_nonzero_after_draw: 128,
-            pass_sample_bytes: 128,
+            pass_nonzero_after_draw: 8_192,
+            pass_sample_bytes: 16_384,
             pass_sample_distinct_values: 2,
             pass_corner_nonzero: 64,
             pass_centre_nonzero: 64,
+            pass_sample_pixels: 4_096,
+            pass_nonzero_pixels: 1_024,
+            pass_sample_luma_buckets: 2,
+            pass_min_rgba: [0, 0, 0, 255],
+            pass_max_rgba: [255, 0, 0, 255],
+            pass_mean_rgba: [16, 0, 0, 255],
+            pass_pixel_verdict_known: true,
+            pass_pixel_skip_reason: "none",
             pass_samples_pending: 0,
             pass_sample_failures: 0,
             pass_sample_skips: 1,
@@ -3533,8 +3622,17 @@ mod state_trace_json_tests {
             "\"depth_state_invented_suppressed\": 85",
             "\"blend_write_mask_zero\": 0",
             "\"blend_write_mask_full\": 2",
-            "\"pass_nonzero_after_draw\": 128",
+            "\"pass_nonzero_after_draw\": 8192",
             "\"pass_sample_distinct_values\": 2",
+            "\"pass_sample_bytes\": 16384",
+            "\"pass_sample_pixels\": 4096",
+            "\"pass_nonzero_pixels\": 1024",
+            "\"pass_sample_luma_buckets\": 2",
+            "\"pass_min_rgba\": [0, 0, 0, 255]",
+            "\"pass_max_rgba\": [255, 0, 0, 255]",
+            "\"pass_mean_rgba\": [16, 0, 0, 255]",
+            "\"pass_pixel_verdict_known\": true",
+            "\"pass_pixel_skip_reason\": \"none\"",
             "\"last_pass\": \"state_trace_pass draws=85",
             "\"failure\": \"blit encoder unavailable\"",
         ] {
