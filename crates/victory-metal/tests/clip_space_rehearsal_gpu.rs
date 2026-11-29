@@ -1001,17 +1001,17 @@ fn non_indexed_draw_without_a_vertex_buffer_arms_and_covers() {
 }
 
 /// Boot #53's frame encoded several drawing passes in one submission, and 1,759
-/// of them were never armed. ADR-104 allows one armed counter per command
-/// buffer, and one counter can only serve one pass (Metal clears the buffer when
-/// a pass that attaches it begins), so the counter rotates between the drawing
-/// passes of successive submissions.
+/// non-indexed draws were never armed. Every draw now takes its own slot in the
+/// submission's results buffer, so a two-pass command list arms both passes in
+/// the same submission.
 ///
-/// Four submissions of the same two-pass command list must therefore publish
-/// four rows — one counter, one pass each — and between them arm each pass
-/// exactly twice. A counter attached to only the first drawing pass would arm
-/// pass one four times and pass two never, which is the defect this measures.
+/// Four submissions of the same two-pass command list must therefore publish two
+/// rows each — one per pass, each carrying its own draw's count — and each pass
+/// must be measured four times. A submission that measured only its first
+/// drawing pass would publish one row per round, which is the defect this
+/// measures (ADR-109).
 #[test]
-fn the_one_armed_counter_rotates_between_drawing_passes() {
+fn every_drawing_pass_of_a_submission_is_measured() {
     let started = Instant::now();
     let dir = TempDir::new("clip-rehearsal-multipass");
     let Some(library) = compile_metallib(dir.path(), "clip_space_rehearsal", REHEARSAL_MSL) else {
@@ -1058,27 +1058,29 @@ fn the_one_armed_counter_rotates_between_drawing_passes() {
             2,
             "two passes",
         );
-        // One counter per command buffer means one row, whichever pass it was.
+        // Two drawing passes, two draws, two measured slots in one submission.
         assert_eq!(
             rows.len(),
-            1,
-            "round {round}: one armed counter, one armed pass: {rows:?}"
+            2,
+            "round {round}: both drawing passes are measured: {rows:?}"
         );
-        assert_eq!(
-            rows[0].samples_passed, PIXELS as u64,
-            "round {round}: the measured pass covers every pixel: {rows:?}"
-        );
-        let slot = match rows[0].pipeline_id {
-            HANDLE_SCREEN => 0,
-            HANDLE_SCREEN_B => 1,
-            other => panic!("round {round}: unexpected armed pipeline {other}"),
-        };
-        armed[slot] += 1;
+        for row in &rows {
+            assert_eq!(
+                row.samples_passed, PIXELS as u64,
+                "round {round}: each measured draw covers every pixel: {rows:?}"
+            );
+            let slot = match row.pipeline_id {
+                HANDLE_SCREEN => 0,
+                HANDLE_SCREEN_B => 1,
+                other => panic!("round {round}: unexpected armed pipeline {other}"),
+            };
+            armed[slot] += 1;
+        }
     }
     assert_eq!(
         armed,
-        [2, 2],
-        "over four submissions both drawing passes must be measured in turn"
+        [4, 4],
+        "every submission measures both of its drawing passes"
     );
 
     for (target, label) in [(&target_a, "pass 1"), (&target_b, "pass 2")] {
@@ -1092,7 +1094,7 @@ fn the_one_armed_counter_rotates_between_drawing_passes() {
 
     let elapsed = started.elapsed();
     eprintln!(
-        "clip rehearsal multi-pass on {}: 4 submissions x 2 passes, armed {:?}, one counter each, \
+        "clip rehearsal multi-pass on {}: 4 submissions x 2 passes, armed {:?}, per-draw slots, \
          elapsed {:?}",
         info.name_str(),
         armed,
