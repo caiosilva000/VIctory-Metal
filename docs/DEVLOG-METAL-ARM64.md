@@ -3592,3 +3592,118 @@ every Wave 28A/28B/28C/28D worker `target/` pruned; worktree clean; annotated
 local tag `cycle-28` on `integrate/metal-arm64`; no pushes. Boots used the
 existing human-authorized local launcher configuration; no external asset was
 added, and this record names no proprietary binary, package or path.
+
+# Cycle 29 — the clip position's provenance, and eight links excluded
+
+## 29.1 What the cycle set out to do
+
+Cycle 28 ended with five drawing pipelines (`p1`, `p2`, `p3`, `p5`, `p6`) that
+armed 10,519 draws and passed zero visibility samples, while every hand-written
+and every synthetic fixture of this repository covered its target. The clip
+position was the seam: whether each of its four channels is supplied by the
+program, by the input assembler's fill, or by nothing at all was computed beside
+the translation and then thrown away, and the host only ever receives DXIL.
+
+Cycle 29 therefore had two jobs: carry that row inside the pipeline blob and
+publish it, and then use it to convict or exonerate the clip position.
+
+## 29.2 The carried provenance (`VMPP`, ADR-111)
+
+`victory-shader` now returns the row from the *same* lowering that produced the
+DXIL (`translate_with_row`), the shader cache stores it beside the translation so
+a warm boot publishes what a cold one does, and registration appends an
+11-byte `VMPP` tail after the guest's own input-layout chunk. The tail is enum
+tags and booleans only: four channel tags, a written mask, whether `pos0` is
+exported at all, and whether the vertex program reads a root CBV, title memory,
+fetched attributes, or the vertex id. The host decodes it and publishes one row
+per drawing pipeline; Boot #58 registered **5 of 5**.
+
+The wire contract also exposed a defect the moment it was carried: the guest
+layout scan stopped at the new tail but its only caller sliced to the end of the
+blob, so four of five pipelines were refused as malformed and one draw reached
+the GPU in 640 presented frames. That is ADR-113, and it was caught by the boot
+rather than by a test, which is why the test now asserts the *slice*.
+
+## 29.3 What Boot #58 measured
+
+Every one of the five pipelines reports all four clip-position channels
+`program`, `written_mask` 15, `pos0_exported` true, `any_unsourced` false — and
+none of them reads a root CBV or title memory. `p1` reads only the vertex id;
+`p2`/`p3` only fetched attributes; `p5`/`p6` both. The `w`-is-missing hypothesis
+was therefore dead, and so was the root-view hypothesis that Cycle 28 left open.
+
+## 29.4 The defect the provenance could not see
+
+The recorder and the store are two passes. `note_position` records the identity
+of the *value*, while the store loop only emits `storeOutput` for a channel that
+falls inside an output element's columns. A console signature that declares three
+columns for `SV_Position` while the export enables four therefore dropped `w`
+silently, and the row still said `program`.
+
+`translated_vs_e2e_gpu` reproduced it exactly on this host:
+
+```text
+e2e verdict: case=3 samples=8294400 pixels=8294400/8294400 first_failing_link=none
+e2e verdict: case=4 samples=0 pixels=0/4096 first_failing_link=sv-position-w
+```
+
+Case 4 is four fetched position values emitted into a three-column row: **zero of
+4,096 samples**, with cases 1 and 3 covering every pixel from the identical
+geometry. DXIL declares `SV_Position` as a `float4` with mask `0xF` and D3D12
+links a producer output to a consumer input by subset, so the element is now
+widened to the export's columns before the stores are planned (ADR-114), and an
+unwritten clip/cull distance element is omitted rather than declared. Case 4 now
+covers 4,096 of 4,096.
+
+## 29.5 What Boot #59 establishes
+
+The live pipelines still pass zero samples, so the widened element was not their
+first link. Boot #59 does, however, exclude the remaining rasterizer inputs by
+measurement rather than by argument:
+
+| link | measurement |
+|---|---|
+| pipeline/pass sample count and formats | `compatible` for all five (`1` sample, colour `70`, depth `260`/`0`) |
+| stencil test | `stencil_enable=0`, `stencil_func=always`, write mask 0 |
+| depth test | `depth_enable=false`, `depth_func=always` |
+| viewport and scissor | `[0,0,3840,2160]` |
+| topology | 11,210 of 11,210 draws triangles |
+| target size | case 3 covers 8,294,400 of 8,294,400 pixels |
+| clip distance | a declared-but-unwritten row still covered fully; now omitted |
+| stride / format / order | `dynamic_stride_gpu`, `stage_in_signature_gpu` |
+| root view, vertex and fragment stage | case 2 and `vertex_stage_gpu` |
+| vertexless and stage-in lowering | cases 1 and 6 |
+
+Boot #59: 608 presenting frames, 11,210 armed draws, 5 drawing pipelines,
+`visibility_samples_passed = 0`, `rt_nonzero_bytes = 0`, `non_black_pixels = 0`,
+`unique_luma_buckets = 1`, `frame_crc = 0`. The colour attachment is cleared 609
+times, so the zero target is the clear, not a sampling error.
+
+## 29.6 Cycle 30's first blocker
+
+The vertex program reads something the host does not supply. The census already
+reports it: `p6` marks **9,820 descriptor tables** and 548 constants `inert`,
+`p3` 550, `p5` 2 — while `p1` binds none at all and still covers nothing. The
+next measurement is the vertex stage's argument buffer itself: a bounded numeric
+summary of the words the vertex program's `RTS0` names (inline constants and
+table descriptors) beside the values the guest bound. If those words are zero,
+the transform is zero, every position collapses, and the geometry pipelines'
+zero is explained without touching the clip position again.
+
+## 29.7 Regression
+
+`victory-metal`, `victory-gpu` (diag) and `victory-hle`, both converters, the
+ARM64 host and the all-targets check, `git diff --check`, and every hardware
+suite including the new `translated_vs_e2e_gpu` (six cases) — serialized on the
+M4 Max with a hard 60 s process-group guard on every GPU binary, no outer lock on
+the self-locking suites, zero `PARTIAL` lock skips, **58/58 steps exit 0**. Gate
+PASS both runs, 0 temp leftovers.
+
+## 29.8 Hygiene
+
+SSD free 112 GB after the run; zero `victory-title.*` and `victory-aaa-*`
+entries; zero surviving host, converter, Wine or guest processes; GPU lock free;
+every Cycle 29 wave worker `target/` pruned; worktree clean; annotated local tag
+`cycle-29` on `integrate/metal-arm64`; no pushes. Boots used the existing
+human-authorized local launcher configuration; no external asset was added, and
+this record names no proprietary binary, package or path.
