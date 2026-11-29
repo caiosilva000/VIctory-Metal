@@ -5303,6 +5303,82 @@ fn note_bound_root_views(pending: &AbiPending, pipeline_id: u64, abi: Option<&Pi
     draw_probe::note_root_views(pipeline_id, bound_views, nonzero_views);
 }
 
+/// Cycle 30: publishes the exact arguments and raster state one draw was
+/// encoded with, plus the pipeline's cull-mode draw count.
+///
+/// Everything here is the value the encoder will use for this draw: the wire
+/// count/offset fields, the topology the encoder maps, and the rasterizer state
+/// `probe_rasterizer` tracks. `clip_depth_mode` names the mode that *applies*:
+/// the native path never calls `setDepthClipMode:`, so Metal's `clip` default is
+/// what the encoder runs with whatever `DepthClipEnable` said, and
+/// `depth_clip_enabled` publishes the wire flag beside it so a disagreement is
+/// visible instead of hidden.
+#[allow(clippy::too_many_arguments)]
+fn note_draw_arguments(
+    pipeline_id: u64,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    base_instance: u32,
+    topology_word: &'static str,
+    primitive: PrimitiveType,
+    index_type: Option<IndexType>,
+    rasterizer: crate::wire_v3::RasterizerState,
+    viewport: Option<[f64; 6]>,
+    scissor: Option<[u32; 4]>,
+) {
+    use crate::macos::draw_probe::{
+        self, CullMode as ProbeCull, DrawArgs, Winding as ProbeWinding,
+    };
+    use crate::wire_v3::{CullMode as WireCull, FillMode, FrontFaceWinding};
+    if pipeline_id == 0 || !trace::enabled() {
+        return;
+    }
+    draw_probe::note_draw_args(
+        pipeline_id,
+        DrawArgs {
+            vertex_count,
+            instance_count,
+            first_vertex,
+            base_instance,
+            topology: topology_word,
+            primitive_type: match primitive {
+                PrimitiveType::Point => "point",
+                PrimitiveType::Line => "line",
+                PrimitiveType::LineStrip => "line_strip",
+                PrimitiveType::Triangle => "triangle",
+                PrimitiveType::TriangleStrip => "triangle_strip",
+            },
+            index_type: index_type.map(|kind| match kind {
+                IndexType::Uint16 => "uint16",
+                IndexType::Uint32 => "uint32",
+            }),
+            cull_mode: match rasterizer.cull {
+                WireCull::None => ProbeCull::None,
+                WireCull::Front => ProbeCull::Front,
+                WireCull::Back => ProbeCull::Back,
+            },
+            winding: match rasterizer.front_face {
+                FrontFaceWinding::Clockwise => ProbeWinding::Clockwise,
+                FrontFaceWinding::CounterClockwise => ProbeWinding::CounterClockwise,
+            },
+            fill_mode: match rasterizer.fill {
+                FillMode::Solid => "fill",
+                FillMode::Wireframe => "lines",
+            },
+            depth_clip_enabled: rasterizer.depth_clip,
+            clip_depth_mode: "clip",
+            viewport,
+            scissor,
+            // The native path never sets
+            // `MTLRenderPassDescriptor.renderTargetArrayLength`, so the
+            // descriptor carries Metal's default 0 for a non-array target.
+            render_target_array_length: 0,
+            array_length_set: false,
+        },
+    );
+}
+
 /// Decodes an IEEE-754 binary16 value to `f32`.
 fn half_to_f32(bits: u16) -> f32 {    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exponent = (bits >> 10) & 0x1F;
@@ -9439,12 +9515,20 @@ fn flush_abi(
         Vec<PreparedArgumentBuffer>,
         Vec<(ShaderStage, usize, Vec<u8>)>,
         crate::macos::trace::AbiBindingSummary,
+        Option<crate::macos::draw_probe::ArgBufWords>,
     ),
     PrepareAbort,
 > {
     let device = transport.device_raw();
     let mut buffers = Vec::new();
     let mut bytes_ops = Vec::new();
+    // Cycle 30: the vertex stage's own `buffer(2)` census. It stays `None` only
+    // while no vertex stage was visited, so a stage that sets no argument buffer
+    // publishes an explicit zero row instead of an absent one. With the draw
+    // trace off nothing is scanned and no address is collected, so the default
+    // path keeps its allocations.
+    let trace_on = crate::macos::trace::enabled();
+    let mut argbuf: Option<crate::macos::draw_probe::ArgBufWords> = None;
     let mut summary = crate::macos::trace::AbiBindingSummary::default();
     // Declared shape and inert state are per draw even when the flush skips
     // allocating anything, so gate G5/G11 is observable on an empty layout.
@@ -9467,7 +9551,15 @@ fn flush_abi(
             .any(|(_, layout)| !layout.parameters().is_empty())
     {
         settle_fragment_source_drops(&mut summary, pending, 0);
-        return Ok((buffers, bytes_ops, summary));
+        // A vertex stage that exists but declares nothing sets no argument
+        // buffer; the row says so with zeros.
+        if stages
+            .iter()
+            .any(|(stage, _)| *stage == ShaderStage::Vertex)
+        {
+            argbuf = Some(crate::macos::draw_probe::ArgBufWords::default());
+        }
+        return Ok((buffers, bytes_ops, summary, argbuf));
     }
 
     // ADR-055: build the live page table once for this flush. A stage that
@@ -9554,6 +9646,10 @@ fn flush_abi(
         let mut tables: Vec<ObjcObject> = Vec::new();
         let mut sampled_textures: Vec<usize> = Vec::new();
         let mut stage_bytes: Option<(usize, Vec<u8>)> = None;
+        // Cycle 30: the device addresses this stage's root buffer views name, so
+        // the argument-buffer census can say whether a non-zero 8-byte word is a
+        // pointer the stage itself declares. Addresses only; no payload.
+        let mut view_addresses: Vec<u64> = Vec::new();
         for binding in &pending.bindings {
             let Some(index) = abi_parameter_index(layout, binding) else {
                 // The parameter belongs to another stage (root signatures are
@@ -9606,6 +9702,9 @@ fn flush_abi(
                     }
                     builder.set_buffer_address(index, *address)?;
                     resources.push((*resource, *usage));
+                    if trace_on {
+                        view_addresses.push(*address);
+                    }
                 }
                 PendingAbiBinding::Table {
                     buffer,
@@ -9865,6 +9964,38 @@ fn flush_abi(
                 shape.encoded_end = u32::try_from(end).unwrap_or(u32::MAX);
             }
         }
+        // Cycle 30: publish the vertex stage's own argument-buffer words. The
+        // scan reads exactly the bytes `new_argument_buffer` is about to upload
+        // and never changes them. The last vertex stage visited wins, which is
+        // the single vertex stage a render ABI carries.
+        if *stage == ShaderStage::Vertex && trace_on {
+            let slots: Vec<crate::macos::draw_probe::ArgBufSlot> = layout
+                .parameters()
+                .iter()
+                .enumerate()
+                .map(|(index, parameter)| crate::macos::draw_probe::ArgBufSlot {
+                    offset: u32::try_from(parameter.argument_offset()).unwrap_or(u32::MAX),
+                    size: u32::try_from(parameter.size()).unwrap_or(u32::MAX),
+                    bound: bound_per_stage[stage_index][index],
+                })
+                .collect();
+            let read = resources
+                .iter()
+                .filter(|(_, usage)| usage & MTL_RESOURCE_USAGE_READ != 0)
+                .count();
+            let write = resources
+                .iter()
+                .filter(|(_, usage)| usage & MTL_RESOURCE_USAGE_WRITE != 0)
+                .count();
+            argbuf = Some(crate::macos::draw_probe::scan_argbuf(
+                builder.bytes(),
+                &slots,
+                &view_addresses,
+                u32::try_from(resources.len()).unwrap_or(u32::MAX),
+                u32::try_from(read).unwrap_or(u32::MAX),
+                u32::try_from(write).unwrap_or(u32::MAX),
+            ));
+        }
         let mut heap = None;
         let mut title_owned = Vec::new();
         if title_parameters > 0 {
@@ -9902,7 +10033,7 @@ fn flush_abi(
     }
     let bound = summary.fragment_texture_sources_bound;
     settle_fragment_source_drops(&mut summary, pending, bound);
-    Ok((buffers, bytes_ops, summary))
+    Ok((buffers, bytes_ops, summary, argbuf))
 }
 
 /// ADR-069: describes one bound fragment texture for the draw trace.
@@ -10096,6 +10227,7 @@ fn flush_render_abi(
     pending: &mut AbiPending,
     ops: &mut Vec<PreparedRenderOp>,
     record: bool,
+    pipeline_id: u64,
 ) -> Result<crate::macos::trace::AbiBindingSummary, PrepareAbort> {
     let Some(abi) = abi else {
         pending.clear();
@@ -10108,7 +10240,7 @@ fn flush_render_abi(
     let stages = abi_render_stages(abi, mesh_family);
     // `flush_abi` keeps the ADR-058/ADR-060 empty-pending shortcut, but now
     // also fills the per-stage declared/inert counts before it takes it.
-    let (buffers, bytes_ops, summary) = flush_abi(transport, state, &stages, pending)?;
+    let (buffers, bytes_ops, summary, argbuf) = flush_abi(transport, state, &stages, pending)?;
     for buffer in buffers {
         ops.push(PreparedRenderOp::ArgumentBuffer(buffer));
     }
@@ -10117,6 +10249,13 @@ fn flush_render_abi(
     }
     if record {
         crate::macos::trace::note_abi_binding(summary);
+        // Cycle 30: the observation belongs to the draw this flush precedes, so
+        // it is noted only on a recording flush and only for a real pipeline.
+        if pipeline_id != 0
+            && let Some(words) = argbuf
+        {
+            crate::macos::draw_probe::note_vertex_argbuf(pipeline_id, words);
+        }
     }
     Ok(summary)
 }
@@ -10140,7 +10279,7 @@ fn flush_compute_abi(
         .into_iter()
         .map(|(stage, layout)| (stage, layout.clone()))
         .collect();
-    let (buffers, bytes_ops, summary) = flush_abi(transport, state, &stages, pending)?;
+    let (buffers, bytes_ops, summary, _) = flush_abi(transport, state, &stages, pending)?;
     for buffer in buffers {
         ops.push(PreparedComputeOp::ArgumentBuffer(buffer));
     }
@@ -11350,6 +11489,10 @@ fn build_render_ops(
     // ADR-053: the viewport/scissor a traced draw ran with.
     let mut viewport_rect: Option<[u32; 4]> = None;
     let mut scissor_rect: Option<[u32; 4]> = None;
+    // Cycle 30: the exact `MTLViewport` (f64, before the trace's integer
+    // summary) and the wire topology word the draw is encoded under.
+    let mut probe_viewport: Option<[f64; 6]> = None;
+    let mut probe_topology_word: &'static str = "triangle_list";
     if state.trace.is_none() && crate::macos::trace::enabled() {
         state.trace = Some(crate::macos::trace::TraceState::default());
     }
@@ -11767,6 +11910,14 @@ fn build_render_ops(
             CommandV3::SetViewport(viewport) => {
                 let validated = validate_viewport(viewport, width, height)?;
                 probe_viewport_depth = (validated.znear as f32, validated.zfar as f32);
+                probe_viewport = Some([
+                    validated.origin_x,
+                    validated.origin_y,
+                    validated.width,
+                    validated.height,
+                    validated.znear,
+                    validated.zfar,
+                ]);
                 viewport_rect = Some([
                     validated.origin_x as u32,
                     validated.origin_y as u32,
@@ -11791,6 +11942,14 @@ fn build_render_ops(
             // it instead of failing the segment.
             CommandV3::SetDescriptorHeaps(_) => {}
             CommandV3::SetPrimitiveTopology(wire_topology) => {
+                probe_topology_word = match *wire_topology {
+                    PrimitiveTopology::PointList => "point_list",
+                    PrimitiveTopology::LineList => "line_list",
+                    PrimitiveTopology::LineStrip => "line_strip",
+                    PrimitiveTopology::TriangleList => "triangle_list",
+                    PrimitiveTopology::TriangleStrip => "triangle_strip",
+                    PrimitiveTopology::RectList => "rect_list",
+                };
                 match *wire_topology {
                     // ADR-065: rect lists are encoded by their own expansion
                     // path; the triangle state stays only for the ops that
@@ -12157,6 +12316,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_mesh_dispatch();
                 trace_encoded_work(
@@ -12208,6 +12368,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_draw();
                 pipeline_pass_census::note_draw(current_pipeline_id);
@@ -12218,6 +12379,19 @@ fn build_render_ops(
                     draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
                 );
                 note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
+                note_draw_arguments(
+                    current_pipeline_id,
+                    draw.vertex_count,
+                    draw.instance_count,
+                    draw.start_vertex,
+                    draw.start_instance,
+                    probe_topology_word,
+                    topology,
+                    None,
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
                 trace_encoded_work(
                     state,
                     "draw",
@@ -12268,6 +12442,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_draw();
                 pipeline_pass_census::note_draw(current_pipeline_id);
@@ -12278,6 +12453,19 @@ fn build_render_ops(
                     draw_is_vertexless(probe_layout.as_ref(), &probe_vertex_buffers),
                 );
                 note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
+                note_draw_arguments(
+                    current_pipeline_id,
+                    draw.vertex_count_per_instance,
+                    draw.instance_count,
+                    draw.start_vertex,
+                    draw.start_instance,
+                    probe_topology_word,
+                    topology,
+                    None,
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
                 trace_encoded_work(
                     state,
                     "draw",
@@ -12332,6 +12520,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_draw_indexed();
                 pipeline_pass_census::note_draw(current_pipeline_id);
@@ -12355,6 +12544,19 @@ fn build_render_ops(
                     trace_target,
                 );
                 note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
+                note_draw_arguments(
+                    current_pipeline_id,
+                    draw.index_count,
+                    draw.instance_count,
+                    draw.start_index,
+                    draw.start_instance,
+                    probe_topology_word,
+                    topology,
+                    Some(index_type),
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
                 note_indexed_draw_probe(
                     current_pipeline_id,
                     probe_layout.as_ref(),
@@ -12412,6 +12614,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_draw_indexed();
                 pipeline_pass_census::note_draw(current_pipeline_id);
@@ -12435,6 +12638,19 @@ fn build_render_ops(
                     trace_target,
                 );
                 note_bound_root_views(&pending, current_pipeline_id, abi.as_ref());
+                note_draw_arguments(
+                    current_pipeline_id,
+                    draw.index_count_per_instance,
+                    draw.instance_count,
+                    draw.start_index,
+                    draw.start_instance,
+                    probe_topology_word,
+                    topology,
+                    Some(index_type),
+                    probe_rasterizer,
+                    probe_viewport,
+                    scissor_rect,
+                );
                 note_indexed_draw_probe(
                     current_pipeline_id,
                     probe_layout.as_ref(),
@@ -12489,6 +12705,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_indirect();
                 pipeline_pass_census::note_draw(current_pipeline_id);
@@ -12541,6 +12758,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_indirect();
                 pipeline_pass_census::note_draw(current_pipeline_id);
@@ -12588,6 +12806,7 @@ fn build_render_ops(
                     &mut pending,
                     &mut ops,
                     true,
+                    current_pipeline_id,
                 )?;
                 transport.encode_counters.bump_indirect();
                 pipeline_pass_census::note_draw(current_pipeline_id);
@@ -12629,6 +12848,7 @@ fn build_render_ops(
         &mut pending,
         &mut ops,
         false,
+        current_pipeline_id,
     )?;
     Ok(ops)
 }
