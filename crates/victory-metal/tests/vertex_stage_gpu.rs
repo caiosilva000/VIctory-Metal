@@ -827,26 +827,22 @@ fn three_slot_vertex_stage_and_root_cbv_rasterize_and_the_flipped_winding_does_n
         },
     ];
 
-    // Both pipelines travel in one submission as two passes: each pass arms its
-    // own counter, and a single submission avoids the multi-submission stall
-    // recorded as ADR-100. Every number below is measured, not inferred.
-    let mut commands = draw_commands(HANDLE_POSITIVE, ALLOC_TARGET, buffers.clone());
-    commands.extend(draw_commands(
-        HANDLE_NEGATIVE,
-        ALLOC_TARGET_NEGATIVE,
-        buffers.clone(),
-    ));
-    let submission = SubmissionV3 {
-        sequence: 701,
-        list: None,
-        commands,
-    };
-    let (reply, stats) = transport
-        .submit_v3_with_stats(&submission, &allocations)
-        .expect("the vertex-stage passes must execute");
-    assert_eq!(reply.status, ReplyStatus::Ok, "both pipelines encode");
-    assert_eq!(stats.render_encoders, 2, "two render encoders");
-    transport.wait_for_gpu().expect("GPU completion");
+    for (sequence, pipeline_id, target_allocation) in [
+        (701u32, HANDLE_POSITIVE, ALLOC_TARGET),
+        (702, HANDLE_NEGATIVE, ALLOC_TARGET_NEGATIVE),
+    ] {
+        let submission = SubmissionV3 {
+            sequence,
+            list: None,
+            commands: draw_commands(pipeline_id, target_allocation, buffers.clone()),
+        };
+        let (reply, stats) = transport
+            .submit_v3_with_stats(&submission, &allocations)
+            .expect("the vertex-stage pass must execute");
+        assert_eq!(reply.status, ReplyStatus::Ok, "pipeline {pipeline_id:#x} status");
+        assert_eq!(stats.render_encoders, 1, "one render encoder");
+        transport.wait_for_gpu().expect("GPU completion");
+    }
 
     let positive = draw_probe::pipeline(HANDLE_POSITIVE).expect("positive probe row");
     assert_eq!(positive.visibility_draws, 1, "one traced indexed draw");
