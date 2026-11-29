@@ -4372,6 +4372,10 @@ enum PreparedRenderOp {
         slot: usize,
         vertex_start: usize,
         vertex_count: usize,
+        /// The draw-time attribute stride the expansion must supply when the
+        /// pipeline installs a dynamic vertex-buffer layout at `slot`. `None`
+        /// for a fixed descriptor, which already carries its stride.
+        attribute_stride: Option<usize>,
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
@@ -5635,6 +5639,20 @@ mod rect_list_census {
     /// The draw was GPU-driven (`ExecuteIndirect*`).
     pub(super) const INDIRECT: usize = 3;
 
+    /// Named refusal: a rect list with a bound position stream that is neither
+    /// one instance at base instance 0.
+    pub(super) const REFUSAL_INSTANCED: &str =
+        "rect-list topology is not honoured for an instanced draw";
+    /// Named refusal: a rect list with no position stream bound at its slot.
+    pub(super) const REFUSAL_UNBOUND_POSITION: &str =
+        "rect-list topology is not honoured without a bound position stream";
+    /// Named refusal: a rect list submitted as an indexed draw.
+    pub(super) const REFUSAL_INDEXED: &str =
+        "rect-list topology is not honoured for an indexed draw";
+    /// Named refusal: a rect list submitted as a GPU-driven draw.
+    pub(super) const REFUSAL_INDIRECT: &str =
+        "rect-list topology is not honoured for an indirect draw";
+
     static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
     pub(super) fn note(outcome: usize) {
@@ -5652,17 +5670,25 @@ mod rect_list_census {
 }
 
 /// Encodes one draw op, expanding a rect list into two triangles (ADR-065).
+///
+/// A rect list the host cannot expand is a named, counted refusal: the
+/// submission fails with the census word instead of silently drawing nothing
+/// or drawing the wrong shape. `attribute_stride` is the draw-time stride the
+/// guest bound for the corner slot, and is carried into the expansion only when
+/// the selected pipeline installs a dynamic vertex-buffer layout there.
+#[allow(clippy::too_many_arguments)]
 fn push_draw_ops(
     ops: &mut Vec<PreparedRenderOp>,
     topology: PrimitiveType,
     rect_list: bool,
     position: Option<(objc::Id, usize, u32)>,
+    attribute_stride: Option<usize>,
     vertex_start: usize,
     vertex_count: usize,
     instance_count: usize,
     base_instance: usize,
     pipeline_id: u64,
-) {
+) -> Result<(), MetalError> {
     if !rect_list {
         ops.push(PreparedRenderOp::Draw {
             primitive: topology,
@@ -5672,7 +5698,7 @@ fn push_draw_ops(
             base_instance,
             pipeline_id,
         });
-        return;
+        return Ok(());
     }
     match position {
         Some((vertex_buffer, offset, stride)) if instance_count == 1 && base_instance == 0 => {
@@ -5683,12 +5709,45 @@ fn push_draw_ops(
                 slot: 0,
                 vertex_start,
                 vertex_count,
+                attribute_stride,
                 pipeline_id,
             });
+            pipeline_pass_census::note_rect_list(
+                pipeline_id,
+                true,
+                attribute_stride.is_some(),
+            );
+            Ok(())
         }
-        Some(_) => rect_list_census::note(rect_list_census::INSTANCED),
-        None => rect_list_census::note(rect_list_census::UNBOUND_POSITION),
+        Some(_) => {
+            rect_list_census::note(rect_list_census::INSTANCED);
+            pipeline_pass_census::note_rect_list(pipeline_id, false, false);
+            Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INSTANCED))
+        }
+        None => {
+            rect_list_census::note(rect_list_census::UNBOUND_POSITION);
+            pipeline_pass_census::note_rect_list(pipeline_id, false, false);
+            Err(MetalError::InvalidArg(rect_list_census::REFUSAL_UNBOUND_POSITION))
+        }
     }
+}
+
+/// The draw-time attribute stride a rect-list expansion has to supply.
+///
+/// Only a pipeline that installed a dynamic vertex-buffer layout for the slot
+/// the guest's corners live in needs one: such a descriptor carries no stride,
+/// so the expansion's own bind is the only place the pitch can come from. A
+/// fixed descriptor already carries it and the expansion keeps the historical
+/// plain bind.
+fn rect_attribute_stride(
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    position: &Option<(objc::Id, usize, u32)>,
+) -> Option<usize> {
+    let layout = layout?;
+    if !layout.is_dynamic_slot(0) {
+        return None;
+    }
+    position.map(|(_, _, stride)| stride as usize)
 }
 
 fn to_usize(value: u64) -> Result<usize, MetalError> {
@@ -8278,6 +8337,8 @@ pub(crate) mod pipeline_pass_census {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
+    use crate::wire_v3::{CullMode, FrontFaceWinding, RasterizerState};
+
     /// The pipeline and pass agree; the draw can rasterize.
     pub(crate) const COMPATIBLE: &str = "compatible";
     /// The pipeline's raster sample count cannot serve the pass.
@@ -8288,6 +8349,9 @@ pub(crate) mod pipeline_pass_census {
     pub(crate) const DEPTH_FORMAT_MISMATCH: &str = "depth-format-mismatch";
     /// The facts could not be read; never treated as compatible.
     pub(crate) const UNKNOWN: &str = "unknown";
+
+    /// Word published before the host issued any rasterizer state.
+    pub(crate) const RASTERIZER_UNSET: &str = "unset";
 
     /// Bounded rows this ledger retains.
     pub(crate) const MAX_PIPELINES: usize = 16;
@@ -8366,6 +8430,20 @@ pub(crate) mod pipeline_pass_census {
         pub draws: u64,
         /// Selections refused because the pair could not rasterize.
         pub refused_selections: u64,
+        /// Rect-list draws prepared under this pipeline.
+        pub rect_list_draws: u64,
+        /// Of those, the ones expanded into two triangles.
+        pub rect_list_expanded_draws: u64,
+        /// Of the expanded ones, those whose corner-slot rebind supplied a
+        /// draw-time attribute stride.
+        pub rect_list_attribute_stride_draws: u64,
+        /// Rasterizer states the host actually issued for this pipeline.
+        pub rasterizer_ops: u64,
+        /// Cull word of the last rasterizer state the host issued, or `unset`.
+        pub rasterizer_cull: &'static str,
+        /// Front-face word of the last rasterizer state the host issued, or
+        /// `unset`.
+        pub rasterizer_winding: &'static str,
     }
 
     /// Process-wide rows plus the count that did not fit.
@@ -8492,6 +8570,12 @@ pub(crate) mod pipeline_pass_census {
                         selections: 1,
                         draws: 0,
                         refused_selections: u64::from(class != Class::Compatible),
+                        rect_list_draws: 0,
+                        rect_list_expanded_draws: 0,
+                        rect_list_attribute_stride_draws: 0,
+                        rasterizer_ops: 0,
+                        rasterizer_cull: RASTERIZER_UNSET,
+                        rasterizer_winding: RASTERIZER_UNSET,
                     };
                     let count = FIRST_OBSERVATIONS.fetch_add(1, Ordering::Relaxed) + 1;
                     // Bounded stderr so a boot log carries the pair even when
@@ -8530,6 +8614,61 @@ pub(crate) mod pipeline_pass_census {
         }
     }
 
+    /// Counts one rasterizer state the host is about to issue for a pipeline.
+    ///
+    /// This is the state actually set on the encoder, beside the word the
+    /// pipeline's own draw arguments record as the guest's declaration: a
+    /// pipeline whose declared `cull_back` never reaches an encoder shows
+    /// `rasterizer_ops = 0` here while its draw rows still say `back`.
+    pub(crate) fn note_rasterizer(pipeline_id: u64, state: &RasterizerState) {
+        if pipeline_id == 0 {
+            return;
+        }
+        let mut ledger = ledger().lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(row) = ledger
+            .rows
+            .iter_mut()
+            .find(|row| row.pipeline_id == pipeline_id)
+        {
+            row.rasterizer_ops = row.rasterizer_ops.saturating_add(1);
+            row.rasterizer_cull = match state.cull {
+                CullMode::None => "none",
+                CullMode::Front => "front",
+                CullMode::Back => "back",
+            };
+            row.rasterizer_winding = match state.front_face {
+                FrontFaceWinding::Clockwise => "clockwise",
+                FrontFaceWinding::CounterClockwise => "counter_clockwise",
+            };
+        }
+    }
+
+    /// Counts one rect-list draw prepared under `pipeline_id`.
+    ///
+    /// `expanded` is whether the draw was honoured as a rectangle;
+    /// `attribute_stride` is whether the expansion's bind had to carry a
+    /// draw-time stride. One row per pipeline, counts only, no per-draw log.
+    pub(crate) fn note_rect_list(pipeline_id: u64, expanded: bool, attribute_stride: bool) {
+        if pipeline_id == 0 {
+            return;
+        }
+        let mut ledger = ledger().lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(row) = ledger
+            .rows
+            .iter_mut()
+            .find(|row| row.pipeline_id == pipeline_id)
+        {
+            row.rect_list_draws = row.rect_list_draws.saturating_add(1);
+            if expanded {
+                row.rect_list_expanded_draws = row.rect_list_expanded_draws.saturating_add(1);
+            }
+            if attribute_stride {
+                row.rect_list_attribute_stride_draws =
+                    row.rect_list_attribute_stride_draws.saturating_add(1);
+            }
+        }
+    }
+
     fn bounded_formats(formats: &[u32]) -> Vec<u32> {
         formats.iter().take(MAX_COLOR_FORMATS).copied().collect()
     }
@@ -8565,7 +8704,11 @@ pub(crate) mod pipeline_pass_census {
                      \"pipeline_depth_format\": {}, \"pass_raster_sample_count\": {}, \
                      \"pass_color_formats\": [{pass_colors}], \"pass_depth_format\": {}, \
                      \"compatibility\": \"{}\", \"selections\": {}, \"draws\": {}, \
-                     \"refused_selections\": {}}}",
+                     \"refused_selections\": {}, \"rect_list_draws\": {}, \
+                     \"rect_list_expanded_draws\": {}, \
+                     \"rect_list_attribute_stride_draws\": {}, \
+                     \"rasterizer_ops\": {}, \"rasterizer_cull\": \"{}\", \
+                     \"rasterizer_winding\": \"{}\"}}",
                     row.pipeline_id,
                     row.pipeline_raster_sample_count,
                     row.pipeline_depth_format,
@@ -8575,6 +8718,12 @@ pub(crate) mod pipeline_pass_census {
                     row.selections,
                     row.draws,
                     row.refused_selections,
+                    row.rect_list_draws,
+                    row.rect_list_expanded_draws,
+                    row.rect_list_attribute_stride_draws,
+                    row.rasterizer_ops,
+                    row.rasterizer_cull,
+                    row.rasterizer_winding,
                 )
             })
             .collect::<Vec<_>>()
@@ -11650,6 +11799,9 @@ fn build_render_ops(
                 // trace records Metal's encoder default explicitly at draw time.
                 if let Some(op) = pipeline_rasterizer_op(&mut last_rasterizer, carried_rasterizer) {
                     ops.push(op);
+                    if let Some(raster) = carried_rasterizer {
+                        pipeline_pass_census::note_rasterizer(pipeline.pipeline_id, &raster);
+                    }
                 }
                 current_pipeline = true;
                 mesh_pipeline = None;
@@ -11770,6 +11922,9 @@ fn build_render_ops(
                 // trace records Metal's encoder default explicitly at draw time.
                 if let Some(op) = pipeline_rasterizer_op(&mut last_rasterizer, carried_rasterizer) {
                     ops.push(op);
+                    if let Some(raster) = carried_rasterizer {
+                        pipeline_pass_census::note_rasterizer(pipeline.pipeline_id, &raster);
+                    }
                 }
                 current_pipeline = true;
                 mesh_pipeline = None;
@@ -11895,6 +12050,7 @@ fn build_render_ops(
                 probe_rasterizer = *raster;
                 if let Some(op) = wire_rasterizer_op(&mut last_rasterizer, *raster) {
                     ops.push(op);
+                    pipeline_pass_census::note_rasterizer(current_pipeline_id, raster);
                 }
             }
             CommandV3::SetStencilRef(reference) => {
@@ -12410,12 +12566,13 @@ fn build_render_ops(
                     topology,
                     rect_list,
                     rect_position,
+                    rect_attribute_stride(active_layout.as_ref(), &rect_position),
                     draw.start_vertex as usize,
                     draw.vertex_count as usize,
                     draw.instance_count as usize,
                     draw.start_instance as usize,
                     current_pipeline_id,
-                );
+                )?;
             }
             CommandV3::DrawInstanced(draw) => {
                 if !current_pipeline || mesh_pipeline.is_some() {
@@ -12484,16 +12641,18 @@ fn build_render_ops(
                     topology,
                     rect_list,
                     rect_position,
+                    rect_attribute_stride(active_layout.as_ref(), &rect_position),
                     draw.start_vertex as usize,
                     draw.vertex_count_per_instance as usize,
                     draw.instance_count as usize,
                     draw.start_instance as usize,
                     current_pipeline_id,
-                );
+                )?;
             }
             CommandV3::DrawIndexed(draw) => {
                 if rect_list {
                     rect_list_census::note(rect_list_census::INDEXED);
+                    return Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INDEXED).into());
                 }
                 let (buffer, offset, index_type, index_count) =
                     prepare_indexed_draw(&index_binding, draw.index_count, draw.start_index)?;
@@ -12585,6 +12744,7 @@ fn build_render_ops(
             CommandV3::DrawIndexedInstanced(draw) => {
                 if rect_list {
                     rect_list_census::note(rect_list_census::INDEXED);
+                    return Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INDEXED).into());
                 }
                 let (buffer, offset, index_type, index_count) = prepare_indexed_draw(
                     &index_binding,
@@ -12679,6 +12839,7 @@ fn build_render_ops(
             CommandV3::ExecuteIndirectDraw(draw) => {
                 if rect_list {
                     rect_list_census::note(rect_list_census::INDIRECT);
+                    return Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into());
                 }
                 if !current_pipeline || mesh_pipeline.is_some() {
                     return Err(MetalError::InvalidArg(
@@ -12730,6 +12891,7 @@ fn build_render_ops(
             CommandV3::ExecuteIndirectDrawIndexed(draw) => {
                 if rect_list {
                     rect_list_census::note(rect_list_census::INDIRECT);
+                    return Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into());
                 }
                 if !current_pipeline || mesh_pipeline.is_some() {
                     return Err(MetalError::InvalidArg(
@@ -14687,6 +14849,7 @@ impl DirectMetalTransport {
                                     slot,
                                     vertex_start,
                                     vertex_count,
+                                    attribute_stride,
                                     pipeline_id,
                                 } => {
                                     // The expansion encodes its own triangles, so
@@ -14703,13 +14866,14 @@ impl DirectMetalTransport {
                                     // synchronous submit and its readable range was
                                     // validated when it was bound.
                                     let outcome = unsafe {
-                                        encoder.draw_rect_list_buffer(
+                                        encoder.draw_rect_list_buffer_with_attribute_stride(
                                             *vertex_buffer,
                                             *offset,
                                             usize::try_from(*stride).unwrap_or(0),
                                             *slot,
                                             *vertex_start,
                                             *vertex_count,
+                                            *attribute_stride,
                                         )?
                                     };
                                     // A refusal is counted under its own name inside
@@ -16106,10 +16270,14 @@ fn encode_indirect_render_segment(
                 }
             }
             PreparedRenderOp::DrawRectList { .. } => {
-                // ADR-065: the expansion path lives on the render encoder used
-                // by `encode_v3_segments`; a GPU-driven segment never carries a
-                // rect list today. Count it rather than draw the wrong shape.
+                // ADR-065: the CPU expansion lives on the encoder used by
+                // `encode_v3_segments`. A segment that reaches here has no
+                // expansion available, so it refuses by name instead of
+                // drawing a triangle that is not the rectangle.
                 rect_list_census::note(rect_list_census::INDIRECT);
+                return Err(
+                    MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into()
+                );
             }
             PreparedRenderOp::DrawIndexed {
                 primitive,
@@ -21012,13 +21180,62 @@ mod pipeline_pass_compatibility_tests {
     use super::pipeline_pass_census::{
         COLOR_FORMAT_MISMATCH, COMPATIBLE, Class, DEPTH_FORMAT_MISMATCH, REFUSAL_COLOR_FORMAT,
         REFUSAL_DEPTH_FORMAT, REFUSAL_SAMPLE_COUNT, SAMPLE_COUNT_MISMATCH, UNKNOWN, classify,
-        json_value, note, note_draw, reset, snapshot,
+        json_value, note, note_draw, note_rasterizer, note_rect_list, reset, snapshot,
     };
 
     /// `MTLPixelFormatRGBA8Unorm` / `MTLPixelFormatBGRA8Unorm`, the two colour
     /// formats this host can render to.
     const RGBA8: u32 = 70;
     const BGRA8: u32 = 80;
+
+    #[test]
+    fn a_rect_list_and_the_rasterizer_actually_issued_are_published_per_pipeline() {
+        reset();
+        // One pipeline selected into a compatible pass, then two rect-list
+        // draws and one issued rasterizer state, exactly as `build_render_ops`
+        // records them.
+        let class = note(7, 1, &[RGBA8], 0, 1, &[RGBA8], 0);
+        assert_eq!(class, Class::Compatible);
+        note_draw(7);
+        note_rasterizer(
+            7,
+            &crate::wire_v3::RasterizerState {
+                fill: crate::wire_v3::FillMode::Solid,
+                cull: crate::wire_v3::CullMode::Back,
+                front_face: crate::wire_v3::FrontFaceWinding::CounterClockwise,
+                depth_bias: 0,
+                slope_scaled_depth_bias: 0.0,
+                depth_bias_clamp: 0.0,
+                depth_clip: true,
+            },
+        );
+        note_rect_list(7, true, true);
+        note_rect_list(7, true, false);
+        let (rows, omitted) = snapshot();
+        assert_eq!(omitted, 0);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.rect_list_draws, 2);
+        assert_eq!(row.rect_list_expanded_draws, 2);
+        assert_eq!(row.rect_list_attribute_stride_draws, 1);
+        assert_eq!(row.rasterizer_ops, 1);
+        // The applied words sit beside the draw arguments' declared words, so a
+        // boot can compare the guest's state with the state the host issued.
+        assert_eq!(row.rasterizer_cull, "back");
+        assert_eq!(row.rasterizer_winding, "counter_clockwise");
+        let json = json_value();
+        assert!(json.contains("\"rect_list_draws\": 2"), "{json}");
+        assert!(
+            json.contains("\"rect_list_attribute_stride_draws\": 1"),
+            "{json}"
+        );
+        assert!(json.contains("\"rasterizer_ops\": 1"), "{json}");
+        assert!(
+            json.contains("\"rasterizer_cull\": \"back\", \"rasterizer_winding\": \"counter_clockwise\""),
+            "{json}"
+        );
+        reset();
+    }
 
     #[test]
     fn a_sample_count_mismatch_is_classified_and_refused_by_name() {

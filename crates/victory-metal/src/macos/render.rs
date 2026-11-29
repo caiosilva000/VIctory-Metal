@@ -2612,7 +2612,7 @@ impl<'a> RenderEncoder<'a> {
         let Some(source) = vertices.get(source_start..source_end) else {
             return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
         };
-        self.expand_rect_list(source, stride, vertex_buffer_index, vertex_count)
+        self.expand_rect_list(source, stride, vertex_buffer_index, vertex_count, None)
     }
 
     /// Expands a rect list straight out of a bound `MTLBuffer`'s CPU-visible
@@ -2635,6 +2635,45 @@ impl<'a> RenderEncoder<'a> {
         vertex_buffer_index: usize,
         vertex_start: usize,
         vertex_count: usize,
+    ) -> Result<RectListOutcome, MetalError> {
+        // SAFETY: the caller guarantees a live `MTLBuffer` exactly as for the
+        // stride-carrying entry point below.
+        unsafe {
+            self.draw_rect_list_buffer_with_attribute_stride(
+                vertex_buffer,
+                vertex_buffer_offset,
+                stride,
+                vertex_buffer_index,
+                vertex_start,
+                vertex_count,
+                None,
+            )
+        }
+    }
+
+    /// Expands a rect list and rebinds the corner slot with a draw-time stride.
+    ///
+    /// `attribute_stride` is the stride the synthesized vertex scratch was
+    /// written with, for a pipeline whose `MTLVertexBufferLayoutDescriptor`
+    /// installs `MTLBufferLayoutStrideDynamic` at `vertex_buffer_index`: such a
+    /// descriptor carries no stride, so the expansion's own bind has to supply
+    /// it with `setVertexBuffer:offset:attributeStride:atIndex:` or every vertex
+    /// fetches element 0. `None` keeps the historical fixed-descriptor bind.
+    ///
+    /// # Safety
+    ///
+    /// `vertex_buffer` must be a live `id<MTLBuffer>` whose backing storage
+    /// stays valid until the pass's command buffer completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_rect_list_buffer_with_attribute_stride(
+        &mut self,
+        vertex_buffer: *mut c_void,
+        vertex_buffer_offset: usize,
+        stride: usize,
+        vertex_buffer_index: usize,
+        vertex_start: usize,
+        vertex_count: usize,
+        attribute_stride: Option<usize>,
     ) -> Result<RectListOutcome, MetalError> {
         if vertex_buffer.is_null() {
             return Ok(self.refuse_rect_list(RectListRefusal::BufferNotCpuReadable));
@@ -2664,7 +2703,13 @@ impl<'a> RenderEncoder<'a> {
         // SAFETY: `contents` spans `length` readable bytes and `start..end` is
         // inside that span, as checked above.
         let source = unsafe { std::slice::from_raw_parts(contents.cast::<u8>().add(start), len) };
-        self.expand_rect_list(source, stride, vertex_buffer_index, vertex_count)
+        self.expand_rect_list(
+            source,
+            stride,
+            vertex_buffer_index,
+            vertex_count,
+            attribute_stride,
+        )
     }
 
     /// Records one named rect-list refusal without encoding any GPU work.
@@ -2673,12 +2718,14 @@ impl<'a> RenderEncoder<'a> {
         RectListOutcome::Refused { reason }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expand_rect_list(
         &mut self,
         source: &[u8],
         stride: usize,
         vertex_buffer_index: usize,
         vertex_count: usize,
+        attribute_stride: Option<usize>,
     ) -> Result<RectListOutcome, MetalError> {
         if stride == 0 {
             return Ok(self.refuse_rect_list(RectListRefusal::ZeroStride));
@@ -2776,7 +2823,18 @@ impl<'a> RenderEncoder<'a> {
         // buffer holds `index_count` aligned `u16` values, and the vertex
         // buffer holds `rects * 4` stride-sized vertices.
         unsafe {
-            self.set_vertex_buffer(vertex_raw, 0, vertex_buffer_index)?;
+            match attribute_stride {
+                // The descriptor installs a draw-time stride for this slot, so
+                // the bind must supply the pitch `expanded` was written with.
+                Some(attribute_stride) => self.set_vertex_buffer_attribute_stride(
+                    vertex_raw,
+                    0,
+                    attribute_stride,
+                    vertex_buffer_index,
+                )?,
+                // A fixed descriptor carries the stride itself.
+                None => self.set_vertex_buffer(vertex_raw, 0, vertex_buffer_index)?,
+            }
             self.draw_indexed_primitives_instanced(
                 PrimitiveType::Triangle,
                 index_count,
