@@ -85,6 +85,16 @@ impl PositionSource {
 /// with.
 pub const POSITION_CHANNEL_UNSOURCED: &str = "position-channel-unsourced";
 
+/// The fixed word a clip position channel that has a value but no column in
+/// the emitted `SV_Position` element is refused with.
+///
+/// Provenance and the store pass are two readings of the same export: a row
+/// that says the program supplies a channel, beside a signature that gives it
+/// no column, would claim a value the DXIL never writes (the host would read
+/// the channel as 0, clipping every vertex). The channel is a named refusal,
+/// never a silent skip and never a stored `0.0`.
+pub const POSITION_CHANNEL_UNSTORED: &str = "position-channel-unstored";
+
 /// Everything one vertex translation says about its clip position: the
 /// per-channel tags beside the facts a receiver cannot read back out of the
 /// DXIL (ADR-111).
@@ -446,6 +456,11 @@ struct Lower<'a> {
     position_sources: [PositionSource; 4],
     position_fill_one: u8,
     has_position: bool,
+    /// Where each `exp pos1`/`exp pos2` channel stores, by the console's flat
+    /// distance order, after [`distance_columns`] omitted the unwritten
+    /// elements: the emitted element and column, or `usize::MAX` for a
+    /// distance the console declares but no export enables.
+    distance_columns: Vec<(usize, u8)>,
     /// The program reads the vertex id (the vertexless draws' only input).
     reads_vertex_id: bool,
     /// The program's own signature declares a fetched (`ISG1`) attribute:
@@ -798,6 +813,70 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
         .collect()
 }
 
+/// Drop clip and cull distance elements no export writes, and keep the
+/// element and column each `exp pos1`/`exp pos2` channel stores to.
+///
+/// The console's signature declares the distance array its clipper may use
+/// (`PA_CL_VS_OUT_CNTL`), not the distances this program exports. A host
+/// given an element no instruction writes reads a distance of 0 there, which
+/// clips every vertex, so such an element is omitted from the emitted
+/// signature (and with it from `OSG1` and `PSV0`) instead of being declared.
+/// A kept element declares only the columns through the last one written.
+///
+/// The returned list is indexed by the console's flat distance order: `pos1`'s
+/// channels 0-3, then `pos2`'s. Each entry is the emitted element and column,
+/// or `usize::MAX` where no export enables the distance.
+fn distance_columns(outputs: &mut Vec<SigElement>, exports: &[Export]) -> Vec<(usize, u8)> {
+    let mut dists: Vec<usize> = (0..outputs.len())
+        .filter(|&i| matches!(outputs[i].kind, 6 | 7))
+        .collect();
+    dists.sort_by_key(|&i| (outputs[i].kind, outputs[i].index));
+    let flat: Vec<(usize, u8)> = dists
+        .iter()
+        .flat_map(|&i| (0..outputs[i].cols).map(move |c| (i, c)))
+        .collect();
+    // Channels past the distances the console declares are ones the clipper
+    // does not enable, so they name no column.
+    let mut enabled = vec![false; flat.len()];
+    for e in exports {
+        if let Target::Position(n @ 1..=2) = e.target {
+            for (ch, value) in e.values.iter().enumerate() {
+                if value.is_some()
+                    && let Some(on) = enabled.get_mut(usize::from(n - 1) * 4 + ch)
+                {
+                    *on = true;
+                }
+            }
+        }
+    }
+    let mut kept = Vec::with_capacity(outputs.len());
+    let mut emitted = vec![usize::MAX; outputs.len()];
+    for (i, mut e) in std::mem::take(outputs).into_iter().enumerate() {
+        if matches!(e.kind, 6 | 7) {
+            let written: Vec<u8> = flat
+                .iter()
+                .enumerate()
+                .filter(|&(k, &(j, _))| j == i && enabled[k])
+                .map(|(_, &(_, c))| c)
+                .collect();
+            // No export writes this element: omit it. (A written element with
+            // a hole below its last written column keeps the hole declared;
+            // `OSG1`'s unused-component byte marks it unwritten.)
+            let Some(last) = written.iter().copied().max() else {
+                continue;
+            };
+            e.cols = last + 1;
+        }
+        emitted[i] = kept.len();
+        kept.push(e);
+    }
+    *outputs = kept;
+    flat.iter()
+        .enumerate()
+        .map(|(k, &(i, c))| (if enabled[k] { emitted[i] } else { usize::MAX }, c))
+        .collect()
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -1104,6 +1183,11 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::new()
         };
+        // A clip or cull distance element no export writes is omitted from
+        // the emitted signature: a host handed one reads an unwritten
+        // distance as 0, which clips every vertex. The console's own
+        // declaration stays untouched; only the emitted elements change.
+        let distances = distance_columns(&mut s.outputs, &x.io.exports);
         // A group that is one console wave proves its first-lane reads
         // group-uniform the same way the barriers above do, so a loop on
         // one runs alike in both host halves and values may pass between
@@ -1167,6 +1251,7 @@ impl<'a> Lower<'a> {
             position_sources: [PositionSource::Unsourced; 4],
             position_fill_one: 0,
             has_position: false,
+            distance_columns: distances,
             reads_vertex_id: false,
             reads_stage_in,
             waterfall_compares: x.res.waterfall.compares.iter().copied().collect(),
@@ -11383,6 +11468,50 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The clip position element and column channel `ch` of `e` stores to.
+    ///
+    /// A channel inside the emitted element's columns is stored there. A
+    /// channel past them can still be stored when the input assembler fills
+    /// it: the fill is D3D's own `0.0`/`1.0` (`a two-component position
+    /// reaches clip space as `(x, y, 0, 1)`), not a console value, so the
+    /// emitted element is widened to declare its column. A channel with a
+    /// value the program computes while the console's signature declares
+    /// fewer components is refused ([`POSITION_CHANNEL_UNSTORED`]): storing
+    /// it would claim a channel the console's own signature does not declare,
+    /// and dropping it would leave the provenance row claiming a value the
+    /// DXIL never writes.
+    fn position_channel(&mut self, e: &Export, ch: u8) -> Result<(usize, u8), Why> {
+        let id = self
+            .s
+            .outputs
+            .iter()
+            .position(|o| o.kind == 3)
+            .ok_or(POSITION_CHANNEL_UNSTORED)?;
+        let (row, col, cols) = (
+            self.s.outputs[id].row,
+            self.s.outputs[id].col,
+            self.s.outputs[id].cols,
+        );
+        if ch >= col && ch < col + cols {
+            return Ok((id, ch - col));
+        }
+        let value = e.values[usize::from(ch)].ok_or(POSITION_CHANNEL_UNSTORED)?;
+        let fill = matches!(
+            self.io_provenance.get(&value),
+            Some(&(PositionSource::Default, _))
+        );
+        // Widening must not claim another element's columns: a register row
+        // carries the elements' masks side by side (`mesh_pack` packs rows).
+        let free = !self.s.outputs.iter().enumerate().any(|(j, o)| {
+            j != id && o.row == row && o.col < ch + 1 && col < o.col + o.cols
+        });
+        if fill && free && ch >= col && ch < 4 {
+            self.s.outputs[id].cols = ch + 1 - col;
+            return Ok((id, ch - col));
+        }
+        Err(POSITION_CHANNEL_UNSTORED)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -11419,15 +11548,28 @@ impl<'a> Lower<'a> {
         if !self.s.pixel && !mesh && e.target == Target::Position(0) {
             self.note_position(&e)?;
         }
+        // (output element, channel) per exported channel; per-primitive
+        // outputs are elements of `prims`.
+        let mut stores = Vec::new();
+        // The clip position's own stores, planned before `param_row` and the
+        // `outputs` borrow: `position_channel` may widen the emitted element
+        // for a fill, and refuses a channel with a value but no column
+        // (`position-channel-unstored`) rather than leaving it out.
+        if !self.s.pixel && e.target == Target::Position(0) {
+            for ch in 0..4u8 {
+                let Some(value) = e.values[usize::from(ch)] else {
+                    continue;
+                };
+                let (id, col) = self.position_channel(&e, ch)?;
+                stores.push((id, col, value, None));
+            }
+        }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
             // (usage "position"): its row is the one no other entry names.
             Usage::Other(0) if mesh => self.unnamed_row(),
             _ => Some(row),
         };
-        // (output element, channel) per exported channel; per-primitive
-        // outputs are elements of `prims`.
-        let mut stores = Vec::new();
         let primitive = matches!(e.target, Target::PrimitiveParam { .. });
         let outputs = if primitive {
             &self.s.prims
@@ -11436,7 +11578,10 @@ impl<'a> Lower<'a> {
         };
         let by_kind = |kind: u8| outputs.iter().position(|o| o.kind == kind);
         // 16-bit vertex outputs: the halves each dword carries, as (output
-        // element, channel, high half) per channel.
+        // element, channel, high half) per channel. A clip position never
+        // takes this branch: its element is a system value, not a parameter,
+        // and its channels are planned above (`position_channel`), so the
+        // named refusal there covers the channels a half store would skip.
         let halves = match e.target {
             Target::Param { usage, row } => {
                 param_row(usage, row).and_then(|r| self.half_outputs.get(&r).map(|&h| (r, h)))
@@ -11480,7 +11625,7 @@ impl<'a> Lower<'a> {
                     .iter()
                     .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
                     .map(|id| (id, ch)),
-                Target::Position(0) => by_kind(3).map(|id| (id, ch)),
+                Target::Position(0) => None,
                 Target::Depth => match ch {
                     0 => by_kind(17)
                         .or(by_kind(18))
@@ -11520,18 +11665,16 @@ impl<'a> Lower<'a> {
                     if outputs.iter().any(|o| matches!(o.kind, 4 | 5)) {
                         return Err("render-target or viewport index exports");
                     }
-                    let mut dists: Vec<usize> = (0..outputs.len())
-                        .filter(|&i| matches!(outputs[i].kind, 6 | 7))
-                        .collect();
-                    dists.sort_by_key(|&i| (outputs[i].kind, outputs[i].index));
-                    let flat: Vec<(usize, u8)> = dists
-                        .iter()
-                        .flat_map(|&i| (0..outputs[i].cols).map(move |c| (i, c)))
-                        .collect();
-                    // Channels past the distances the signature declares are
-                    // ones the clipper does not enable (`PA_CL_VS_OUT_CNTL`).
+                    // The console's flat order, fixed before `distance_columns`
+                    // omitted the elements no export writes. Channels past the
+                    // distances the signature declares are ones the clipper
+                    // does not enable (`PA_CL_VS_OUT_CNTL`); `usize::MAX` is a
+                    // distance no instruction writes, whose element the emitted
+                    // signature therefore does not declare.
                     let k = usize::from(n - 1) * 4 + usize::from(ch);
-                    flat.get(k).copied()
+                    self.distance_columns
+                        .get(k)
+                        .and_then(|&(id, col)| (id != usize::MAX).then_some((id, col)))
                 }
                 Target::Position(_) => return Err("clip, cull or point-size exports"),
                 Target::Primitive => return Err("a primitive export"),
