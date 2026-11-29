@@ -2117,9 +2117,25 @@ impl DirectMetalTransport {
             state: state_ptr,
             fence,
         };
+        // ADR-104: `note_commit` moves this function's only `ObjcObject`
+        // reference into `state.in_flight`, and the completion handler releases
+        // it the moment the GPU finishes. A traced submission waits *after*
+        // `commit`, so the wait needs its own reference: on a fast GPU the
+        // handler can otherwise drop the last reference and deallocate the
+        // `MTLCommandBuffer` (with the condition variable `waitUntilCompleted`
+        // blocks on) before the wait reaches it, which makes `_pthread_cond_wait`
+        // spin on a freed mutex at 100% CPU forever. The guard is dropped after
+        // the wait returns, never before.
+        let _wait_guard = if trace_wait {
+            retain_object(command_buffer_raw)
+        } else {
+            None
+        };
         // SAFETY: `command_buffer_raw` is a live retained committed-to-be
-        // `MTLCommandBuffer`; the stack literal is valid for this call because
-        // `addCompletedHandler:` copies it; `commit` starts execution.
+        // `MTLCommandBuffer`; `_wait_guard` holds an independent reference for
+        // the whole call, so it cannot be deallocated here; the stack literal is
+        // valid for this call because `addCompletedHandler:` copies it;
+        // `commit` starts execution.
         unsafe {
             objc::msg_send_void_1(
                 command_buffer_raw,
@@ -2129,9 +2145,10 @@ impl DirectMetalTransport {
             objc::msg_send_void_0(command_buffer_raw, objc::sel(c"commit"));
         }
         if trace_wait {
-            // ADR-053, opt-in only: the first rendered pass of a traced
+            // ADR-053/ADR-104, opt-in only: the first rendered pass of a traced
             // submission is read back, so its command buffer must complete
-            // first. At most MAX_TRACED_PASSES submissions pay this cost.
+            // first. `_wait_guard` is what keeps that buffer alive across the
+            // wait. At most MAX_TRACED_PASSES submissions pay this cost.
             unsafe { objc::msg_send_void_0(command_buffer_raw, objc::sel(c"waitUntilCompleted")) };
         }
         Ok(())
