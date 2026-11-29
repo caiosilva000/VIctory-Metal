@@ -70,6 +70,59 @@
 //!
 //! A state blob without this chunk decodes exactly as before and sets no
 //! vertex descriptor.
+//!
+//! # The authoritative input contract
+//!
+//! Three different sources describe one draw's vertex input, and only two of
+//! them are authoritative:
+//!
+//! * **The guest's `D3D12_INPUT_LAYOUT_DESC`** — element order, `Format`,
+//!   `AlignedByteOffset`, `InputSlot`, `InputSlotClass` and
+//!   `InstanceDataStepRate` — is authoritative for *which bytes each attribute
+//!   reads and how a slot advances*. It is the only source that carries the
+//!   attribute offsets, and this module never invents one: the version 2 chunk
+//!   decodes the guest's offsets verbatim, and the signature-only fallback
+//!   packs its own offsets in signature order.
+//! * **The vertex buffer view bound at draw time** (`StrideInBytes`) is
+//!   authoritative for the *pitch of the stream that is actually bound*. It is
+//!   per draw, not per pipeline: a title may bind the same pipeline over
+//!   several buffers with different strides, and D3D12 accepts any stride at
+//!   least as wide as the declared elements.
+//! * **The stride the guest declared when the pipeline state was built** is
+//!   *advisory*. A title may build a pipeline before binding any vertex buffer,
+//!   so the converter records its "most recent" `IASetVertexBuffers` stride for
+//!   the slot. That value describes some other draw's buffer whenever the
+//!   pipeline is built in a different order.
+//!
+//! Metal fixes a buffer layout's `stride` at pipeline creation, so the
+//! descriptor can only express one of those strides. This module therefore
+//! enforces two invariants and publishes one guard:
+//!
+//! 1. **No attribute lies past its slot's stride.** [`VertexLayout::from_attributes`],
+//!    [`VertexLayout::from_attributes_and_slots`] and every decode refuse a
+//!    layout whose `offset + format.byte_size()` exceeds the slot stride with
+//!    [`VertexLayoutError::AttributePastStride`], whose message ends in the
+//!    fixed word `attribute-past-stride`. A descriptor Metal would accept but
+//!    that fetches attribute bytes from the *next* element is never installed.
+//! 2. **A draw's bound stride must equal the descriptor's stride.**
+//!    [`VertexLayout::check_bound_strides`] compares the two and refuses with
+//!    the fixed word `vertex-input-stride-mismatch`. The guard is a pure
+//!    function so the draw path can call it with the wire's strides; it is not
+//!    called from this module because the binding site owns them.
+//!
+//! A stride disagreement cannot be repaired by re-deriving the descriptor: a
+//! wider declared stride and a narrower bound stream are both legal D3D12, and
+//! Metal cannot re-pitch a pipeline. Refusing the draw is therefore the only
+//! correct behaviour, and it is what the guard expresses.
+//!
+//! # The reserved argument-buffer slot
+//!
+//! The converter's top-level argument buffer always occupies Metal vertex
+//! buffer index [`ARGUMENT_BUFFER_VERTEX_SLOT`] for a stage that declares any
+//! parameter, so a guest vertex stream bound at that index is overwritten
+//! before the draw. [`refuse_vertex_slot_collision`] names that contradiction
+//! with the fixed word `vertex-input-slot-collides-argument-buffer` and counts
+//! every refusal it returns in [`vertex_slot_collision_refusals`].
 
 use victory_shader::{Container, FourCC};
 
@@ -86,6 +139,26 @@ const ELEMENT_MASK: usize = 24;
 pub const MAX_VERTEX_ATTRIBUTES: usize = 31;
 /// Largest vertex buffer index a Metal vertex descriptor accepts.
 const MAX_VERTEX_BUFFERS: usize = 31;
+
+/// Metal vertex-buffer index the converter's top-level argument buffer
+/// occupies for a stage that declares any reflected parameter.
+///
+/// Mirrors [`crate::macos::bindings::TOP_LEVEL_ARGUMENT_BUFFER_INDEX`]: the
+/// converted function takes `air.indirect_buffer … air.location_index 2`, so a
+/// guest vertex stream bound at this index is overwritten by the stage's
+/// argument buffer before the draw records.
+pub const ARGUMENT_BUFFER_VERTEX_SLOT: u8 = 2;
+
+/// Fixed refusal word: an attribute reads past its slot's stride.
+pub const VERTEX_INPUT_ATTRIBUTE_PAST_STRIDE: &str = "attribute-past-stride";
+/// Fixed refusal word: a draw's bound stream stride is not the stride the
+/// pipeline's `MTLVertexDescriptor` installs.
+pub const VERTEX_INPUT_STRIDE_MISMATCH: &str = "vertex-input-stride-mismatch";
+/// Fixed refusal word: a descriptor slot is never bound by the draw.
+pub const VERTEX_INPUT_SLOT_UNBOUND: &str = "vertex-input-slot-unbound";
+/// Fixed refusal word: a guest vertex stream occupies the slot the converter's
+/// top-level argument buffer uses.
+pub const VERTEX_INPUT_ARGUMENT_BUFFER_COLLISION: &str = "vertex-input-slot-collides-argument-buffer";
 
 /// Magic that starts the vertex-layout chunk appended to a state blob.
 pub const VERTEX_LAYOUT_MAGIC: [u8; 4] = *b"VMVD";
@@ -379,6 +452,20 @@ pub enum VertexLayoutError {
     ZeroStepRate(u8),
     /// A chunk carries a step-function byte this host does not know.
     UnknownStepFunction(u8),
+    /// An attribute's last byte lies past its slot's stride, so Metal would
+    /// fetch it from the next element.
+    AttributePastStride {
+        /// Metal attribute index.
+        index: u8,
+        /// Metal vertex buffer index the attribute reads.
+        buffer: u8,
+        /// Byte offset inside the vertex buffer.
+        offset: u32,
+        /// Bytes the attribute's format occupies.
+        size: u32,
+        /// The slot's stride.
+        stride: u32,
+    },
     /// A chunk has bytes after its declared attributes (and slots).
     TrailingBytes,
 }
@@ -459,12 +546,96 @@ impl std::fmt::Display for VertexLayoutError {
             Self::UnknownStepFunction(code) => {
                 write!(f, "vertex step function code {code} is unsupported")
             }
+            Self::AttributePastStride {
+                index,
+                buffer,
+                offset,
+                size,
+                stride,
+            } => write!(
+                f,
+                "vertex attribute {index} reads {size} bytes at offset {offset} in vertex buffer \
+                 {buffer}, past its {stride}-byte stride ({VERTEX_INPUT_ATTRIBUTE_PAST_STRIDE})"
+            ),
             Self::TrailingBytes => f.write_str("the vertex layout chunk has trailing bytes"),
         }
     }
 }
 
 impl std::error::Error for VertexLayoutError {}
+
+/// Why a layout cannot be bound to one draw's vertex streams.
+///
+/// Each variant carries the numbers that produced it and a fixed word, so a
+/// producer can count the class of refusal without parsing a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VertexInputRefusal {
+    /// The pipeline's descriptor installs `declared` bytes per element while
+    /// the draw binds a stream with `bound` bytes per element.
+    StrideMismatch {
+        /// Metal vertex buffer index.
+        buffer: u8,
+        /// Stride the descriptor installs.
+        declared: u32,
+        /// Stride of the stream the draw binds.
+        bound: u32,
+    },
+    /// The descriptor reads a slot the draw never binds.
+    SlotUnbound {
+        /// Metal vertex buffer index.
+        buffer: u8,
+    },
+    /// A guest vertex stream occupies the converter's argument-buffer slot.
+    ArgumentBufferCollision {
+        /// The reserved Metal vertex buffer index.
+        buffer: u8,
+    },
+}
+
+impl VertexInputRefusal {
+    /// The fixed word this refusal publishes.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::StrideMismatch { .. } => VERTEX_INPUT_STRIDE_MISMATCH,
+            Self::SlotUnbound { .. } => VERTEX_INPUT_SLOT_UNBOUND,
+            Self::ArgumentBufferCollision { .. } => VERTEX_INPUT_ARGUMENT_BUFFER_COLLISION,
+        }
+    }
+}
+
+impl std::fmt::Display for VertexInputRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StrideMismatch {
+                buffer,
+                declared,
+                bound,
+            } => write!(
+                f,
+                "vertex buffer {buffer} is installed with stride {declared} but the draw binds \
+                 stride {bound} ({VERTEX_INPUT_STRIDE_MISMATCH})"
+            ),
+            Self::SlotUnbound { buffer } => write!(
+                f,
+                "vertex buffer {buffer} is described but never bound ({VERTEX_INPUT_SLOT_UNBOUND})"
+            ),
+            Self::ArgumentBufferCollision { buffer } => write!(
+                f,
+                "vertex buffer {buffer} is the converter's top-level argument buffer index \
+                 ({VERTEX_INPUT_ARGUMENT_BUFFER_COLLISION})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VertexInputRefusal {}
+
+/// A refusal reaches the wire as its fixed word, never as a sentence.
+impl From<VertexInputRefusal> for crate::transport::MetalError {
+    fn from(refusal: VertexInputRefusal) -> Self {
+        crate::transport::MetalError::InvalidArg(refusal.word())
+    }
+}
 
 impl VertexLayout {
     /// An empty layout: the vertex function needs no vertex descriptor.
@@ -510,6 +681,46 @@ impl VertexLayout {
     /// Whether this layout has no attributes.
     pub fn is_empty(&self) -> bool {
         self.attributes.is_empty()
+    }
+
+    /// The smallest stride one slot's declared attributes fit in: the aligned
+    /// end of its furthest attribute.
+    ///
+    /// A slot whose installed stride is larger than this pads every element; a
+    /// slot whose installed stride is smaller than this cannot exist (every
+    /// construction refuses it), so the descriptor never places an attribute
+    /// past the stride it installs.
+    pub fn packed_stride_for(&self, buffer: u8) -> Option<u32> {
+        packed_stride(&self.attributes, buffer)
+    }
+
+    /// Refuses a draw whose bound stream strides are not the strides this
+    /// layout's descriptor installs.
+    ///
+    /// `bound` is each bound slot's `(buffer index, StrideInBytes)` in wire
+    /// order. Metal fetches element `n` of a slot at `base + n * stride`, so a
+    /// descriptor stride that differs from the bound stream's stride reads
+    /// every element after the first at the wrong byte: the fetch is silently
+    /// corrupt, never refused by Metal. This guard is the refusal.
+    pub fn check_bound_strides(&self, bound: &[(u8, u32)]) -> Result<(), VertexInputRefusal> {
+        for slot in &self.slots {
+            match bound.iter().find(|(index, _)| *index == slot.buffer_index) {
+                Some((_, stride)) if *stride == slot.stride => {}
+                Some((_, stride)) => {
+                    return Err(VertexInputRefusal::StrideMismatch {
+                        buffer: slot.buffer_index,
+                        declared: slot.stride,
+                        bound: *stride,
+                    });
+                }
+                None => {
+                    return Err(VertexInputRefusal::SlotUnbound {
+                        buffer: slot.buffer_index,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Appends this layout's wire chunk to an existing `state` blob.
@@ -818,6 +1029,40 @@ impl VertexLayout {
     }
 }
 
+/// Every refusal [`refuse_vertex_slot_collision`] has returned.
+static VERTEX_SLOT_COLLISION_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Refuses a draw that binds a guest vertex stream over a reserved slot.
+///
+/// `bound` is every vertex-buffer index the draw binds; `reserved` is every
+/// index a stage's converted top-level argument buffer occupies (normally
+/// `[ARGUMENT_BUFFER_VERTEX_SLOT]` for a stage that declares a parameter). The
+/// two cannot both own one index: the host binds the argument buffer after the
+/// guest streams, so the guest's data is gone before the draw records.
+///
+/// Every refusal this function returns is counted in
+/// [`vertex_slot_collision_refusals`], so a caller cannot forget to count it.
+pub fn refuse_vertex_slot_collision(
+    bound: &[u8],
+    reserved: &[u8],
+) -> Result<(), VertexInputRefusal> {
+    for slot in bound {
+        if reserved.contains(slot) {
+            VERTEX_SLOT_COLLISION_REFUSALS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(VertexInputRefusal::ArgumentBufferCollision { buffer: *slot });
+        }
+    }
+    Ok(())
+}
+
+/// How many draws this process refused because a guest vertex stream occupied
+/// a reserved argument-buffer slot.
+pub fn vertex_slot_collision_refusals() -> u64 {
+    VERTEX_SLOT_COLLISION_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Derives one per-vertex slot per distinct attribute buffer, taking the
 /// first attribute's stride. Validation refuses a later disagreement.
 fn slots_from_attributes(attributes: &[VertexAttribute]) -> Vec<VertexSlot> {
@@ -916,6 +1161,20 @@ fn validate(
             });
         }
         attribute.stride = slot.stride;
+        // A descriptor may not place an attribute past the stride it installs:
+        // Metal would fetch those bytes from the next element instead of
+        // refusing, so the layout must fail closed here.
+        let size = attribute.format.byte_size();
+        let end = attribute.offset.saturating_add(size);
+        if end > slot.stride {
+            return Err(VertexLayoutError::AttributePastStride {
+                index: attribute.index,
+                buffer: attribute.buffer_index,
+                offset: attribute.offset,
+                size,
+                stride: slot.stride,
+            });
+        }
     }
     attributes.sort_by_key(|attribute| attribute.index);
     slots.sort_by_key(|slot| slot.buffer_index);
@@ -1315,18 +1574,18 @@ mod tests {
                 .unwrap()
                 .code(),
         );
-        encoded.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        encoded.extend_from_slice(&0x0000_1234u32.to_le_bytes());
         encoded.push(3);
-        encoded.extend_from_slice(&0x0000_0100u32.to_le_bytes());
+        encoded.extend_from_slice(&0x0000_2000u32.to_le_bytes());
         let layout = VertexLayout::decode(&encoded).unwrap();
         assert_eq!(
             layout.attributes(),
             &[VertexAttribute {
                 index: 7,
                 format: VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap(),
-                offset: 0x1234_5678,
+                offset: 0x1234,
                 buffer_index: 3,
-                stride: 0x100,
+                stride: 0x2000,
             }]
         );
         // Version 1's meaning survives: one per-vertex buffer, rate 1.
@@ -1334,7 +1593,7 @@ mod tests {
             layout.slots(),
             &[VertexSlot {
                 buffer_index: 3,
-                stride: 0x100,
+                stride: 0x2000,
                 step_function: VertexStepFunction::PerVertex,
                 step_rate: 1,
             }]
@@ -1562,8 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_indices_slots_and_bounds_are_refused_by_name() {
-        let attribute = |index: u8, buffer: u8| VertexAttribute {
+    fn duplicate_indices_slots_and_bounds_are_refused_by_name() {        let attribute = |index: u8, buffer: u8| VertexAttribute {
             index,
             format: float_format(2),
             offset: 0,
@@ -1601,5 +1859,189 @@ mod tests {
                 .unwrap_err(),
             VertexLayoutError::BadCount(1)
         );
+    }
+
+    fn unorm8x4() -> VertexFormat {
+        VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap()
+    }
+
+    fn slot(buffer: u8, stride: u32) -> VertexSlot {
+        VertexSlot {
+            buffer_index: buffer,
+            stride,
+            step_function: VertexStepFunction::PerVertex,
+            step_rate: 1,
+        }
+    }
+
+    /// The shape the boot's two indexed pipelines declare: two `R8G8B8A8_UNORM`
+    /// attributes, then one `R32G32_FLOAT`, all in slot 0 with a declared
+    /// 24-byte stride pushed into every attribute.
+    fn two_unorm_attributes_layout(uv_offset: u32) -> VertexLayout {
+        VertexLayout::from_attributes_and_slots(
+            vec![
+                VertexAttribute {
+                    index: 11,
+                    format: unorm8x4(),
+                    offset: 0,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+                VertexAttribute {
+                    index: 12,
+                    format: unorm8x4(),
+                    offset: 4,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+                VertexAttribute {
+                    index: 13,
+                    format: float_format(2),
+                    offset: uv_offset,
+                    buffer_index: 0,
+                    stride: 24,
+                },
+            ],
+            vec![slot(0, 24)],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_attribute_past_its_stride_is_refused_by_name() {
+        // `float2` at offset 20 needs bytes 20..=27, but the slot advances 24.
+        let error = VertexLayout::from_attributes_and_slots(
+            vec![VertexAttribute {
+                index: 11,
+                format: float_format(2),
+                offset: 20,
+                buffer_index: 0,
+                stride: 24,
+            }],
+            vec![slot(0, 24)],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            VertexLayoutError::AttributePastStride {
+                index: 11,
+                buffer: 0,
+                offset: 20,
+                size: 8,
+                stride: 24,
+            }
+        );
+        let text = error.to_string();
+        assert!(text.contains(VERTEX_INPUT_ATTRIBUTE_PAST_STRIDE), "{text}");
+        assert!(text.contains("offset 20") && text.contains("24-byte"), "{text}");
+
+        // The same contradiction in a wire chunk is refused at decode, so a
+        // descriptor that fetches from the next element is never installed.
+        let good = VertexLayout::from_attributes_and_slots(
+            vec![VertexAttribute {
+                index: 11,
+                format: float_format(2),
+                offset: 8,
+                buffer_index: 0,
+                stride: 24,
+            }],
+            vec![slot(0, 24)],
+        )
+        .unwrap();
+        let mut encoded = good.encode();
+        // The attribute's offset is at +2 inside its 11-byte block.
+        encoded[VERTEX_LAYOUT_HEADER_LEN + 2..VERTEX_LAYOUT_HEADER_LEN + 6]
+            .copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(
+            VertexLayout::decode(&encoded).unwrap_err(),
+            VertexLayoutError::AttributePastStride {
+                index: 11,
+                buffer: 0,
+                offset: 20,
+                size: 8,
+                stride: 24,
+            }
+        );
+    }
+
+    #[test]
+    fn the_declared_stride_is_checked_against_the_bound_stream_stride() {
+        // Both orderings of the third attribute pack inside the declared 24.
+        for uv_offset in [8, 16] {
+            let layout = two_unorm_attributes_layout(uv_offset);
+            assert_eq!(
+                layout.packed_stride_for(0),
+                Some(if uv_offset == 8 { 16 } else { 24 }),
+                "uv offset {uv_offset}"
+            );
+            assert_eq!(layout.check_bound_strides(&[(0, 24)]), Ok(()));
+            // A 16-byte stream under a 24-byte descriptor fetches vertex n at
+            // 24n, so the refusal does not depend on which offsets the guest
+            // declared beyond packing inside the stride.
+            assert_eq!(
+                layout.check_bound_strides(&[(0, 16)]),
+                Err(VertexInputRefusal::StrideMismatch {
+                    buffer: 0,
+                    declared: 24,
+                    bound: 16,
+                })
+            );
+        }
+        let layout = two_unorm_attributes_layout(8);
+        assert_eq!(
+            layout
+                .check_bound_strides(&[(0, 16)])
+                .unwrap_err()
+                .word(),
+            VERTEX_INPUT_STRIDE_MISMATCH
+        );
+        assert_eq!(
+            layout.check_bound_strides(&[]),
+            Err(VertexInputRefusal::SlotUnbound { buffer: 0 })
+        );
+        assert_eq!(
+            VertexInputRefusal::SlotUnbound { buffer: 0 }.word(),
+            VERTEX_INPUT_SLOT_UNBOUND
+        );
+    }
+
+    #[test]
+    fn a_refusal_reaches_the_wire_as_its_fixed_word() {
+        let error: crate::transport::MetalError = VertexInputRefusal::StrideMismatch {
+            buffer: 0,
+            declared: 24,
+            bound: 16,
+        }
+        .into();
+        match error {
+            crate::transport::MetalError::InvalidArg(word) => {
+                assert_eq!(word, VERTEX_INPUT_STRIDE_MISMATCH);
+            }
+            other => panic!("a refusal must reach the wire as its fixed word: {other}"),
+        }
+    }
+
+    #[test]
+    fn the_argument_buffer_slot_is_reserved_and_counted() {
+        assert_eq!(
+            usize::from(ARGUMENT_BUFFER_VERTEX_SLOT),
+            crate::macos::bindings::TOP_LEVEL_ARGUMENT_BUFFER_INDEX
+        );
+        let before = vertex_slot_collision_refusals();
+        assert_eq!(
+            refuse_vertex_slot_collision(&[0, ARGUMENT_BUFFER_VERTEX_SLOT], &[ARGUMENT_BUFFER_VERTEX_SLOT]),
+            Err(VertexInputRefusal::ArgumentBufferCollision { buffer: 2 })
+        );
+        assert_eq!(vertex_slot_collision_refusals(), before + 1);
+        assert_eq!(
+            VertexInputRefusal::ArgumentBufferCollision { buffer: 2 }.word(),
+            VERTEX_INPUT_ARGUMENT_BUFFER_COLLISION
+        );
+        // A layout whose streams avoid the reserved slot binds cleanly.
+        assert_eq!(
+            refuse_vertex_slot_collision(&[0, 1, 3], &[ARGUMENT_BUFFER_VERTEX_SLOT]),
+            Ok(())
+        );
+        assert_eq!(vertex_slot_collision_refusals(), before + 1);
     }
 }
