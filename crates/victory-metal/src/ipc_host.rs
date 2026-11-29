@@ -2706,6 +2706,19 @@ impl<E: BatchExecutor> IpcHost<E> {
         crate::macos::trace::draw_probe_member()
     }
 
+    /// Cycle 31: the bounded per-pipeline fragment-probe member.
+    ///
+    /// The peer of [`Self::draw_probe_fields`] for the colour link: one row per
+    /// drawing pipeline naming the blend/write/format state its draws were
+    /// encoded with, the guest's declared blend factors, the decoded numeric
+    /// colour of the bound vertex stream and the fragment stage's own inputs.
+    /// Every value that no producer measured is `null` with a reason word, so a
+    /// boot can never read an unmeasured field as a zero. Reading it never arms
+    /// the tracer, never reads a guest buffer and never waits on a submission.
+    pub fn fragment_probe_fields(&self) -> String {
+        crate::macos::trace::fragment_probe_member()
+    }
+
     /// Cycle 28: the bounded per-pipeline verdict aggregate.
     ///
     /// The counterpart of [`Self::draw_probe_fields`] for the one-number
