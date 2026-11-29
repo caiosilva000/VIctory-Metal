@@ -4970,26 +4970,44 @@ fn note_indexed_draw_probe(
             },
         );
     }
+    if report.stride_mismatch {
+        draw_probe::note_stride_mismatch(pipeline_id, report.declared_stride, report.wire_stride);
+    }
     note_vertex_decode(report);
 
-    // Root buffer views this draw binds, and how many hold a non-zero byte.
+    // Root buffer views this draw binds, and how many hold a non-zero byte in
+    // the range the view itself names. Reading the allocation's first bytes
+    // would measure memory the view does not name: a view suballocated tens of
+    // megabytes in reports zeros that say nothing about it.
     let mut bound_views = 0u32;
     let mut nonzero_views = 0u32;
     for binding in &pending.bindings {
-        if let PendingAbiBinding::RootView { resource, .. } = binding {
+        if let PendingAbiBinding::RootView {
+            resource, address, ..
+        } = binding
+        {
             bound_views = bound_views.saturating_add(1);
-            let readable = unsafe {
-                // SAFETY: `resource` is the live buffer the binding names;
-                // `length` is immutable.
-                objc::msg_send_usize_0(*resource, objc::sel(c"length"))
+            // SAFETY: `resource` is the live buffer the binding names;
+            // `length` and `gpuAddress` are immutable properties and create no
+            // GPU work.
+            let (length, base) = unsafe {
+                (
+                    objc::msg_send_usize_0(*resource, objc::sel(c"length")) as u64,
+                    objc::msg_send_u64_0(*resource, objc::sel(c"gpuAddress")),
+                )
             };
-            // Bounded at 4 KiB per root view, so a long frame cannot turn the
-            // probe into a scan of every bound allocation.
-            let scan = readable.min(4096);
-            if let Some(bytes) = copy_readable_bytes(*resource, 0, scan) {
-                if bytes.iter().any(|byte| *byte != 0) {
+            let offset = address.saturating_sub(base);
+            let Some((start, len)) = crate::macos::root_arguments::root_view_probe_window(
+                length, offset, 0,
+            ) else {
+                continue;
+            };
+            if let Some(bytes) = copy_readable_bytes(*resource, start, len) {
+                let prefix = crate::macos::root_arguments::nonzero_prefix(&bytes);
+                if prefix > 0 {
                     nonzero_views = nonzero_views.saturating_add(1);
                 }
+                draw_probe::note_root_view_prefix(pipeline_id, prefix);
             }
         }
     }

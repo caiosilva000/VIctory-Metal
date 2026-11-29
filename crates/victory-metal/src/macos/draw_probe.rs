@@ -171,6 +171,14 @@ pub struct PipelineProbe {
     pub nonzero_roots: Option<u32>,
     /// Blend/write/cull/viewport state.
     pub state: Option<DrawState>,
+    /// Traced draws whose descriptor stride contradicted the bound stream's.
+    pub stride_mismatch_draws: u64,
+    /// Stride the descriptor declared for the mismatching slot.
+    pub stride_declared: Option<u32>,
+    /// Stride the wire bound the same slot with.
+    pub stride_bound: Option<u32>,
+    /// Non-zero bytes in the probed window of the bound root view.
+    pub root_view_nonzero_bytes: Option<u32>,
 }
 
 impl PipelineProbe {
@@ -214,6 +222,19 @@ impl PipelineProbe {
         if other.state.is_some() {
             self.state = other.state;
         }
+        self.stride_mismatch_draws = self
+            .stride_mismatch_draws
+            .saturating_add(other.stride_mismatch_draws);
+        if other.stride_declared.is_some() {
+            self.stride_declared = other.stride_declared;
+            self.stride_bound = other.stride_bound;
+        }
+        if let Some(count) = other.root_view_nonzero_bytes {
+            self.root_view_nonzero_bytes = Some(
+                self.root_view_nonzero_bytes
+                    .map_or(count, |seen| seen.max(count)),
+            );
+        }
     }
 
     fn json_members(&self) -> String {
@@ -244,6 +265,17 @@ impl PipelineProbe {
             out.push_str(&format!(
                 ",\"root_views\":{{\"bound\":{bound},\"nonzero\":{nonzero}}}"
             ));
+        }
+        if self.stride_mismatch_draws > 0 {
+            out.push_str(&format!(
+                ",\"stride_mismatch_draws\":{},\"stride_declared\":{},\"stride_bound\":{}",
+                self.stride_mismatch_draws,
+                self.stride_declared.map_or("null".to_string(), |value| value.to_string()),
+                self.stride_bound.map_or("null".to_string(), |value| value.to_string())
+            ));
+        }
+        if let Some(count) = self.root_view_nonzero_bytes {
+            out.push_str(&format!(",\"root_view_nonzero_bytes\":{count}"));
         }
         if let Some(state) = self.state {
             out.push_str(&format!(
@@ -371,6 +403,25 @@ pub fn note_root_views(pipeline_id: u64, bound: u32, nonzero: u32) {
 /// Records the blend/write/cull/viewport state of one traced draw.
 pub fn note_draw_state(pipeline_id: u64, state: DrawState) {
     with_row(pipeline_id, |row| row.state = Some(state));
+}
+
+/// Records one traced draw whose descriptor stride contradicted the stream's.
+pub fn note_stride_mismatch(pipeline_id: u64, declared: u32, bound: u32) {
+    with_row(pipeline_id, |row| {
+        row.stride_mismatch_draws = row.stride_mismatch_draws.saturating_add(1);
+        row.stride_declared = Some(declared);
+        row.stride_bound = Some(bound);
+    });
+}
+
+/// Records the non-zero byte count of the window a bound root view names.
+pub fn note_root_view_prefix(pipeline_id: u64, nonzero_bytes: u32) {
+    with_row(pipeline_id, |row| {
+        row.root_view_nonzero_bytes = Some(
+            row.root_view_nonzero_bytes
+                .map_or(nonzero_bytes, |seen| seen.max(nonzero_bytes)),
+        );
+    });
 }
 
 /// The published row for one pipeline, if it was seen.
@@ -571,6 +622,26 @@ mod tests {
         assert!(json.contains("\"min\":[null,null,0.000000]"), "{json}");
         assert!(json.contains("\"max\":[1.000000,null,0.000000]"), "{json}");
         assert!(!json.contains("NaN") && !json.contains("inf"), "{json}");
+    }
+
+    #[test]
+    fn a_stride_mismatch_and_a_root_view_prefix_are_published() {
+        reset();
+        note_stride_mismatch(6, 24, 16);
+        note_stride_mismatch(6, 24, 16);
+        note_root_view_prefix(6, 18);
+        note_root_view_prefix(6, 4);
+        let row = pipeline(6).expect("row");
+        assert_eq!(row.stride_mismatch_draws, 2);
+        assert_eq!(row.stride_declared, Some(24));
+        assert_eq!(row.stride_bound, Some(16));
+        assert_eq!(row.root_view_nonzero_bytes, Some(18));
+        let json = json_fields();
+        assert!(
+            json.contains("\"stride_mismatch_draws\":2,\"stride_declared\":24,\"stride_bound\":16"),
+            "{json}"
+        );
+        assert!(json.contains("\"root_view_nonzero_bytes\":18"), "{json}");
     }
 
     #[test]
