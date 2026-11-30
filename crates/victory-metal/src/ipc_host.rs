@@ -4688,11 +4688,14 @@ impl<E: BatchExecutor> IpcHost<E> {
             });
         let cache_hits = pool.stats().cache_hits.saturating_sub(before.cache_hits);
 
-        if let Some((stage, error)) = request
+        if let Some((index, stage, error)) = request
             .stages
             .iter()
             .zip(&results)
-            .find_map(|(stage, result)| result.as_ref().err().map(|error| (stage, error)))
+            .enumerate()
+            .find_map(|(index, (stage, result))| {
+                result.as_ref().err().map(|error| (index, stage, error))
+            })
         {
             // The worker's own bounded reason, when it is short enough for
             // telemetry, is the only way a boot can say WHY a converter died.
@@ -4700,6 +4703,29 @@ impl<E: BatchExecutor> IpcHost<E> {
                 .worker_stderr_for_telemetry()
                 .map(|stderr| format!(": {stderr}"))
                 .unwrap_or_default();
+            // Live diagnosis: the 200-character telemetry line keeps the
+            // converter's class but cuts the symbol list that makes a refusal
+            // actionable. With the opt-in flag the whole path-scrubbed stderr
+            // (already bounded by the pool's own 4 KiB retain) goes to the host
+            // log; unset leaves the log byte-for-byte unchanged.
+            if crate::compiler_pool::full_reason_requested() {
+                let full = crate::compiler_pool::full_failure_reason(error);
+                eprintln!(
+                    "victory-metal-host: converter stderr stage={} detail={full}",
+                    pipeline_stage_label(stage.stage)
+                );
+            }
+            // A refusal is only actionable if its bytes can be replayed. The
+            // opt-in dump writes the exact DXIL module the converter refused to
+            // a caller-provided directory outside the repository; it is bounded
+            // and deduplicated by job id, never enabled by default, and those
+            // bytes must never be committed.
+            if let Some(dir) = std::env::var_os(DUMP_REFUSED_DXIL_ENV)
+                && let Some(module) = dxil.get(index)
+            {
+                let job = stage_job_id(stage.stage, &stage.entry, module);
+                dump_refused_module(std::path::Path::new(&dir), stage.stage, job, module);
+            }
             let reason = format!(
                 "{} stage translation failed: {}{detail}",
                 pipeline_stage_label(stage.stage),
@@ -5233,6 +5259,43 @@ fn stage_kind_index(stage: u8) -> Option<usize> {
         PIPELINE_STAGE_COMPUTE => 4,
         _ => return None,
     })
+}
+
+/// Environment variable naming a directory for refused DXIL modules.
+///
+/// Opt-in live diagnosis only: a refused module cannot be replayed unless its
+/// bytes were kept, and the converter's reason alone (a class) does not say
+/// which construct failed. Bounded by [`REFUSED_DXIL_DUMP_MAX`] files and
+/// deduplicated by job id. The bytes are a shader dump: they belong outside the
+/// repository and are never committed.
+pub const DUMP_REFUSED_DXIL_ENV: &str = "VICTORY_DUMP_REFUSED_DXIL";
+
+/// Refused modules one process writes, regardless of the directory's contents.
+const REFUSED_DXIL_DUMP_MAX: u64 = 64;
+
+/// Writes one refused module as `<stage>-<job id>.dxil` when bounds allow.
+///
+/// Failures are ignored: a diagnostic must never change the refusal it is
+/// describing.
+fn dump_refused_module(dir: &std::path::Path, stage: u8, job: u64, module: &[u8]) {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    if WRITTEN.load(Ordering::Relaxed) >= REFUSED_DXIL_DUMP_MAX {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("stage{stage}-{job:016x}.dxil"));
+    if path.exists() {
+        return;
+    }
+    if std::fs::write(&path, module).is_ok() {
+        WRITTEN.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "victory-metal-host: refused dxil stage={stage} job={job:016x} bytes={}",
+            module.len()
+        );
+    }
 }
 
 /// A stable, non-proprietary category for a pool failure.

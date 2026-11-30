@@ -1666,7 +1666,7 @@ fn bounded_legacy_failure(error: &PoolError) -> String {
 }
 
 /// Whether [`FULL_REASON_ENV`] asks for the untruncated legacy reason.
-fn full_reason_requested() -> bool {
+pub(crate) fn full_reason_requested() -> bool {
     std::env::var_os(FULL_REASON_ENV)
         .is_some_and(|value| !value.is_empty() && value != std::ffi::OsStr::new("0"))
 }
@@ -1679,6 +1679,17 @@ fn full_reason_requested() -> bool {
 /// to worker stderr), and marked `[truncated]` only if that bound cut it.
 fn full_legacy_reason(enabled: bool, legacy: &str) -> Option<String> {
     enabled.then(|| escape_worker_stderr(legacy.as_bytes(), false))
+}
+
+/// The whole path-scrubbed legacy failure for one pool error.
+///
+/// Unlike [`CompilerPool::worker_stderr_for_telemetry`] this is not shortened
+/// for a one-line telemetry field: it is the live-diagnosis view (bounded by
+/// [`MAX_WORKER_STDERR_BYTES`]) that names the converter's own symbols. Callers
+/// that print it must gate it on [`full_reason_requested`], so a default run's
+/// log stays byte-for-byte unchanged.
+pub fn full_failure_reason(error: &PoolError) -> String {
+    full_legacy_reason(true, &bounded_legacy_failure(error)).unwrap_or_default()
 }
 
 /// Characters the legacy half of [`combined_fallback_reason`] keeps verbatim

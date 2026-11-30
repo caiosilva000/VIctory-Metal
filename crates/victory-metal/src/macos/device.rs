@@ -16356,7 +16356,7 @@ fn prepare_v3(
     commands: &[CommandV3],
     plan: &[crate::macos::render::Segment],
     root_plan: Option<&RootParameterPlan>,
-) -> Result<Vec<PreparedSegment>, PrepareAbort> {
+) -> Result<(Vec<PreparedSegment>, HashMap<(usize, usize), ObjcObject>), PrepareAbort> {
     let passes: Vec<&BeginRenderPass> = commands
         .iter()
         .filter_map(|command| match command {
@@ -16419,7 +16419,10 @@ fn prepare_v3(
             )),
         }
     }
-    Ok(prepared)
+    // The prepared passes carry raw `MTLTexture` pointers, and a twin view is
+    // owned by this map. The caller must keep it alive until the segments are
+    // encoded; dropping it here released every view before the encoders ran.
+    Ok((prepared, color_views))
 }
 
 impl DirectMetalTransport {
@@ -17222,7 +17225,9 @@ impl DirectMetalTransport {
         }
 
         UNKNOWN_HANDLE_ID.store(0, std::sync::atomic::Ordering::Relaxed);
-        let prepared = match prepare_v3(
+        // `twin_views` must outlive `encode_v3_segments`: the prepared passes
+        // hold raw pointers into these retained view objects.
+        let (prepared, _twin_views) = match prepare_v3(
             &mut state,
             self,
             allocations,
