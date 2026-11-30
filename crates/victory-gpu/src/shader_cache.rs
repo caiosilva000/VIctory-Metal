@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{
     HostShader, PositionRow, PositionSource, StaticSampler, StatsSource, StatsUnavailable,
-    TranslatedShader, TranslationStats, UserData,
+    TranslatedShader, TranslationStats, UserData, ZeroStubClass, ZeroStubCounts,
 };
 use victory_shader::{HwStage, RootType};
 
@@ -305,8 +305,8 @@ impl<F: Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync> Converter for T
         // translation; the payload's own shape is versioned here, because
         // version 2 appends the clip position's provenance record (ADR-111),
         // version 3 the translation's own statistics and their seam (task
-        // C32), and an older entry would decode without them.
-        3
+        // C32), and version 4 the zero-stub class breakdown (task C37).
+        4
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -413,6 +413,33 @@ fn root_type(code: u32) -> RootType {
 /// same eight stages, so one index names either.
 const STATS_STAGES: [&str; 8] = ["ls", "hs", "es", "gs", "vs", "ps", "ms", "cs"];
 
+/// The zero-stub classes in the order their record codes use: the same four
+/// [`ZeroStubCounts`] fields, in [`ZeroStubClass::ALL`]'s order.
+const ZERO_STUB_CLASSES: [ZeroStubClass; 4] = [
+    ZeroStubClass::UserData,
+    ZeroStubClass::Descriptor,
+    ZeroStubClass::TitleMemory,
+    ZeroStubClass::ConstantTable,
+];
+
+/// The bounded reason vocabulary a zero stub states (keep in step with
+/// `stats::zero_stub` and `stats::user_data_stub` in `victory-shader`). The
+/// entry stores the reason's text; a reason outside this table is not turned
+/// into a fabricated `&'static str` — the exact class count is kept and only
+/// the reason text is left unstated.
+const ZERO_STUB_REASONS: [&str; 5] = [
+    "no_layout",
+    "untracked",
+    "heap_dword",
+    "uncovered_dword",
+    "root_descriptor",
+];
+
+/// Marks the trailing zero-stub class section (task C37): the counts by class
+/// and the bounded reasons. A version 3 entry ends before it and decodes with
+/// its total and no class, never a guessed one.
+const ZERO_STUB_MAGIC: &[u8; 4] = b"ZSC1";
+
 /// Every [`StatsUnavailable`] class, so the entry can carry one by index.
 const UNAVAILABLE: [StatsUnavailable; 5] = [
     StatsUnavailable::NotAContainer,
@@ -447,6 +474,17 @@ fn source_from(code: u32) -> Option<StatsSource> {
 /// Little-endian words and length-prefixed lists; a refusal is its
 /// reason's text.
 fn encode(translation: &Result<CachedShader, String>) -> Vec<u8> {
+    encode_record(translation, true)
+}
+
+/// The version 3 record: the same bytes without the zero-stub class section.
+/// Test-only, so the decode of an entry written before task C37 is exercised.
+#[cfg(test)]
+fn encode_version_3(translation: &Result<CachedShader, String>) -> Vec<u8> {
+    encode_record(translation, false)
+}
+
+fn encode_record(translation: &Result<CachedShader, String>, classes: bool) -> Vec<u8> {
     let shader = match translation {
         Ok(shader) => shader,
         Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
@@ -588,6 +626,33 @@ fn encode(translation: &Result<CachedShader, String>) -> Vec<u8> {
                     out.extend_from_slice(why.as_bytes());
                 }
                 None => word(&mut out, 0),
+            }
+            // Task C37: the zero-stub breakdown the row prints travels with
+            // the entry, so a hit names the class a fresh translation named.
+            // The totals above are the exact sum of these counts; a reason is
+            // its bounded text.
+            if classes {
+                out.extend_from_slice(ZERO_STUB_MAGIC);
+                let counts = stats.zero_stub_classes;
+                for count in [
+                    counts.user_data,
+                    counts.descriptor,
+                    counts.title_memory,
+                    counts.constant_table,
+                ] {
+                    word(&mut out, count as u32);
+                }
+                word(&mut out, stats.zero_stub_reasons.len() as u32);
+                for (class, reason, count) in &stats.zero_stub_reasons {
+                    let class = ZERO_STUB_CLASSES
+                        .iter()
+                        .position(|known| known == class)
+                        .map_or(0xff, |index| index as u8);
+                    out.push(class);
+                    word(&mut out, reason.len() as u32);
+                    out.extend_from_slice(reason.as_bytes());
+                    word(&mut out, *count as u32);
+                }
             }
         }
         Err(why) => {
@@ -734,6 +799,48 @@ fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
                 0 => None,
                 len => Some(String::from_utf8(r.take(len)?.to_vec()).ok()?),
             };
+            // Task C37: the trailing zero-stub breakdown. A version 3 entry
+            // ends here: it recorded the total only, so its classes stay
+            // unstated (`zclass=unknown`) rather than fabricated. Any other
+            // trailing bytes must be this section; a damaged or unknown one
+            // is refused and the container translated again.
+            let (zero_stub_classes, zero_stub_reasons) = if r.0.is_empty() {
+                (ZeroStubCounts::default(), Vec::new())
+            } else {
+                if r.take(4)? != ZERO_STUB_MAGIC {
+                    return None;
+                }
+                let mut counts = [0u32; 4];
+                for count in &mut counts {
+                    *count = r.word()?;
+                }
+                let [user_data, descriptor, title_memory, constant_table] =
+                    counts.map(|n| n as usize);
+                let n = r.word()? as usize;
+                let mut reasons = Vec::with_capacity(n.min(256));
+                for _ in 0..n {
+                    let class = *ZERO_STUB_CLASSES
+                        .get(usize::from(*r.take(1)?.first()?))?;
+                    let len = r.word()? as usize;
+                    let text = std::str::from_utf8(r.take(len)?).ok()?;
+                    let count = r.word()? as usize;
+                    // A reason the translator no longer states leaves the
+                    // class count exact and the reason unstated; it is never
+                    // mapped to a different reason.
+                    if let Some(reason) = ZERO_STUB_REASONS.iter().find(|known| **known == text) {
+                        reasons.push((class, *reason, count));
+                    }
+                }
+                (
+                    ZeroStubCounts {
+                        user_data,
+                        descriptor,
+                        title_memory,
+                        constant_table,
+                    },
+                    reasons,
+                )
+            };
             Ok(TranslationStats {
                 stage,
                 instruction_count,
@@ -757,10 +864,8 @@ fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
                 reads_sgpr_mask,
                 clip_eval,
                 clip_eval_blocker,
-                // The cache predates the class breakdown: a row read back
-                // says `zclass=unknown` rather than a fabricated zero.
-                zero_stub_classes: victory_shader::emit::ZeroStubCounts::default(),
-                zero_stub_reasons: Vec::new(),
+                zero_stub_classes,
+                zero_stub_reasons,
             })
         }
         _ => return None,
@@ -858,6 +963,151 @@ mod tests {
                 ..TranslationStats::default()
             }),
         }
+    }
+
+    /// A pixel translation whose zero-stub read is classified, as the emit
+    /// path hands one over (task C37): one uncovered user-data dword and two
+    /// untracked descriptors.
+    fn zero_stub_stats() -> TranslationStats {
+        TranslationStats {
+            stage: Some("ps"),
+            instruction_count: 12,
+            zero_stub_reads: 3,
+            zero_stub_classes: ZeroStubCounts {
+                user_data: 1,
+                descriptor: 2,
+                ..ZeroStubCounts::default()
+            },
+            zero_stub_reasons: vec![
+                (ZeroStubClass::Descriptor, "untracked", 2),
+                (ZeroStubClass::UserData, "uncovered_dword", 1),
+            ],
+            reads_texture_count: 1,
+            ..TranslationStats::default()
+        }
+    }
+
+    fn zero_stub_shader() -> TranslatedShader {
+        TranslatedShader {
+            host: shader(),
+            position_row: None,
+            source: StatsSource::Emit,
+            stats: Ok(zero_stub_stats()),
+        }
+    }
+
+    /// The offset of the trailing class section in an encoded record.
+    fn class_section_at(bytes: &[u8]) -> usize {
+        bytes
+            .windows(4)
+            .rposition(|window| window == ZERO_STUB_MAGIC.as_slice())
+            .expect("the record carries the class section")
+    }
+
+    /// Task C37: a zero-stub class and its reasons survive the entry. A warm
+    /// pipeline names the site freely, never `zclass=unknown`; the decoded
+    /// statistics equal the fresh translation's, not a reduced default.
+    #[test]
+    fn a_cached_translation_names_every_zero_stub_class_a_fresh_one_does() {
+        let fresh = zero_stub_shader();
+        let bytes = encode(&Ok(fresh.clone()));
+        let decoded = decode(&bytes)
+            .expect("the entry decodes")
+            .expect("a translation");
+        assert_eq!(decoded.stats, fresh.stats, "the statistics come back whole");
+        let stats = decoded.stats.as_ref().expect("they decode");
+        assert_eq!(
+            stats.zero_stub_classes,
+            ZeroStubCounts {
+                user_data: 1,
+                descriptor: 2,
+                ..ZeroStubCounts::default()
+            }
+        );
+        assert_eq!(
+            stats.zero_stub_reasons,
+            [
+                (ZeroStubClass::Descriptor, "untracked", 2),
+                (ZeroStubClass::UserData, "uncovered_dword", 1),
+            ]
+        );
+        let line = decoded.stage_line();
+        assert!(line.contains("zds=2:untracked"), "{line}");
+        assert!(line.contains("zud=1:uncovered_dword"), "{line}");
+        assert!(!line.contains("zclass=unknown"), "{line}");
+        assert_eq!(line, fresh.stage_line(), "the rendered row is identical");
+    }
+
+    /// Task C37: an entry written by the previous format (no class section)
+    /// still decodes, but states no class: its total is kept and the row says
+    /// `zclass=unknown`, never a fabricated or wrong class.
+    #[test]
+    fn a_version_3_entry_states_no_class_instead_of_guessing_one() {
+        let bytes = encode_version_3(&Ok(zero_stub_shader()));
+        let decoded = decode(&bytes)
+            .expect("a version 3 entry still decodes")
+            .expect("a translation");
+        let stats = decoded.stats.as_ref().expect("the statistics stay");
+        assert_eq!(stats.zero_stub_reads, 3, "the total was recorded");
+        assert_eq!(
+            stats.zero_stub_classes,
+            ZeroStubCounts::default(),
+            "no class was recorded, so none is claimed"
+        );
+        assert!(stats.zero_stub_reasons.is_empty(), "no reason was recorded");
+        let line = decoded.stage_line();
+        assert!(line.contains("zclass=unknown"), "{line}");
+        for tag in ["zud=", "zds=", "ztm=", "zct="] {
+            assert!(!line.contains(tag), "a class it did not record: {line}");
+        }
+    }
+
+    /// Task C37: a damaged or unknown trailing section is refused, so the
+    /// entry is translated again rather than mis-read as another class.
+    #[test]
+    fn a_damaged_class_section_is_refused() {
+        let mut bytes = encode(&Ok(zero_stub_shader()));
+        let at = class_section_at(&bytes);
+        bytes[at] = b'X';
+        assert_eq!(decode(&bytes), None, "an unknown section is refused");
+
+        let bytes = encode(&Ok(zero_stub_shader()));
+        let at = class_section_at(&bytes);
+        assert_eq!(
+            decode(&bytes[..at + 4]),
+            None,
+            "a section without its counts is refused"
+        );
+    }
+
+    /// Task C37: a reason outside the translator's bounded vocabulary is not
+    /// mapped to a different one; the exact class count stays.
+    #[test]
+    fn an_unrecognised_reason_leaves_the_class_count_exact() {
+        let mut bytes = encode(&Ok(zero_stub_shader()));
+        let at = class_section_at(&bytes);
+        let reason = b"untracked";
+        let offset = bytes[at..]
+            .windows(reason.len())
+            .position(|window| window == reason.as_slice())
+            .expect("the reason is stored")
+            + at;
+        bytes[offset..offset + reason.len()].copy_from_slice(b"mystery__");
+
+        let decoded = decode(&bytes)
+            .expect("the entry decodes")
+            .expect("a translation");
+        let stats = decoded.stats.as_ref().expect("the statistics stay");
+        assert_eq!(stats.zero_stub_classes.descriptor, 2, "the count is exact");
+        assert_eq!(
+            stats.zero_stub_reasons,
+            [(ZeroStubClass::UserData, "uncovered_dword", 1)],
+            "only the unknown reason is left unstated"
+        );
+        let line = decoded.stage_line();
+        assert!(line.contains("zds=2"), "{line}");
+        assert!(!line.contains("mystery"), "never a fabricated reason: {line}");
+        assert!(!line.contains("zclass=unknown"), "the class is still named: {line}");
     }
 
     #[test]
