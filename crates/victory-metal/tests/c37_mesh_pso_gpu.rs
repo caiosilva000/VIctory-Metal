@@ -5,14 +5,29 @@
 //! Z-prepass has no fragment stage. The pipeline is built through
 //! [`DirectMetalTransport::register_mesh_pipeline_msl_depth_only`], whose
 //! `MTLMeshRenderPipelineDescriptor` has the mesh function, **no fragment
-//! function and no colour attachment**. It is drawn through a depth-only
-//! render pass (`draw_mesh_depth_only`). The draw is then proved by a colour
-//! pass that depth-tests a full-screen triangle at `z = 0.75` against the same
-//! depth texture: inside the mesh triangle the depth was written to `0.5`, so
-//! the cover triangle is rejected and the pixel keeps the clear colour; outside
-//! it the depth is still `1.0`, so the cover paints white. That is a depth
-//! read-back through the only Metal-observable path (a depth texture cannot be
-//! blitted to a buffer).
+//! function and no colour attachment**. It is drawn through the live v3 path:
+//! a `BeginRenderPass` with zero colour attachments and one depth attachment
+//! (cleared to `1.0`, stored) plus `SetMeshPipeline`/`DispatchMesh`. The draw is
+//! then proved by reading the depth plane back
+//! ([`DirectMetalTransport::read_render_target_bytes`]): the mesh's 32 covered
+//! texels hold exactly `0.5` and the remaining 224 keep the pass's `1.0`
+//! clear, so the pass cleared, the mesh rasterized and the depth write landed.
+//!
+//! This case is also the regression for the depth-write defect it found. A
+//! mesh pipeline that declares a depth attachment builds its `MTLDepthStencilState`
+//! from `new_less_depth_state`, which records itself as the host's *invented*
+//! `Less` default; the bind path deliberately suppresses an invented state
+//! unless a wire depth state asked for one, so the mesh draw ran with Metal's
+//! encoder default (compare `Always`, no writes) and wrote no depth. The
+//! graphics constructor re-classifies its own `Less` default as explicit; the
+//! mesh builder did not. It now does (macos::mesh::build), and this assertion
+//! fails without it (measured: centre texel `1.0` instead of `0.5`). The other
+//! three candidates were measured and excluded: an explicit wire
+//! `SetDepthStencilState(Less, write)` made the same draw write `0.5` before the
+//! fix (so the pass, its render area and its store action were always fine), a
+//! 4-thread mesh threadgroup behaves identically (so the threadgroup geometry is
+//! not it), and a graphics pipeline with an explicit `LessEqual` state writes
+//! into the same depth-only pass shape (so only the carried state differed).
 //!
 //! Case 2 — **`SRC1_*` blend factors.** A pipeline whose blend state names
 //! `SRC1_COLOR`/`INV_SRC1_COLOR` used to compile only when the fragment stage
@@ -59,8 +74,12 @@ const GENERATION: u32 = 1;
 
 /// Mesh shader: one thread writes one centred triangle at depth `0.5`.
 ///
-/// `max_vertices = 3`, `max_primitives = 1`. Clip-space y is up, so the
-/// triangle covers the middle of the target on either readback orientation.
+/// `max_vertices = 3`, `max_primitives = 1`. The NDC corners
+/// `(-0.5,-0.5) (0.5,-0.5) (0,0.5)` cover the centre of the target but not its
+/// corners, so "inside the mesh triangle" and "outside it" are both
+/// meaningful. The apex is at the top centre because a symmetric triangle puts
+/// the target centre exactly on its hypotenuse, which the top-left raster rule
+/// may then leave unwritten.
 const DEPTH_MESH_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -74,38 +93,17 @@ struct C37MeshOut {
         uint tid [[thread_index_in_threadgroup]]) {
     if (tid == 0) {
         C37MeshOut v;
-        v.position = float4(-1.0, -1.0, 0.5, 1.0);
+        v.position = float4(-0.5, -0.5, 0.5, 1.0);
         out.set_vertex(0, v);
-        v.position = float4(3.0, -1.0, 0.5, 1.0);
+        v.position = float4(0.5, -0.5, 0.5, 1.0);
         out.set_vertex(1, v);
-        v.position = float4(-1.0, 3.0, 0.5, 1.0);
+        v.position = float4(0.0, 0.5, 0.5, 1.0);
         out.set_vertex(2, v);
         out.set_index(0, 0);
         out.set_index(1, 1);
         out.set_index(2, 2);
         out.set_primitive_count(1);
     }
-}
-"#;
-
-/// Colour pass that depth-tests a full-screen triangle at `z = 0.75`.
-const DEPTH_COVER_MSL: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
-
-struct C37CoverOut {
-    float4 position [[position]];
-};
-
-vertex C37CoverOut c37_cover_vertex(uint vid [[vertex_id]]) {
-    float2 corners[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
-    C37CoverOut out;
-    out.position = float4(corners[vid], 0.75, 1.0);
-    return out;
-}
-
-fragment float4 c37_cover_fragment() {
-    return float4(1.0, 1.0, 1.0, 1.0);
 }
 "#;
 
@@ -164,10 +162,6 @@ fn full_scissor() -> ScissorRect {
     }
 }
 
-fn pixel_at(pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
-    pixels[(y * EDGE + x) as usize]
-}
-
 fn submit(
     transport: &DirectMetalTransport,
     sequence: u32,
@@ -211,6 +205,11 @@ fn c37_depth_only_mesh_and_src1_blend_pipelines_build_and_draw() {
     let transport = DirectMetalTransport::new().expect("an M4 Max Metal device must open");
 
     // ---------------------------------------------------------------- case 1
+    //
+    // The depth-only pass is the *live* v3 path: zero colour attachments, one
+    // depth attachment that clears to 1.0 and stores, one mesh pipeline with
+    // no fragment function and no colour attachment, one DispatchMesh. The
+    // pass/pipeline compatibility check must accept the pair.
     let depth_target = transport
         .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32Float)
         .expect("the depth target is created");
@@ -224,93 +223,88 @@ fn c37_depth_only_mesh_and_src1_blend_pipelines_build_and_draw() {
             "a pixel-less mesh pipeline must register: no fragment function, no colour \
              attachment, depth only",
         );
-    transport
-        .draw_mesh_depth_only(mesh, depth_id, [1, 1, 1])
-        .expect("the depth-only mesh draw is encoded and completes");
-
-    let cover_pipeline = GraphicsPipeline::compile_mrt(
-        &transport,
-        DEPTH_COVER_MSL,
-        "c37_cover_vertex",
-        "c37_cover_fragment",
-        &[PixelFormat::Rgba8Unorm],
-        Some(PixelFormat::Depth32Float),
-    )
-    .expect("the depth-cover pipeline compiles");
-    let cover = transport
-        .register_graphics_pipeline_state(cover_pipeline)
-        .expect("the depth-cover pipeline registers");
-    let color_target = transport
-        .create_render_target_2d(EDGE, EDGE, PixelFormat::Rgba8Unorm)
-        .expect("the colour target is created");
-    let color_id = transport
-        .register_render_target(&color_target)
-        .expect("the colour target registers")
-        .0;
     submit(
         &transport,
         1,
         vec![
             CommandV3::BeginRenderPass(BeginRenderPass {
-                colors: vec![color_attachment(color_id, [0.0, 0.0, 0.0, 1.0])],
-                // Load the depth the mesh pass wrote: no clear, so the cover
-                // triangle tests against it.
+                colors: Vec::new(),
                 depth_stencil: Some(DepthStencilAttachment {
                     allocation_id: depth_id.0,
                     generation: GENERATION,
                     mip_level: 0,
                     slice: 0,
-                    depth_load: LoadOp::Load,
+                    depth_load: LoadOp::Clear,
                     depth_store: StoreOp::Store,
-                    clear_depth: 0.0,
+                    clear_depth: 1.0,
                     stencil_load: LoadOp::DontCare,
                     stencil_store: StoreOp::DontCare,
                     clear_stencil: 0,
                 }),
             }),
-            CommandV3::SetGraphicsPipeline(PipelineRef {
-                pipeline_id: cover.0,
+            CommandV3::SetMeshPipeline(PipelineRef {
+                pipeline_id: mesh.0,
             }),
-            CommandV3::SetViewport(full_viewport()),
-            CommandV3::SetScissor(full_scissor()),
-            CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
-            CommandV3::Draw(DrawState {
-                vertex_count: 3,
-                instance_count: 1,
-                start_vertex: 0,
-                start_instance: 0,
+            CommandV3::DispatchMesh(victory_metal::wire::DispatchMesh {
+                pipeline_id: mesh.0,
+                group_counts: [1, 1, 1],
+                bindings: Vec::new(),
             }),
             CommandV3::EndRenderPass,
         ],
-        &[
-            (color_id, VmBufferId(color_id)),
-            (depth_id.0, VmBufferId(depth_id.0)),
-        ],
+        &[(depth_id.0, VmBufferId(depth_id.0))],
     );
-    let pixels = transport
-        .read_render_target_rgba8(&color_target)
-        .expect("the colour target reads back");
-    let centre = pixel_at(&pixels, EDGE / 2, EDGE / 2);
-    let corner = pixel_at(&pixels, 0, 0);
+
+    // Read the depth plane back directly (Depth32Float -> f32 little-endian).
+    // A depth texture cannot be blitted into a colour target, so this is the
+    // only read-back Metal exposes.
+    let bytes = transport
+        .read_render_target_bytes(&depth_target)
+        .expect("the depth plane reads back");
     assert_eq!(
-        corner,
-        [255, 255, 255, 255],
-        "outside the mesh triangle the cover paints white (depth was 1.0)"
+        bytes.len(),
+        EDGE as usize * EDGE as usize * 4,
+        "Depth32Float readback size"
+    );
+    let depth_at = |x: u32, y: u32| -> f32 {
+        let at = ((y * EDGE + x) as usize) * 4;
+        f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    let centre = depth_at(EDGE / 2, EDGE / 2);
+    let corner = depth_at(0, 0);
+    let written = bytes
+        .chunks_exact(4)
+        .filter(|texel| {
+            f32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]) == 0.5
+        })
+        .count();
+    let cleared = bytes
+        .chunks_exact(4)
+        .filter(|texel| {
+            f32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]) == 1.0
+        })
+        .count();
+    // The regression: this is 1.0 without the mesh builder's explicit depth
+    // state classification (see the module note), and the wire state is
+    // deliberately *not* sent here, so only the pipeline-carried state can
+    // produce it.
+    assert_eq!(
+        centre, 0.5,
+        "inside the mesh triangle the depth-only pass wrote the mesh's 0.5"
     );
     assert_eq!(
-        centre,
-        [0, 0, 0, 255],
-        "inside the mesh triangle the cover is depth-rejected (the mesh wrote 0.5)"
+        corner, 1.0,
+        "outside the mesh triangle the pass's 1.0 clear survives"
     );
-    let rejected = pixels.iter().filter(|pixel| **pixel == [0, 0, 0, 255]).count();
     assert!(
-        rejected > 0 && rejected < pixels.len(),
-        "the mesh triangle must cover a strict sub-region: {rejected}/{} pixels",
-        pixels.len()
+        written > 0 && written + cleared == EDGE as usize * EDGE as usize,
+        "the depth plane is only the mesh's 0.5 and the clear's 1.0: \
+         written={written} cleared={cleared}"
     );
     println!(
         "c37mesh verdict: case=depth-only-mesh pipeline={} validation=clean \
-         depth_written=0.5 cover_rejected_pixels={rejected}",
+         depth_written=0.5 written_texels={written} cleared_texels={cleared} \
+         centre={centre} corner={corner}",
         mesh.0
     );
 

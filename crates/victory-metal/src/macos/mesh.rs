@@ -911,10 +911,24 @@ fn build(
     }
 
     let depth_state = match spec.depth_format {
-        Some(_) => Some(
-            new_less_depth_state(transport)
-                .map_err(|error| MeshError::Create(error.to_string()))?,
-        ),
+        Some(_) => {
+            let state = new_less_depth_state(transport)
+                .map_err(|error| MeshError::Create(error.to_string()))?;
+            // `new_less_depth_state` records its hardcoded `Less` + write
+            // default as `Invented`, and the bind path suppresses an invented
+            // state unless a wire depth state asked for one. A mesh pipeline
+            // whose caller declared a depth attachment asked for it explicitly
+            // — a shadow map or a Z-prepass *must* compare and write depth —
+            // so re-classify it, exactly as the graphics pipeline constructor
+            // does. Without this the depth-only draw runs with Metal's encoder
+            // default (compare `Always`, no writes) and writes no depth at all,
+            // which the C37 GPU proof caught.
+            crate::macos::render::state_trace::note_depth_class(
+                state.as_raw(),
+                crate::macos::render::state_trace::DepthClass::Explicit,
+            );
+            Some(state)
+        }
         None => None,
     };
 

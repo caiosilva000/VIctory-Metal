@@ -454,16 +454,6 @@ pub(crate) unsafe fn msg_send_void_u8(target: Id, s: Sel, value: u8) {
     }
 }
 
-pub(crate) unsafe fn msg_send_void_f64(target: Id, s: Sel, value: f64) {
-    type Fn = unsafe extern "C" fn(Id, Sel, f64);
-    // SAFETY: Caller supplies a valid Objective-C receiver and selector taking a
-    // single `double` (for example `setClearDepth:` on a pass attachment).
-    unsafe {
-        let f: Fn = mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        f(target, s, value);
-    }
-}
-
 pub(crate) unsafe fn msg_send_set_buffer(enc: Id, buf: Id, offset: usize, index: usize) {
     type Fn = unsafe extern "C" fn(Id, Sel, Id, usize, usize);
     // SAFETY: Caller supplies a valid `MTLComputeCommandEncoder` and `MTLBuffer`.
