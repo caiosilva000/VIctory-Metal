@@ -1,18 +1,22 @@
 //! Persistent Metal pipeline binaries for the native host.
 //!
-//! Recording is **on by default** for the native host daemon (Cycle 48): the
-//! first clean boot snapshots the compiled pipelines it did not resolve from
-//! the archive and writes
+//! Recording is **opt-in** (`VICTORY_METAL_BINARY_ARCHIVE_RECORD=1`) as of
+//! Cycle 48: a fresh archive saves cleanly with the add-refusal handling below
+//! (8,192 entries, `add_failures=0`, 175 MB), but *loading* that archive on the
+//! next identical boot pushed 14,984 requests through a 38 s bind frame and
+//! ended in Metal's own descriptor-validation abort ("Blending is enabled for
+//! render target 2; however, the pixelformat MTLPixelFormatR8Uint ... is not
+//! blendable"). The default therefore stays off until that descriptor class and
+//! the archive size are fixed; when enabled, a clean boot snapshots the
+//! pipelines it did not resolve and writes
 //! `~/Library/Caches/victory-macos/cache/metal-pso-archive-v1.metallib` (or the
-//! path in `VICTORY_METAL_BINARY_ARCHIVE`) at shutdown; the next identical boot
-//! resolves those pipelines from it instead of compiling them.
-//!
-//! Two explicit opt-outs remain:
+//! path in `VICTORY_METAL_BINARY_ARCHIVE`) at shutdown.
 //!
 //! - `VICTORY_METAL_BINARY_ARCHIVE=none` disables the archive completely (it is
 //!   neither loaded nor recorded);
-//! - `VICTORY_METAL_BINARY_ARCHIVE_RECORD=0` (or `false`) opens the archive
-//!   read-only, so lookups still serve hits but nothing is appended or saved.
+//! - `VICTORY_METAL_BINARY_ARCHIVE_RECORD=1` opens the archive for appending;
+//!   without it the archive is read-only, so lookups still serve hits but
+//!   nothing is appended or saved.
 //!
 //! The default lives here, in the daemon's own `initialize`, rather than in the
 //! launcher, so every caller of the host binary gets the same behaviour. One
@@ -257,11 +261,11 @@ struct BinaryArchive {
 
 /// Whether the daemon appends compiled pipelines to the archive.
 ///
-/// Recording is the default (Cycle 48), so a clean boot produces a populated
-/// archive for the next one. Only an explicit `0`/`false` opts out; an unset or
-/// unrecognized value records.
+/// Recording is opt-in (Cycle 48 measurement: a populated archive is not yet
+/// safe to load - see the module doc). Any value other than `1` leaves the
+/// archive read-only.
 fn record_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    !value.is_some_and(|value| value == "0" || value == "false")
+    value.is_some_and(|value| value == "1")
 }
 
 impl BinaryArchive {
