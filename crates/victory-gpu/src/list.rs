@@ -683,6 +683,11 @@ pub(crate) mod census {
         /// The share table knows the range but it is not one contiguous
         /// shared allocation (the fragmented startup allocation).
         FragmentedXmem,
+        /// A page of the range belongs to a section with no share file. The
+        /// fixed "not one contiguous shared allocation" word is shared with
+        /// [`Self::FragmentedXmem`], but the fix is not: this page has no share
+        /// id to merge, rather than a page-index jump inside one file.
+        FragmentedForeignPage,
         /// The range is memory this backend committed (a heap it created, a
         /// title-mapped address) with no host-visible share backing.
         BackendCommitted,
@@ -729,9 +734,10 @@ pub(crate) mod census {
 
     impl UploadRefusal {
         /// Every name, in discriminant order.
-        pub(crate) const NAMES: [&'static str; 21] = [
+        pub(crate) const NAMES: [&'static str; 22] = [
             "no-xmem-backing",
             "fragmented-xmem",
+            "fragmented-foreign-page",
             "backend-committed",
             "range-not-shared",
             "no-resolver",
@@ -3809,20 +3815,36 @@ extern "system" fn copy_buffer_region(
             // Both ranges are resolved and registered before the copy is
             // recorded: a copy names share allocations, never guest addresses,
             // and a source or destination the host cannot map is refused by
-            // name (no silent skip, no D3DMetal fallback).
-            let (source, destination) = queue::register_copy_buffers(
-                (src_address as u64, src_size),
-                (dst_address as u64, dst_size),
-            )
-            .map_err(|error| {
-                registration_refusal(
-                    "CopyBufferRegion: a buffer is not registered with the host",
-                    error,
-                )
-            })?;
-            let src = crate::native_metal::producer::ResourceId::from_range(&source)?;
-            let dst = crate::native_metal::producer::ResourceId::from_range(&destination)?;
-            producer.copy_buffer(src, src_offset, dst, dst_offset, len)
+            // name (no silent skip, no D3DMetal fallback). The copy touches
+            // exactly `len` bytes at each offset, so that subrange is what is
+            // resolved; the wire keeps the exact in-allocation offset of each
+            // first byte, never the whole multi-chunk resource.
+            if len == 0 {
+                return producer.refuse(
+                    "CopyBufferRegion: zero bytes",
+                    Some(victory_metal::wire_v3::OP_COPY_BUFFER),
+                );
+            }
+            let (Some(src_region), Some(dst_region)) = (
+                queue::buffer_region(src_address as u64, src_size, src_offset, len),
+                queue::buffer_region(dst_address as u64, dst_size, dst_offset, len),
+            ) else {
+                return producer.refuse(
+                    "CopyBufferRegion: range outside its buffer",
+                    Some(victory_metal::wire_v3::OP_COPY_BUFFER),
+                );
+            };
+            let windows = queue::register_guest_windows(&[src_region, dst_region]).map_err(
+                |error| {
+                    registration_refusal(
+                        "CopyBufferRegion: a buffer is not registered with the host",
+                        error,
+                    )
+                },
+            )?;
+            let src = crate::native_metal::producer::ResourceId::from_range(&windows[0].range)?;
+            let dst = crate::native_metal::producer::ResourceId::from_range(&windows[1].range)?;
+            producer.copy_buffer(src, windows[0].offset, dst, windows[1].offset, len)
         }) {
             MetalRun::Forwarded => {
                 census::note_copy_bytes(len);
@@ -6242,13 +6264,25 @@ extern "system" fn execute_indirect(
                     Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
                 );
             };
-            if offset.checked_add(u64::from(max).saturating_mul(u64::from(stride))).is_none_or(|end| end > size)
-            {
+            // The command reads exactly `max * stride` argument bytes at
+            // `offset`: resolve that subrange, never the whole argument
+            // resource. A large multi-chunk allocation whose page table has a
+            // gap outside the touched bytes still resolves, and the wire keeps
+            // the exact in-allocation offset of the first argument record.
+            let Some(argument_region) =
+                crate::native_metal::queue::indirect_argument_region(
+                    address as u64,
+                    size,
+                    offset,
+                    max,
+                    stride,
+                )
+            else {
                 return producer.refuse(
                     "ExecuteIndirect: argument range outside its buffer",
                     Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
                 );
-            }
+            };
             let count_binding = if count.is_null() {
                 None
             } else {
@@ -6258,23 +6292,28 @@ extern "system" fn execute_indirect(
                         Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
                     );
                 };
-                if count_offset.checked_add(4).is_none_or(|end| end > count_size) {
+                let Some(count_region) = crate::native_metal::queue::indirect_count_region(
+                    counter as u64,
+                    count_size,
+                    count_offset,
+                ) else {
                     return producer.refuse(
                         "ExecuteIndirect: count outside its buffer",
                         Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
                     );
-                }
-                Some((counter as u64, count_size))
+                };
+                Some(count_region)
             };
-            // The argument buffer (and the optional count buffer) are guest
-            // buffers: resolve and register both, ascending by allocation id,
-            // before the indirect command names them. The wire carries share
-            // allocations, never guest addresses.
-            let mut buffers = vec![(address as u64, size)];
-            if let Some(counter) = count_binding {
-                buffers.push(counter);
+            // The argument subrange (and the optional 4-byte count subrange)
+            // are guest buffers: resolve and register both, ascending by
+            // allocation id, before the indirect command names them. The wire
+            // carries share allocations, never guest addresses, and the
+            // argument range is exactly the records the operation reads.
+            let mut subranges = vec![argument_region];
+            if let Some(count_region) = count_binding {
+                subranges.push(count_region);
             }
-            let mut resolved = crate::native_metal::queue::register_guest_buffers(&buffers)
+            let mut windows = crate::native_metal::queue::register_guest_windows(&subranges)
                 .map_err(|error| {
                     registration_refusal(
                         "ExecuteIndirect: a buffer is not registered with the host",
@@ -6284,20 +6323,21 @@ extern "system" fn execute_indirect(
             let count = match count_binding {
                 None => None,
                 Some(_) => {
-                    let counter = resolved.pop().expect("the count range was resolved");
-                    let counter = ResourceId::from_range(&counter)?;
+                    let counter_window = windows.pop().expect("the count window was resolved");
+                    let counter = ResourceId::from_range(&counter_window.range)?;
                     Some(IndirectCountBuffer {
                         allocation_id: counter.allocation_id,
                         generation: counter.generation,
-                        offset: count_offset,
+                        offset: counter_window.offset,
                     })
                 }
             };
-            let allocation = ResourceId::from_range(&resolved[0])?;
+            let argument_window = &windows[0];
+            let allocation = ResourceId::from_range(&argument_window.range)?;
             let arguments = IndirectArguments {
                 allocation_id: allocation.allocation_id,
                 generation: allocation.generation,
-                offset,
+                offset: argument_window.offset,
                 max_count: max,
                 count,
             };
