@@ -78,13 +78,16 @@
 //! * "zero stub" is a read of one of the load classes whose value the
 //!   translation cannot take from any resource: `Lower::inst` leaves it
 //!   `Val::Missing` (a root-signature dword no parameter holds,
-//!   `Lower::user_data_smem`; a descriptor heap's dword, `Lower::user`; an
-//!   untracked descriptor, `Lower::smem`). What the host's null view or absent
-//!   root constant supplies in that case is 0; see [`ZeroStubClass`] and
-//!   [`zero_stub`]. A user-data dword a constants block holds is resolved to
-//!   that parameter first and is a read, not a zero: the declaration the
-//!   layout states decides. The `s_getpc_b64` pair is **not** a stub: the
-//!   emission defines the program counter and the 0 above it.
+//!   `Lower::user_data_smem`; a heap descriptor whose words the program reads
+//!   as numbers, `Lower::view_addresses`; an untracked descriptor,
+//!   `Lower::smem`). What the host's null view or absent root constant
+//!   supplies in that case is 0; see [`ZeroStubClass`] and [`zero_stub`]. A
+//!   user-data dword a constants block or a heap base holds is resolved first
+//!   and is a read, not a zero: the declaration the layout states decides. A
+//!   sampler descriptor the sampling instruction resolves from a sampler-heap
+//!   load is a read too (the heap base's defined zero indexes the host's
+//!   directly indexed sampler heap). The `s_getpc_b64` pair is **not** a stub:
+//!   the emission defines the program counter and the 0 above it.
 //!
 //! # The clip-space evaluator
 //!
@@ -1062,17 +1065,21 @@ fn record(mnemonics: &mut Vec<(&'static str, usize)>, name: &'static str) {
 ///   address of a 32-bit layout: both are defined values, so neither is a
 ///   zero stub;
 /// * `s_load_dword*`/`s_buffer_load_dword*`: a dword no root parameter holds
-///   (`Lower::user_data_smem`), a parameter whose `Lower::user` has no value
-///   (a descriptor heap's literal 0), or a scalar address the tracker could
-///   not trace (`Lower::descriptor_data`'s refusals);
+///   (`Lower::user_data_smem`), or a scalar address the tracker could not
+///   trace (`Lower::descriptor_data`'s refusals). A root heap parameter's
+///   dword is its 32-bit heap base, which the host defines as 0 and indexes
+///   by descriptor, so it is a read; a descriptor load from the sampler heap
+///   that the sampling instruction resolves is a read too, and only one whose
+///   words the program reads as numbers is a zero;
 /// * `buffer_load_*`/`tbuffer_load_format_*`: `Lower::buffer` has no
 ///   descriptor for an untracked site.
 ///
 /// The user-data arm resolves each dword to the root parameter the layout says
-/// holds it *before* it answers, so a dword a constants block carries is a
-/// read, not a zero stub (`Lower::user` reads it). Only a dword no parameter
-/// holds, or one whose parameter is a descriptor heap or not an address, is a
-/// named zero.
+/// holds it *before* it answers, so a dword a constants block or a heap base
+/// supplies is a read, not a zero stub (`Lower::user` reads it, or returns the
+/// defined 0 of a heap base). Only a dword no parameter holds, a heap
+/// descriptor read as data, or a parameter that is not an address, is a named
+/// zero.
 fn zero_stub(
     inst: &Inst,
     site: resource::Site,
@@ -1116,10 +1123,23 @@ fn zero_stub(
                         // A resource-heap descriptor load is not a zero:
                         // `Lower::descriptor_data` resolves the descriptor
                         // (or its host view's address dwords) at the computed
-                        // heap index, so the value is real host data. A
-                        // sampler heap has no such data path and stays a stub.
+                        // heap index, so the value is real host data.
+                        //
+                        // A sampler descriptor the program takes from the
+                        // sampler heap is resolved the same way, by the
+                        // sampling instruction's own `Source`
+                        // (`Lower::handle` -> `heap_index`): the heap base is
+                        // the defined zero of the host's directly indexed
+                        // sampler heap, and the handle's index is
+                        // `(base + offset) >> 4`. The descriptor's words are
+                        // not read as data, so nothing is missing. A load no
+                        // `Role::Sampler` descriptor names still reads the
+                        // descriptor's words as numbers, which the host cannot
+                        // supply (`Lower::view_addresses` refuses a sampler
+                        // heap), and stays a named zero.
                         Some(p) if p.root == RootType::SamplerHeap => {
-                            Some((ZeroStubClass::ConstantTable, "heap_dword"))
+                            (!sampler_descriptor_at(ctx, site))
+                                .then_some((ZeroStubClass::ConstantTable, "heap_dword"))
                         }
                         Some(_) => None,
                         None => Some((ZeroStubClass::Descriptor, "untracked")),
@@ -1139,6 +1159,22 @@ fn zero_stub(
     }
 }
 
+/// Whether a `Role::Sampler` descriptor takes its words from the scalar load at
+/// `site`. The sampling instruction resolves that descriptor through
+/// `Lower::handle`, whose `heap_index` computes `(base + offset) >> 4` from the
+/// heap's defined-zero base, so the load's own result dwords are never read as
+/// data and the zero base is the intended value.
+fn sampler_descriptor_at(ctx: &Ctx<'_>, site: resource::Site) -> bool {
+    ctx.res.is_some_and(|res| {
+        res.descriptors.iter().any(|d| {
+            d.role == resource::Role::Sampler
+                && d.source.leaves().iter().any(
+                    |leaf| matches!(leaf, resource::Source::Loaded { load, .. } if *load == site),
+                )
+        })
+    })
+}
+
 /// A scalar read from the root signature's memory: `None` when every dword it
 /// loads is a root parameter `Lower::user` reads, otherwise the class and
 /// reason of the first dword that is not.
@@ -1146,9 +1182,11 @@ fn zero_stub(
 /// A `UserData` address only exists for a program whose layout spills user data
 /// through the pointer in user data 0-1 (`resource::Tracer::spill_loads`), so
 /// that program uses title memory and `Lower::user` reads a root descriptor's
-/// dword too. A constants block or a table always reads. A descriptor heap's
-/// dword is the literal 0 (`Lower::user`), and a dword no parameter covers is
-/// [`Lower::user_data_smem`]'s `Val::Missing`.
+/// dword too. A constants block or a table always reads. A heap root
+/// parameter's one dword is its 32-bit heap base, which the host defines as 0
+/// and indexes by descriptor (`Lower::user`; module notes, "The heap bases of
+/// dynamic resources are 0 and not listed"), so it is a read. A dword no
+/// parameter covers is [`Lower::user_data_smem`]'s `Val::Missing`.
 fn user_data_stub(
     inst: &Inst,
     address: &resource::Address,
@@ -1165,9 +1203,13 @@ fn user_data_stub(
         };
         match ctx.layout[param].root {
             RootType::Constants | RootType::Table | RootType::Descriptor => {}
-            RootType::ResourceHeap | RootType::SamplerHeap => {
-                return Some((ZeroStubClass::ConstantTable, "heap_dword"));
-            }
+            // The one dword a heap root parameter fills is its 32-bit heap
+            // address (`native`'s `ResourceHeap`/`SamplerHeap`: "The 32-bit
+            // address of the ... heap"). The host defines that base as 0 and
+            // indexes the heap by descriptor (`Lower::user`; module notes,
+            // "The heap bases of dynamic resources are 0 and not listed"), so
+            // the translated value is the intended one, not missing data.
+            RootType::ResourceHeap | RootType::SamplerHeap => {}
             _ => return Some((ZeroStubClass::UserData, "root_descriptor")),
         }
     }
@@ -1732,6 +1774,20 @@ mod tests {
     /// `0x30` pixel) with `code`. Structurally what a title's console
     /// container is before translation; synthetic words only.
     fn console_container(kind: u16, slot: usize, code: &[u32]) -> Vec<u8> {
+        console_container_with_layout(kind, slot, code, &[])
+    }
+
+    /// [`console_container`] with a root-signature layout in the program's
+    /// record (`RootParam`'s `root`, `table_offset_dwords`, `sgprs`,
+    /// `base_register`, `user_data`, `slot`). The table the layout entries
+    /// name is empty: a synthetic program reads no used resources, and the
+    /// lowering traces the loads the words themselves make.
+    fn console_container_with_layout(
+        kind: u16,
+        slot: usize,
+        code: &[u32],
+        layout: &[RootParam],
+    ) -> Vec<u8> {
         const SLOT_COUNT: u64 = 6;
         const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
         const RECORD_SIZE: u64 = 0x54;
@@ -1761,6 +1817,34 @@ mod tests {
         payload.extend_from_slice(&(8u32 | 31 << 20).to_le_bytes());
         payload.extend_from_slice(&[0; STAGE_DATA]);
         payload.extend_from_slice(&code);
+        if !layout.is_empty() {
+            // The record's root table (native.rs `RootParam`): root type,
+            // table offset, SGPR count, first register, first user-data
+            // dword, root slot; 20 bytes an entry.
+            const RECORD_LAYOUT: usize = 0x28;
+            const RECORD_COUNTS: usize = 0x38;
+            let table_at = payload.len();
+            for p in layout {
+                let root = match p.root {
+                    RootType::Constants => 0,
+                    RootType::Descriptor => 1,
+                    RootType::Table => 3,
+                    RootType::ImmediateSampler => 4,
+                    RootType::ResourceHeap => 5,
+                    RootType::SamplerHeap => 6,
+                    RootType::Other(x) => x,
+                };
+                for value in [root, p.table_offset_dwords, p.sgprs, p.base_register] {
+                    payload.extend_from_slice(&value.to_le_bytes());
+                }
+                payload.extend_from_slice(&[p.user_data, p.slot, 0, 0]);
+            }
+            let record = record as usize;
+            payload[record + RECORD_LAYOUT..][..8]
+                .copy_from_slice(&(table_at as u64).to_le_bytes());
+            payload[record + RECORD_COUNTS..][..4]
+                .copy_from_slice(&(layout.len() as u32).to_le_bytes());
+        }
 
         let mut fssm = b"FSSM".to_vec();
         fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
@@ -2713,5 +2797,228 @@ mod tests {
         assert_eq!(stats, program_translation_stats(&words, "ps"));
         assert_eq!(stats.exp_mrt0_en_mask, 0b1111);
         assert_eq!(stats.reads_texture_count, 2);
+    }
+
+    /// A two-parameter layout with the shape the live pipeline's pixel program
+    /// has: a sampler heap and a descriptor table.
+    fn sampler_heap_layout() -> [RootParam; 2] {
+        [
+            RootParam {
+                root: RootType::SamplerHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 8,
+                slot: 1,
+            },
+        ]
+    }
+
+    /// A pixel program with the live `heap_dword` instruction shape, synthesised
+    /// (no title bytes): `s_load_dwordx4` of a sampler descriptor from the
+    /// sampler heap at byte offset 16, sampled with `image_sample`; a buffer
+    /// descriptor from the table is the resource operand. The only zero-stub
+    /// candidate is the sampler-heap load.
+    fn sampler_heap_pixel() -> Vec<u32> {
+        let mut words = vec![
+            0xBE81_0380, // s_mov_b32 s1, 0 (the heap address's high half)
+            0xBE82_0308, // s_mov_b32 s2, s8 (table offset, before s8 is reused)
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0200,
+            0xFA00_0010, // s_load_dwordx4 s[8:11], s[0:1], 16
+            0xF40C_0001,
+            0xFA00_0000, // s_load_dwordx8 s[0:7], s[2:3], null
+            0xF080_0F08,
+            0x0040_0002, // image_sample v[0:3], v[2:3], s[0:7], s[8:11]
+        ];
+        words.extend(exp(0, 0b1111, false, true, [0, 1, 2, 3]));
+        words.push(S_ENDPGM);
+        words
+    }
+
+    /// The synthetic console container for [`sampler_heap_pixel`].
+    fn sampler_heap_container() -> Vec<u8> {
+        console_container_with_layout(2, 0x30, &sampler_heap_pixel(), &sampler_heap_layout())
+    }
+
+    /// The live class, uniquely: a sampler descriptor whose dwords only the
+    /// sampler handle resolution reads. The load's address is the sampler heap
+    /// at byte offset 16; the sampling instruction's `Source` is that same
+    /// load, so `Lower::heap_index` computes the handle index
+    /// `(0 + 16) >> 4 = 1` from the heap's defined-zero base. It is not a zero
+    /// stub.
+    #[test]
+    fn a_sampler_heap_descriptor_used_as_a_sampler_is_not_a_zero_stub() {
+        let layout = sampler_heap_layout();
+        let pages = passes_with(&sampler_heap_pixel(), HwStage::Ps, &layout);
+        let sampler_site = (0, 3);
+        assert!(
+            pages.res.scalar.iter().any(|&(site, address)| {
+                site == sampler_site && address.param == 0 && address.offset == 16
+            }),
+            "the sampler load addresses the sampler heap at byte 16: {:?}",
+            pages.res.scalar
+        );
+        assert!(
+            pages.res.descriptors.iter().any(|d| {
+                d.role == resource::Role::Sampler
+                    && d.source.leaves().iter().any(|leaf| {
+                        matches!(leaf, resource::Source::Loaded { load, first }
+                            if *load == sampler_site && *first == 0)
+                    })
+            }),
+            "the sampling instruction resolves its sampler from that load: {:?}",
+            pages.res.descriptors
+        );
+        let stats = emitted(&pages).expect("the synthetic program translates");
+        assert_eq!(
+            stats.zero_stub_reads, 0,
+            "the sampler heap's defined-zero base is intended, not missing: {stats:?}"
+        );
+        assert_eq!(stats.zero_stub_classes, ZeroStubCounts::default());
+        assert!(stats.summary_line().contains("zero=0"));
+    }
+
+    /// The same shape through a real container, then Apple's converter: the
+    /// translation must state no zero stub and no unimplemented class, keep a
+    /// stable instruction count, and produce a metallib. The live container is
+    /// proprietary, so the test carries the instruction shape only.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_sampler_heap_descriptor_shape_translates_and_converts() {
+        let shader = crate::emit::translate_shader(&sampler_heap_container(), Default::default())
+            .expect("the synthetic sampler-heap pixel translates");
+        let stats = shader.stats.as_ref().expect("the translation states stats");
+        assert_eq!(stats.stage, Some("ps"));
+        assert_eq!(stats.instruction_count, 8, "the shape's stable count");
+        assert_eq!(stats.unimplemented_op_count, 0, "{stats:?}");
+        assert_eq!(
+            stats.zero_stub_reads, 0,
+            "the translation gives the sampler heap's base its defined zero: {stats:?}"
+        );
+        assert_eq!(stats.zero_stub_classes, ZeroStubCounts::default());
+        assert!(stats.zero_stub_reasons.is_empty());
+        // The table's offset is the only user-data read; the heap base is not
+        // listed because its defined value is 0.
+        assert_eq!(
+            shader.host.user_data,
+            [crate::emit::UserData {
+                index: 8,
+                slot: 1,
+                root: RootType::Table,
+                dword: 0,
+            }]
+        );
+        assert!(!shader.host.view_addresses && !shader.host.heap);
+
+        let verdict = |converter: &str, bytes: u64| {
+            eprintln!(
+                "verdict: ps_inst_count={} ps_zero_stub_reads={} \
+                 ps_unimplemented_op_count={} converter={converter} metallib_bytes={bytes}",
+                stats.instruction_count, stats.zero_stub_reads, stats.unimplemented_op_count
+            );
+        };
+        let (Some(worker), Some(library)) = (converter_worker(), converter_library()) else {
+            verdict(
+                "skipped: no x86_64 victory-irconverter or libmetalirconverter",
+                0,
+            );
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("victory-shader-heap-dword-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp directory");
+        let input = dir.join("ps.dxil");
+        let output = dir.join("ps.metallib");
+        std::fs::write(&input, &shader.host.dxil).expect("write the host DXIL");
+        let status = std::process::Command::new(&worker)
+            .arg("--converter")
+            .arg(&library)
+            .arg("--entry")
+            .arg("main")
+            .arg(&input)
+            .arg(&output)
+            .status()
+            .expect("run victory-irconverter");
+        let bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "the converter refused the host DXIL");
+        assert!(bytes > 0, "the converter wrote no metallib");
+        verdict("ok", bytes);
+    }
+
+    /// The x86_64 Rosetta worker the validation command builds.
+    fn converter_worker() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("VICTORY_IRCONVERTER_WORKER") {
+            let path = std::path::PathBuf::from(path);
+            return path.is_file().then_some(path);
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .parent()?;
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("target"));
+        let path = target.join("x86_64-apple-darwin/debug/victory-irconverter");
+        path.is_file().then_some(path)
+    }
+
+    /// Apple's x86_64 IRConverter library.
+    fn converter_library() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("VICTORY_METAL_IRCONVERTER") {
+            let path = std::path::PathBuf::from(path);
+            return path.is_file().then_some(path);
+        }
+        if let Some(root) = std::env::var_os("D3DMETAL_RES") {
+            let path = std::path::PathBuf::from(root).join("libmetalirconverter.dylib");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let path = std::path::PathBuf::from(std::env::var_os("HOME")?).join(
+            "Library/Caches/victory-macos/target/wine-cx/lib/external/\
+             D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib",
+        );
+        path.is_file().then_some(path)
+    }
+
+    /// A computed program's spilling pointer also covers a heap root parameter
+    /// at dword 16. That dword is the 32-bit heap base, which the host defines
+    /// as 0 and indexes by descriptor, so it is a read too: the class cannot be
+    /// `heap_dword` there either.
+    #[test]
+    fn a_spilled_heap_base_dword_is_the_defined_zero_not_a_stub() {
+        let layout = [RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 16,
+            slot: 0,
+        }];
+        let mut words = vec![
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0x8703_FF01, // s_and_b32 s3, s1, 0xff
+            0x0000_00FF,
+            0xF400_0101,
+            0xFA00_0000, // s_load_dword s4, s[2:3], 0 (user data 16)
+        ];
+        words.push(S_ENDPGM);
+        let stats = emitted(&passes_with(&words, HwStage::Cs, &layout))
+            .expect("the spilled heap base decodes");
+        assert_eq!(
+            stats.zero_stub_reads, 0,
+            "the spilled heap base is the defined zero: {stats:?}"
+        );
+        assert_eq!(stats.zero_stub_classes, ZeroStubCounts::default());
     }
 }
