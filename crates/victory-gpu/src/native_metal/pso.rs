@@ -794,7 +794,7 @@ impl VsTranslationStatsRow {
 ///
 /// Counts and flags only; no byte, path, asset or title identifier can appear
 /// in them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PsTranslationStats {
     /// `container` | `program`: which intake produced the counts
     /// ([`victory_shader::emit::StatsSource`]'s name).
@@ -805,6 +805,16 @@ pub struct PsTranslationStats {
     pub unimplemented_op_count: usize,
     /// Loads the translation gives the constant 0 instead of data.
     pub zero_stub_reads: usize,
+    /// [`Self::zero_stub_reads`] by class, so a pipeline whose statistics were
+    /// read back from the shader cache names the same site a fresh
+    /// translation did ([`victory_shader::emit::ZeroStubCounts`]).
+    pub zero_stub_classes: victory_shader::emit::ZeroStubCounts,
+    /// The bounded reasons inside those classes, by `(class, reason, count)`.
+    pub zero_stub_reasons: Vec<(
+        victory_shader::emit::ZeroStubClass,
+        &'static str,
+        usize,
+    )>,
     /// Any `exp mrt0` with `compr = 1` (fp16-packed colour).
     pub exp_mrt0_compr: bool,
     /// OR of the `en` field across every `exp mrt0`.
@@ -815,6 +825,26 @@ pub struct PsTranslationStats {
     pub reads_interp_count: usize,
     /// `s_load_*`/`s_buffer_load_*` reads.
     pub reads_smem_count: usize,
+}
+
+impl PsTranslationStats {
+    /// The zero-stub classes and their bounded reasons, rendered exactly as
+    /// [`victory_shader::emit::TranslationStats::zero_stub_summary`] renders a
+    /// fresh translation's: ` zud=0 zds=2:untracked ztm=0 zct=0`, or
+    /// ` zclass=unknown` when the total could not be classified (an entry
+    /// written before the breakdown).
+    fn zero_stub_summary(&self) -> String {
+        if self.zero_stub_reads == 0 {
+            return String::new();
+        }
+        victory_shader::emit::TranslationStats {
+            zero_stub_reads: self.zero_stub_reads,
+            zero_stub_classes: self.zero_stub_classes,
+            zero_stub_reasons: self.zero_stub_reasons.clone(),
+            ..victory_shader::emit::TranslationStats::default()
+        }
+        .zero_stub_summary()
+    }
 }
 
 /// One graphics pipeline's pixel translation row: the host pipeline id, then
@@ -838,23 +868,28 @@ impl PsTranslationStatsRow {
     /// refusal class beside the `null`.
     fn json(&self) -> String {
         match (&self.stats, self.unavailable) {
-            (Some(stats), _) => format!(
-                "{{\"pipeline_id\": {}, \"src\": \"{}\", \"ps_inst_count\": {}, \
-                 \"ps_unimplemented_op_count\": {}, \"ps_zero_stub_reads\": {}, \
-                 \"ps_exp_mrt0_compr\": {}, \"ps_exp_mrt0_mask\": {}, \
-                 \"ps_reads_texture_count\": {}, \"ps_reads_interp_count\": {}, \
-                 \"ps_reads_smem_count\": {}}}",
-                self.pipeline_id,
-                stats.source,
-                stats.instruction_count,
-                stats.unimplemented_op_count,
-                stats.zero_stub_reads,
-                u8::from(stats.exp_mrt0_compr),
-                stats.exp_mrt0_mask,
-                stats.reads_texture_count,
-                stats.reads_interp_count,
-                stats.reads_smem_count,
-            ),
+            (Some(stats), _) => {
+                let summary = stats.zero_stub_summary();
+                let zclass = summary.trim_start();
+                format!(
+                    "{{\"pipeline_id\": {}, \"src\": \"{}\", \"ps_inst_count\": {}, \
+                     \"ps_unimplemented_op_count\": {}, \"ps_zero_stub_reads\": {}, \
+                     \"ps_zero_stub_classes\": \"{zclass}\", \
+                     \"ps_exp_mrt0_compr\": {}, \"ps_exp_mrt0_mask\": {}, \
+                     \"ps_reads_texture_count\": {}, \"ps_reads_interp_count\": {}, \
+                     \"ps_reads_smem_count\": {}}}",
+                    self.pipeline_id,
+                    stats.source,
+                    stats.instruction_count,
+                    stats.unimplemented_op_count,
+                    stats.zero_stub_reads,
+                    u8::from(stats.exp_mrt0_compr),
+                    stats.exp_mrt0_mask,
+                    stats.reads_texture_count,
+                    stats.reads_interp_count,
+                    stats.reads_smem_count,
+                )
+            }
             (None, reason) => format!(
                 "{{\"pipeline_id\": {}, \"ps\": null, \"unavailable\": \"{}\"}}",
                 self.pipeline_id,
@@ -1062,24 +1097,25 @@ impl PsTranslationOutcome {
     /// [`VsTranslationOutcome::of`].
     fn of(payload: &[u8]) -> Self {
         match victory_shader::emit::stage_translation_summary(payload, "ps") {
-            Ok((stats, source)) => PsTranslationOutcome {
-                stats: Some(PsTranslationStats {
-                    source: source.name(),
-                    instruction_count: stats.instruction_count,
-                    unimplemented_op_count: stats.unimplemented_op_count,
-                    zero_stub_reads: stats.zero_stub_reads,
-                    exp_mrt0_compr: stats.exp_mrt0_compr,
-                    exp_mrt0_mask: stats.exp_mrt0_en_mask,
-                    reads_texture_count: stats.reads_texture_count,
-                    reads_interp_count: stats.reads_interp_count,
-                    reads_smem_count: stats.reads_smem_count,
-                }),
-                unavailable: None,
-            },
+            Ok((stats, source)) => Self::of_stats(&stats, source),
             Err(reason) => PsTranslationOutcome {
                 stats: None,
                 unavailable: Some(reason.name()),
             },
+        }
+    }
+
+    /// The outcome of statistics the emit path computed or the shader cache
+    /// decoded. This is the one constructor the cache-hit path and a fresh
+    /// translation share, so a warm pipeline carries the zero-stub classes a
+    /// cold one stated instead of a reduced `unknown`.
+    fn of_stats(
+        stats: &victory_shader::emit::TranslationStats,
+        source: victory_shader::emit::StatsSource,
+    ) -> Self {
+        PsTranslationOutcome {
+            stats: Some(pixel_stats(stats, source)),
+            unavailable: None,
         }
     }
 }
@@ -1155,9 +1191,10 @@ fn publish_ps_translation_stats(pipeline_id: u64, outcome: PsTranslationOutcome)
         return;
     }
     let stats = outcome.stats;
+    let stated = stats.is_some();
     let row = PsTranslationStatsRow {
         pipeline_id,
-        stats,
+        stats: stats.clone(),
         unavailable: outcome.unavailable,
     };
     {
@@ -1174,7 +1211,7 @@ fn publish_ps_translation_stats(pipeline_id: u64, outcome: PsTranslationOutcome)
         } else {
             log.omitted = log.omitted.saturating_add(1);
         }
-        if stats.is_none() {
+        if !stated {
             log.unavailable = log.unavailable.saturating_add(1);
         }
     }
@@ -1184,7 +1221,7 @@ fn publish_ps_translation_stats(pipeline_id: u64, outcome: PsTranslationOutcome)
             "ps_translation_stats pipeline={pipeline_id} src={} ps_inst_count={} \
              ps_unimplemented_op_count={} ps_zero_stub_reads={} ps_exp_mrt0_compr={} \
              ps_exp_mrt0_mask={} ps_reads_texture_count={} ps_reads_interp_count={} \
-             ps_reads_smem_count={}",
+             ps_reads_smem_count={}{}",
             stats.source,
             stats.instruction_count,
             stats.unimplemented_op_count,
@@ -1194,6 +1231,7 @@ fn publish_ps_translation_stats(pipeline_id: u64, outcome: PsTranslationOutcome)
             stats.reads_texture_count,
             stats.reads_interp_count,
             stats.reads_smem_count,
+            stats.zero_stub_summary(),
         ),
         (None, reason) => tracing::info!(
             target: "victory_pso_census",
@@ -1331,10 +1369,7 @@ fn record_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
                                     stats.zero_stub_summary(),
                                 );
                             }
-                            PsTranslationOutcome {
-                                stats: Some(pixel_stats(stats, facts.source)),
-                                unavailable: None,
-                            }
+                            PsTranslationOutcome::of_stats(stats, facts.source)
                         }
                         Err(reason) => PsTranslationOutcome {
                             stats: None,
@@ -1356,7 +1391,9 @@ fn record_translation_stats(pipeline_id: u64, programs: &[StageProgram]) {
 }
 
 /// The pixel counters one emit-path translation states, in the shape the
-/// existing per-pipeline row publishes.
+/// existing per-pipeline row publishes. The zero-stub classes and their
+/// bounded reasons travel too, so a cache hit publishes the class a fresh
+/// translation named.
 fn pixel_stats(
     stats: &victory_shader::emit::TranslationStats,
     source: victory_shader::emit::StatsSource,
@@ -1366,6 +1403,8 @@ fn pixel_stats(
         instruction_count: stats.instruction_count,
         unimplemented_op_count: stats.unimplemented_op_count,
         zero_stub_reads: stats.zero_stub_reads,
+        zero_stub_classes: stats.zero_stub_classes,
+        zero_stub_reasons: stats.zero_stub_reasons.clone(),
         exp_mrt0_compr: stats.exp_mrt0_compr,
         exp_mrt0_mask: stats.exp_mrt0_en_mask,
         reads_texture_count: stats.reads_texture_count,
@@ -8119,7 +8158,7 @@ mod tests {
         let row = &first.ps_translation_stats[0];
         assert_eq!(row.pipeline_id, 4);
         assert_eq!(row.unavailable, None);
-        let stats = row.stats.expect("the fragment program states counts");
+        let stats = row.stats.as_ref().expect("the fragment program states counts");
         assert_eq!(stats.source, "program");
         assert_eq!(stats.instruction_count, 6, "six instructions, the exp counted once");
         assert_eq!(stats.unimplemented_op_count, 0);
@@ -8132,12 +8171,26 @@ mod tests {
         assert_eq!(stats.reads_texture_count, 2, "one image, one formatted buffer");
         assert_eq!(stats.reads_interp_count, 1);
         assert_eq!(stats.reads_smem_count, 1);
+        assert_eq!(
+            stats.zero_stub_classes.user_data
+                + stats.zero_stub_classes.descriptor
+                + stats.zero_stub_classes.title_memory
+                + stats.zero_stub_classes.constant_table,
+            2,
+            "the word path names both stubs it counted: {stats:?}"
+        );
+        assert!(
+            !stats.zero_stub_summary().contains("unknown"),
+            "a fresh word path is classified: {}",
+            stats.zero_stub_summary()
+        );
 
         let fields = first.fields();
         for member in [
             "\"ps_inst_count\": 6",
             "\"ps_unimplemented_op_count\": 0",
             "\"ps_zero_stub_reads\": 2",
+            "\"ps_zero_stub_classes\": \"",
             "\"ps_exp_mrt0_compr\": 1",
             "\"ps_exp_mrt0_mask\": 15",
             "\"ps_reads_texture_count\": 2",
@@ -8173,6 +8226,75 @@ mod tests {
         );
     }
 
+    /// Task C37: the statistics a shader cache hit decodes go through the same
+    /// constructor a fresh emit does, so the pixel row names the zero-stub
+    /// class and its bounded reason instead of falling back to `unknown`.
+    #[test]
+    fn a_cached_pixel_translation_reports_its_named_zero_stub_class() {
+        reset_census();
+        // The shape `shader_cache::decode` hands back once the class section
+        // travels with the entry (pinned by that module's round-trip test).
+        let cached = victory_shader::emit::TranslationStats {
+            stage: Some("ps"),
+            zero_stub_reads: 3,
+            zero_stub_classes: victory_shader::emit::ZeroStubCounts {
+                user_data: 1,
+                descriptor: 2,
+                ..victory_shader::emit::ZeroStubCounts::default()
+            },
+            zero_stub_reasons: vec![
+                (
+                    victory_shader::emit::ZeroStubClass::Descriptor,
+                    "untracked",
+                    2,
+                ),
+                (
+                    victory_shader::emit::ZeroStubClass::UserData,
+                    "uncovered_dword",
+                    1,
+                ),
+            ],
+            ..victory_shader::emit::TranslationStats::default()
+        };
+        let outcome =
+            PsTranslationOutcome::of_stats(&cached, victory_shader::emit::StatsSource::Emit);
+        let stats = outcome
+            .stats
+            .as_ref()
+            .expect("the cached counts are stated");
+        assert_eq!(stats.zero_stub_reads, 3);
+        assert_eq!(stats.zero_stub_classes.descriptor, 2);
+        assert_eq!(
+            stats.zero_stub_reasons,
+            [
+                (victory_shader::emit::ZeroStubClass::Descriptor, "untracked", 2),
+                (
+                    victory_shader::emit::ZeroStubClass::UserData,
+                    "uncovered_dword",
+                    1
+                ),
+            ]
+        );
+        let summary = stats.zero_stub_summary();
+        assert!(summary.contains("zds=2:untracked"), "{summary}");
+        assert!(summary.contains("zud=1:uncovered_dword"), "{summary}");
+        assert!(!summary.contains("unknown"), "{summary}");
+
+        publish_ps_translation_stats(7, outcome);
+        let census = census();
+        let row = census
+            .ps_translation_stats
+            .iter()
+            .find(|row| row.pipeline_id == 7)
+            .expect("the cached pipeline has a row");
+        assert!(
+            row.json()
+                .contains("\"ps_zero_stub_classes\": \"zud=1:uncovered_dword zds=2:untracked ztm=0 zct=0\""),
+            "{}",
+            row.json()
+        );
+    }
+
     /// A graphics pipeline selected through stage selection publishes its pixel
     /// row from the console container selection saw, so the memo carries both
     /// stages.
@@ -8193,7 +8315,7 @@ mod tests {
         assert_eq!(census.ps_translation_stats.len(), 1);
         let ps = &census.ps_translation_stats[0];
         assert_eq!(ps.pipeline_id, 8);
-        let stats = ps.stats.expect("the console pixel program states counts");
+        let stats = ps.stats.as_ref().expect("the console pixel program states counts");
         assert_eq!(stats.source, "container", "the container path produced them");
         assert_eq!(stats.instruction_count, 1, "the single terminator");
         assert_eq!(stats.exp_mrt0_mask, 0, "this program exports nothing");
