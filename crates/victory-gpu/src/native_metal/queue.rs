@@ -1053,6 +1053,12 @@ static COPY_REGISTRATIONS_SENT: std::sync::atomic::AtomicU64 =
 static COPY_REGISTRATIONS_REFUSED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Copied handles no live title texture starts at, or whose shape kind 8
+/// cannot express. They are skipped, not fatal: the copy still proceeds and
+/// the host answers for a handle it does not know.
+static COPY_REGISTRATIONS_UNRESOLVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Copy-time texture registration counters.
 ///
 /// A texture that is only ever copied has no creation-time registration, so
@@ -1066,6 +1072,10 @@ pub struct CopyTextureRegistrationStats {
     pub sent: u64,
     /// Registrations the host refused, or that could not be sent.
     pub refused: u64,
+    /// Copied handles the guest could not describe at all. The copy proceeds;
+    /// the host's own `UnknownHandle` is the refusal for a handle it does not
+    /// know, exactly as before the copy path registered anything.
+    pub unresolved: u64,
 }
 
 /// Counts one copy-time texture registration outcome.
@@ -1077,11 +1087,18 @@ pub(crate) fn note_copy_texture_registration(accepted: bool) {
     }
 }
 
+/// Counts one copied handle the guest cannot describe (skipped, never fatal).
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn note_copy_texture_registration_unresolved() {
+    COPY_REGISTRATIONS_UNRESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Snapshot of the copy-time texture registration counters.
 pub fn copy_texture_registration_stats() -> CopyTextureRegistrationStats {
     CopyTextureRegistrationStats {
         sent: COPY_REGISTRATIONS_SENT.load(std::sync::atomic::Ordering::Relaxed),
         refused: COPY_REGISTRATIONS_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+        unresolved: COPY_REGISTRATIONS_UNRESOLVED.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
