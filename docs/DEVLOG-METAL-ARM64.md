@@ -4448,3 +4448,89 @@ privacy-stage boots registered 17 graphics and 3 compute pipelines with
 top-level passes, zero failures and 21 baseline ignores, including the new
 flat-interpolant hardware proof and its `MTL_DEBUG_LAYER` run, both 120-frame
 preboot runs, and `git diff --check`.
+
+
+## Cycle 39 — A sampler-heap read, a view's own range and the consent crossing
+
+Cycle 39 kept the three open items small and measured each one on the live
+title. Two landed with evidence, one crossed a gate it had never crossed, and
+one named its remaining input.
+
+**A sampler descriptor is a read, not a zero.** The live pipeline-11 pixel
+program (81 instructions, two textures, five scalar reads) loads a sampler
+descriptor from a `SamplerHeap` root parameter and the sampling instruction
+resolves it. The translation defines the 32-bit heap base as 0 and indexes the
+host sampler heap by descriptor, so the base dword is the intended value and the
+descriptor's words are never read as data. The zero-stub classifier counted that
+load as `ConstantTable/heap_dword`, which is why `ps_zero_stub_reads` read 1 for
+a program that reads real data. `zero_stub` now exempts a sampler-heap load a
+tracked sampler descriptor draws from; a sampler-heap load whose words the
+program reads as numbers stays a named zero, and the existing test pins it.
+`user_data_stub` now treats the one dword a heap root parameter fills as its
+defined-zero base. A synthetic console shape translates to
+`ps_inst_count=8 ps_zero_stub_reads=0 ps_unimplemented_op_count=0` and converts
+to a metallib. Live Boot #94: pipeline 11 reads `ps_inst_count=81
+ps_unimplemented_op_count=0 ps_zero_stub_reads=0` — the class is gone, not
+hidden.
+
+**A heap view's records start at its own first element.** The live pipeline-6
+vertex program reads a 64-byte record table through a root descriptor-table
+handle (root constant dword 8 = `0x400` is a handle, not a slot index into the
+view-address table). The resolved table is an Srv view of 128 bytes: two
+64-byte records whose first dword is `1.0`. The translated table now carries the
+view's own range (`FirstElement * element`, `NumElements * element`) rather than
+the resource base and full length, the same rule the reference path already
+used. The M4 Max proof pairs a fixed case (`right_edge=0 interior=64/64`) with a
+control that drops the view's offset and extrudes to the last column
+(`right_edge=64`), under `MTL_DEBUG_LAYER`. This is a general correctness fix
+for every heap buffer view with a first element; it is not yet the frame-180
+fix, because that draw's view starts at element 0.
+
+**The consent page is a form, not a scroll.** A full-frame luma grid (now an
+opt-in probe diagnostic) and a single-frame inspection showed the page: a
+`PRIVACY POLICY` acknowledgement box, a `Privacy Policy` link, a `TERMS OF
+SERVICE` box and a `Confirm` button that receives the focus. Pressing Confirm
+with unchecked boxes does nothing, which is the Cycle 38 deadlock: the old
+driver scrolled the d-pad through the legal page and never selected anything.
+The adaptive driver now keys on the page's stable frame CRC and presses
+Up, A, Up, Up, A, Down, Down, Down, A, then holds A. `VICTORY_KEYS` also accepts
+an optional bounded hold (50..5000 ms, default 200 ms) so an unattended run can
+hold a scroll. Boot #94 pressed the full sequence, the page left the screen, and
+the title compiled its loading path: pipeline ids reached 368, 371 host
+translations, 236 compute pipelines, 228 observed, 2,268 presented frames and
+11,295 submissions with zero D3DMetal modules or fallbacks. It then wrote to
+address 0 at `victory-image+0x23cf683` and exited 5. The crash reproduces with
+the correct consent sequence, so it is not an input artifact: it is the next
+blocking fault on the loading path.
+
+**What is still open.** Frame 180 is still bit-identical: `frame_crc
+16236237352620583503`, `diff_bounds [2461,2044,3839,2104]`,
+`right_edge_diff_pixels 39`. Three measurements narrowed it without closing it.
+The live vertex program reads a table handle from user-data dword 8 (`0x400`),
+shifts it right by five to a descriptor index, and loads four 16-byte rows from
+that descriptor: row0 and row1 go to the texture coordinates, row2 and row3 are
+the clip coefficients, and the console's `v_fma_f32` selector maps an 8-bit
+`COLOR1.z` to `4b+0..4b+3`. The emitted translation is semantically identical.
+An out-of-bounds bound was measured and falsified: 1024 rows is bit-identical to
+the baseline; 8 rows changes the frame, so reads past a two-record view do
+influence it but the view is not truncated by the translation. The heap-base
+hypothesis was also measured and falsified: the guest view heap has
+`gpu_base=0xdf60000 stride=32`, the producer writes its own translated heap
+offset (`0x400` = index 32) and places the same run at index 32, so the shader's
+index is right and nothing needs re-basing; a hardware proof pairs the correct
+index (`right_edge=0`) with a rebased-zero control (`right_edge=64`). The next
+measured input is the bound glyph-record descriptor itself: the only live Srv
+table carries two identity records while the selector indexes up to record 255,
+so the descriptor's `FirstElement`/`NumElements` (or the `buffer_range` decode)
+is the leading candidate. The deep path also exposes 224 pipeline registration
+refusals, dominated by the legacy converter rejecting compute shaders while the
+modern converter is unavailable, and 49 compute dispatches refused with
+`UnknownHandle`. Those, not the consent page, are the next gates.
+
+**Verification.** Boot #94 crossed the consent page and compiled the loading
+path before the crash: 371 host translations, 236 compute pipelines, 228
+observed, 2,268 presented frames, 11,295 submissions, host p50/p95/p99
+`0.009/6.44/6.923 ms`, zero D3DMetal modules or fallbacks. The full regression
+passed 95 of 95 steps with 2,004 Rust passes, zero failures and zero `PARTIAL`
+skips, including the new bindless offset proof, the sampler-heap converter
+roundtrip, the consent key parser tests and both 120-frame preboot runs.
