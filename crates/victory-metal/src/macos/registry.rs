@@ -216,6 +216,26 @@ pub enum RegistryError {
     /// A vertex-layout chunk names a format this host cannot express in Metal.
     #[error("vertex attribute format code {0} is not supported")]
     UnsupportedVertexFormat(u8),
+    /// A mesh draw asks for more threads than the shader declared.
+    ///
+    /// The mesh (or object) function's own
+    /// `[[max_total_threads_per_threadgroup(N)]]` is the pipeline's bound;
+    /// `draw` is the product of the state's per-stage threadgroup dimensions,
+    /// which `DispatchMesh` uses. They are independent, and a draw above the
+    /// declaration is refused by name rather than handed to Metal as a
+    /// descriptor maximum.
+    #[error(
+        "mesh draw threadgroup size {draw} exceeds the shader's declared max total threads per \
+         {stage} threadgroup ({declared})"
+    )]
+    ThreadgroupOverflow {
+        /// Stage that declared the maximum (`"mesh"` or `"object"`).
+        stage: &'static str,
+        /// Product of the draw's threadgroup dimensions.
+        draw: usize,
+        /// Shader-declared maximum total threads per threadgroup.
+        declared: usize,
+    },
     /// A Metal object could not be created.
     #[error(transparent)]
     Metal(#[from] MetalError),
@@ -2668,9 +2688,13 @@ pub struct PipelineState {
     pub fragment_entry: Option<String>,
     /// Object entry point (mesh only).
     pub object_entry: Option<String>,
-    /// `maxTotalThreadsPerMeshThreadgroup` source dimensions (mesh only).
+    /// Per-draw mesh threadgroup dimensions: the `threadsPerMeshThreadgroup`
+    /// a `DispatchMesh` uses. This is the *draw* size, never the descriptor's
+    /// `maxTotalThreadsPerMeshThreadgroup` (the shader's own declaration is the
+    /// authority for that maximum).
     pub mesh_threadgroup: [u32; 3],
-    /// Object threadgroup dimensions (mesh only).
+    /// Per-draw object threadgroup dimensions (mesh only), likewise a draw
+    /// size, never a descriptor maximum.
     pub object_threadgroup: [u32; 3],
     /// `payloadMemoryLength` (mesh only).
     pub payload_memory_length: u32,
@@ -4739,17 +4763,16 @@ fn build_mesh_pso(
                 objc::sel(c"setObjectFunction:"),
                 object,
             );
-            objc::msg_send_void_usize(
-                descriptor.as_raw(),
-                objc::sel(c"setMaxTotalThreadsPerObjectThreadgroup:"),
-                object_threads,
-            );
         }
-        objc::msg_send_void_usize(
-            descriptor.as_raw(),
-            objc::sel(c"setMaxTotalThreadsPerMeshThreadgroup:"),
-            mesh_threads,
-        );
+        // Neither `maxTotalThreadsPerMeshThreadgroup` nor
+        // `maxTotalThreadsPerObjectThreadgroup` is written here: at their
+        // default `0` Metal uses each function's own
+        // `[[max_total_threads_per_threadgroup(N)]]`. The per-stage threadgroup
+        // sizes in `state` are the draw sizes, and copying them here is what
+        // refused 253 distinct mesh pipelines per boot with "Kernel specified
+        // max total threads per threadgroup (128) must match compute pipeline
+        // specified max total threads per threadgroup (32)". The draw is
+        // validated against the resolved maxima after creation.
         objc::msg_send_void_usize(
             descriptor.as_raw(),
             objc::sel(c"setPayloadMemoryLength:"),
@@ -4787,10 +4810,49 @@ fn build_mesh_pso(
             )))
         }
     })?;
+    // The created state resolved each stage's declared maximum; the draw sizes
+    // in `state` are validated against them here, by name, so a pipeline whose
+    // shader declares 32 total threads and whose draw asks for 128 cannot be
+    // inserted and dispatched silently.
+    check_draw_within_declared(&object, "mesh", mesh_threads)?;
+    if state.object_entry.as_deref().is_some() {
+        check_draw_within_declared(&object, "object", object_threads)?;
+    }
     Ok(CreatedPipeline {
         object,
         raster_sample_count,
     })
+}
+
+/// Refuses a draw whose threadgroup product exceeds the maximum the created
+/// mesh pipeline state resolved from its shader declaration.
+///
+/// A state that does not implement the property reports no bound (`0`), which
+/// skips the check rather than inventing one.
+fn check_draw_within_declared(
+    state: &ObjcObject,
+    stage: &'static str,
+    draw: usize,
+) -> Result<(), RegistryError> {
+    let selector = match stage {
+        "object" => c"maxTotalThreadsPerObjectThreadgroup",
+        _ => c"maxTotalThreadsPerMeshThreadgroup",
+    };
+    let selector = objc::sel(selector);
+    // SAFETY: `state` is a live MTLRenderPipelineState; the selector check is a
+    // pure query and the protocol declares the property as `NSUInteger`.
+    if !unsafe { objc::msg_send_responds_to(state.as_raw(), selector) } {
+        return Ok(());
+    }
+    let declared = unsafe { objc::msg_send_usize_0(state.as_raw(), selector) };
+    if crate::macos::mesh::draw_exceeds_declared(draw, declared) {
+        return Err(RegistryError::ThreadgroupOverflow {
+            stage,
+            draw,
+            declared,
+        });
+    }
+    Ok(())
 }
 
 /// Rejects a stage set that cannot describe one pipeline of `stage`'s family.
