@@ -279,6 +279,22 @@ impl Shadow {
         unsafe { std::slice::from_raw_parts(self.data.add(at).cast::<u32>(), n).to_vec() }
     }
 
+    /// Cycle 39 bindless audit: `len` bytes of the copy at title address
+    /// `address`, or `None` when the range is outside the copy. Bounded and
+    /// used only by the opt-in heap audit; never part of a submission.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn read_diagnostic(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        if len == 0 || address < self.start {
+            return None;
+        }
+        let at = (address - self.start) as usize;
+        if at.checked_add(len)? > self.len as usize {
+            return None;
+        }
+        // SAFETY: inside the mapping (checked). The copy is host memory.
+        Some(unsafe { std::slice::from_raw_parts(self.data.add(at), len).to_vec() })
+    }
+
     /// Writes `bytes` into the copy at title address `address`, as shaders
     /// do (tests).
     #[cfg(test)]

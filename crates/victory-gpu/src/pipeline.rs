@@ -1066,6 +1066,59 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
                 .map(|t| &t.host)
         })
         .collect();
+    // Cycle 39 heap audit: name the descriptor roots a translated stage
+    // declares (the static table offsets the native producer pre-resolves)
+    // and the user-data dwords that carry the runtime index. Off by default;
+    // at most 64 bounded lines, no payload.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if std::ffi::OsStr::new("VICTORY_METAL_HEAP_AUDIT")
+        .to_str()
+        .is_some_and(|_| std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some())
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        for (ordinal, shader) in translations.iter().enumerate() {
+            let Some(translated) = shader.as_ref().and_then(|shader| shader.translated()) else {
+                continue;
+            };
+            if LINES.fetch_add(1, Ordering::Relaxed) >= 64 {
+                break;
+            }
+            let used: Vec<String> = translated
+                .used
+                .iter()
+                .map(|resource| {
+                    format!(
+                        "slot={} root={:?} off_dw={} stride={} kind={:?} dwords={} ud={}",
+                        resource.slot,
+                        resource.root,
+                        resource.table_offset_dwords,
+                        resource.stride,
+                        resource.kind,
+                        resource.dwords,
+                        resource.user_data,
+                    )
+                })
+                .collect();
+            let user_data: Vec<String> = translated
+                .host
+                .user_data
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "i{}:slot{}:{:?}:dword{}",
+                        entry.index, entry.slot, entry.root, entry.dword
+                    )
+                })
+                .collect();
+            eprintln!(
+                "c39b1024 used stage={ordinal} user_data_dwords={} used=[{}] user_data=[{}]",
+                translated.host.user_data_dwords(),
+                used.join(","),
+                user_data.join(","),
+            );
+        }
+    }
     let signatures = (|| -> Result<_, victory_shader::ShaderError> {
         let stages = hosts
             .iter()

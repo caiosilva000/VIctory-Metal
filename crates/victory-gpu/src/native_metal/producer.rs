@@ -2221,6 +2221,24 @@ impl MetalProducer {
                 let byte_offset = u64::from(dwords) * 4;
                 let stride = crate::native_metal::bindings::descriptor_increment(table.kind);
                 let index = byte_offset / stride;
+                // Cycle 39 audit: every static descriptor offset a shader
+                // reads through a table, including one the 32-entry guard
+                // below would drop. Off by default, bounded.
+                #[cfg(all(windows, feature = "diagnostics"))]
+                if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
+                    use std::sync::atomic::{AtomicU32, Ordering};
+                    static LINES: AtomicU32 = AtomicU32::new(0);
+                    if LINES.fetch_add(1, Ordering::Relaxed) < 32 {
+                        eprintln!(
+                            "c39b1024 request root={root} table_slot={slot} dwords={dwords} \
+                             byte_offset={byte_offset} stride={stride} index={index} \
+                             first_entry={first_entry} table_len={} dropped={}",
+                            table.bindings.len(),
+                            !byte_offset.is_multiple_of(stride)
+                                || index >= victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u64,
+                        );
+                    }
+                }
                 if !byte_offset.is_multiple_of(stride)
                     || index >= victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u64
                 {
