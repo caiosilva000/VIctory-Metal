@@ -13,7 +13,7 @@
 
 use super::container::SigElement;
 use super::lower::{self, POSITION_CHANNEL_UNSTORED, PositionSource};
-use crate::native::{HwStage, NativeProgram, StageIo, Usage, VsInput};
+use crate::native::{HwStage, NativeProgram, StageIo, Usage, VsInput, VsOutput};
 use crate::{ShaderError, io, ir, resource, structure};
 
 /// `exp pos0, v4, v5, v6, v7 done` then `s_endpgm`: all four channels are
@@ -40,7 +40,7 @@ const POSITION_FROM_V12: [u32; 3] = [0xF800_08CF, 0x0F0E_0D0C, 0xBF81_0000];
 /// `exp pos1, v4, v5, off, off` (two clip distances), then `exp pos0, v4..v7
 /// done`, then `s_endpgm`.
 const CLIP_THEN_POSITION: [u32; 5] = [
-    0xF800_08D3, // exp pos1, v4, v5, off, off
+    0xF800_00D3, // exp pos1, v4, v5, off, off (not done)
     0x0000_0504,
     0xF800_08CF, // exp pos0, v4, v5, v6, v7 done
     0x0706_0504,
@@ -92,6 +92,20 @@ fn lower_vertex(
     code: &[u32],
     vgprs: u16,
 ) -> Result<lower::Lowered, ShaderError> {
+    lower_vertex_with_console(records, inputs, outputs, Vec::new(), code, vgprs)
+}
+
+/// [`lower_vertex`] with the console's own output declarations
+/// (`VS_OUTPUTS`), which name the `exp pos1`/`pos2` distance parameters a
+/// container `OSG1` may omit.
+fn lower_vertex_with_console(
+    records: Vec<VsInput>,
+    inputs: Vec<SigElement>,
+    outputs: Vec<SigElement>,
+    console_outputs: Vec<VsOutput>,
+    code: &[u32],
+    vgprs: u16,
+) -> Result<lower::Lowered, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Vs,
         wave64: true,
@@ -100,7 +114,7 @@ fn lower_vertex(
         used: Vec::new(),
         io: StageIo::Vs {
             inputs: records,
-            outputs: Vec::new(),
+            outputs: console_outputs,
         },
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -354,23 +368,90 @@ fn a_written_clip_distance_element_is_kept_and_narrowed() {
 }
 
 #[test]
-fn an_unwritten_clip_distance_element_is_omitted() {
-    // The console declares four clip distances and the program exports none.
-    // A declared element would tell the host distance 0 is enabled, clipping
-    // every vertex, so the emitted signature does not declare it at all.
+fn a_console_clip_distance_the_container_omits_is_still_declared_and_stored() {
+    // A title may export `exp pos1` distances while its container's `OSG1`
+    // declares no distance element: the console's stage data (`VS_OUTPUTS`)
+    // names the parameter, the shader's own signature does not. Before this
+    // fix `Target::Position(1)` resolved to `None` and both stores vanished,
+    // so the clipper had no distance and D3D12 clipped only at `x = ±w` (the
+    // measured right-edge extrusion of a 2D run). The stage data now supplies
+    // the element; the export narrows it to the columns it writes.
+    let console = vec![VsOutput {
+        usage: Usage::ClipDistance,
+        row: 1,
+        param: 1,
+        fp16: false,
+        pack2: false,
+    }];
+    let lowered = lower_vertex_with_console(
+        vec![record(Usage::Other(0), 0, 0b1111, 4)],
+        vec![element("POSITION", 0, 0, 0, 4)],
+        vec![position(4)],
+        console,
+        &CLIP_THEN_POSITION,
+        8,
+    )
+    .expect("a console clip distance the container omits lowers");
+    let osg = osg1(&lowered);
+    let clip = osg
+        .iter()
+        .find(|e| e.kind == 6)
+        .expect("the console-declared clip distance is emitted");
+    assert_eq!(clip.row, Some(1), "the element lands on the exported row");
+    assert_eq!(clip.index, 0, "the first declared distance element");
+    assert_eq!(clip.cols, 2, "only the two exported distances are declared");
+    let id = osg.iter().position(|e| e.kind == 6).expect("a clip element") as u32;
+    assert_eq!(
+        stored_columns(&lowered, id),
+        vec![0, 1],
+        "both `exp pos1` values reach the element"
+    );
+
+    // The same program with no console declaration keeps the old, silent
+    // drop: this is the negative control the fix removes, pinned so a
+    // regression cannot pretend the element was always there.
     let lowered = lower_vertex(
         vec![record(Usage::Other(0), 0, 0b1111, 4)],
         vec![element("POSITION", 0, 0, 0, 4)],
-        vec![position(4), element("SV_ClipDistance", 6, 1, 0, 4)],
-        &POSITION_ONLY,
+        vec![position(4)],
+        &CLIP_THEN_POSITION,
         8,
     )
-    .expect("a position with no distances lowers");
+    .expect("a container with no distance element lowers");
     let osg = osg1(&lowered);
     assert!(
         !osg.iter().any(|e| matches!(e.kind, 6 | 7)),
-        "an unwritten clip or cull distance is never declared"
+        "with no console declaration the container's omission still drops the export"
+    );
+    assert_eq!(lowered.stores.len(), 4, "only the position's channels are stored");
+}
+
+#[test]
+fn a_console_clip_distance_exporting_nothing_is_not_declared() {
+    // The console stage data lists the clipper's distance array even when the
+    // program exports no `pos1`/`pos2`. The appended element must be omitted
+    // again by `distance_columns`: a declared distance nothing writes reads 0
+    // on the host and clips every vertex.
+    let lowered = lower_vertex_with_console(
+        vec![record(Usage::Other(0), 0, 0b1111, 4)],
+        vec![element("POSITION", 0, 0, 0, 4)],
+        vec![position(4)],
+        vec![VsOutput {
+            usage: Usage::ClipDistance,
+            row: 1,
+            param: 1,
+            fp16: false,
+            pack2: false,
+        }],
+        &POSITION_ONLY,
+        8,
+    )
+    .expect("a position with no distance export lowers");
+    let osg = osg1(&lowered);
+    assert!(
+        !osg.iter().any(|e| matches!(e.kind, 6 | 7)),
+        "a console distance no export writes is never declared"
     );
     assert!(osg.iter().any(|e| e.kind == 3), "the position stays declared");
-    assert_eq!(stored_columns(&lowered, 0), vec![0, 1, 2, 3]);
+    assert_eq!(lowered.stores.len(), 4, "only the position's channels are stored");
 }
