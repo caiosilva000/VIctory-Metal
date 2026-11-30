@@ -77,25 +77,59 @@
 //!
 //! # Retention policy
 //!
-//! [`DiskCache::open`] bounds the cache at [`DEFAULT_MAX_TOTAL_BYTES`] (256 MiB).
-//! `put` writes the new entry first and then evicts least-recently-modified
-//! `.vce` entries (oldest `mtime` first) until the total is within the bound.
+//! [`DiskCache::open`] bounds the cache at [`DEFAULT_MAX_TOTAL_BYTES`] (1 GiB).
+//! The bound covers *all* retained bytes in the directory: every `.vce` entry
+//! and every reflection sidecar (`<digest>.reflection.json`) written next to
+//! it, so an evicted entry also loses its sidecar and the sidecars cannot grow
+//! without bound. `put` writes the new entry first, then, only when the
+//! approximated total exceeds the bound, rescans the directory and evicts
+//! least-recently-used entries (oldest `mtime` first) down to
+//! [`EVICT_LOW_WATERMARK_PERCENT`] of the bound. Restoring headroom in one scan
+//! is what keeps `enforce_budget` from walking the directory on *every* `put`.
+//!
+//! A `get` that validates an entry refreshes its `mtime`, so a frequently-read
+//! entry is not evicted while an entry translated once and never read again is.
 //! The entry just written is never evicted, even if it alone exceeds the bound;
 //! in that case the directory stays over budget until another entry can be
 //! removed. Temporary files are not counted and are never evicted by this
 //! policy.
 
-use std::fs::{self, OpenOptions};
+use std::collections::HashSet;
+use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Current on-disk key and entry format version.
 pub const CACHE_FORMAT_VERSION: u16 = 1;
 
-/// Default total-size bound for a [`DiskCache`] directory (256 MiB).
-pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Default total-size bound for a [`DiskCache`] directory (1 GiB).
+///
+/// Cycle 48 measured the old 256 MiB bound as the cause of a ~2,200-miss
+/// re-translation on every boot: the entry cache filled to exactly the bound
+/// (6,035 `.vce` files, 268,410,076 bytes) while 22,254 distinct reflection
+/// sidecars had accumulated, i.e. the translation working set is several times
+/// the resident capacity. The distinct key population seen on one machine
+/// (22,254 keys at a 44,475-byte mean entry) is about 990 MB, so a 1 GiB bound
+/// holds it with headroom and a warm boot of identical content can be served
+/// entirely from disk. The bound now also counts reflection sidecars and is
+/// overridable per host (see the compiler pool's cache bridge).
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Suffix of the reflection JSON sidecar stored next to a `.vce` entry.
+///
+/// The sidecar is `<entry-stem>.reflection.json`; it is counted in the size
+/// budget and removed together with its entry.
+pub const REFLECTION_SIDECAR_SUFFIX: &str = ".reflection.json";
+
+/// When the bound is exceeded, evict down to this percentage of it.
+///
+/// A single rescan that restores 10 % headroom amortises the directory walk
+/// across the inserts that consume that headroom, so a `put` at steady state
+/// does not stat every retained file.
+const EVICT_LOW_WATERMARK_PERCENT: u64 = 90;
 
 /// Largest metallib accepted into or returned from the cache (64 MiB).
 ///
@@ -516,6 +550,28 @@ pub struct Cached {
     pub reflection: ReflectionPayload,
 }
 
+/// Why a cache probe returned what it did.
+///
+/// [`DiskCache::get`] collapses everything to `Option`; [`DiskCache::probe`]
+/// additionally names the failure so a caller can count whether a miss was a
+/// missing entry, a corrupt/truncated entry, or a key-digest mismatch. The
+/// reflection sidecar has its own status in the compiler pool's cache bridge
+/// because it is a separate file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStatus {
+    /// A valid entry was decoded.
+    Hit,
+    /// No `.vce` file exists for the key (or it could not be read at all).
+    EntryMissing,
+    /// The `.vce` file exists but fails the magic, version, size, trailer or
+    /// payload checks.
+    EntryInvalid,
+    /// The `.vce` file is well formed but its stored key digest names another
+    /// key (for example a hash collision or a file copied under the wrong
+    /// name).
+    EntryKeyMismatch,
+}
+
 /// Directory-scoped persistent translation cache.
 ///
 /// `DiskCache` is immutable and safe to share across threads; `get` and `put`
@@ -524,6 +580,12 @@ pub struct Cached {
 pub struct DiskCache {
     dir: PathBuf,
     max_total_bytes: u64,
+    /// Approximate retained bytes: `.vce` entries plus sidecars.
+    ///
+    /// Maintained so an under-budget `put` does not rescan the directory. It is
+    /// only advisory; whenever it crosses the bound the authoritative scan in
+    /// [`DiskCache::enforce_budget`] recomputes and stores the exact total.
+    approx_bytes: Arc<AtomicU64>,
 }
 
 impl DiskCache {
@@ -539,9 +601,11 @@ impl DiskCache {
     ) -> std::io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
+        let approx_bytes = Arc::new(AtomicU64::new(scan_total_bytes(&dir)));
         Ok(Self {
             dir,
             max_total_bytes,
+            approx_bytes,
         })
     }
 
@@ -563,8 +627,29 @@ impl DiskCache {
     /// Reads a valid entry, or `None` for a missing, truncated, unreadable,
     /// size-mismatched or hash-mismatched entry. Never fails.
     pub fn get(&self, key: &TranslationKey) -> Option<Cached> {
-        let bytes = fs::read(self.path_for(key)).ok()?;
-        decode_entry(&bytes, key)
+        self.probe(key).0
+    }
+
+    /// Reads a valid entry and reports why a miss happened.
+    ///
+    /// A hit also refreshes the entry's `mtime` so [`Self::enforce_budget`],
+    /// which evicts oldest-`mtime` first, keeps the entries a run actually reads
+    /// instead of only the entries it happened to write most recently. The
+    /// refresh is best-effort: a read-only cache directory still serves hits.
+    pub fn probe(&self, key: &TranslationKey) -> (Option<Cached>, ReadStatus) {
+        let path = self.path_for(key);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => return (None, ReadStatus::EntryMissing),
+        };
+        match decode_entry(&bytes, key) {
+            Ok(cached) => {
+                touch(&path);
+                (Some(cached), ReadStatus::Hit)
+            }
+            Err(EntryError::KeyMismatch) => (None, ReadStatus::EntryKeyMismatch),
+            Err(EntryError::Invalid) => (None, ReadStatus::EntryInvalid),
+        }
     }
 
     /// Stores an entry through a same-directory temporary file and an atomic
@@ -589,6 +674,8 @@ impl DiskCache {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
+        self.approx_bytes
+            .fetch_add(encoded.len() as u64, Ordering::Relaxed);
         self.enforce_budget(&path);
         Ok(())
     }
@@ -603,18 +690,34 @@ impl DiskCache {
         ))
     }
 
-    /// Evicts the oldest entries until the directory is within budget.
+    /// Evicts the least-recently-used entries until the directory is within the
+    /// bound, restoring [`EVICT_LOW_WATERMARK_PERCENT`] headroom in one pass.
     ///
-    /// `keep` is the entry that was just written and is never removed.
+    /// The walk only runs when the approximate total says the bound was
+    /// crossed; an under-budget `put` costs one atomic load. `keep` is the entry
+    /// that was just written and is never removed. Both `.vce` entries and their
+    /// `.reflection.json` sidecars count toward the total, and evicting an entry
+    /// removes its sidecar; orphan sidecars (whose entry is already gone) are
+    /// evicted oldest-first as well, which is how the sidecar backlog left by
+    /// the old policy drains.
     fn enforce_budget(&self, keep: &Path) {
+        if self.approx_bytes.load(Ordering::Relaxed) <= self.max_total_bytes {
+            return;
+        }
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut entries_list: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut sidecars: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total = 0u64;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("vce") {
+            let is_entry = path.extension().and_then(|ext| ext.to_str()) == Some("vce");
+            let is_sidecar = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(REFLECTION_SIDECAR_SUFFIX));
+            if !is_entry && !is_sidecar {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else {
@@ -625,14 +728,30 @@ impl DiskCache {
             }
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             total = total.saturating_add(metadata.len());
-            files.push((path, metadata.len(), modified));
+            if is_entry {
+                entries_list.push((path, metadata.len(), modified));
+            } else {
+                sidecars.push((path, metadata.len(), modified));
+            }
         }
         if total <= self.max_total_bytes {
+            self.approx_bytes.store(total, Ordering::Relaxed);
             return;
         }
-        files.sort_by_key(|(_, _, modified)| *modified);
-        for (path, len, _) in files {
-            if total <= self.max_total_bytes {
+        let target = self
+            .max_total_bytes
+            .saturating_mul(EVICT_LOW_WATERMARK_PERCENT)
+            / 100;
+        entries_list.sort_by_key(|(_, _, modified)| *modified);
+        sidecars.sort_by_key(|(_, _, modified)| *modified);
+        // Entries that still exist after the loop; a live entry's sidecar must
+        // never be swept on its own or the entry would become a reflection miss.
+        let mut live: HashSet<PathBuf> = entries_list
+            .iter()
+            .map(|(path, _, _)| path.clone())
+            .collect();
+        for (path, len, _) in entries_list {
+            if total <= target {
                 break;
             }
             if path == keep {
@@ -640,9 +759,85 @@ impl DiskCache {
             }
             if fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(len);
+                live.remove(&path);
+                if let Some(sidecar) = sidecar_path_for(&path) {
+                    if let Ok(metadata) = fs::metadata(&sidecar) {
+                        let sidecar_len = metadata.len();
+                        if fs::remove_file(&sidecar).is_ok() {
+                            total = total.saturating_sub(sidecar_len);
+                        }
+                    }
+                }
+            }
+        }
+        for (path, len, _) in sidecars {
+            if total <= target {
+                break;
+            }
+            if let Some(entry) = entry_path_for_sidecar(&path) {
+                if live.contains(&entry) {
+                    continue;
+                }
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+        self.approx_bytes.store(total, Ordering::Relaxed);
+    }
+}
+
+/// Path of the reflection sidecar belonging to a `.vce` entry.
+fn sidecar_path_for(entry: &Path) -> Option<PathBuf> {
+    let stem = entry.file_stem()?.to_str()?;
+    Some(entry.with_file_name(format!("{stem}{REFLECTION_SIDECAR_SUFFIX}")))
+}
+
+/// Path of the `.vce` entry a reflection sidecar belongs to.
+fn entry_path_for_sidecar(sidecar: &Path) -> Option<PathBuf> {
+    let name = sidecar.file_name()?.to_str()?;
+    let stem = name.strip_suffix(REFLECTION_SIDECAR_SUFFIX)?;
+    Some(sidecar.with_file_name(format!("{stem}.vce")))
+}
+
+/// Refreshes an entry's modification time after a validated read.
+fn touch(path: &Path) {
+    let Ok(file) = OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let _ = file.set_times(FileTimes::new().set_modified(now).set_accessed(now));
+}
+
+/// Total retained bytes (entries plus sidecars) under `dir`.
+fn scan_total_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_entry = path.extension().and_then(|ext| ext.to_str()) == Some("vce");
+        let is_sidecar = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(REFLECTION_SIDECAR_SUFFIX));
+        if !is_entry && !is_sidecar {
+            continue;
+        }
+        if let Ok(metadata) = entry.metadata() {
+            if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
             }
         }
     }
+    total
+}
+
+/// Internal reason a stored entry was rejected.
+enum EntryError {
+    Invalid,
+    KeyMismatch,
 }
 
 fn encode_entry(key: &TranslationKey, cached: &Cached) -> Option<Vec<u8>> {
@@ -673,54 +868,59 @@ fn encode_entry(key: &TranslationKey, cached: &Cached) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_entry(bytes: &[u8], key: &TranslationKey) -> Option<Cached> {
+fn decode_entry(bytes: &[u8], key: &TranslationKey) -> Result<Cached, EntryError> {
     if bytes.len() < ENTRY_HEADER_BYTES + ENTRY_TRAILER_BYTES {
-        return None;
+        return Err(EntryError::Invalid);
     }
     let (body, trailer) = bytes.split_at(bytes.len() - ENTRY_TRAILER_BYTES);
     if blake3_bytes(body) != trailer {
-        return None;
+        return Err(EntryError::Invalid);
     }
     let mut reader = Reader::new(body);
-    if reader.take(4)? != ENTRY_MAGIC {
-        return None;
+    if reader.take(4).ok_or(EntryError::Invalid)? != ENTRY_MAGIC {
+        return Err(EntryError::Invalid);
     }
-    if reader.u16()? != CACHE_FORMAT_VERSION || reader.u16()? != 0 {
-        return None;
+    if reader.u16().ok_or(EntryError::Invalid)? != CACHE_FORMAT_VERSION
+        || reader.u16().ok_or(EntryError::Invalid)? != 0
+    {
+        return Err(EntryError::Invalid);
     }
-    let stage = reader.u32()?;
-    let metallib_len = reader.u32()? as usize;
-    let reflection_len = reader.u32()? as usize;
-    if reader.u32()? != 0 {
-        return None;
+    let stage = reader.u32().ok_or(EntryError::Invalid)?;
+    let metallib_len = reader.u32().ok_or(EntryError::Invalid)? as usize;
+    let reflection_len = reader.u32().ok_or(EntryError::Invalid)? as usize;
+    if reader.u32().ok_or(EntryError::Invalid)? != 0 {
+        return Err(EntryError::Invalid);
     }
-    let metallib_hash = reader.hash()?;
-    let key_digest = reader.hash()?;
+    let metallib_hash = reader.hash().ok_or(EntryError::Invalid)?;
+    let key_digest = reader.hash().ok_or(EntryError::Invalid)?;
     if key_digest != key.digest() {
-        return None;
+        return Err(EntryError::KeyMismatch);
     }
     if metallib_len == 0 || metallib_len > MAX_CACHED_METALLIB_BYTES {
-        return None;
+        return Err(EntryError::Invalid);
     }
     if reflection_len > MAX_REFLECTION_BYTES {
-        return None;
+        return Err(EntryError::Invalid);
     }
-    let metallib = reader.take(metallib_len)?.to_vec();
-    let reflection_bytes = reader.take(reflection_len)?;
+    let metallib = reader
+        .take(metallib_len)
+        .ok_or(EntryError::Invalid)?
+        .to_vec();
+    let reflection_bytes = reader.take(reflection_len).ok_or(EntryError::Invalid)?;
     if !reader.is_empty() {
-        return None;
+        return Err(EntryError::Invalid);
     }
     if blake3_bytes(&metallib) != metallib_hash {
-        return None;
+        return Err(EntryError::Invalid);
     }
-    let reflection = ReflectionPayload::decode(reflection_bytes)?;
+    let reflection = ReflectionPayload::decode(reflection_bytes).ok_or(EntryError::Invalid)?;
     if reflection.metallib_bytes != metallib_len as u64
         || reflection.metallib_hash != metallib_hash
         || reflection.stage != stage
     {
-        return None;
+        return Err(EntryError::Invalid);
     }
-    Some(Cached {
+    Ok(Cached {
         metallib,
         reflection,
     })
@@ -1145,6 +1345,127 @@ mod tests {
             iterations,
             elapsed,
             elapsed.as_secs_f64() * 1e6 / iterations as f64
+        );
+    }
+
+    #[test]
+    fn probe_names_missing_invalid_and_key_mismatch() {
+        let dir = TempDir::new("cache-probe");
+        let cache = DiskCache::open(dir.path()).expect("open cache");
+        let key = sample_key();
+
+        let (_, status) = cache.probe(&key);
+        assert_eq!(status, ReadStatus::EntryMissing);
+
+        cache.put(&key, &sample_cached()).expect("store entry");
+        let (hit, status) = cache.probe(&key);
+        assert_eq!(status, ReadStatus::Hit);
+        assert!(hit.is_some());
+
+        let path = cache.path_for(&key);
+        let original = fs::read(&path).expect("read entry");
+        fs::write(&path, &original[..original.len() - 1]).expect("truncate");
+        assert_eq!(cache.probe(&key).1, ReadStatus::EntryInvalid);
+        fs::write(&path, b"not a cache entry").expect("write junk");
+        assert_eq!(cache.probe(&key).1, ReadStatus::EntryInvalid);
+
+        // A well-formed entry whose stored key digest is another key is named
+        // separately from a corrupt entry.
+        let other = TranslationKey::new(
+            b"other-dxil",
+            Some(b"root-signature-golden"),
+            "main",
+            8,
+            "victory-metal-test/1",
+            &sample_key().options,
+        );
+        cache.put(&other, &sample_cached()).expect("store other entry");
+        fs::metadata(cache.path_for(&other)).expect("other entry exists");
+        // Move an entry stored for `other` under `key`'s file name.
+        fs::rename(cache.path_for(&other), cache.path_for(&key)).expect("mismatch entry");
+        assert_eq!(cache.probe(&key).1, ReadStatus::EntryKeyMismatch);
+    }
+
+    #[test]
+    fn budget_counts_sidecars_and_evicts_them_with_their_entry() {
+        let dir = TempDir::new("cache-sidecar-budget");
+        // Small bound so the second put must evict the first entry.
+        let cache = DiskCache::with_max_total_bytes(dir.path(), 1_000).expect("open cache");
+
+        let mut keys = Vec::new();
+        for index in 0..8u32 {
+            let key = TranslationKey::new(
+                format!("dxil-{index}").as_bytes(),
+                Some(b"root-signature-golden"),
+                "main",
+                8,
+                "victory-metal-test/1",
+                &sample_key().options,
+            );
+            cache.put(&key, &sample_cached()).expect("store entry");
+            // Write the reflection sidecar the compiler pool writes.
+            let sidecar = cache
+                .path_for(&key)
+                .with_file_name(format!("{}{}", key.digest_hex(), REFLECTION_SIDECAR_SUFFIX));
+            fs::write(&sidecar, b"reflection-sidecar").expect("write sidecar");
+            keys.push(key);
+        }
+
+        let total = scan_total_bytes(dir.path());
+        assert!(
+            total <= 1_000 + 64,
+            "entries and sidecars must stay within the bound (one just-written \
+             sidecar is accounted on the next put): {total}"
+        );
+        // Of the eight entries, only the newest few can survive; every evicted
+        // entry's sidecar must be gone too, so no orphan backlog accumulates.
+        let mut surviving = 0;
+        let mut orphan_sidecars = 0;
+        for key in &keys {
+            let entry_exists = cache.path_for(key).exists();
+            if entry_exists {
+                surviving += 1;
+            }
+            let sidecar = cache
+                .path_for(key)
+                .with_file_name(format!("{}{}", key.digest_hex(), REFLECTION_SIDECAR_SUFFIX));
+            if !entry_exists && sidecar.exists() {
+                orphan_sidecars += 1;
+            }
+            if entry_exists {
+                assert!(
+                    sidecar.exists(),
+                    "a surviving entry must keep its reflection sidecar"
+                );
+            }
+        }
+        assert!(surviving >= 1, "the newest entry must survive");
+        assert!(
+            surviving < keys.len(),
+            "the tiny bound must evict older entries"
+        );
+        assert_eq!(orphan_sidecars, 0, "an evicted entry loses its sidecar");
+    }
+
+    #[test]
+    fn reading_an_entry_refreshes_its_eviction_order() {
+        let dir = TempDir::new("cache-touch");
+        let cache = DiskCache::with_max_total_bytes(dir.path(), 10_000).expect("open cache");
+        let hot = sample_key();
+        cache.put(&hot, &sample_cached()).expect("store hot entry");
+        let before = fs::metadata(cache.path_for(&hot))
+            .expect("stat hot")
+            .modified()
+            .expect("mtime");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(cache.get(&hot).is_some());
+        let after = fs::metadata(cache.path_for(&hot))
+            .expect("stat hot")
+            .modified()
+            .expect("mtime");
+        assert!(
+            after > before,
+            "a validated read must refresh the entry's eviction order"
         );
     }
 }
