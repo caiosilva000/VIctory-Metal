@@ -4379,3 +4379,72 @@ is registered to audit per-instance data and the draw's instance count.
 The full regression passed 84 of 84 steps, including both 120-frame preboot
 runs and the four new Cycle 37 hardware proofs. Top-level harnesses reported
 1,979 passes, zero failures and 21 baseline ignores, with zero `PARTIAL` skips.
+
+## Cycle 38 — Flat interpolants, committed-share backing and an honest extrusion gate
+
+Cycle 38 integrated two changes and measured both on the live title.
+
+**Committed-share backing.** A committed title-memory range that never passed an
+XMem entry point has no host-visible share file, so a compute root view or buffer
+binding that names it still refuses. The refusal is correct: releasing or
+remapping those bytes after the commit would discard title-allocator metadata or
+guest data, and the host must never fabricate them. The work was to stop
+refusing things that are resolvable and to name the rest exactly. Buffer
+registration by a kind-2 descriptor now probes only the page that contains the
+buffer's first byte, because that descriptor names an allocation and takes its
+length from the share file; `CopyResource` and `CopyTextureRegion` now resolve
+only the bytes they move, the same touched-subrange rule `ExecuteIndirect` and
+`CopyBufferRegion` already followed. Every no-share refusal carries one of four
+named causes (`provider-off`, `sub-commit`, `outside-xmem`, `unclassified`).
+Live: `not one contiguous shared allocation` went from 17 to 0 on the reachable
+path, `registration_failures` from 29 to 12, and all 16 counter entries read
+`cause="sub-commit"` with zero `provider-off` and zero `unclassified`.
+
+**Flat interpolants.** A console pixel input whose stage data marks it flat is
+now declared constant in both the emitted signature and the interpolation
+lowering; the type-based default had marked a float row linear even when it
+carried an integer bit pattern (a glyph or record selector) that must reach
+every fragment unchanged. The GPU proof reproduces the failure shape: the fixed
+case leaves the intended column's edge equal to the interior (`right_edge=0`,
+`interior=64/64`) while the negative control, which drops the declaration,
+smears to the last column (`right_edge=64`).
+
+**The extrusion is not fixed.** Frame 180 is still bit-identical to Cycles
+33–37: `frame_crc 16236237352620583503`, `diff_from_mode_pixels 49100`,
+`diff_bounds [2461,2044,3839,2104]`, `right_edge_diff_pixels 39`. Every stage
+was translated fresh (`cached=false`), so the flat change did reach the live
+pipeline and simply is not this frame's cause. The measurement that replaced the
+hypothesis came from a new one-frame, default-off audit of the real draws:
+
+* pipeline 6 draws declare `instance_count=1`, `start_instance=0`,
+  `per_instance_slots=0` — the draw is not per-instance, so the instance-overrun
+  hypothesis is dead;
+* vertex records decode as finite `float2` positions in `[-32765, 32764]`,
+  the bound stream advances by exactly `unique_vertices * 16`, there is no
+  overrun, `index_range` stays inside the record count, and every draw's
+  selector is constant across its primitives (`selector_c2_mismatch=0`);
+* skipping draws changes the edge count (the largest contributor accounts for
+  21 of the 39 pixels), so the edge content is pipeline-6 UI spread over more
+  than one draw, not one stray draw;
+* the remaining unmeasured input is the 64-byte glyph-record transform the
+  vertex stage reads through a bindless-heap descriptor, which the current audit
+  cannot resolve to guest bytes.
+
+**Setup progression.** An orchestrator-local adaptive input driver now watches
+the host's per-60-frame screen probe and drives each screen by identity instead
+of by a fixed clock; the same fixed schedule had reached the privacy screen
+anywhere between 79 s and 223 s across boots. It reliably reaches and
+manipulates the privacy flow (17 graphics + 3 compute pipelines registered, zero
+pipeline refusal classes), but no consent press has crossed into the 223-pipeline
+3D loading path, so deep-path counters are still unexercised under load.
+Pipeline 11's pixel zero stub is now named `zct=1:heap_dword` and is not fixed.
+
+**Verification.** Boots #83-#93 measured the changes on the live title: every
+one was a clean presenting boot with zero host submission refusals, zero
+D3DMetal modules or fallbacks, zero surviving processes and zero crash; the
+privacy-stage boots registered 17 graphics and 3 compute pipelines with
+`pipeline_refusal_classes=[]` and 12,332 presents at host p50/p95/p99
+`0.87/7.86/7.86 ms`. The full regression passed 88 of 88 steps with 1,990
+top-level passes, zero failures and 21 baseline ignores, including the new
+flat-interpolant hardware proof and its `MTL_DEBUG_LAYER` run, both 120-frame
+preboot runs, and `git diff --check`.
