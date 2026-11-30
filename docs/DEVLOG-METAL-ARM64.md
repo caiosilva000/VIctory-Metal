@@ -4499,8 +4499,13 @@ hold a scroll. Boot #94 pressed the full sequence, the page left the screen, and
 the title compiled its loading path: pipeline ids reached 368, 371 host
 translations, 236 compute pipelines, 228 observed, 2,268 presented frames and
 11,295 submissions with zero D3DMetal modules or fallbacks. It then wrote to
-address 0 at `victory-image+0x23cf683` and exited 5. The crash reproduces with
-the correct consent sequence, so it is not an input artifact: it is the next
+address 0 at `victory-image+0x23cf683` and exited 5. Two later boots of the same
+sequence at the tagged HEAD stayed on the page (`crc f9db2747306a669f`, 20
+pipelines), so the crossing is not yet reproducible on demand: a focus reset or
+a dropped press can leave a box unchecked. A focus-confirmed sequence that
+re-saturates to the first item before each selection and verifies a frame-CRC
+change per toggle is the named next input. The crash reproduces whenever the
+page is left, so it is not an input artifact: it is the next
 blocking fault on the loading path.
 
 **What is still open.** Frame 180 is still bit-identical: `frame_crc
