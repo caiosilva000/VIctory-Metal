@@ -22,6 +22,7 @@
 //! mapping functions here are total and panic-free.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::macos::device::DirectMetalTransport;
@@ -179,6 +180,12 @@ pub(crate) const METAL_DEFAULT_RASTERIZER: RasterizerState = RasterizerState {
 };
 
 /// Maps a D3D12 blend factor onto `MTLBlendFactor`.
+///
+/// This is the **exact** (dual-source) mapping: `Src1*` names
+/// `MTLBlendFactorSource1*`, which Metal only accepts from a fragment stage
+/// that exports `[[color(0), index(1)]]`. Use [`blend_factor_for`] when the
+/// pipeline's fragment stage may not export that second output; it returns
+/// this mapping only when the stage can satisfy dual-source blending.
 pub(crate) const fn mtl_blend_factor(factor: BlendFactor) -> usize {
     match factor {
         BlendFactor::Zero => MTL_BLEND_FACTOR_ZERO,
@@ -199,6 +206,98 @@ pub(crate) const fn mtl_blend_factor(factor: BlendFactor) -> usize {
         BlendFactor::Src1Alpha => MTL_BLEND_FACTOR_SOURCE1_ALPHA,
         BlendFactor::InvSrc1Alpha => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE1_ALPHA,
     }
+}
+
+/// One blend factor's `MTLBlendFactor` code plus whether the code is the
+/// documented single-source approximation rather than the exact factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlendFactorMapping {
+    /// The `MTLBlendFactor` value written to the descriptor.
+    pub(crate) code: usize,
+    /// The factor is D3D12's `SRC1_*` and the pipeline cannot export a second
+    /// colour output, so it was mapped to the index-0 equivalent.
+    pub(crate) approximated: bool,
+}
+
+/// Decides the `MTLBlendFactor` for one D3D12 factor.
+///
+/// D3D12's `SRC1_COLOR`/`INV_SRC1_COLOR`/`SRC1_ALPHA`/`INV_SRC1_ALPHA` read
+/// the blend source's *second* output. Metal expresses that only with
+/// `MTLBlendFactorSource1*`, and Metal refuses the pipeline unless the
+/// fragment function exports `[[color(0), index(1)]]`:
+///
+/// ```text
+/// Fragment shader does not write to render target color(0), index(1) that is
+/// required for blending
+/// ```
+///
+/// The translated fragment stages this host builds emit only index 0, so
+/// enabling `Source1*` on them makes the pipeline uncompilable (a boot
+/// measured 59 mesh pipelines refused that way). When
+/// `dual_source_capable` is false this maps those four factors to the same
+/// channel's index-0 source (`SourceColor`, `OneMinusSourceColor`,
+/// `SourceAlpha`, `OneMinusSourceAlpha`) and marks the mapping approximated.
+/// The pipeline then compiles and renders; the approximation is counted and
+/// logged once per process by [`note_dual_source_approximation`].
+pub(crate) const fn blend_factor_for(
+    factor: BlendFactor,
+    dual_source_capable: bool,
+) -> BlendFactorMapping {
+    let approximated = !dual_source_capable
+        && matches!(
+            factor,
+            BlendFactor::Src1Color
+                | BlendFactor::InvSrc1Color
+                | BlendFactor::Src1Alpha
+                | BlendFactor::InvSrc1Alpha
+        );
+    if !approximated {
+        return BlendFactorMapping {
+            code: mtl_blend_factor(factor),
+            approximated: false,
+        };
+    }
+    let code = match factor {
+        BlendFactor::Src1Color => MTL_BLEND_FACTOR_SOURCE_COLOR,
+        BlendFactor::InvSrc1Color => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_COLOR,
+        BlendFactor::Src1Alpha => MTL_BLEND_FACTOR_SOURCE_ALPHA,
+        BlendFactor::InvSrc1Alpha => MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA,
+        _ => mtl_blend_factor(factor),
+    };
+    BlendFactorMapping {
+        code,
+        approximated: true,
+    }
+}
+
+/// Pipelines whose `SRC1_*` blend factors were mapped to their single-source
+/// equivalents because the fragment stage exports only `color(0)`.
+static DUAL_SOURCE_APPROXIMATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Records one pipeline built with the single-source approximation.
+///
+/// The counter is monotonic and allocation-free; the first occurrence logs one
+/// fixed line (never per draw). A caller may read it with
+/// [`dual_source_approximations`].
+fn note_dual_source_approximation() -> u64 {
+    let count = DUAL_SOURCE_APPROXIMATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count == 1 {
+        tracing::warn!(
+            counter = "metal_dual_source_blend_approximations",
+            "a pipeline's SRC1 blend factors are mapped to their single-source equivalents: \
+             the translated fragment stage exports only color(0)"
+        );
+    }
+    count
+}
+
+/// How many pipelines were built with the single-source blend approximation.
+///
+/// Monotonic for the process. A live boot must show this growing only when a
+/// title's fragment stage exports only `color(0)` and its blend state names a
+/// `SRC1_*` factor; it is never a per-draw count.
+pub fn dual_source_approximations() -> u64 {
+    DUAL_SOURCE_APPROXIMATIONS.load(Ordering::Relaxed)
 }
 
 /// Maps a D3D12 blend operation onto `MTLBlendOperation`.
@@ -376,12 +475,36 @@ pub(crate) unsafe fn apply_blend_attachment(
     attachment: objc::Id,
     state: &BlendAttachment,
 ) -> Result<(), MetalError> {
+    // Translated fragment stages export only `[[color(0)]]`, so the exact
+    // dual-source `MTLBlendFactorSource1*` factors would make Metal refuse the
+    // pipeline. This is the one blend mapping every pipeline build uses.
+    // SAFETY: the caller guarantees a live attachment descriptor.
+    unsafe { apply_blend_attachment_for(attachment, state, false) }
+}
+
+/// [`apply_blend_attachment`] for a pipeline whose fragment stage may or may
+/// not export the second colour output.
+///
+/// `dual_source_capable` is the producer's statement that the fragment stage
+/// writes `[[color(0), index(1)]]`. When it is false, `Src1*` factors use the
+/// documented single-source approximation ([`blend_factor_for`]) and one
+/// bounded counter records the pipeline. A capable stage keeps the exact
+/// factors.
+pub(crate) unsafe fn apply_blend_attachment_for(
+    attachment: objc::Id,
+    state: &BlendAttachment,
+    dual_source_capable: bool,
+) -> Result<(), MetalError> {
     if attachment.is_null() {
         return Err(MetalError::InternalError(
             "colour attachment descriptor is nil".to_string(),
         ));
     }
     let mask = mtl_write_mask(state.write_mask);
+    let source_rgb = blend_factor_for(state.src_color, dual_source_capable);
+    let destination_rgb = blend_factor_for(state.dst_color, dual_source_capable);
+    let source_alpha = blend_factor_for(state.src_alpha, dual_source_capable);
+    let destination_alpha = blend_factor_for(state.dst_alpha, dual_source_capable);
     // SAFETY: the caller guarantees a live attachment descriptor; every value
     // is a documented `MTLBlendFactor`/`MTLBlendOperation`/mask encoding.
     unsafe {
@@ -393,12 +516,12 @@ pub(crate) unsafe fn apply_blend_attachment(
         objc::msg_send_void_usize(
             attachment,
             objc::sel(c"setSourceRGBBlendFactor:"),
-            mtl_blend_factor(state.src_color),
+            source_rgb.code,
         );
         objc::msg_send_void_usize(
             attachment,
             objc::sel(c"setDestinationRGBBlendFactor:"),
-            mtl_blend_factor(state.dst_color),
+            destination_rgb.code,
         );
         objc::msg_send_void_usize(
             attachment,
@@ -408,12 +531,12 @@ pub(crate) unsafe fn apply_blend_attachment(
         objc::msg_send_void_usize(
             attachment,
             objc::sel(c"setSourceAlphaBlendFactor:"),
-            mtl_blend_factor(state.src_alpha),
+            source_alpha.code,
         );
         objc::msg_send_void_usize(
             attachment,
             objc::sel(c"setDestinationAlphaBlendFactor:"),
-            mtl_blend_factor(state.dst_alpha),
+            destination_alpha.code,
         );
         objc::msg_send_void_usize(
             attachment,
@@ -421,6 +544,13 @@ pub(crate) unsafe fn apply_blend_attachment(
             mtl_blend_operation(state.alpha_op),
         );
         objc::msg_send_void_usize(attachment, objc::sel(c"setWriteMask:"), mask);
+    }
+    if source_rgb.approximated
+        || destination_rgb.approximated
+        || source_alpha.approximated
+        || destination_alpha.approximated
+    {
+        let _ = note_dual_source_approximation();
     }
     // Bounded census: this is the only place the host learns what a title's
     // blend state and colour write mask will do, because Metal bakes both into
@@ -767,6 +897,78 @@ mod tests {
             front: face(),
             back: face(),
         }
+    }
+
+    #[test]
+    fn the_src1_blend_decision_follows_the_fragment_stage_capability() {
+        // A fragment stage that exports `[[color(0), index(1)]]` keeps the
+        // exact dual-source factors; nothing is approximated.
+        for (factor, exact) in [
+            (BlendFactor::Src1Color, 15),
+            (BlendFactor::InvSrc1Color, 16),
+            (BlendFactor::Src1Alpha, 17),
+            (BlendFactor::InvSrc1Alpha, 18),
+        ] {
+            let mapping = blend_factor_for(factor, true);
+            assert_eq!(mapping.code, exact, "a capable stage keeps {factor:?}");
+            assert!(!mapping.approximated);
+        }
+
+        // The translated stages export only `[[color(0)]]`; Metal's
+        // `Source1*` factors then make the pipeline uncompilable ("Fragment
+        // shader does not write to render target color(0), index(1) that is
+        // required for blending"). Each maps to its index-0 equivalent instead.
+        for (factor, single) in [
+            (BlendFactor::Src1Color, MTL_BLEND_FACTOR_SOURCE_COLOR),
+            (
+                BlendFactor::InvSrc1Color,
+                MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_COLOR,
+            ),
+            (BlendFactor::Src1Alpha, MTL_BLEND_FACTOR_SOURCE_ALPHA),
+            (
+                BlendFactor::InvSrc1Alpha,
+                MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA,
+            ),
+        ] {
+            let mapping = blend_factor_for(factor, false);
+            assert_eq!(mapping.code, single, "{factor:?} maps to index 0");
+            assert!(mapping.approximated, "{factor:?} is an approximation");
+            assert_ne!(
+                mapping.code,
+                mtl_blend_factor(factor),
+                "{factor:?} must not enable an MTLBlendFactorSource1* code"
+            );
+        }
+
+        // Every other factor is unchanged and never approximated, on either
+        // path.
+        for factor in [
+            BlendFactor::Zero,
+            BlendFactor::One,
+            BlendFactor::SrcColor,
+            BlendFactor::InvSrcColor,
+            BlendFactor::SrcAlpha,
+            BlendFactor::InvSrcAlpha,
+            BlendFactor::DestColor,
+            BlendFactor::InvDestColor,
+            BlendFactor::DestAlpha,
+            BlendFactor::InvDestAlpha,
+            BlendFactor::SrcAlphaSat,
+            BlendFactor::BlendFactor,
+            BlendFactor::InvBlendFactor,
+        ] {
+            assert_eq!(
+                blend_factor_for(factor, false),
+                BlendFactorMapping {
+                    code: mtl_blend_factor(factor),
+                    approximated: false
+                },
+                "{factor:?} is not a dual-source factor"
+            );
+            assert_eq!(blend_factor_for(factor, true).code, mtl_blend_factor(factor));
+        }
+        // The census accessor is monotonic and readable.
+        let _ = dual_source_approximations();
     }
 
     #[test]

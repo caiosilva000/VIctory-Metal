@@ -119,6 +119,11 @@ pub(crate) const SUBMISSIONS_CAPACITY: usize = 4096;
 /// Read once, when the registry is first created.
 pub(crate) const SUBMISSIONS_CAPACITY_ENV: &str = "VICTORY_XMEM_RETIRED_CAPACITY";
 
+/// First pin-token id. Every token the seam issues is at or above it, so a
+/// token can never collide with the small submission numbers a queue uses for
+/// its own fences, and the two spaces keep separate retirement watermarks.
+pub(crate) const TOKEN_BASE: u64 = 1 << 32;
+
 /// The next share id; ids are monotonic and never reused.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -322,6 +327,9 @@ pub(crate) enum RegistryError {
     UnknownSubmission(u64),
     /// The submission's fence already retired.
     Retired(u64),
+    /// The process issued its last pin token: no live token can ever be named
+    /// again, so the registry refuses rather than wrapping into a retired id.
+    TokenSpaceExhausted,
     /// The submission does not hold this range.
     NotRetained { submission: u64, key: RangeKey },
     /// No retained range names this allocation.
@@ -347,6 +355,9 @@ impl std::fmt::Display for RegistryError {
             }
             RegistryError::Retired(submission) => {
                 write!(f, "submission {submission} already retired")
+            }
+            RegistryError::TokenSpaceExhausted => {
+                f.write_str("the pin token space is exhausted")
             }
             RegistryError::NotRetained { submission, key } => write!(
                 f,
@@ -384,13 +395,26 @@ struct Registry {
     retained: HashMap<RangeKey, Retained>,
     /// Every submission that retained something, open or retired. Retired
     /// rows are evicted once the map would exceed [`Registry::capacity`];
-    /// [`Registry::retired_watermark`] remembers the highest evicted id, so a
-    /// reused number still cannot resurrect a stale range and a duplicate
+    /// the two watermarks below remember the highest evicted id of each space,
+    /// so a reused number still cannot resurrect a stale range and a duplicate
     /// retirement is visible.
     submissions: HashMap<u64, Submission>,
-    /// Highest retired submission id ever evicted, or `None` before the first
-    /// eviction. Monotonic: eviction is lowest-id-first and never lowers it.
+    /// Highest retired *explicit* submission id (below [`TOKEN_BASE`]) ever
+    /// evicted, or `None` before the first eviction. Monotonic: eviction is
+    /// lowest-id-first and never lowers it.
     retired_watermark: Option<u64>,
+    /// Highest retired *pin token* id (at or above [`TOKEN_BASE`]) ever
+    /// evicted, or `None` before the first eviction.
+    ///
+    /// The two spaces are kept apart on purpose: a boot that retires enough
+    /// pins to evict token rows must not make every small queue fence look
+    /// retired, and a small fence watermark must never swallow a pin token.
+    token_watermark: Option<u64>,
+    /// The next pin token [`Registry::issue_token`] hands out. It is a
+    /// registry field, not a process static, because issuing a token and
+    /// recording it live have to happen in one critical section (see
+    /// [`Registry::issue_token`]).
+    next_token: u64,
     /// Soft cap on `submissions`; open rows are never evicted, so a pathological
     /// caller with more in-flight submissions than this can exceed it.
     capacity: usize,
@@ -402,8 +426,74 @@ impl Registry {
             retained: HashMap::new(),
             submissions: HashMap::new(),
             retired_watermark: None,
+            token_watermark: None,
+            next_token: TOKEN_BASE,
             capacity,
         }
+    }
+
+    /// The watermark that governs `submission`, if any.
+    ///
+    /// Pin tokens own the space at and above [`TOKEN_BASE`]; every other id is
+    /// an explicit submission (a queue fence) and keeps the historical one.
+    fn watermark_for(&self, submission: u64) -> Option<u64> {
+        if submission >= TOKEN_BASE {
+            self.token_watermark
+        } else {
+            self.retired_watermark
+        }
+    }
+
+    /// Advances the watermark of `submission`'s own space to at least it.
+    fn advance_watermark(&mut self, submission: u64) {
+        if submission >= TOKEN_BASE {
+            self.token_watermark = Some(match self.token_watermark {
+                Some(watermark) => watermark.max(submission),
+                None => submission,
+            });
+        } else {
+            self.retired_watermark = Some(match self.retired_watermark {
+                Some(watermark) => watermark.max(submission),
+                None => submission,
+            });
+        }
+    }
+
+    /// Issues the next pin token and records it **live** in one critical
+    /// section.
+    ///
+    /// This is the fix for the retired-pin refusal a boot measured on its
+    /// descriptor tables and root views ("the pin's submission already
+    /// retired"): the seam used to allocate a token from a process static,
+    /// then take this registry's lock to retain it. A retirement (and the
+    /// eviction it triggers) that ran in that window could push the watermark
+    /// past the not-yet-committed token, and the registry then reported it as
+    /// retired even though it had never been retired by anyone. Issuing the
+    /// token here, while the map is locked, means a live token is always
+    /// present as `Open` and an absent token is one this registry really
+    /// retired and evicted.
+    ///
+    /// The token stays live until [`Registry::retire`] drops its references
+    /// and marks the row retired; a caller that cannot commit it retires it
+    /// ([`ShareResolver::retain`]) so the row stays evictable.
+    fn issue_token(&mut self) -> Result<u64, RegistryError> {
+        let token = self.next_token;
+        let next = token
+            .checked_add(1)
+            .ok_or(RegistryError::TokenSpaceExhausted)?;
+        debug_assert!(
+            !self.submissions.contains_key(&token),
+            "a pin token must be fresh: {token} is already recorded"
+        );
+        self.next_token = next;
+        self.submissions.insert(token, Submission::Open(BTreeMap::new()));
+        Ok(token)
+    }
+
+    /// The next pin token that will be issued (tests and the census).
+    #[cfg(test)]
+    fn next_token(&self) -> u64 {
+        self.next_token
     }
 
     /// The exact "is this submission retired?" predicate used by every
@@ -412,17 +502,18 @@ impl Registry {
     /// * A present `Submission::Retired` row is retired.
     /// * A present `Submission::Open` row is live, even when its id is at or
     ///   below the watermark (an older submission can still be in flight).
-    /// * An **absent** number at or below [`Self::retired_watermark`] was
-    ///   retired and then evicted: eviction only drops `Submission::Retired`
-    ///   rows, so "absent and <= watermark" can only mean that. It must be
-    ///   refused exactly as if its retired row were still here.
+    /// * An **absent** number at or below the watermark of its own space (see
+    ///   [`Self::watermark_for`]) was retired and then evicted: eviction only
+    ///   drops `Submission::Retired` rows, so "absent and <= watermark" can
+    ///   only mean that. It must be refused exactly as if its retired row were
+    ///   still here.
     /// * An absent number above the watermark was never seen: unknown.
     fn is_retired(&self, submission: u64) -> bool {
         match self.submissions.get(&submission) {
             Some(Submission::Retired) => true,
             Some(Submission::Open(_)) => false,
             None => self
-                .retired_watermark
+                .watermark_for(submission)
                 .is_some_and(|watermark| submission <= watermark),
         }
     }
@@ -434,8 +525,10 @@ impl Registry {
     /// retired row can never be named by a retained range or a live pin; the
     /// debug assertion catches a future change that breaks that.
     ///
-    /// The watermark advances to the highest evicted id and never moves
-    /// backwards, so numbers evicted by an earlier call stay retired forever.
+    /// The watermark of each space advances to the highest id evicted from it
+    /// and never moves backwards, so numbers evicted by an earlier call stay
+    /// retired forever. The two spaces are independent (see
+    /// [`Self::watermark_for`]).
     fn evict_to(&mut self, target: usize) {
         if self.submissions.len() <= target {
             return;
@@ -460,10 +553,7 @@ impl Registry {
                 "retired submission {submission} is still referenced by a retained range"
             );
             self.submissions.remove(&submission);
-            self.retired_watermark = Some(match self.retired_watermark {
-                Some(watermark) => watermark.max(submission),
-                None => submission,
-            });
+            self.advance_watermark(submission);
             excess -= 1;
         }
     }
@@ -688,14 +778,17 @@ pub(crate) fn is_retained(key: RangeKey) -> bool {
 }
 
 /// A snapshot of the registry's bounds, for tests: how many submission rows
-/// and retained ranges it holds, its capacity, and the eviction watermark.
+/// and retained ranges it holds, its capacity, and both eviction watermarks.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RegistryBounds {
     pub(crate) submissions: usize,
     pub(crate) retained: usize,
     pub(crate) capacity: usize,
+    /// Highest evicted explicit (queue-fence) submission id.
     pub(crate) watermark: Option<u64>,
+    /// Highest evicted pin token id.
+    pub(crate) token_watermark: Option<u64>,
 }
 
 /// The registry's current bounds. Test-only: production code must not depend
@@ -708,6 +801,7 @@ pub(crate) fn bounds() -> RegistryBounds {
         retained: registry.retained.len(),
         capacity: registry.capacity,
         watermark: registry.retired_watermark,
+        token_watermark: registry.token_watermark,
     }
 }
 
@@ -1653,18 +1747,14 @@ static PENDING: LazyLock<Mutex<HashMap<GuestRange, Vec<Lease>>>> =
 /// that resolves and never pins (a rejected descriptor, a refused table).
 const PENDING_LIMIT: usize = 4096;
 
-/// Pins taken through the seam; a token is a registry submission id.
+/// Pins taken through the seam; a token is a registry submission id at or
+/// above [`TOKEN_BASE`].
 ///
-/// High enough that it cannot collide with the small submission numbers the
-/// queue uses for its own fences, and monotonic for the whole process.
-static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1 << 32);
-
+/// The token is issued by [`Registry::issue_token`], which records it live in
+/// the same critical section, so no retirement that races this call can make
+/// it look retired.
 fn next_token() -> Result<u64, SeamError> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |token| {
-            token.checked_add(1)
-        })
-        .map_err(|_| SeamError::Retain("the pin token counter is exhausted"))
+    registry().issue_token().map_err(seam_retain_error)
 }
 
 fn remember(range: GuestRange, lease: Lease) {
@@ -1729,7 +1819,13 @@ impl GuestRangeResolver for ShareResolver {
             lease
         };
         let token = next_token()?;
-        lease.retain(token).map_err(seam_retain_error)?;
+        if let Err(error) = lease.retain(token) {
+            // The token was issued live; a pin that cannot commit it retires
+            // it, so an abandoned token is a retired (evictable) row and not a
+            // permanently open one.
+            let _ = retire(token);
+            return Err(seam_retain_error(error));
+        }
         Ok(token)
     }
 
@@ -1832,6 +1928,9 @@ fn seam_retain_error(error: RegistryError) -> SeamError {
             SeamError::Invalid("the range is unaligned or leaves its share file")
         }
         RegistryError::Retired(_) => SeamError::Retain("the pin's submission already retired"),
+        RegistryError::TokenSpaceExhausted => {
+            SeamError::Retain("the pin token space is exhausted")
+        }
         _ => SeamError::Retain("the share registry refused the range"),
     }
 }
@@ -3199,6 +3298,134 @@ mod tests {
         assert!(retained(fresh, key.id, GENERATION, 0, PAGE as u64).is_ok());
         assert_eq!(retire(fresh).expect("retire the fresh submission"), 1);
         assert!(!is_retained(key), "the last reference is gone");
+    }
+
+    /// The retired-pin refusal a boot measured on descriptor tables, compute
+    /// root views, graphics root views and translated table entries:
+    /// `guest backing not pinned: the pin's submission already retired`.
+    ///
+    /// That message had one source, [`seam_retain_error`]'s
+    /// [`RegistryError::Retired`], and the seam could reach it with a token it
+    /// had only just allocated. Tokens used to come from a process static
+    /// *before* the registry lock was taken; a retirement (and the eviction it
+    /// triggers) that ran in that window advanced the retired-row watermark
+    /// past the not-yet-committed token, and the registry then reported a live
+    /// token as retired. This test reproduces that interleaving exactly:
+    ///
+    /// 1. a list issues its pin token;
+    /// 2. newer pins retire, and their eviction advances the watermark past
+    ///    the first token (a boot does this thousands of times per frame);
+    /// 3. the first list commits its token.
+    ///
+    /// Step 3 must succeed. Step 2's eviction must not leak into the explicit
+    /// (queue-fence) id space either, so a fresh small submission still
+    /// retains afterwards.
+    #[test]
+    fn a_pin_token_is_never_swallowed_by_a_newer_retirement() {
+        let share = SyntheticShare::new(1);
+        let lease = share.lease(0, PAGE);
+        let explicit_before = bounds().watermark;
+
+        // 1. A list issues its token and is descheduled before it commits.
+        let delayed = next_token().expect("a pin token");
+
+        // 2. Newer pins retire until eviction passes the delayed token. The
+        //    retired-row cap is what bounds the map; one full cap of newer
+        //    retirements is what a streaming frame does many times over.
+        for _ in 0..(SUBMISSIONS_CAPACITY + 8) {
+            let newer = next_token().expect("a newer pin token");
+            assert!(newer > delayed, "pin tokens are monotonic");
+            lease.retain(newer).expect("the newer pin commits");
+            retire(newer).expect("the newer retirement is recorded");
+        }
+        let advanced = bounds();
+        assert!(
+            advanced
+                .token_watermark
+                .is_some_and(|watermark| watermark > delayed),
+            "eviction must have passed the delayed token for this to reproduce \
+             the capture: {advanced:?}"
+        );
+
+        // 3. The delayed token is still live: it was issued-and-recorded in
+        //    one step, so no newer retirement could swallow it.
+        let key = lease
+            .retain(delayed)
+            .expect("a live pin token is never reported retired");
+        assert!(is_retained(key), "the delayed pin keeps its range");
+        assert!(
+            retained(delayed, key.id, GENERATION, key.offset, key.length).is_ok(),
+            "the delayed token names the range it pinned"
+        );
+        assert_eq!(retire(delayed).expect("the delayed pin retires once"), 1);
+        assert_eq!(
+            retire(delayed).unwrap_err(),
+            RegistryError::Retired(delayed),
+            "a second retirement is still refused"
+        );
+
+        // The token space's eviction never marks an explicit queue fence
+        // retired: the two spaces keep separate watermarks.
+        assert_eq!(
+            bounds().watermark,
+            explicit_before,
+            "token eviction must not touch the explicit-submission watermark"
+        );
+        let explicit = fresh_submission();
+        let key = lease.retain(explicit).expect("an explicit fence still pins");
+        assert_eq!(retire(explicit).expect("the explicit fence retires"), 1);
+        assert!(!is_retained(key));
+    }
+
+    /// A live pin retires exactly once, and a list that re-binds the same
+    /// range after that retirement (a reused command list) pins it cleanly
+    /// with a new token instead of being refused by the first pin's
+    /// retirement.
+    #[test]
+    fn a_live_pin_retires_once_and_a_reused_list_pins_again() {
+        let share = SyntheticShare::new(1);
+        let view = FakeView::install(
+            FAKE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        );
+        let resolver = ShareResolver;
+
+        // First list: resolve, pin, retire.
+        let range = resolver.resolve(FAKE as u64, 0x40).expect("resolve");
+        let first = resolver.retain(&range).expect("the first pin");
+        let key = RangeKey {
+            id: range.allocation_id,
+            generation: GENERATION,
+            offset: range.byte_offset,
+            length: range.size,
+        };
+        assert!(is_retained(key), "the live pin keeps the backing");
+        assert!(retained(first, key.id, GENERATION, key.offset, key.length).is_ok());
+        resolver.retire(first).expect("the first retirement");
+        assert!(!is_retained(key), "retirement drops the only reference");
+        assert!(
+            matches!(resolver.retire(first), Err(SeamError::Retire(_))),
+            "a live pin retires exactly once"
+        );
+
+        // Second list: the same guest range, resolved and pinned again while
+        // the first pin's retirement is already recorded.
+        let again = resolver
+            .resolve(FAKE as u64, 0x40)
+            .expect("the reused list resolves the same range");
+        assert_eq!(again, range, "the same guest range is one share window");
+        let second = resolver.retain(&again).expect("the reused pin commits");
+        assert_ne!(second, first, "a pin token is never reused");
+        assert!(is_retained(key), "the reused pin keeps the backing again");
+        assert!(retained(second, key.id, GENERATION, key.offset, key.length).is_ok());
+        assert_eq!(retire(second).expect("the reused pin retires"), 1);
+        assert!(!is_retained(key));
+
+        drop(view);
     }
 
     /// The seam over the real share provider: an unaligned guest address

@@ -2528,6 +2528,48 @@ impl DirectMetalTransport {
         self.register_mesh_pipeline(pipeline)
     }
 
+    /// Creates and registers a **depth-only** mesh pipeline from MSL source.
+    ///
+    /// A shadow map or Z-prepass has no fragment stage: the descriptor gets no
+    /// fragment function and no colour attachment, only the depth attachment
+    /// `spec` declares. `spec.color_formats` must be empty and
+    /// `spec.depth_format` must be set.
+    pub fn register_mesh_pipeline_msl_depth_only(
+        &self,
+        source: &str,
+        mesh_entry: &str,
+        object_entry: Option<&str>,
+        spec: &MeshPipelineSpec,
+    ) -> Result<VmPipelineId, MetalError> {
+        let pipeline =
+            MeshPipeline::compile_msl_depth_only(self, source, mesh_entry, object_entry, spec)?;
+        self.register_mesh_pipeline(pipeline)
+    }
+
+    /// Loads precompiled mesh metallibs and registers a **depth-only** mesh
+    /// pipeline.
+    ///
+    /// The native bridge for bytes produced by the Rosetta IRConverter worker,
+    /// matching [`Self::register_mesh_pipeline_metallibs`] for the
+    /// fragment-less case: no fragment library is wanted and the descriptor has
+    /// no colour attachment.
+    pub fn register_mesh_pipeline_metallibs_depth_only(
+        &self,
+        mesh_library: &[u8],
+        mesh_entry: &str,
+        object_library: Option<(&[u8], &str)>,
+        spec: &MeshPipelineSpec,
+    ) -> Result<VmPipelineId, MetalError> {
+        let pipeline = MeshPipeline::from_metallibs_depth_only(
+            self,
+            mesh_library,
+            mesh_entry,
+            object_library,
+            spec,
+        )?;
+        self.register_mesh_pipeline(pipeline)
+    }
+
     /// Creates the shared 64x64 RGBA8 host render target on first use.
     fn ensure_host_target(&self) -> Result<(), MetalError> {
         let _pool = AutoreleasePool::new();
@@ -9469,6 +9511,20 @@ pub(crate) mod pipeline_pass_census {
         }
         if pipeline_sample_count != pass_sample_count {
             return Class::SampleCountMismatch;
+        }
+        // Empty means "no colour attachment". The two sides must agree: a
+        // depth-only pipeline cannot render into a colour pass and a colour
+        // pipeline cannot render into a depth-only pass. A pair with neither
+        // colour nor depth is no render target at all.
+        if pipeline_colors.is_empty() && pass_colors.is_empty() {
+            if pipeline_depth == 0 && pass_depth == 0 {
+                return Class::Unknown;
+            }
+            return if pipeline_depth == pass_depth {
+                Class::Compatible
+            } else {
+                Class::DepthFormatMismatch
+            };
         }
         if pipeline_colors != pass_colors {
             return Class::ColorFormatMismatch;
@@ -24065,6 +24121,32 @@ mod pipeline_pass_compatibility_tests {
         assert_eq!(depth, Class::DepthFormatMismatch);
         assert_eq!(depth.word(), DEPTH_FORMAT_MISMATCH);
         assert_eq!(depth.refusal(), Some(REFUSAL_DEPTH_FORMAT));
+    }
+
+    #[test]
+    fn a_depth_only_pipeline_is_compatible_with_a_depth_only_pass() {
+        // A pixel-less mesh pipeline declares no colour attachment and a depth
+        // format; a Z-prepass binds exactly that. Empty colours on both sides
+        // are a compatible pair, not `Unknown` and not a refusal.
+        assert_eq!(
+            classify(1, &[], 250, 1, &[], 250),
+            Class::Compatible,
+            "a depth-only pipeline draws into a depth-only pass"
+        );
+        // The depth format still has to agree.
+        assert_eq!(
+            classify(1, &[], 250, 1, &[], 252),
+            Class::DepthFormatMismatch
+        );
+        // A colour pipeline cannot draw into a depth-only pass, and a
+        // depth-only pipeline cannot draw into a colour pass: a named colour
+        // mismatch in both directions.
+        assert_eq!(classify(1, &[RGBA8], 0, 1, &[], 250), Class::ColorFormatMismatch);
+        assert_eq!(classify(1, &[], 250, 1, &[RGBA8], 0), Class::ColorFormatMismatch);
+        // Neither colour nor depth is no render target at all.
+        assert_eq!(classify(1, &[], 0, 1, &[], 0), Class::Unknown);
+        // A zero sample count is still not a fact.
+        assert_eq!(classify(0, &[], 250, 1, &[], 250), Class::Unknown);
     }
 
     #[test]

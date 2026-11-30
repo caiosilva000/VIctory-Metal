@@ -292,10 +292,17 @@ impl GraphicsState {
                     .unwrap_or(pso::DEFAULT_COLOR_FORMAT),
             );
         }
-        if colors.is_empty() {
+        let depth = pso::depth_format_code(self.depth_format.0 as u32);
+        // A mesh pipeline with no pixel stage is depth-only: D3D12 sets
+        // `NumRenderTargets = 0` and a depth format, and Metal's descriptor
+        // for it must have no colour attachment at all. Forcing the historical
+        // default colour format here made the host build a colour pipeline,
+        // which no depth-only pass can bind. Every other pipeline (and a
+        // legacy description with no state) keeps the default blob exactly.
+        let depth_only_mesh = mesh && fragment_entry.is_empty() && depth.is_some();
+        if colors.is_empty() && !depth_only_mesh {
             colors.push(pso::DEFAULT_COLOR_FORMAT);
         }
-        let depth = pso::depth_format_code(self.depth_format.0 as u32);
         let blend = native_state::blend_state(&self.blend_desc())?;
         let depth_stencil = native_state::depth_stencil_state(&self.depth_desc())?;
         let rasterizer = native_state::rasterizer_state(&self.raster_desc())?;

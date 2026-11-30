@@ -335,6 +335,8 @@ impl MeshPipelineSpec {
 
     /// Checks every declared budget against the pass formats and the device.
     ///
+    /// A spec with no colour formats is a depth-only pipeline: it must then
+    /// declare a depth format, and the descriptor gets no colour attachment.
     /// `max_threads_per_threadgroup` is the product of
     /// `MTLDevice.maxThreadsPerThreadgroup`; `max_threadgroup_memory` is
     /// `MTLDevice.maxThreadgroupMemoryLength`.
@@ -343,7 +345,12 @@ impl MeshPipelineSpec {
         max_threads_per_threadgroup: usize,
         max_threadgroup_memory: usize,
     ) -> Result<(), MeshError> {
-        if self.color_formats.is_empty() || self.color_formats.len() > MAX_COLOR_ATTACHMENTS {
+        if self.color_formats.is_empty() && self.depth_format.is_none() {
+            return Err(MeshError::Unsupported(
+                "a mesh pipeline needs 1..=8 colour attachment formats, or a depth attachment",
+            ));
+        }
+        if self.color_formats.len() > MAX_COLOR_ATTACHMENTS {
             return Err(MeshError::Unsupported(
                 "a mesh pipeline needs 1..=8 colour attachment formats",
             ));
@@ -468,10 +475,59 @@ impl MeshPipeline {
             transport,
             &mesh,
             object.as_ref(),
-            &fragment,
+            Some(&fragment),
             spec,
             mesh_entry,
             fragment_entry,
+        )
+    }
+
+    /// Compiles `source` and builds a **depth-only** mesh pipeline.
+    ///
+    /// A shadow map or Z-prepass legitimately has no fragment stage. The
+    /// descriptor created here has the mesh function (and the optional object
+    /// function), no fragment function and no colour attachment, so Metal
+    /// renders it into the depth attachment alone. `spec.color_formats` must
+    /// be empty and `spec.depth_format` must be set.
+    pub fn compile_msl_depth_only(
+        transport: &DirectMetalTransport,
+        source: &str,
+        mesh_entry: &str,
+        object_entry: Option<&str>,
+        spec: &MeshPipelineSpec,
+    ) -> Result<Self, MeshError> {
+        if source.is_empty() || mesh_entry.is_empty() {
+            return Err(MeshError::Unsupported(
+                "MSL source and the mesh entry name must be non-empty",
+            ));
+        }
+        if !spec.color_formats.is_empty() {
+            return Err(MeshError::Unsupported(
+                "a depth-only mesh pipeline has no fragment stage and no colour attachment",
+            ));
+        }
+        if let Some(entry) = object_entry
+            && entry.is_empty()
+        {
+            return Err(MeshError::Unsupported(
+                "object entry name must be non-empty",
+            ));
+        }
+        device_limits(transport, spec)?;
+        let library = compile_library(transport, source)?;
+        let mesh = library_function(&library, mesh_entry, "mesh")?;
+        let object = match object_entry {
+            Some(entry) => Some(library_function(&library, entry, "object")?),
+            None => None,
+        };
+        build(
+            transport,
+            &mesh,
+            object.as_ref(),
+            None,
+            spec,
+            mesh_entry,
+            "",
         )
     }
 
@@ -522,10 +578,60 @@ impl MeshPipeline {
             transport,
             &mesh,
             object.as_ref(),
-            &fragment,
+            Some(&fragment),
             spec,
             mesh_entry,
             fragment_entry,
+        )
+    }
+
+    /// Loads precompiled metallibs and builds a **depth-only** mesh pipeline.
+    ///
+    /// The mesh metallib is required and the fragment metallib is not: the
+    /// descriptor gets no fragment function and no colour attachment (see
+    /// [`Self::compile_msl_depth_only`]). `spec.color_formats` must be empty
+    /// and `spec.depth_format` must be set.
+    pub fn from_metallibs_depth_only(
+        transport: &DirectMetalTransport,
+        mesh_library: &[u8],
+        mesh_entry: &str,
+        object_library: Option<(&[u8], &str)>,
+        spec: &MeshPipelineSpec,
+    ) -> Result<Self, MeshError> {
+        if mesh_library.is_empty() || mesh_entry.is_empty() {
+            return Err(MeshError::Unsupported("mesh metallib or entry is empty"));
+        }
+        if !spec.color_formats.is_empty() {
+            return Err(MeshError::Unsupported(
+                "a depth-only mesh pipeline has no fragment stage and no colour attachment",
+            ));
+        }
+        if let Some((bytes, entry)) = object_library
+            && (bytes.is_empty() || entry.is_empty())
+        {
+            return Err(MeshError::Unsupported(
+                "object metallib and entry must be non-empty when given",
+            ));
+        }
+        device_limits(transport, spec)?;
+
+        let mesh_lib = load_library(transport.device_raw(), mesh_library, "mesh")?;
+        let mesh = library_function(&mesh_lib, mesh_entry, "mesh")?;
+        let object = match object_library {
+            Some((bytes, entry)) => {
+                let lib = load_library(transport.device_raw(), bytes, "object")?;
+                Some(library_function(&lib, entry, "object")?)
+            }
+            None => None,
+        };
+        build(
+            transport,
+            &mesh,
+            object.as_ref(),
+            None,
+            spec,
+            mesh_entry,
+            "",
         )
     }
 
@@ -692,7 +798,7 @@ fn build(
     transport: &DirectMetalTransport,
     mesh: &ObjcObject,
     object: Option<&ObjcObject>,
-    fragment: &ObjcObject,
+    fragment: Option<&ObjcObject>,
     spec: &MeshPipelineSpec,
     mesh_entry: &str,
     fragment_entry: &str,
@@ -724,11 +830,16 @@ fn build(
             objc::sel(c"setMeshFunction:"),
             mesh.as_raw(),
         );
-        objc::msg_send_void_1(
-            descriptor.as_raw(),
-            objc::sel(c"setFragmentFunction:"),
-            fragment.as_raw(),
-        );
+        // A depth-only mesh pipeline sets no fragment function: it renders into
+        // the depth attachment only. Metal's descriptor then has no colour
+        // attachment at all.
+        if let Some(fragment) = fragment {
+            objc::msg_send_void_1(
+                descriptor.as_raw(),
+                objc::sel(c"setFragmentFunction:"),
+                fragment.as_raw(),
+            );
+        }
         if let Some(object) = object {
             objc::msg_send_void_1(
                 descriptor.as_raw(),
@@ -800,10 +911,24 @@ fn build(
     }
 
     let depth_state = match spec.depth_format {
-        Some(_) => Some(
-            new_less_depth_state(transport)
-                .map_err(|error| MeshError::Create(error.to_string()))?,
-        ),
+        Some(_) => {
+            let state = new_less_depth_state(transport)
+                .map_err(|error| MeshError::Create(error.to_string()))?;
+            // `new_less_depth_state` records its hardcoded `Less` + write
+            // default as `Invented`, and the bind path suppresses an invented
+            // state unless a wire depth state asked for one. A mesh pipeline
+            // whose caller declared a depth attachment asked for it explicitly
+            // — a shadow map or a Z-prepass *must* compare and write depth —
+            // so re-classify it, exactly as the graphics pipeline constructor
+            // does. Without this the depth-only draw runs with Metal's encoder
+            // default (compare `Always`, no writes) and writes no depth at all,
+            // which the C37 GPU proof caught.
+            crate::macos::render::state_trace::note_depth_class(
+                state.as_raw(),
+                crate::macos::render::state_trace::DepthClass::Explicit,
+            );
+            Some(state)
+        }
         None => None,
     };
 
@@ -821,9 +946,15 @@ fn build(
     let state = ObjcObject::from_retained(state_raw).ok_or_else(|| {
         // SAFETY: Metal populated `ns_err` when pipeline creation failed.
         let message = unsafe { objc::nserror_message(ns_err) };
-        MeshError::Create(format!(
-            "mesh `{mesh_entry}` / fragment `{fragment_entry}` pipeline: {message}"
-        ))
+        if fragment_entry.is_empty() {
+            MeshError::Create(format!(
+                "mesh `{mesh_entry}` depth-only pipeline: {message}"
+            ))
+        } else {
+            MeshError::Create(format!(
+                "mesh `{mesh_entry}` / fragment `{fragment_entry}` pipeline: {message}"
+            ))
+        }
     })?;
 
     Ok(MeshPipeline {
