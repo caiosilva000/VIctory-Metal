@@ -34,6 +34,7 @@
 //! frame names where its seconds went without flooding the log.
 
 use std::cell::RefCell;
+#[cfg(all(windows, feature = "diagnostics"))]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -186,6 +187,13 @@ pub(crate) fn enabled() -> bool {
             Some(value) if value == "0"
         )
     })
+}
+
+/// A guest build without the diagnostics feature records nothing: the buckets
+/// exist in a shipped binary only as this constant.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+pub(crate) fn enabled() -> bool {
+    false
 }
 
 #[cfg(all(not(windows), test))]

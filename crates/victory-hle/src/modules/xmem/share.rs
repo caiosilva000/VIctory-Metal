@@ -61,7 +61,11 @@
 //! follow the previous page (the guest mapped one allocation's pages out of
 //! order, or reused a freed page), or a page of a section with no share file
 //! next to a shared page. The counter is bounded (two atomics), so a title that
-//! asks for the same fragmented range every draw cannot grow the resolver.
+//! asks for the same fragmented range every draw cannot grow the resolver, and
+//! the verdict for an exact range is remembered while the view table is
+//! unchanged: a refused table retried every bind costs one walk, not one per
+//! bind. A boot logged 256 page-gap refusals, and the host reported one 174 MiB
+//! range (2,784 pages of one section) 64 times, each a full walk.
 //!
 //! Retirement is deliberately not idempotent: a duplicate fence callback or
 //! a second release is reported ([`RegistryError::Retired`] or
@@ -1244,9 +1248,11 @@ pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking 
     // The bytes at these addresses are new (a zeroed commit): pages the GPU
     // side guarded for the old contents are stale.
     victory_gpu::title_memory_remapped(at, map_size);
-    super::physical()
+    let mut physical = super::physical();
+    physical
         .views
         .insert(at, (map_size, super::Slice { section, index: 0 }));
+    physical.views_changed();
     note_commit_outcome(CommitOutcome::Shared);
     CommittedBacking::Shared
 }
@@ -1437,6 +1443,11 @@ static UNSHARED_SECTION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 /// fragmented range every draw costs two counters, never a map. Boot #49
 /// carried 17 such refusals with one shared reason; this splits them, and the
 /// test asserts a multi-slice range moves neither.
+///
+/// Each count is of *distinct* refusals of an unchanged view table: a repeated
+/// request for a range already refused reads the memo instead of walking, so a
+/// retried bind does not inflate the number. A boot that reports 256 here is
+/// 256 ranges whose pages really do not form one window.
 pub(crate) fn not_contiguous_refusals() -> (u64, u64) {
     (
         PAGE_GAP_REFUSALS.load(Ordering::Relaxed),
@@ -1471,6 +1482,76 @@ fn not_contiguous(cause: NotContiguous) -> ResolveError {
         );
     }
     ResolveError::NotContiguous(cause)
+}
+
+/// The most distinct not-contiguous refusals the memo below keeps.
+///
+/// Boot #123l logged 256 page-gap refusals; the one range the host named was a
+/// 174 MiB placed resource (2,784 pages of one section) refused 64 times, and
+/// every retry walked all 2,784 pages to reach the same verdict. The memo
+/// answers a repeat with one lookup. A title that touches more distinct
+/// fragmented ranges than this keeps walking the ones beyond it, never growing
+/// the resolver.
+const REFUSAL_MEMO_LIMIT: usize = 256;
+
+/// The not-contiguous refusals already decided for the current view table.
+///
+/// A verdict depends on the mapped views alone (a page's section, its index in
+/// it, and whether that section has a share file), never on the guest's bytes,
+/// the host's commit state or time. [`super::Physical::views_epoch`] is bumped
+/// by every view change, so a row recorded under an older epoch is dropped
+/// rather than trusted: a range refused while it was fragmented still resolves
+/// once the guest repairs the mapping.
+#[derive(Default)]
+struct RefusalMemo {
+    /// The `views_epoch` every row was recorded under.
+    epoch: u64,
+    rows: HashMap<(usize, usize), NotContiguous>,
+}
+
+static REFUSAL_MEMO: LazyLock<Mutex<RefusalMemo>> =
+    LazyLock::new(|| Mutex::new(RefusalMemo::default()));
+
+/// The cause already decided for the exact request `[at, at + len)` under
+/// `epoch`, if the view table is the one it was decided from.
+fn memo_refusal(epoch: u64, at: usize, len: usize) -> Option<NotContiguous> {
+    let mut memo = crate::modules::lock(&REFUSAL_MEMO);
+    if memo.epoch != epoch {
+        memo.epoch = epoch;
+        memo.rows.clear();
+        return None;
+    }
+    memo.rows.get(&(at, len)).copied()
+}
+
+/// Records one refusal for the exact request `[at, at + len)`.
+///
+/// Keyed by the request, not by the page-rounded span: two requests that round
+/// to one window can still differ in the bytes they ask for, and only the
+/// exact repeat is the same question.
+fn memoize_refusal(epoch: u64, at: usize, len: usize, cause: NotContiguous) {
+    let mut memo = crate::modules::lock(&REFUSAL_MEMO);
+    if memo.epoch != epoch {
+        memo.epoch = epoch;
+        memo.rows.clear();
+    }
+    if memo.rows.len() >= REFUSAL_MEMO_LIMIT && !memo.rows.contains_key(&(at, len)) {
+        // More distinct fragmented ranges than the memo holds: the next
+        // request walks again instead of the memo growing without bound.
+        memo.rows.clear();
+    }
+    memo.rows.insert((at, len), cause);
+}
+
+/// Counts and remembers one not-contiguous refusal, then returns it.
+///
+/// The counter therefore counts *distinct* refusals of an unchanged view table,
+/// not one per bind: a refused table that is retried every frame moves it once
+/// and costs one walk, which is what makes the boot's census read as ranges
+/// rather than as retries.
+fn not_contiguous_at(epoch: u64, at: usize, len: usize, cause: NotContiguous) -> ResolveError {
+    memoize_refusal(epoch, at, len, cause);
+    not_contiguous(cause)
 }
 
 /// Why a range resolved into committed guest memory with no share file.
@@ -1603,11 +1684,13 @@ fn title_committed(at: usize) -> ResolveError {
 /// and lengths on the first bind of each power-of-two count. A range that leaves
 /// one file's consecutive pages for any other reason is
 /// [`ResolveError::NotContiguous`], counted by cause in
-/// [`not_contiguous_refusals`]; no window is invented and no page is trimmed.
+/// [`not_contiguous_refusals`] and remembered per exact range: no window is
+/// invented, no page is trimmed, and a refused table retried every bind reads
+/// the same verdict instead of walking the range again.
 ///
-/// This takes the physical-page lock only to inspect and clone what the
-/// views already hold; the returned lease keeps the section (and its file)
-/// alive with an `Arc`.
+/// This takes the physical-page lock once for the whole walk (each page is a
+/// range query on the views, not a second acquisition); the returned lease
+/// keeps the section (and its file) alive with an `Arc`.
 pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, ResolveError> {
     let _lookup = victory_gpu::guest_timing::guard(victory_gpu::guest_timing::Bucket::XmemLookup);
     install_if_metal();
@@ -1621,6 +1704,13 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
     let start = at & !(PAGE - 1);
     let stop = end.checked_add(PAGE - 1).ok_or(ResolveError::OutOfBounds)? & !(PAGE - 1);
     let physical = super::physical();
+    // A not-contiguous verdict is a function of the views alone. While the
+    // view table is unchanged, the exact same request has the exact same
+    // answer, and walking 2,784 pages to reach it again is pure cost.
+    let epoch = physical.views_epoch;
+    if let Some(cause) = memo_refusal(epoch, at, len) {
+        return Err(ResolveError::NotContiguous(cause));
+    }
     let mut section: Option<Arc<Section>> = None;
     let mut first_index = None;
     let mut next_index = None;
@@ -1629,6 +1719,8 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
     // section-level order matters, not where the views happen to be split.
     let mut page = start;
     while page < stop {
+        #[cfg(test)]
+        WALKED.with(|walked| walked.set(walked.get() + 1));
         let Some((base, _size, slice)) = view_at(&physical, page) else {
             // A page no view shows may still be committed guest memory (the
             // title's own allocator): name that precisely instead of reading
@@ -1674,7 +1766,14 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
                             slice.section.map_size as u64,
                         ));
                     }
-                    _ => return Err(not_contiguous(NotContiguous::UnsharedSection)),
+                    _ => {
+                        return Err(not_contiguous_at(
+                            epoch,
+                            at,
+                            len,
+                            NotContiguous::UnsharedSection,
+                        ));
+                    }
                 }
             }
             Some(_) => {}
@@ -1682,7 +1781,7 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
         // Pages must be one strictly increasing run of the section's page
         // indices: a jump would name bytes the guest did not map contiguously.
         if next_index.is_some_and(|next| next != index) {
-            return Err(not_contiguous(NotContiguous::PageGap));
+            return Err(not_contiguous_at(epoch, at, len, NotContiguous::PageGap));
         }
         next_index = index.checked_add(1);
         // Advance exactly one page: the walk is page-granular by definition.
@@ -1730,6 +1829,19 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
         path: backing.path.clone(),
         section,
     })
+}
+
+// Pages the walk visited on this thread: what a refusal cost. Tests read it
+// to show a memo hit costs no walk at all.
+#[cfg(test)]
+thread_local! {
+    static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pages this thread's walks have visited so far.
+#[cfg(test)]
+fn walked() -> usize {
+    WALKED.with(std::cell::Cell::get)
 }
 
 /// The tracked view holding `at`, as `(base, length, first slice)`.
@@ -3246,14 +3358,20 @@ mod tests {
 
     impl FakeView {
         fn install(at: usize, size: usize, slice: super::super::Slice) -> Self {
-            super::super::physical().views.insert(at, (size, slice));
+            let mut physical = super::super::physical();
+            physical.views.insert(at, (size, slice));
+            // A forged view is a view change like any other: the resolver's
+            // refusal memo must not outlive it.
+            physical.views_changed();
             FakeView(at)
         }
     }
 
     impl Drop for FakeView {
         fn drop(&mut self) {
-            super::super::physical().views.remove(&self.0);
+            let mut physical = super::super::physical();
+            physical.views.remove(&self.0);
+            physical.views_changed();
         }
     }
 
@@ -4316,6 +4434,255 @@ mod tests {
 
         assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// A range the title maps contiguously but in several bind calls is still
+    /// one window: each call leaves its own adjacent view of one section, and
+    /// the walk joins them by the section's own page order, not by where the
+    /// views happen to end.
+    #[test]
+    fn a_mapping_split_across_bind_calls_resolves_as_one_window() {
+        let _serial = serial();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let pages = allocate(8);
+        let at = reserve(8 * PAGE) as usize;
+        // Three calls: [0, 3), [3, 6), [6, 8) of one section, adjacent in the
+        // guest's address space. A title splits a heap this way whenever it
+        // grows it.
+        assert_eq!(
+            XMemMapPhysicalPages(at as *mut std::ffi::c_void, 3, pages.as_ptr()) as usize,
+            at
+        );
+        assert_eq!(
+            XMemMapPhysicalPages(
+                (at + 3 * PAGE) as *mut std::ffi::c_void,
+                3,
+                pages[3..].as_ptr()
+            ) as usize,
+            at + 3 * PAGE
+        );
+        assert_eq!(
+            XMemMapPhysicalPages(
+                (at + 6 * PAGE) as *mut std::ffi::c_void,
+                2,
+                pages[6..].as_ptr()
+            ) as usize,
+            at + 6 * PAGE
+        );
+
+        let before = (not_contiguous_refusals(), cross_backing_refusals());
+        let lease = resolve_guest_range(at, 8 * PAGE)
+            .expect("three adjacent views of one section are one window");
+        assert_eq!(
+            (lease.range.offset, lease.range.length),
+            (0, (8 * PAGE) as u64),
+            "the window is the section's own first eight pages"
+        );
+        drop(lease);
+
+        // A subrange crossing a view boundary keeps its exact in-file offset.
+        let crossing = resolve_guest_range(at + 2 * PAGE + 0x40, PAGE + 0x80)
+            .expect("a range crossing a view boundary resolves");
+        assert_eq!(
+            (crossing.range.offset, crossing.range.length),
+            ((2 * PAGE) as u64, (2 * PAGE) as u64)
+        );
+        drop(crossing);
+        assert_eq!(
+            (not_contiguous_refusals(), cross_backing_refusals()),
+            before,
+            "joining adjacent views of one section is not a refusal"
+        );
+
+        assert_eq!(
+            XMemMapPhysicalPages(at as *mut std::ffi::c_void, 8, std::ptr::null()) as usize,
+            at
+        );
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+    }
+
+    /// The same pages mapped into a second window restart at the section's
+    /// first page, so a range spanning both windows is honestly not one file
+    /// window: the bytes at the second window are pages 0..n again, not n..2n.
+    /// Neither window is weakened to bridge them, each still resolves, and
+    /// repairing the second window makes the whole span one window again.
+    #[test]
+    fn a_second_window_over_one_section_is_a_real_gap() {
+        let _serial = serial();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let pages = allocate(8);
+        let at = reserve(8 * PAGE) as usize;
+        assert_eq!(
+            XMemMapPhysicalPages(at as *mut std::ffi::c_void, 4, pages.as_ptr()) as usize,
+            at
+        );
+        assert_eq!(
+            XMemMapPhysicalPages(
+                (at + 4 * PAGE) as *mut std::ffi::c_void,
+                4,
+                pages.as_ptr()
+            ) as usize,
+            at + 4 * PAGE,
+            "the same four pages shown again in a second window"
+        );
+
+        let before = not_contiguous_refusals();
+        assert_eq!(
+            resolve_guest_range(at, 8 * PAGE).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::PageGap),
+            "pages 0..4 then 0..4 again: the span is not one run"
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "the second window's restart is a page-index gap"
+        );
+
+        // Each window is still exactly the section's first four pages. A
+        // refusal never becomes a two-window binding and never a longer one.
+        for window in [at, at + 4 * PAGE] {
+            let lease = resolve_guest_range(window, 4 * PAGE)
+                .expect("a window over the section resolves");
+            assert_eq!(
+                (lease.range.offset, lease.range.length),
+                (0, (4 * PAGE) as u64),
+                "the window names the section's own pages, not eight of them"
+            );
+        }
+
+        // Repairing the second window into the section's next four pages is a
+        // view change: the same request now resolves, so a remembered refusal
+        // never outlives the bookkeeping it was decided from.
+        assert_eq!(
+            XMemMapPhysicalPages(
+                (at + 4 * PAGE) as *mut std::ffi::c_void,
+                4,
+                pages[4..].as_ptr()
+            ) as usize,
+            at + 4 * PAGE
+        );
+        let repaired = resolve_guest_range(at, 8 * PAGE)
+            .expect("the repaired span is one run of one section");
+        assert_eq!(
+            (repaired.range.offset, repaired.range.length),
+            (0, (8 * PAGE) as u64)
+        );
+
+        assert_eq!(
+            XMemMapPhysicalPages(at as *mut std::ffi::c_void, 8, std::ptr::null()) as usize,
+            at
+        );
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+    }
+
+    /// The shape the boot measured: a 2,784-page span of one section refused
+    /// once, then asked again by every retried bind. The first call walks every
+    /// page and counts one refusal; the repeat reads the memo and walks
+    /// nothing. `PAGES` is the boot's own span (174 MiB / 64 KiB).
+    #[test]
+    fn a_refused_range_is_walked_once_per_view_table() {
+        let _serial = serial();
+        const PAGES: usize = 2784;
+        let share = SyntheticShare::new(PAGES + 1);
+        let mut span = Some(FakeView::install(
+            FAKE,
+            (PAGES - 1) * PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        ));
+        // The last page of the span shows the section's first page again: the
+        // span is covered by one share file and still is not one run.
+        let mut restart = Some(FakeView::install(
+            FAKE + (PAGES - 1) * PAGE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        ));
+        let before = not_contiguous_refusals();
+        let walked_before = walked();
+
+        let first = std::time::Instant::now();
+        assert_eq!(
+            resolve_guest_range(FAKE, PAGES * PAGE).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::PageGap)
+        );
+        let first_elapsed = first.elapsed();
+        assert_eq!(
+            walked() - walked_before,
+            PAGES,
+            "the first refusal walks the whole span"
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "one distinct refusal"
+        );
+
+        // Every retried bind asks the same question: the answer is remembered.
+        let repeat = std::time::Instant::now();
+        for _ in 0..64 {
+            assert_eq!(
+                resolve_guest_range(FAKE, PAGES * PAGE).unwrap_err(),
+                ResolveError::NotContiguous(NotContiguous::PageGap)
+            );
+        }
+        let repeat_elapsed = repeat.elapsed();
+        assert_eq!(
+            walked() - walked_before,
+            PAGES,
+            "a repeated refusal costs no second walk"
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "a repeated refusal is not counted again"
+        );
+        eprintln!(
+            "page-index gap, {PAGES} pages: first walk {first_elapsed:?}, 64 repeats {repeat_elapsed:?}"
+        );
+
+        // A different request is a different question even when it rounds to
+        // the same pages: it walks its own span and counts its own refusal.
+        let walked_since = walked();
+        assert_eq!(
+            resolve_guest_range(FAKE, PAGES * PAGE - 1).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::PageGap)
+        );
+        assert_eq!(
+            walked() - walked_since,
+            PAGES,
+            "a more specific request walks the span again"
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 2, before.1),
+            "it is a second distinct refusal"
+        );
+
+        // Repairing the last page into the section's next page makes the span
+        // one run: the memo is stale by one view change, not by policy.
+        restart.take();
+        span.take();
+        let _whole = FakeView::install(
+            FAKE,
+            (PAGES + 1) * PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        );
+        let lease = resolve_guest_range(FAKE, (PAGES + 1) * PAGE)
+            .expect("one run of one section resolves after the repair");
+        assert_eq!(
+            (lease.range.offset, lease.range.length),
+            (0, ((PAGES + 1) * PAGE) as u64)
+        );
     }
 
     /// A page-index gap elsewhere in a mapping does not refuse the subrange an

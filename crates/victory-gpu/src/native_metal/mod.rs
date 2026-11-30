@@ -22,4 +22,5 @@ pub mod pso;
 pub mod queue;
 pub mod sampler;
 pub mod state;
+pub mod table_cache;
 pub mod telemetry;

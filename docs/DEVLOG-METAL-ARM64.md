@@ -5146,3 +5146,67 @@ fragment stage (Boots #117/#118), which the recorder now excludes up front.
 Archive coverage cannot shorten this frame in any case: host pipeline
 creation is 2.0 s of a 30 s frame, so the archive is a throughput
 optimization, not the fix for the fault frame.
+
+## Cycle 47 — where the guest's own 19–23 s per thread goes
+
+Cycle 46 proved the fault frame is guest-side and left it unmeasured. Cycle 47
+measures it: a diagnostics-only module (`victory-gpu::guest_timing`) keeps a
+per-thread monotonic bucket for each outermost call — pipeline creation, one
+recorded command, one resource creation, one submission, one fence wait, one
+DirectStorage submission, one texture upload — plus nested buckets for hashing,
+spilling, translation, state building, stage upload, `xmem` range resolution,
+descriptor translation and Victory lock waits. A gap of one second or more
+between a thread's own first binds, or between presents, emits one structured
+line with the gap, the Victory share, the processor time in the same window
+(from `GetThreadTimes`) and the unaccounted remainder, at most once per thread
+per frame.
+
+The first boots with the buckets (all windowed 3840 × 2160, zero D3DMetal
+images):
+
+| Boot | Change under test | Presents | Fault frame |
+| --- | --- | ---: | --- |
+| #123 / #123c | buckets only | 2,288 / 2,308 | 2,289 / 2,309 |
+| #123b / #123d | same binary, next boots | 5,031 / 4,943 | no fault |
+| #123h | same binary, next boot | 5,060 | no fault |
+| #123k | + per-draw state setters | 2,249 | 2,250 |
+| #123l | + descriptor-table sub-phases | 2,365 | 2,366 |
+
+Three of the twelve boots ran the whole 180 s window without the fault and
+presented about 5,000 frames; nine faulted at 2,226–2,367. The fault is not
+simply "the loading frame takes 30 s": it depends on title state that varies
+between identical boots.
+
+Attribution on the fault frame (Boot #123l, frame 2,366):
+
+| Thread | Gap (ms) | Victory (ms) | Descriptor binds | … ms | Recorded commands | … ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 10,586 | 11,680 | 1,831 | 10,701 | 3,787 | 11,680 |
+| 7 | 8,525 | 3,371 | 656 | 2,531 | 16,034 | 3,371 |
+| 3 | 3,537 | 3,639 | 1,355 | 3,537 | 2,301 | 3,639 |
+| 4 | 1,622 | 8,373 | 1,415 | 6,367 | 2,906 | 8,373 |
+| 6 | 1,286 | 2,565 | 655 | 2,191 | 1,800 | 2,565 |
+
+The sub-phases put the cost inside `Set*RootDescriptorTable`: on thread 5,
+7,271 ms of the 10,701 ms is `descriptor_table_typed` (per-entry `resolve` then
+`retain` through the shared-memory seam), 2,770 ms is recording the resolved
+table on the producer, and enumeration is 18 ms. `xmem` range resolution itself
+is only 19 ms of that window (11,782 lookups): the expensive part is the
+per-entry lease bookkeeping around it, not the page walk.
+
+Across the whole boot on the main recording thread (Boot #123c): 83.7 s of
+gaps, 20.9 s of instrumented Victory time (descriptor binding 1.6 s, command
+recording 20.1 s over 126,000 records, `xmem` 2.6 s over 178,000 lookups), and
+about 63 s unaccounted. That thread's processor time over the same window is
+105 s, so the unaccounted share is work, not waiting: the title's own code plus
+any Victory path outside a D3D12 export. Making the guest's Victory work
+cheaper therefore shortens the frame; it cannot shorten the title's own work.
+
+**ADR-188.** Account for guest thread time with per-thread buckets that are
+exclusive at the outermost call and reported once per thread per frame, rather
+than inferring it from bind spans. Work and waiting are separated by the
+thread's own processor-time delta in the same window.
+
+A second measured class belongs to the same path: Boot #123l logged 256
+`page-index-gap` refusals from the shared-memory resolver in one boot. A
+refused range fails its descriptor table, so the draw that named it drops.

@@ -675,11 +675,28 @@ struct Physical {
     pages: HashMap<usize, Slice>,
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
+    /// Bumped by [`Physical::views_changed`] whenever `views` changes.
+    ///
+    /// `share::resolve_guest_range` memoizes its not-contiguous refusals, and
+    /// a refusal is a function of the mapped views alone: while this number is
+    /// unchanged the same range walks the same views to the same verdict, so a
+    /// repeated bind reads the memo instead of walking the range again. Any
+    /// view change makes every memoized verdict stale.
+    views_epoch: u64,
     /// Where each slice (section, page index) is mapped: the addresses of
     /// its page in every view showing it (the GPU side's change tracking
     /// follows writes through one view to the others,
     /// `victory_gpu::title_memory_aliased`).
     shown: HashMap<(usize, usize), Vec<usize>>,
+}
+
+impl Physical {
+    /// Records that the mapped views changed: every mutation of `views` calls
+    /// this, so the share resolver's bounded refusal memo cannot outlive the
+    /// bookkeeping it was decided from.
+    fn views_changed(&mut self) {
+        self.views_epoch = self.views_epoch.wrapping_add(1);
+    }
 }
 
 impl Slice {
@@ -1185,6 +1202,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         shown.push(base + k * PAGE);
     }
     physical.views.insert(base, (len, slice));
+    physical.views_changed();
     true
 }
 
@@ -1306,6 +1324,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        physical.views_changed();
         for k in 0..size / PAGE {
             let key = slice.key(k);
             if let Some(addresses) = physical.shown.get_mut(&key) {

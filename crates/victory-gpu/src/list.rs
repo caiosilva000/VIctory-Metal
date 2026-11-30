@@ -1433,6 +1433,13 @@ pub(crate) fn metal_failures(this: This) -> u64 {
 /// The guest backing pins this list's native bindings hold, for the queue to
 /// retire ([`crate::native_metal::bindings::GuestRangeResolver::retire`])
 /// after the GPU completion that ran them.
+///
+/// A descriptor table served by the Cycle 47 cache contributes a lease word
+/// instead of resolver pins: the cache holds one pin set per table and every
+/// list that binds it names a lease. Splitting the vector here releases those
+/// leases after the completion, so an evicted table's pins retire exactly when
+/// the last list that names them is done; only real resolver tokens are
+/// returned for the queue to retire.
 #[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) fn take_retained(this: This) -> Vec<u64> {
@@ -1441,7 +1448,9 @@ pub(crate) fn take_retained(this: This) -> Vec<u64> {
     }
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
-    std::mem::take(&mut *list.metal_retained.lock().unwrap_or_else(|e| e.into_inner()))
+    let taken =
+        std::mem::take(&mut *list.metal_retained.lock().unwrap_or_else(|e| e.into_inner()));
+    crate::native_metal::table_cache::split_retained(taken)
 }
 
 /// Remembers pins a recorded native binding holds until the queue retires
@@ -1958,12 +1967,17 @@ fn read_descriptor_slot(
 /// bound any, then from the heaps this process tracks, through the live-slot
 /// registry as the last resort (ADR-064).
 ///
+/// `heaps` is the list's active heap set, read once by the caller: the same
+/// value keys the descriptor-table cache, so a table enumerated from one heap
+/// set is never served a resolution of another (and the producer lock is taken
+/// once per bind, not twice).
+///
 /// `stage` only names the caller in the first-slot census.
 #[cfg(windows)]
 fn enumerate_table_run(
-    this: This,
     handle: u64,
     stage: &'static str,
+    heaps: Option<victory_metal::wire_v3::DescriptorHeapsV3>,
 ) -> Result<
     crate::native_metal::bindings::TypedDescriptorTableRun,
     crate::native_metal::bindings::TableRunError,
@@ -1975,7 +1989,7 @@ fn enumerate_table_run(
     // is not among them.
     let mut bound: BoundHeap = None;
     let mut samplers = false;
-    let heap = match active_descriptor_heaps(this) {
+    let heap = match heaps {
         Some(heaps) => {
             let Some((heap, is_samplers)) = bindings::heap_for_handle(&heaps, handle) else {
                 crate::native_metal::telemetry::note_named_refusal(
@@ -3054,10 +3068,11 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
         );
         return;
     };
+    let heaps = active_descriptor_heaps(this);
     let run = match {
         let _enumerate =
             crate::guest_timing::guard(crate::guest_timing::Bucket::DescEnumerate);
-        enumerate_table_run(this, handle, "graphics")
+        enumerate_table_run(handle, "graphics", heaps)
     } {
         Ok(run) => run,
         Err(error) => {
@@ -3122,26 +3137,37 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
             }
         }
     }
-    let resolved = match {
+    let binding = match {
         let _resolve = crate::guest_timing::guard(crate::guest_timing::Bucket::DescResolve);
-        bindings::descriptor_table_typed(&*resolver, handle, slot, slot, run.kind, &run.entries)
+        // A repeated bind of an unchanged table is a cache hit: no seam
+        // `resolve`/`retain`, only the lease this list must keep until the
+        // queue retires it (the Cycle 47 descriptor-table cache).
+        crate::native_metal::table_cache::bind_table(
+            &resolver,
+            handle,
+            slot,
+            slot,
+            run.kind,
+            &run.entries,
+            heaps,
+        )
     } {
-        Ok(resolved) => resolved,
+        Ok(binding) => binding,
         Err(error) => {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
             refuse_binding(this, "a descriptor table could not be resolved", error);
             return;
         }
     };
-    let (table, tokens) = resolved.into_parts();
+    let table = binding.table();
     let _register = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRegister);
     if let Err(error) = bindings::require_registered_handles(
-        &table,
+        table,
         crate::native_metal::queue::texture_registered,
         crate::native_metal::queue::sampler_registered,
     ) {
         crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-        bindings::retire_all(&*resolver, &tokens);
+        binding.release();
         refuse_binding(
             this,
             "a descriptor table names a handle this session did not register",
@@ -3150,14 +3176,14 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
         return;
     }
     for entry in &table.bindings {
-        let Some(binding) = entry.as_buffer() else {
+        let Some(descriptor) = entry.as_buffer() else {
             continue;
         };
         if let Err(error) =
-            crate::native_metal::queue::register_allocation_entry(binding.allocation_id)
+            crate::native_metal::queue::register_allocation_entry(descriptor.allocation_id)
         {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-            bindings::retire_all(&*resolver, &tokens);
+            binding.release();
             refuse_unregistered(
                 this,
                 "a descriptor table's allocation is not registered with the host",
@@ -3171,10 +3197,11 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
     } else {
         victory_shader::emit::ROOT_CBV_SPACE as u16
     };
-    let texture_handles = table_texture_handles(&table);
+    let texture_handles = table_texture_handles(table);
     let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
     let mut recorded = None;
     let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::DescBind);
+    let (table, pins) = binding.into_parts();
     with_metal(this, |producer| {
         if let Some(slot) = upload_slot {
             flush_dirty_texture_uploads(producer, &texture_handles, slot);
@@ -3195,13 +3222,14 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
         Some(true) => {
             crate::native_metal::telemetry::note_graphics_root_argument_recorded();
             let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRetain);
-            retain_on_list(this, &tokens);
+            let retained = pins.into_retained();
+            retain_on_list(this, &retained);
         }
         Some(false) => {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-            bindings::retire_all(&*resolver, &tokens);
+            pins.release();
         }
-        None => bindings::retire_all(&*resolver, &tokens),
+        None => pins.release(),
     }
 }
 
@@ -3246,7 +3274,8 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
         );
         return;
     };
-    let run = match enumerate_table_run(this, handle, "compute") {
+    let heaps = active_descriptor_heaps(this);
+    let run = match enumerate_table_run(handle, "compute", heaps) {
         Ok(run) => run,
         Err(error) => {
             tracing::warn!(%error, "a compute descriptor table could not be enumerated");
@@ -3259,27 +3288,31 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
             return;
         }
     };
-    let resolved = match bindings::descriptor_table_typed(
-        &*resolver,
+    // A repeated bind of an unchanged table is a cache hit: no seam
+    // `resolve`/`retain`, only the lease the list keeps until the queue retires
+    // it (the Cycle 47 descriptor-table cache).
+    let binding = match crate::native_metal::table_cache::bind_table(
+        &resolver,
         handle,
         slot,
         slot,
         run.kind,
         &run.entries,
+        heaps,
     ) {
-        Ok(resolved) => resolved,
+        Ok(binding) => binding,
         Err(error) => {
             refuse_unresolved(this, "a compute descriptor table could not be resolved", error);
             return;
         }
     };
-    let (table, tokens) = resolved.into_parts();
+    let table = binding.table();
     if let Err(error) = bindings::require_registered_handles(
-        &table,
+        table,
         queue::texture_registered,
         queue::sampler_registered,
     ) {
-        bindings::retire_all(&*resolver, &tokens);
+        binding.release();
         refuse_unregistered(
             this,
             "a compute descriptor table names a handle this session did not register",
@@ -3288,11 +3321,11 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
         return;
     }
     for entry in &table.bindings {
-        let Some(binding) = entry.as_buffer() else {
+        let Some(descriptor) = entry.as_buffer() else {
             continue;
         };
-        if let Err(error) = queue::register_allocation_entry(binding.allocation_id) {
-            bindings::retire_all(&*resolver, &tokens);
+        if let Err(error) = queue::register_allocation_entry(descriptor.allocation_id) {
+            binding.release();
             refuse_unregistered(
                 this,
                 "a compute descriptor table's allocation is not registered with the host",
@@ -3306,10 +3339,11 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
     } else {
         victory_shader::emit::ROOT_CBV_SPACE as u16
     };
-    let texture_handles = table_texture_handles(&table);
+    let texture_handles = table_texture_handles(table);
     let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
     let mut recorded = None;
     let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::DescBind);
+    let (table, pins) = binding.into_parts();
     with_metal(this, |producer| {
         if let Some(slot) = upload_slot {
             flush_dirty_texture_uploads(producer, &texture_handles, slot);
@@ -3328,9 +3362,11 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
     });
     match recorded {
         Some(true) => {
-            retain_on_list(this, &tokens);
+            let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRetain);
+            let retained = pins.into_retained();
+            retain_on_list(this, &retained);
         }
-        _ => bindings::retire_all(&*resolver, &tokens),
+        _ => pins.release(),
     }
 }
 
