@@ -415,8 +415,9 @@
 //!
 //! # Invariants the codec and the host must both enforce
 //!
-//! - A render pass has 1..=8 color attachments and at most one depth/stencil
-//!   attachment; attachments in one pass have equal extent.
+//! - A render pass has 0..=8 color attachments and at most one depth/stencil
+//!   attachment, and at least one attachment in total (0 colors is a
+//!   depth-only pass); attachments in one pass have equal extent.
 //! - Commands between `BeginRenderPass` and `EndRenderPass` are graphics
 //!   commands only; compute, copy and present commands outside a pass.
 //! - Every resource handle names `(allocation_id, generation)` and is validated
@@ -659,10 +660,16 @@ pub struct DepthStencilAttachment {
     pub clear_stencil: u32,
 }
 
-/// Opens a render pass with 1..=8 color attachments and optional depth.
+/// Opens a render pass with 0..=8 color attachments and optional depth.
+///
+/// Zero colour attachments is a depth-only pass (a shadow map or a Z
+/// pre-pass) and requires a depth/stencil attachment; a pass with neither is
+/// [`WireError::ZeroColorAttachments`]. The frame layout is unchanged: the
+/// header already carries both counts, so the ABI is stable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeginRenderPass {
-    /// Color attachments in D3D12 RTV slot order.
+    /// Color attachments in D3D12 RTV slot order; empty only for a
+    /// depth-only pass.
     pub colors: Vec<ColorAttachment>,
     /// Optional depth/stencil attachment.
     pub depth_stencil: Option<DepthStencilAttachment>,
@@ -2702,7 +2709,9 @@ fn read_begin_render_pass(
     let color_count = usize::from(reader.u16()?);
     let depth_count = usize::from(reader.u16()?);
     reader.reserved_u32()?;
-    if color_count == 0 {
+    // Zero colour attachments is a depth-only pass and is valid only with a
+    // depth/stencil attachment; a pass with neither has nothing to render to.
+    if color_count == 0 && depth_count == 0 {
         return Err(WireError::ZeroColorAttachments);
     }
     if color_count > MAX_COLOR_ATTACHMENTS {
@@ -3781,7 +3790,9 @@ fn descriptor_table_entry_tag(table: &DescriptorTableV3) -> Result<u16, WireErro
 }
 
 fn begin_render_pass_encoded_len(pass: &BeginRenderPass) -> Result<usize, WireError> {
-    if pass.colors.is_empty() {
+    // A depth-only pass (0 colours + 1 depth) is legal; a pass with no
+    // attachment at all is not, and is refused before any byte is written.
+    if pass.colors.is_empty() && pass.depth_stencil.is_none() {
         return Err(WireError::ZeroColorAttachments);
     }
     if pass.colors.len() > MAX_COLOR_ATTACHMENTS {
@@ -6354,6 +6365,46 @@ mod tests {
             encode_submission_v3(&submission_with(vec![CommandV3::EndRenderPass; 1025])),
             Err(WireError::TooManyCommandsV3(1025))
         );
+    }
+
+    /// A depth-only pass is 0 colour attachments plus one depth attachment.
+    /// It must encode and decode unchanged, while a pass with neither is still
+    /// refused — on both sides of the wire, so a hand-built frame cannot slip a
+    /// pass with no attachment past the decoder.
+    #[test]
+    fn wire_v3_accepts_a_depth_only_pass_and_refuses_an_empty_pass() {
+        assert_roundtrip(&submission_with(vec![CommandV3::BeginRenderPass(
+            BeginRenderPass {
+                colors: Vec::new(),
+                depth_stencil: Some(depth_attachment()),
+            },
+        )]));
+
+        assert_encode_error(
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: Vec::new(),
+                depth_stencil: None,
+            }),
+            WireError::ZeroColorAttachments,
+        );
+
+        // Encode a pass with one colour and no depth, then zero both counts in
+        // the header: the decoder must refuse it before reading any body.
+        let frame = single_frame(CommandV3::BeginRenderPass(BeginRenderPass {
+            colors: vec![color(0)],
+            depth_stencil: None,
+        }));
+        // Command header: opcode (u16), reserved (u16), colour count (u16),
+        // depth count (u16). The depth count is already zero in that frame, so
+        // zeroing the colour count is exactly "no attachments at all".
+        assert_decode_error(
+            &frame,
+            COMMAND_START + 4,
+            &0u16.to_le_bytes(),
+            WireError::ZeroColorAttachments,
+        );
+        assert_eq!(frame[COMMAND_START + 6], 0, "no depth attachment");
+        assert_eq!(frame[COMMAND_START + 7], 0, "no depth attachment");
     }
 
     #[test]

@@ -738,7 +738,10 @@ pub enum WireError {
     TrailingBytes,
     /// The frame does not fit the 32-bit payload length field.
     FrameTooLarge,
-    /// A render pass carried no color attachments.
+    /// A render pass carried neither a color nor a depth/stencil attachment.
+    ///
+    /// Zero color attachments alone is a legal depth-only pass; only a pass
+    /// with no attachment of any kind is refused.
     ZeroColorAttachments,
     /// A render pass has more than `MAX_COLOR_ATTACHMENTS` (8) color
     /// attachments.
@@ -852,7 +855,10 @@ impl fmt::Display for WireError {
             Self::TrailingBytes => write!(f, "trailing bytes after frame payload"),
             Self::FrameTooLarge => write!(f, "frame payload exceeds 32-bit length field"),
             Self::ZeroColorAttachments => {
-                write!(f, "render pass must have at least one color attachment")
+                write!(
+                    f,
+                    "render pass must have a color or a depth/stencil attachment"
+                )
             }
             Self::TooManyColorAttachments(count) => {
                 write!(f, "{count} color attachments exceeds limit 8")
