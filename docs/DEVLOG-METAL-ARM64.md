@@ -4983,3 +4983,166 @@ for archive misses and unsuccessful checkpoints.
 
 The Cycle 45 regression passed all 146 checks, including both preboot
 runs, with zero failures and zero `PARTIAL` skips.
+
+## Cycle 46 — Archive fallback and first-bind scheduling
+
+**ADR-179.** Keep the loaded Metal binary archive attached during pipeline
+creation and use Metal's normal fallback. The first eight candidates of each
+descriptor kind use strict lookup to sample archive coverage. The host counts
+verified hits, verified misses and requests whose archive use Metal did not
+report. Set `VICTORY_METAL_BINARY_ARCHIVE_STRICT=1` for a full strict census.
+The first three lookup failures include the Metal error domain, code and
+localized description.
+
+**ADR-180.** Archive recording is opt-in with
+`VICTORY_METAL_BINARY_ARCHIVE_RECORD=1`. The live compiler can enqueue up to
+8,192 descriptor snapshots without taking a writer lock. A clean host
+shutdown processes those snapshots, reports add and serialization errors,
+and publishes the archive via atomic rename after successful serialization.
+
+**ADR-181.** Keep the nonblocking 8,192-entry prewarm queue with two
+speculative workers. After dequeue and before registration, a worker waits
+while a first bind holds the priority guard. A registration already in flight
+can finish, including one that a first bind is waiting on. The diagnostic
+build logs a per-thread frame summary when accumulated registration time
+first reaches one second.
+
+Boots #113 and #114 ran at 3840 × 2160 on the M4 Max. SHA-256 verification
+before each boot and after the pair confirmed identical binaries. Both
+crossed consent and reproduced guest fault `+0x23cf683` with guest exit 5
+and host exit 0.
+
+| Measurement | #113 | #114 |
+| --- | ---: | ---: |
+| Maximum window presents | 2,231 | 2,354 |
+| Last full surface probe | 1,800 | 1,800 |
+| VSH3 translation-log hits / misses | 2,517 / 42 | 1,651 / 248 |
+| Converter disk hits / misses | 17,005 / 2,188 | 17,924 / 436 |
+| Archive verified hits / misses / unchecked | 0 / 24 / 8,061 | 0 / 24 / 7,873 |
+| Fault-frame first-bind span (ms) / unique PSO addresses | 30,436.885 / 547 | 30,072.524 / 688 |
+| Host pipeline registrations / refusals | 8,340 / 1,654 | 7,793 / 1,738 |
+| Draws / indexed draws | 7,986 / 45,713 | 8,727 / 47,598 |
+| Mesh / compute dispatches | 11 / 2,292 | 17 / 2,755 |
+| Refused submissions / indexed draws / compute dispatches | 124 / 242 / 365 | 5 / 0 / 136 |
+| Host telemetry p50 / p95 / p99 (ms) | 0.008 / 4.443 / 5.002 | 0.010 / 4.340 / 4.994 |
+| D3DMetal images or fallbacks | 0 | 0 |
+
+The first three compute misses in each boot returned `AGXMetalG16X`
+code 3 with “Unable to find function … in binary archives.” The requested
+function hashes matched across the two boots. This establishes missing
+entries for those requests. The cause of the earlier serialization
+failures remains unknown. Neither boot enabled recording or attempted a save.
+
+The fault-frame span is the interval between the first and last logged
+first-bind event across guest threads. The five threads that crossed the
+one-second diagnostic threshold reported cumulative registration time
+between 1,036 and 1,204 ms in #113 and between 1,012 and 1,759 ms in #114.
+The highest single completed bind at those snapshots was 259 ms and
+1,011 ms, respectively. The logs establish ongoing PSO work through the
+stall. Exclusive time spent in socket contention, IPC, the Metal compiler,
+and other waits remains unmeasured.
+
+The frame-2,400 gate remained open. The next diagnostic timestamped
+slot-zero mutex acquisition, request and reply, host compilation, and
+guest fence and storage waits against the pending present and watchdog.
+
+**Boot #115** ran the same windowed path at 3840 × 2160 with the timeline
+below. It crossed consent, reproduced guest fault `+0x23cf683` with guest
+exit 5 and host exit 0, and presented 2,502 frames. For the first time a
+full surface probe landed at frame 2,400.
+
+| Measurement | Boot #115 |
+| --- | ---: |
+| Maximum window presents | 2,502 |
+| Full surface probes (frames) | 60, 180, 600, 1,800, 2,400 |
+| Fault-frame first-bind span (ms) | 31,337 |
+| Slow first binds (≥ 100 ms) on the fault frame | 337 |
+| Summed first-bind time across the five threads (ms) | 82,898 |
+| ... of which socket-mutex wait (ms) | 55,108 (66%) |
+| ... of which host round trip (ms) | 21,450 (26%) |
+| Host pipeline creation, whole boot (ms) | 2,009 |
+| Present-thread slow first binds | 0 |
+| Guest / host exit | 5 / 0 |
+| D3DMetal images / fallbacks | 0 / 0 |
+
+The attribution is decisive. The render thread never entered a slow first
+bind; five command-recording threads did, and two thirds of their time was
+spent waiting for the one slot-zero socket mutex. Host pipeline creation
+totaled two seconds across the boot, so neither archive coverage nor the
+Metal compiler explains the stall. A single pipeline socket serialised the
+frame.
+
+**ADR-182.** First bind now draws from five authenticated pipeline sockets,
+one per concurrent guest thread, with the two speculative prewarm workers
+above that range. The host serves at most seven extra sessions beside the
+render session, so the pool is sized to fit. A thread keeps its socket for
+its lifetime; a transport failure still closes only that socket.
+
+**Boot #116** ran the same windowed path with the pool, crossing consent and
+reproducing the fault with guest exit 5 and host exit 0.
+
+| Measurement | Boot #115 (one socket) | Boot #116 (five sockets) |
+| --- | ---: | ---: |
+| Maximum window presents | 2,502 | 2,308 |
+| Fault-frame first-bind span (ms) | 31,337 | 30,420 |
+| Slow first binds on the fault frame | 337 | 112 |
+| Summed socket-mutex wait (ms) | 55,108 | 0 |
+| Summed host round trip (ms) | 21,450 | 23,667 |
+| Host pipeline creation ≥ 50 ms (calls / ms) | 3 / 755 | 86 / 85,958 |
+| Host pipeline creation, whole boot (ms) | 2,009 | 87,984 |
+
+The socket pool removed the queueing it was meant to remove: no thread
+waited for another. The frame did not get shorter, because it moved the
+serialization into the host. Concurrent Metal pipeline creation on one
+device costs far more per call than serialized creation — the same corpus
+produced 86 calls over 50 ms against three — and the extra concurrency
+therefore bought nothing. Two conclusions follow: the guest may keep
+independent sockets, and the compiler entry point must be serialized.
+
+**ADR-184.** Serialize Metal pipeline creation on the host around the
+compiler call only. Conversion and transport stay independent per guest
+socket, so a slow translation no longer blocks another thread's request,
+while the compiler is entered by one request at a time.
+
+**ADR-185.** Archive coverage, not concurrency, is the load-bearing fix for
+a frame that binds hundreds of pipelines at once. Recording is enabled with
+`VICTORY_METAL_BINARY_ARCHIVE_RECORD=1` and flushes on clean host shutdown;
+the following identical boot resolves those pipelines from the archive
+instead of compiling them.
+
+**Boot #121** carried a host-side concurrency counter, so the serialization
+point is measured rather than inferred.
+
+| Measurement | Boot #121 |
+| --- | ---: |
+| Peak concurrent host pipeline requests | 5 |
+| Host pipeline requests / total time | 9,887 / 158.6 s |
+| Fault-frame slow first binds (frame 2,223) | 202 |
+| Fault-frame span (ms) | 30,184 |
+| ... summed thread-busy time (ms) | 29,008 |
+| ... summed host round trip (ms) | 25,850 |
+| ... summed socket-mutex wait (ms) | 0 |
+| Peak simultaneous in-flight round trips | 8 |
+| Idle time between a thread's own registrations (ms) | 19,109 – 22,837 per thread |
+| Guest / host exit | 5 / 0 |
+
+The host serves five pipeline requests at once and eight round trips
+overlap, so neither the host nor the sockets serialize the frame. What the
+timeline shows instead is that each thread is busy in a pipeline round trip
+for only 3–10 s of its 22–30 s window: 19–23 s of every thread's window is
+spent between its own registrations. The fault frame therefore carries a
+large amount of guest work per pipeline (container assembly, hashing, stage
+upload and the frame's own command recording), not a blocked transport.
+
+The 30 s first-bind span of Boots #113–#121 is the signature of that guest
+work, not of pipeline transport. Cycle 46 removed the part of it that was an
+artifact — 55.1 s of socket-mutex wait — and left the rest to be attributed
+with a guest-side profile around the shader pipeline.
+
+**ADR-186.** Keep the archive recorder single-attempt and opt-in. A fresh
+archive opened for a retry crashed the host during serialization (Boot #120,
+host exit 139), and Metal refuses to pack a render pipeline without a
+fragment stage (Boots #117/#118), which the recorder now excludes up front.
+Archive coverage cannot shorten this frame in any case: host pipeline
+creation is 2.0 s of a 30 s frame, so the archive is a throughput
+optimization, not the fix for the fault frame.

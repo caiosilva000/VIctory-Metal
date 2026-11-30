@@ -4394,7 +4394,12 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// connection close: the file contents never reach the error path and the
     /// peer may retry the failed ticket or a later one.
     fn register_pipeline(&mut self, payload: &[u8]) -> Vec<u8> {
-        match decode_pipeline_request(payload) {
+        // Cycle 46: the guest reaches the host on several independent sockets,
+        // so the number handled at once says whether the host serializes the
+        // pipeline path instead of the guest.
+        let slot = pipeline_concurrency::enter();
+        let started = std::time::Instant::now();
+        let reply = match decode_pipeline_request(payload) {
             Some(PipelineRequest::V1 { ticket, entry }) => {
                 self.register_compute_pipeline_v1(ticket, entry)
             }
@@ -4412,7 +4417,9 @@ impl<E: BatchExecutor> IpcHost<E> {
                     )
                 }
             }
-        }
+        };
+        pipeline_concurrency::leave(slot, started.elapsed());
+        reply
     }
 
     /// Records and answers one pipeline-step refusal whose wire reply is the
@@ -11414,5 +11421,45 @@ exit 0
                 .contains("\"reason\": \"no-declared-parameter\"")
         );
         crate::macos::trace::reset_root_argument_census();
+    }
+}
+
+/// How many kind 4 pipeline requests the host handles at once (Cycle 46).
+///
+/// A stalled frame binds hundreds of pipelines through several guest sockets.
+/// If the host only ever handles one, the serialization is here and not in the
+/// guest.
+mod pipeline_concurrency {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static TOTAL_US: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct Slot;
+
+    pub(super) fn enter() -> Slot {
+        let now = INFLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(now, Ordering::Relaxed);
+        Slot
+    }
+
+    pub(super) fn leave(slot: Slot, elapsed: Duration) {
+        drop(slot);
+        INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+        let us: usize = elapsed.as_micros().try_into().unwrap_or(usize::MAX);
+        TOTAL_US.fetch_add(us, Ordering::Relaxed);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let peak = PEAK.load(Ordering::Relaxed);
+        if us >= 200_000 || count % 512 == 0 {
+            eprintln!(
+                "victory-metal-host: pipeline_request count={count} ms={} inflight={} peak={peak} total_ms={}",
+                us / 1_000,
+                INFLIGHT.load(Ordering::Relaxed),
+                TOTAL_US.load(Ordering::Relaxed) / 1_000,
+            );
+        }
     }
 }

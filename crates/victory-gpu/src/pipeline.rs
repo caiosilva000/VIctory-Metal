@@ -1045,7 +1045,216 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
         ));
     }
     let p = pipeline(this);
-    register_native(&p.native, &p.host, &p.shaders)
+    if let Ok(registration) = p.native.try_lock() {
+        match &*registration {
+            Registration::Ready(known) => return Ok(known.clone()),
+            Registration::Refused(refusal) => return Err(refusal.clone()),
+            Registration::Unasked => {}
+        }
+    }
+
+    let _priority = FirstBind::enter(&ACTIVE_FIRST_BINDS);
+    #[cfg(feature = "diagnostics")]
+    let start = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let (slot_before_us, ipc_before_us) = crate::native_metal::client::pipeline_timing();
+    let result = register_native(&p.native, &p.host, &p.shaders);
+    #[cfg(feature = "diagnostics")]
+    {
+        let (slot_after_us, ipc_after_us) = crate::native_metal::client::pipeline_timing();
+        note_first_bind(
+            start.elapsed(),
+            slot_after_us.saturating_sub(slot_before_us),
+            ipc_after_us.saturating_sub(ipc_before_us),
+            result.is_ok(),
+        );
+    }
+    result
+}
+
+#[cfg(windows)]
+static ACTIVE_FIRST_BINDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(windows, test))]
+struct FirstBind<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(any(windows, test))]
+impl<'a> FirstBind<'a> {
+    fn enter(active: &'a std::sync::atomic::AtomicUsize) -> Self {
+        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(active)
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for FirstBind<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn wait_for_first_binds(active: &std::sync::atomic::AtomicUsize) {
+    while active.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// One monotonic clock shared by the guest's first-bind and present
+/// instrumentation, so a single boot yields one comparable timeline
+/// (Cycle 46, ADR-181). Diagnostics builds only.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod timeline {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static NEXT_THREAD: AtomicU64 = AtomicU64::new(0);
+    static PRESENT_THREAD: AtomicU64 = AtomicU64::new(0);
+    static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// Milliseconds since the first instrumented event in this process.
+    pub(crate) fn now_ms() -> u64 {
+        ORIGIN
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// A stable small index for the current guest thread (first use assigns).
+    pub(crate) fn thread_index() -> u64 {
+        thread_local! {
+            static INDEX: Cell<u64> = const { Cell::new(0) };
+        }
+        INDEX.with(|cell| {
+            let value = cell.get();
+            if value != 0 {
+                return value;
+            }
+            let assigned = NEXT_THREAD.fetch_add(1, Ordering::Relaxed) + 1;
+            cell.set(assigned);
+            assigned
+        })
+    }
+
+    /// Records that this thread presented, and returns the gap since the
+    /// previous present in milliseconds (0 for the first present).
+    pub(crate) fn note_present() -> u64 {
+        PRESENT_THREAD.store(thread_index(), Ordering::Relaxed);
+        let now = now_ms();
+        let previous = LAST_PRESENT_MS.swap(now, Ordering::Relaxed);
+        now.saturating_sub(previous)
+    }
+
+    /// The thread that presented most recently, or 0 before the first present.
+    pub(crate) fn present_thread() -> u64 {
+        PRESENT_THREAD.load(Ordering::Relaxed)
+    }
+}
+
+/// A first bind this slow is named individually, not just counted.
+#[cfg(all(windows, feature = "diagnostics"))]
+const FIRST_BIND_SLOW_MS: u128 = 100;
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_first_bind(
+    elapsed: std::time::Duration,
+    slot_wait_us: u64,
+    ipc_us: u64,
+    ok: bool,
+) {
+    use std::{cell::RefCell, time::Duration};
+
+    #[derive(Default)]
+    struct Burst {
+        frame: u64,
+        count: u64,
+        total: Duration,
+        max: Duration,
+        slot: Duration,
+        ipc: Duration,
+        reported: bool,
+    }
+    thread_local! {
+        static BURST: RefCell<Burst> = RefCell::default();
+    }
+    let thread = timeline::thread_index();
+    let frame = crate::queue::presented() + 1;
+    if elapsed.as_millis() >= FIRST_BIND_SLOW_MS {
+        tracing::info!(
+            thread,
+            frame,
+            at_ms = timeline::now_ms(),
+            present_thread = timeline::present_thread(),
+            total_ms = elapsed.as_millis() as u64,
+            slot_ms = slot_wait_us / 1_000,
+            ipc_ms = ipc_us / 1_000,
+            ok,
+            "first_bind slow"
+        );
+    }
+    BURST.with_borrow_mut(|burst| {
+        if burst.frame != frame {
+            *burst = Burst { frame, ..Default::default() };
+        }
+        burst.count += 1;
+        burst.total += elapsed;
+        burst.max = burst.max.max(elapsed);
+        burst.slot += Duration::from_micros(slot_wait_us);
+        burst.ipc += Duration::from_micros(ipc_us);
+        if burst.total >= Duration::from_secs(1) && !burst.reported {
+            burst.reported = true;
+            let (vsh3_hits, vsh3_misses) = crate::shader_cache::counts();
+            tracing::info!(
+                frame,
+                thread,
+                count = burst.count,
+                total_ms = burst.total.as_millis() as u64,
+                max_ms = burst.max.as_millis() as u64,
+                slot_ms = burst.slot.as_millis() as u64,
+                ipc_ms = burst.ipc.as_millis() as u64,
+                at_ms = timeline::now_ms(),
+                vsh3_hits,
+                vsh3_misses,
+                "first_bind burst threshold"
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn first_bind_priority_pauses_and_resumes_prewarm() {
+    use std::{sync::{atomic::AtomicUsize, mpsc}, time::Duration};
+
+    let active = AtomicUsize::new(0);
+    let first = FirstBind::enter(&active);
+    let second = FirstBind::enter(&active);
+    std::thread::scope(|scope| {
+        let (started, starting) = mpsc::channel();
+        let (resumed, done) = mpsc::channel();
+        let active = &active;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            wait_for_first_binds(active);
+            resumed.send(()).unwrap();
+        });
+        let started = starting.recv_timeout(Duration::from_secs(2));
+        let before = done.recv_timeout(Duration::from_millis(20));
+        drop(first);
+        let still_paused = done.recv_timeout(Duration::from_millis(20));
+        drop(second);
+        let after = done.recv_timeout(Duration::from_secs(2));
+        assert!(started.is_ok());
+        assert_eq!(before, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(still_paused, Err(mpsc::RecvTimeoutError::Timeout));
+        assert!(after.is_ok());
+    });
 }
 
 #[cfg(windows)]
@@ -1531,10 +1740,13 @@ fn prewarm_native(pipeline: &Pipeline) {
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("native-psos-{index}"))
                 .spawn(move || {
-                    crate::native_metal::client::PIPELINE_WORKER_SLOT.with(|slot| slot.set(index + 1));
+                    crate::native_metal::client::PIPELINE_WORKER_SLOT.with(|slot| {
+                        slot.set(crate::native_metal::client::FIRST_BIND_SOCKETS + index)
+                    });
                     loop {
                         let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                         let Ok((native, host, shaders)) = job else { break };
+                        wait_for_first_binds(&ACTIVE_FIRST_BINDS);
                         let _ = register_native(&native, &host, &shaders);
                     }
                 })

@@ -2079,26 +2079,79 @@ fn authenticate(
     }
 }
 
-/// The dedicated pipeline-registration connection (ADR-041).
+/// The dedicated pipeline-registration connections (ADR-041, ADR-182).
 ///
-/// One lazily opened, cached, authenticated TCP connection with its own mutex.
-/// Every kind 4 request/reply pair is one critical section on this mutex, and
-/// the mutex is never taken by the submission path, so a translation that
-/// blocks cannot stall a frame. A transport failure closes only this socket;
-/// the render session stays connected.
-pub(crate) const PREWARM_WORKERS: usize = 6;
+/// A bounded pool of lazily opened, cached, authenticated TCP connections, one
+/// per guest thread that registers pipelines. A first bind reserves a slot from
+/// the first [`FIRST_BIND_SOCKETS`] entries, so the several guest threads that
+/// record command lists during one frame no longer serialize every host
+/// translation on a single socket mutex; the speculative prewarm workers keep
+/// their own slots above that range. A transport failure closes only that
+/// socket; the render session stays connected.
+pub(crate) const PREWARM_WORKERS: usize = 2;
+
+/// Sockets owned by guest threads that bind a pipeline for the first time.
+///
+/// The Cycle 46 timeline measured five guest threads registering 337 pipelines
+/// in one frame, with 66% of their registration time spent waiting for the one
+/// slot-zero socket mutex. Five sockets match that fan-out; the host serves at
+/// most seven extra sessions beside the render session.
+pub(crate) const FIRST_BIND_SOCKETS: usize = 5;
+
+/// The socket count: first-bind slots first, then the prewarm workers.
+pub(crate) const PIPELINE_SOCKETS: usize = FIRST_BIND_SOCKETS + PREWARM_WORKERS;
+
+static NEXT_FIRST_BIND_SOCKET: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 thread_local! {
-    // Slot zero belongs to first bind. Workers retain their own authenticated
-    // socket for the lifetime of the live session.
-    pub(crate) static PIPELINE_WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // `usize::MAX` assigns a first-bind slot on first use. Prewarm workers set
+    // their own slot, above the first-bind range, when the thread starts.
+    pub(crate) static PIPELINE_WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The pipeline socket this guest thread owns.
+///
+/// A thread keeps its slot for its lifetime, so consecutive registrations from
+/// one thread reuse one authenticated connection while different threads stop
+/// waiting on each other.
+fn pipeline_socket() -> usize {
+    PIPELINE_WORKER_SLOT.with(|slot| {
+        let current = slot.get();
+        if current != usize::MAX {
+            return current;
+        }
+        let assigned =
+            NEXT_FIRST_BIND_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % FIRST_BIND_SOCKETS;
+        slot.set(assigned);
+        assigned
+    })
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+thread_local! {
+    // Cumulative time this guest thread spent waiting for its pipeline socket
+    // mutex and inside one authenticated kind 4 round trip (Cycle 46 timeline).
+    static PIPE_SLOT_WAIT_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PIPE_ROUND_TRIP_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Cumulative per-thread pipeline transport time as `(slot mutex wait, round
+/// trip)`, both in microseconds. Diagnostics builds only.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn pipeline_timing() -> (u64, u64) {
+    (
+        PIPE_SLOT_WAIT_US.with(std::cell::Cell::get),
+        PIPE_ROUND_TRIP_US.with(std::cell::Cell::get),
+    )
 }
 
 struct PipelineChannel {
     endpoint: Endpoint,
     secret: Secret,
     timeout: Duration,
-    streams: [Mutex<Option<TcpStream>>; PREWARM_WORKERS + 1],
+    streams: [Mutex<Option<TcpStream>>; PIPELINE_SOCKETS],
 }
 
 impl PipelineChannel {
@@ -2117,8 +2170,12 @@ impl PipelineChannel {
         payload: &[u8],
         operation: &'static str,
     ) -> Result<(u8, Vec<u8>), NativeQueueError> {
-        let index = PIPELINE_WORKER_SLOT.with(std::cell::Cell::get);
+        let index = pipeline_socket();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let started = std::time::Instant::now();
         let mut slot = self.streams[index].lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let slot_wait = started.elapsed();
         if slot.is_none() {
             let stream = authenticate(&self.endpoint, &self.secret, self.timeout)
                 .map_err(|error| NativeQueueError::Transport(error.to_string()))?;
@@ -2129,6 +2186,18 @@ impl PipelineChannel {
             .and_then(|()| {
                 read_frame(stream, operation, MAX_PAYLOAD_LEN as usize, self.timeout)
             });
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let waited_us: u64 = slot_wait.as_micros().try_into().unwrap_or(u64::MAX);
+            let round_trip_us: u64 = started
+                .elapsed()
+                .saturating_sub(slot_wait)
+                .as_micros()
+                .try_into()
+                .unwrap_or(u64::MAX);
+            PIPE_SLOT_WAIT_US.with(|cell| cell.set(cell.get().saturating_add(waited_us)));
+            PIPE_ROUND_TRIP_US.with(|cell| cell.set(cell.get().saturating_add(round_trip_us)));
+        }
         match result {
             Ok(frame) => Ok(frame),
             Err(error) => {
@@ -3539,6 +3608,44 @@ mod tests {
     }
 
     #[test]
+    fn first_bind_threads_take_distinct_pipeline_sockets() {
+        // Cycle 46: five guest threads registered 337 pipelines in one frame
+        // and spent 66% of that time waiting for one slot-zero socket mutex.
+        PIPELINE_WORKER_SLOT.with(|slot| slot.set(usize::MAX));
+        let mut assigned = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..FIRST_BIND_SOCKETS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let first = pipeline_socket();
+                        assert_eq!(first, pipeline_socket(), "a thread keeps its socket");
+                        assert!(first < FIRST_BIND_SOCKETS, "first bind stays in its range");
+                        first
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assigned.push(handle.join().unwrap());
+            }
+        });
+        assigned.sort_unstable();
+        assigned.dedup();
+        assert_eq!(
+            assigned.len(),
+            FIRST_BIND_SOCKETS,
+            "every concurrent first-bind thread owns a socket"
+        );
+    }
+
+    #[test]
+    fn a_prewarm_worker_keeps_its_slot_above_the_first_bind_range() {
+        let slot = PIPELINE_SOCKETS - 1;
+        PIPELINE_WORKER_SLOT.with(|cell| cell.set(slot));
+        assert_eq!(pipeline_socket(), slot);
+        PIPELINE_WORKER_SLOT.with(|cell| cell.set(usize::MAX));
+    }
+
+    #[test]
     fn prewarm_workers_register_concurrently_on_distinct_authenticated_sockets() {
         let host = TestHost::spawn(|listener| {
             listener.set_nonblocking(true).unwrap();
@@ -3646,10 +3753,15 @@ mod tests {
             Ok(0x11),
             "the first exchange opens the dedicated pipeline connection"
         );
+        // The withheld exchange must use the socket this thread already has, so
+        // this proves the property it always proved: a translation blocked on a
+        // pipeline socket never holds the render socket (ADR-041).
+        let slot = pipeline_socket();
 
         let blocked = {
             let client = Arc::clone(&client);
             thread::spawn(move || {
+                PIPELINE_WORKER_SLOT.with(|cell| cell.set(slot));
                 client.register_pipeline_v3(PIPELINE_KIND_GRAPHICS, &stage, b"VPS1state", None)
             })
         };

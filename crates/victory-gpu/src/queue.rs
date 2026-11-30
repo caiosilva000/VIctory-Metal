@@ -642,6 +642,13 @@ extern "system" fn present(
         // refusal is an explicit HRESULT (ADR-010).
         let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
         #[cfg(feature = "diagnostics")]
+        if crate::backend::metal_selected() {
+            let gap_ms = crate::pipeline::timeline::note_present();
+            if gap_ms >= 1_000 {
+                tracing::warn!(frame, gap_ms, "present gap before this frame");
+            }
+        }
+        #[cfg(feature = "diagnostics")]
         crate::frame::presented();
         // A title that did not register a surface through the environment
         // presents its own texture: the first presented resource becomes the
