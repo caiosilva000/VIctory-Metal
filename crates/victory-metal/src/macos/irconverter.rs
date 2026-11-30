@@ -272,15 +272,10 @@ fn escape_error_payload(payload: &str) -> String {
     }
     // Path scrubbing first: the class after a long path must survive the cut.
     let scrubbed = crate::compiler_pool::redact_absolute_paths(collapsed.trim_end());
-    if scrubbed.chars().count() <= MAX_CHARS {
-        return scrubbed;
-    }
-    let mut out: String = scrubbed.chars().take(MAX_CHARS).collect();
-    if let Some(space) = out.rfind(' ') {
-        out.truncate(space);
-    }
-    out.push('…');
-    out
+    // Keep the head and a named class, not only the head: Apple's payload can
+    // put a module dump or a path after the class, and a head-only cut then
+    // drops exactly the word that names the refusal.
+    crate::compiler_pool::elide_reason_with_class(&scrubbed, 128, MAX_CHARS)
 }
 
 unsafe fn load_sym_opt<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
@@ -1195,11 +1190,23 @@ impl ProcessWorker {
         if !result.status.success() {
             let stdout = String::from_utf8_lossy(&result.stdout);
             let stderr = String::from_utf8_lossy(&result.stderr);
+            // Consolidate to one path-scrubbed line and keep a named class:
+            // the worker prints `conversion failed: <IRError message>` and a
+            // converter temp path in front of it must not spend the bound.
+            let combined = format!("{}{}", stdout.trim(), stderr.trim());
+            let cleaned = combined
+                .replace(['\n', '\r', '\t'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cleaned = crate::compiler_pool::redact_absolute_paths(&cleaned);
+            let detail = crate::compiler_pool::clamp_reason_bytes(
+                &crate::compiler_pool::elide_reason_with_class(&cleaned, 128, 4096),
+                4096,
+            );
             return Err(MetalError::CompileFailed(format!(
-                "IRConverter worker failed with {}: {}{}",
-                result.status,
-                stdout.trim(),
-                stderr.trim()
+                "IRConverter worker failed with {}: {detail}",
+                result.status
             )));
         }
 
@@ -1472,8 +1479,59 @@ mod tests {
         );
         let long = "x".repeat(600);
         let bounded = escape_error_payload(&long);
-        assert!(bounded.chars().count() <= 513, "{}", bounded.chars().count());
-        assert!(bounded.ends_with('…'));
+        assert!(
+            bounded.chars().count() <= 513,
+            "{}",
+            bounded.chars().count()
+        );
+        assert!(bounded.contains('…'));
+    }
+
+    /// A payload whose class is *after* a long dump must also survive.
+    ///
+    /// The converter's payload can put the temp path first and a module dump
+    /// between it and the class. The head-only cut this replaces kept the
+    /// path and the dump and dropped the class at the tail.
+    #[test]
+    fn a_payload_class_survives_a_long_tail_and_a_keyed_path() {
+        let path = format!("/var/folders/{}", "d".repeat(600));
+        let payload = format!(
+            "iri={path} compilation failed: {} IR contains unsupported instruction: \
+             \"dx.op.attributeAtVertex.f32\".",
+            "dump ".repeat(200)
+        );
+        let escaped = escape_error_payload(&payload);
+        assert!(
+            escaped.contains("IR contains unsupported instruction"),
+            "the class must survive a long dump: {escaped}"
+        );
+        assert!(
+            escaped.contains("dx.op.attributeAtVertex.f32"),
+            "the instruction name must survive: {escaped}"
+        );
+        assert!(
+            !escaped.contains("/var/folders"),
+            "the path must be scrubbed: {escaped}"
+        );
+        assert!(
+            escaped.chars().count() <= 513,
+            "{} characters exceeds the payload bound: {escaped}",
+            escaped.chars().count()
+        );
+    }
+
+    /// The opt-in full reason keeps the whole class even when a census follows.
+    #[test]
+    fn a_class_before_a_long_census_is_kept_by_the_shared_elision() {
+        let class = "IR contains unsupported instruction: \"dx.op.bufferLoad.f32\".";
+        let payload = format!("{class} {}", "x".repeat(600));
+        let escaped = escape_error_payload(&payload);
+        assert!(escaped.contains(class), "the class must survive: {escaped}");
+        assert!(
+            escaped.chars().count() <= 513,
+            "{} characters",
+            escaped.chars().count()
+        );
     }
 
     /// A payload that begins with the converter's temp path must lose the path,
@@ -1521,10 +1579,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         let escaped = escape_error_payload(&payload);
-        assert!(escaped.ends_with('…'), "{escaped}");
+        assert!(escaped.contains('…'), "{escaped}");
         let body = escaped.trim_end_matches('…');
         assert!(
-            body.ends_with("word") && body.split(' ').all(|word| word == "word"),
+            body.ends_with("word")
+                && body.split('…').all(|piece| piece
+                    .split(' ')
+                    .all(|word| word == "word" || word.is_empty())),
             "the cut must not leave a partial word: {body:?}"
         );
         assert!(

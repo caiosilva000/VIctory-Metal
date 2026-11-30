@@ -1547,7 +1547,12 @@ fn escape_worker_stderr(raw: &[u8], truncated: bool) -> String {
     let escaped = redact_absolute_paths(cleaned.trim_end());
     let suffix = " [truncated]";
     let room = MAX_WORKER_STDERR_BYTES.saturating_sub(suffix.len());
-    let mut out = truncate_chars_tail(&escaped, room);
+    // Scrub first, then bound: a long path token must not spend the budget and
+    // hide the class behind it. A named class is kept ahead of the tail.
+    // Two bytes are reserved for the `…` the elision inserts: it is one
+    // character but three bytes, and the pool bound is bytes.
+    let char_budget = room.saturating_sub(2);
+    let mut out = elide_reason_with_class(&escaped, char_budget / 4, char_budget);
     if truncated || out.len() < escaped.len() {
         out.push_str(suffix);
     }
@@ -1572,21 +1577,32 @@ pub(crate) fn redact_absolute_paths(text: &str) -> String {
 }
 
 /// Redacts an absolute path at the start of a token or after a `key=` prefix.
+///
+/// The punctuation *around* a path is part of the line, not part of the path:
+/// a converter reason commonly reads `... failed: /tmp/x.dxil; msc: ...`, and
+/// dropping the `;` glued `msc:` onto the path token. The trimmed prefix and
+/// suffix are re-attached so the structure of the diagnostic survives
+/// redaction.
 fn redact_token(token: &str) -> String {
     let (prefix, value) = match token.split_once('=') {
         Some((prefix, value)) if !prefix.is_empty() => (Some(prefix), value),
         _ => (None, token),
     };
-    let core = value.trim_matches(|ch: char| {
+    let trim = |ch: char| {
         matches!(
             ch,
             '\'' | '"' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>' | '.'
         )
-    });
+    };
+    let core = value.trim_matches(trim);
     if is_absolute_path(core) {
+        let open = value.len() - value.trim_start_matches(trim).len();
+        let close = value.len() - value.trim_end_matches(trim).len();
+        let lead = &value[..open];
+        let trail = &value[value.len() - close..];
         match prefix {
-            Some(prefix) => format!("{prefix}={REDACTED_PATH}"),
-            None => REDACTED_PATH.to_string(),
+            Some(prefix) => format!("{prefix}={lead}{REDACTED_PATH}{trail}"),
+            None => format!("{lead}{REDACTED_PATH}{trail}"),
         }
     } else {
         token.to_string()
@@ -1603,23 +1619,6 @@ fn is_absolute_path(token: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
-}
-
-/// Keeps the last `max` bytes of `text` without splitting a character.
-///
-/// Stderr is reported as a *tail*: the worker's last line (a panic, a converter
-/// abort, a signal handler's note) is the diagnostic, while the first line is
-/// often a startup banner. Truncating from the front would discard exactly the
-/// bytes that explain the failure.
-fn truncate_chars_tail(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut start = text.len().saturating_sub(max);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_string()
 }
 
 /// [`MAX_WORKER_STDERR_TELEMETRY_CHARS`]-bounded view of captured stderr.
@@ -1683,15 +1682,15 @@ fn full_legacy_reason(enabled: bool, legacy: &str) -> Option<String> {
 }
 
 /// Characters the legacy half of [`combined_fallback_reason`] keeps verbatim
-/// before eliding to its tail.
+/// before eliding to its class.
 ///
-/// The head names the category (`status 1: conversion failed:`, `worker
-/// exited:`) and the stage; the tail carries the translator's class, which is
-/// appended at the *end* of the reason (`IRError code 6`, `Wave size is not
-/// supported. Must be 32.`). A head-only cut kept the category and dropped the
-/// class: Cycle 37's largest compute refusal class reached the boot as the bare
-/// word `IRCom…`.
-const LEGACY_HEAD_CHARS: usize = 44;
+/// The head names the category (`status 1: conversion failed:`) and the stage;
+/// the class is appended after a generic `IRCompilerAllocCompileAndLink`
+/// prefix (`IRError code 6`, `IR contains unsupported instruction: ...`). The
+/// head is exactly the category so the class marker gets the rest of the
+/// budget: Cycle 37's largest compute refusal class reached the boot as the
+/// bare word `IRCom…` because the cut kept the category and dropped the class.
+const LEGACY_HEAD_CHARS: usize = 32;
 
 /// Characters the `msc:` half keeps before eliding.
 const MSC_HEAD_CHARS: usize = 72;
@@ -1709,13 +1708,116 @@ const MSC_HEAD_CHARS: usize = 72;
 /// join is escaped again so the whole line keeps the one-line, `<path>`
 /// contract.
 fn combined_fallback_reason(legacy: &str, msc: &str) -> String {
+    // Scrub before bounding: a long converter temp path must not consume the
+    // character budget and hide the class behind it.
+    let legacy = escape_worker_stderr(legacy.as_bytes(), false);
     let msc = escape_worker_stderr(msc.as_bytes(), false);
     let msc = truncate_chars_head(&msc, MSC_HEAD_CHARS);
     let overhead = "legacy: ".len() + "; msc: ".len() + msc.chars().count();
     let budget = MAX_WORKER_STDERR_TELEMETRY_CHARS.saturating_sub(overhead);
-    let head = LEGACY_HEAD_CHARS.min(budget.saturating_sub(2) / 2);
-    let legacy = elide_reason_middle(legacy, head, budget);
+    let head = LEGACY_HEAD_CHARS.min(budget.saturating_sub(2));
+    let legacy = elide_reason_with_class(&legacy, head, budget);
     escape_worker_stderr(format!("legacy: {legacy}; msc: {msc}").as_bytes(), false)
+}
+
+/// Converter class markers, most specific first.
+///
+/// Apple's `IRError` payload names the refusal after a generic
+/// `IRCompilerAllocCompileAndLink failed (IRError code N)` prefix, and the
+/// consumer appends a driver-helper census after it. A head/tail cut keeps the
+/// generic prefix and the census and drops the class in the middle; these
+/// markers let the bound keep the class instead.
+const REASON_CLASS_MARKERS: [&str; 6] = [
+    "IR contains unsupported instruction",
+    "UnsupportedInstruction",
+    "Wave size is not supported",
+    "Undefined:",
+    "IRError code",
+    "IRCompilerAllocCompileAndLink",
+];
+
+/// Backs a character cut up to the start of the word it would split.
+///
+/// A head cut at an arbitrary character can end in `wor…`, which reads like a
+/// truncated class. The cut lands at the previous space instead; a head that
+/// already ends at a space (or the whole text) is unchanged.
+fn word_boundary(chars: &[char], at: usize) -> usize {
+    if at == 0 || at >= chars.len() || chars[at] == ' ' || chars[at - 1] == ' ' {
+        return at;
+    }
+    chars[..at].iter().rposition(|&ch| ch == ' ').unwrap_or(at)
+}
+
+/// Bounds `text` to at most `max` characters, keeping its head and a named
+/// converter class when one is present.
+///
+/// The head is the categorical part (`status 1: conversion failed:`) and the
+/// class is somewhere after it. When a class marker is present past the head,
+/// the marker and its text replace the tail: a census or long prose appended
+/// after the class may not push the class out of the line. Without a marker
+/// this is exactly [`elide_reason_middle`]: keep both ends and elide the
+/// middle.
+pub fn elide_reason_with_class(text: &str, head: usize, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let mut head = head.min(max.saturating_sub(2));
+    head = word_boundary(chars.as_slice(), head);
+    let mut class_at = None;
+    for marker in REASON_CLASS_MARKERS {
+        let Some(byte) = text.rfind(marker) else {
+            continue;
+        };
+        // Prefer the latest occurrence of the most specific marker, but do not
+        // require it to be past the nominal head: a reason that *starts* with
+        // the class must keep the whole class rather than a head cut.
+        class_at = Some(byte);
+        break;
+    }
+    if let Some(mut at) = class_at {
+        // Keep the numeric class in front of the prose when it is close: the
+        // specific marker names the instruction, the `IRError code` names the
+        // converter's own category. Starting at the generic text would lose
+        // the instruction; starting only at the instruction would lose the
+        // code, so start at the nearest preceding code when it fits.
+        if let Some(code_byte) = text[..at].rfind("IRError code") {
+            if text[code_byte..at].chars().count() <= 160 {
+                at = code_byte;
+            }
+        }
+        let at = text[..at].chars().count();
+        // A class that starts inside the nominal head is not elided at all:
+        // shorten the head to the class start so the whole word is readable.
+        head = head.min(at);
+        let room = max.saturating_sub(head + 1);
+        let class: String = chars[at..].iter().take(room).collect();
+        let class = class.trim_end();
+        if !class.is_empty() {
+            if head == 0 {
+                return format!("{class}…");
+            }
+            let head: String = chars[..head].iter().collect();
+            return format!("{}…{}", head.trim_end(), class);
+        }
+    }
+    elide_reason_middle(text, head, max)
+}
+
+/// Truncates `text` to at most `max` bytes on a character boundary.
+///
+/// The elision helpers count characters; a line with `…` is wider in bytes
+/// than in characters, and the worker/wire bounds are bytes. This keeps the
+/// final payload inside the byte contract without splitting a code point.
+pub fn clamp_reason_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 /// Bounds `text` to at most `max` characters, keeping its head and its tail.
@@ -1730,6 +1832,7 @@ fn elide_reason_middle(text: &str, head: usize, max: usize) -> String {
         return text.to_string();
     }
     let head = head.min(max.saturating_sub(2));
+    let head = word_boundary(&chars, head);
     let tail_len = max.saturating_sub(head + 1);
     let tail_start = chars.len() - tail_len;
     // Do not begin the tail in the middle of a word when the next space is
@@ -2787,7 +2890,7 @@ mod tests {
     fn the_default_combined_line_still_shortens_the_legacy_side() {
         let legacy = format!("status 1: conversion failed: {}", "y".repeat(200));
         let combined = combined_fallback_reason(&legacy, "msc missing");
-        assert!(combined.starts_with("legacy: status 1: conversion failed: yyyy"));
+        assert!(combined.starts_with("legacy: status 1: conversion failed:"));
         assert!(
             combined.contains('…'),
             "the summary line must keep its head cut: {combined}"
@@ -2895,6 +2998,117 @@ mod tests {
             full.len() <= MAX_WORKER_STDERR_BYTES,
             "{} bytes",
             full.len()
+        );
+    }
+
+    /// Cycle 42: a path token keeps the punctuation around it.
+    ///
+    /// At base `redact_token` replaced `/tmp/x.dxil;` with `<path>` and lost
+    /// the `;`, so the fallback outcome was glued to the path token. The
+    /// pinned form is the one Boot #101's reason uses.
+    #[test]
+    fn a_redacted_path_keeps_its_surrounding_punctuation() {
+        assert_eq!(
+            redact_absolute_paths("failed: /tmp/entry.dxil; msc: none"),
+            "failed: <path>; msc: none"
+        );
+        assert_eq!(
+            redact_absolute_paths("input=/tmp/entry.dxil, status=1"),
+            "input=<path>, status=1"
+        );
+        assert_eq!(
+            redact_absolute_paths("input=C:\\tmp\\entry.dxil; done"),
+            "input=<path>; done"
+        );
+    }
+
+    /// Cycle 42: the class is kept even when the consumer appends a census
+    /// after it.
+    ///
+    /// At base the legacy half kept its head (the category) and its tail (the
+    /// appended `xbox.*` census), so the `IRError` class in the middle was
+    /// elided. This is the shape Boot #101's telemetry sample shows:
+    /// `... shader/pipeline…,xbox...; msc: ...`.
+    #[test]
+    fn the_default_combined_line_keeps_a_class_before_a_long_census() {
+        let class = "IR contains unsupported instruction: \"dx.op.attributeAtVertex.f32\".";
+        let legacy = format!(
+            "status 1: conversion failed: shader/pipeline compilation failed: \
+             IRCompilerAllocCompileAndLink failed (IRError code 7): {class} \
+             ; console driver-library helpers: {}",
+            format!("xbox.load_{}", "x".repeat(300))
+        );
+        let combined = combined_fallback_reason(&legacy, "MSC unavailable: no tool");
+        assert!(
+            combined.contains(class),
+            "the class must not be elided behind the census: {combined}"
+        );
+        assert!(
+            !combined.contains(&"x".repeat(300)),
+            "the census must not consume the line: {combined}"
+        );
+        assert!(
+            combined.chars().count() <= MAX_WORKER_STDERR_TELEMETRY_CHARS,
+            "{} characters exceeds the telemetry bound: {combined}",
+            combined.chars().count()
+        );
+    }
+
+    /// Cycle 42: a 600-character leading path and a `key=<path>` prefix are
+    /// scrubbed before the budget, so the class still names itself.
+    #[test]
+    fn a_class_survives_a_long_leading_path_and_a_keyed_path() {
+        let path = format!("/var/folders/{}", "c".repeat(600));
+        for legacy in [
+            format!(
+                "status 1: conversion failed: {path} compilation failed: \
+                 IRCompilerAllocCompileAndLink failed (IRError code 6): \
+                 Wave size is not supported. Must be 32."
+            ),
+            format!(
+                "status 1: conversion failed: iri={path} compilation failed: \
+                 IRCompilerAllocCompileAndLink failed (IRError code 6): \
+                 Wave size is not supported. Must be 32."
+            ),
+        ] {
+            let combined = combined_fallback_reason(&legacy, "MSC unavailable: no tool");
+            assert!(
+                combined.contains("Wave size is not supported. Must be 32."),
+                "the class must survive the path and the bound: {combined}"
+            );
+            assert!(
+                !combined.contains("/var/folders"),
+                "the absolute path must be scrubbed: {combined}"
+            );
+            assert!(
+                combined.chars().count() <= MAX_WORKER_STDERR_TELEMETRY_CHARS,
+                "{} characters exceeds the telemetry bound: {combined}",
+                combined.chars().count()
+            );
+        }
+    }
+
+    /// Cycle 42: a class followed by a long tail is not cut away.
+    ///
+    /// At base `escape_error_payload` and `sanitize_reason` kept only one end;
+    /// a class at the head with a 600-character tail survived, but a class at
+    /// the tail with a long leading path did not. Both directions are pinned
+    /// here through the shared class-aware elision.
+    #[test]
+    fn a_class_is_kept_when_a_long_tail_follows_it() {
+        let class = "IR contains unsupported instruction: \"dx.op.attributeAtVertex.f32\".";
+        let text = format!("{class} {}", "y".repeat(600));
+        let elided = elide_reason_with_class(&text, 32, 200);
+        assert!(elided.contains(class), "the class must survive: {elided}");
+        assert!(elided.chars().count() <= 200, "{}", elided.chars().count());
+
+        let leading = format!("/var/folders/{} compiled: {class}", "z".repeat(600));
+        let scrubbed = redact_absolute_paths(&leading);
+        let elided = elide_reason_with_class(&scrubbed, 32, 200);
+        assert!(elided.contains(class), "the class must survive: {elided}");
+        assert!(
+            !elided.contains("/var/folders"),
+            "the path must be scrubbed: {elided}"
         );
     }
 

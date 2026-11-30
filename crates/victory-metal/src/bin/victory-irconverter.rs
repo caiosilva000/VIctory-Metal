@@ -1291,11 +1291,14 @@ root signature <= 1048576 bytes.
                 // Match the pool's convention: redact an absolute path either
                 // as a bare token or after a `key=` prefix, so a converter
                 // error naming its framework path never leaks a host path.
+                // Punctuation around the path is kept: a reason reads
+                // `... input.dxil; msc: ...`, and dropping the `;` would glue
+                // the fallback text onto the path token.
                 let (prefix, value) = match token.split_once('=') {
                     Some((prefix, value)) if !prefix.is_empty() => (Some(prefix), value),
                     _ => (None, token),
                 };
-                let core = value.trim_matches(|ch: char| {
+                let trim = |ch: char| {
                     matches!(
                         ch,
                         '\'' | '"'
@@ -1311,11 +1314,23 @@ root signature <= 1048576 bytes.
                             | '>'
                             | '.'
                     )
-                });
-                if core.starts_with('/') || core.starts_with("~/") {
+                };
+                let core = value.trim_matches(trim);
+                let abs = core.starts_with('/') || core.starts_with("~/") || {
+                    let bytes = core.as_bytes();
+                    bytes.len() >= 3
+                        && bytes[0].is_ascii_alphabetic()
+                        && bytes[1] == b':'
+                        && matches!(bytes[2], b'\\' | b'/')
+                };
+                if abs {
+                    let open = value.len() - value.trim_start_matches(trim).len();
+                    let close = value.len() - value.trim_end_matches(trim).len();
+                    let lead = &value[..open];
+                    let trail = &value[value.len() - close..];
                     match prefix {
-                        Some(prefix) => format!("{prefix}=<path>"),
-                        None => "<path>".to_string(),
+                        Some(prefix) => format!("{prefix}={lead}<path>{trail}"),
+                        None => format!("{lead}<path>{trail}"),
                     }
                 } else {
                     token.to_string()
@@ -1323,14 +1338,14 @@ root signature <= 1048576 bytes.
             })
             .collect();
         let joined = redacted.join(" ");
-        if joined.len() <= max {
-            return joined;
-        }
-        let mut start = joined.len() - max;
-        while start < joined.len() && !joined.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("{} [truncated]", &joined[start..])
+        // Scrub before bound, then keep the head and a named class: Apple's
+        // `IRError` payload begins with the temp `.dxil` path and may append a
+        // long module dump or a driver-helper census after the class, so a
+        // plain tail cut could retain only the path or only the census.
+        victory_metal::compiler_pool::clamp_reason_bytes(
+            &victory_metal::compiler_pool::elide_reason_with_class(&joined, max / 4, max),
+            max,
+        )
     }
 
     /// Writes the response in the frame the caller selected.
