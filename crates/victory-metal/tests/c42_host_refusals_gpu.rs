@@ -24,7 +24,7 @@
 //!
 //! ```text
 //! c42refusal verdict: class=registration case=heap-before-pipeline outcome=accepted ...
-//! c42refusal total=9 closed=9 refused_by_name=3
+//! c42refusal total=9 closed=9 refused_by_name=4
 //! ```
 //!
 //! Clean-room: synthetic MSL, synthetic pages, numbers only. No title asset,
