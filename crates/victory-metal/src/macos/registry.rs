@@ -61,6 +61,18 @@
 //! stage, so a persistent compiler that emits one metallib per stage registers
 //! without a combined library.
 
+mod binary_archive;
+
+/// Enables the persistent PSO archive for the native host daemon.
+pub fn initialize_binary_archive(transport: &DirectMetalTransport) {
+    binary_archive::initialize(transport.device_raw());
+}
+
+/// Persists outstanding archive entries after the daemon joins its peers.
+pub fn flush_binary_archive() {
+    binary_archive::flush();
+}
+
 use std::collections::HashMap;
 use std::mem;
 
@@ -4238,15 +4250,16 @@ fn build_compute_pso(
     function: objc::Id,
     entry: &str,
 ) -> Result<ObjcObject, RegistryError> {
+    let descriptor = ObjcObject::from_retained(unsafe {
+        objc::msg_send_id_0(objc::class(c"MTLComputePipelineDescriptor"), objc::sel(c"new"))
+    }).ok_or(RegistryError::Unsupported("MTLComputePipelineDescriptor is unavailable"))?;
+    unsafe {
+        objc::msg_send_void_1(descriptor.as_raw(), objc::sel(c"setComputeFunction:"), function);
+    }
     let mut err = objc::empty_id();
-    let raw = unsafe {
-        objc::msg_send_id_err(
-            device,
-            objc::sel(c"newComputePipelineStateWithFunction:error:"),
-            function,
-            &mut err,
-        )
-    };
+    let raw = binary_archive::compile(
+        device, descriptor.as_raw(), binary_archive::Kind::Compute, &mut err,
+    );
     ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
         RegistryError::Metal(MetalError::CompileFailed(format!(
@@ -4377,14 +4390,9 @@ fn build_graphics_pso(
 
     let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
-    let mut raw = unsafe {
-        objc::msg_send_id_err(
-            device,
-            objc::sel(c"newRenderPipelineStateWithDescriptor:error:"),
-            descriptor.as_raw(),
-            &mut err,
-        )
-    };
+    let mut raw = binary_archive::compile(
+        device, descriptor.as_raw(), binary_archive::Kind::Render, &mut err,
+    );
     // A host whose Metal predates dynamic vertex strides refuses the whole
     // pipeline, but the guest layout is still expressible at its packed stride.
     // Retry exactly once with that stride and record the fallback, so the boot
@@ -4398,14 +4406,9 @@ fn build_graphics_pso(
         apply_vertex_descriptor(descriptor.as_raw(), &packed)?;
         note_dynamic_stride_fallback(layout, &packed);
         err = objc::empty_id();
-        raw = unsafe {
-            objc::msg_send_id_err(
-                device,
-                objc::sel(c"newRenderPipelineStateWithDescriptor:error:"),
-                descriptor.as_raw(),
-                &mut err,
-            )
-        };
+        raw = binary_archive::compile(
+            device, descriptor.as_raw(), binary_archive::Kind::Render, &mut err,
+        );
     }
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
@@ -4722,11 +4725,11 @@ fn build_mesh_pso(
     if !unsafe {
         objc::msg_send_responds_to(
             device,
-            objc::sel(c"newRenderPipelineStateWithMeshDescriptor:error:"),
+            objc::sel(c"newRenderPipelineStateWithMeshDescriptor:options:reflection:error:"),
         )
     } {
         return Err(RegistryError::Unsupported(
-            "MTLDevice does not implement newRenderPipelineStateWithMeshDescriptor:error:",
+            "MTLDevice does not implement newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
         ));
     }
 
@@ -4808,14 +4811,9 @@ fn build_mesh_pso(
 
     let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
-    let raw = unsafe {
-        objc::msg_send_id_err(
-            device,
-            objc::sel(c"newRenderPipelineStateWithMeshDescriptor:error:"),
-            descriptor.as_raw(),
-            &mut err,
-        )
-    };
+    let raw = binary_archive::compile(
+        device, descriptor.as_raw(), binary_archive::Kind::Mesh, &mut err,
+    );
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
         if fragment_entry.is_empty() {
@@ -4849,14 +4847,9 @@ fn build_mesh_pso(
                 objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), 0);
             }
         }
-        let raw = unsafe {
-            objc::msg_send_id_err(
-                device,
-                objc::sel(c"newRenderPipelineStateWithMeshDescriptor:error:"),
-                descriptor.as_raw(),
-                &mut err,
-            )
-        };
+        let raw = binary_archive::compile(
+            device, descriptor.as_raw(), binary_archive::Kind::Mesh, &mut err,
+        );
         ObjcObject::from_retained(raw)
     } else {
         None

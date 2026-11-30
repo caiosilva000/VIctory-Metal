@@ -1358,6 +1358,15 @@ else
     export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 fi
 
+if [ "$BACKEND" = metal ] && [ "${VICTORY_SHADER_CACHE_DIR+x}" != x ]; then
+    shader_cache="${VICTORY_METAL_CACHE_ROOT:-$HOME/Library/Caches/victory-macos/cache}/shaders-metal"
+    if mkdir -p "$shader_cache" && shader_cache="$(cd "$shader_cache" && pwd -P)"; then
+        export VICTORY_SHADER_CACHE_DIR="$(winpath "$shader_cache")"
+    else
+        echo "warning: persistent guest shader cache is unavailable" >&2
+    fi
+fi
+
 # Host-owned connection values always win: they describe this exact daemon.
 # The d3d12 reference has no daemon, so it exports no endpoint/secret at all.
 export VICTORY_BACKEND="$BACKEND"

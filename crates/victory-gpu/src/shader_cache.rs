@@ -39,6 +39,11 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
+    let dir = match std::env::var_os("VICTORY_SHADER_CACHE_DIR") {
+        Some(value) if value == "none" => return None,
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => dir,
+    };
     let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
     match Cache::open(&dir) {
         Ok(cache) => {
@@ -908,6 +913,31 @@ mod tests {
         assert!(!rounds_on(true, Some("0")), "0 goes back to the turns");
         assert!(!rounds_on(false, None), "no rounds without the locks");
         assert!(!rounds_on(false, Some("1")), "nor when asked for");
+    }
+
+    #[test]
+    fn env_shader_cache_reloads_vsh3() {
+        const PHASE: &str = "VICTORY_TEST_SHADER_CACHE_PHASE";
+        if let Some(phase) = std::env::var_os(PHASE) {
+            let path = use_shader_cache(PathBuf::from("unused-default")).unwrap();
+            assert!(path.starts_with(std::env::var_os("VICTORY_SHADER_CACHE_DIR").unwrap()));
+            let (result, hit) = host_shader(b"synthetic invalid container for VSH3");
+            assert!(result.is_err());
+            assert_eq!(hit, phase == "read");
+            assert_eq!(counts(), if hit { (1, 0) } else { (0, 1) });
+            return;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        for phase in ["write", "read"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shader_cache::tests::env_shader_cache_reloads_vsh3"])
+                .env(PHASE, phase)
+                .env("VICTORY_SHADER_CACHE_DIR", cache.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 
     fn shader() -> HostShader {

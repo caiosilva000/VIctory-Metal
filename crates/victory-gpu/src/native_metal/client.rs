@@ -2086,12 +2086,19 @@ fn authenticate(
 /// the mutex is never taken by the submission path, so a translation that
 /// blocks cannot stall a frame. A transport failure closes only this socket;
 /// the render session stays connected.
+pub(crate) const PREWARM_WORKERS: usize = 6;
+
+thread_local! {
+    // Slot zero belongs to first bind. Workers retain their own authenticated
+    // socket for the lifetime of the live session.
+    pub(crate) static PIPELINE_WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct PipelineChannel {
     endpoint: Endpoint,
     secret: Secret,
     timeout: Duration,
-    // The host admits four peers, including the render connection.
-    streams: [Mutex<Option<TcpStream>>; 3],
+    streams: [Mutex<Option<TcpStream>>; PREWARM_WORKERS + 1],
 }
 
 impl PipelineChannel {
@@ -2110,9 +2117,8 @@ impl PipelineChannel {
         payload: &[u8],
         operation: &'static str,
     ) -> Result<(u8, Vec<u8>), NativeQueueError> {
-        let mut slot = self.streams.iter()
-            .find_map(|stream| stream.try_lock().ok())
-            .unwrap_or_else(|| self.streams[0].lock().unwrap_or_else(|e| e.into_inner()));
+        let index = PIPELINE_WORKER_SLOT.with(std::cell::Cell::get);
+        let mut slot = self.streams[index].lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let stream = authenticate(&self.endpoint, &self.secret, self.timeout)
                 .map_err(|error| NativeQueueError::Transport(error.to_string()))?;
@@ -3530,6 +3536,53 @@ mod tests {
             .expect_err("a path is not a stage reference");
             assert!(matches!(error, NativeQueueError::Refused(_)), "{bad}");
         }
+    }
+
+    #[test]
+    fn prewarm_workers_register_concurrently_on_distinct_authenticated_sockets() {
+        let host = TestHost::spawn(|listener| {
+            listener.set_nonblocking(true).unwrap();
+            let _render = accept_authenticated_bounded(&listener);
+            let mut pending = Vec::new();
+            for _ in 0..=PREWARM_WORKERS {
+                let mut peer = accept_authenticated_bounded(&listener);
+                let (kind, payload) = TestHost::read_frame(&mut peer);
+                assert_eq!(kind, KIND_PIPELINE);
+                let request = decode_pipeline_v3_request(&payload).unwrap();
+                let id = u64::from(request.state[0]) + 1;
+                pending.push((peer, id));
+            }
+            // Release no reply until every independent socket has sent.
+            for (mut peer, id) in pending {
+                let mut reply = vec![PIPELINE_REPLY_OK];
+                reply.extend_from_slice(&id.to_le_bytes());
+                TestHost::write_frame(&mut peer, KIND_PIPELINE_REPLY, &reply);
+            }
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &host.endpoint(), &SECRET, TEST_TIMEOUT, no_fence_page(),
+        ).unwrap();
+        let session = client.pipeline_session();
+        thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for index in 0..=PREWARM_WORKERS {
+                let session = &session;
+                threads.push(scope.spawn(move || {
+                    PIPELINE_WORKER_SLOT.with(|slot| slot.set(index));
+                    let stage = [Vp3Stage {
+                        stage: PIPELINE_STAGE_COMPUTE,
+                        file: "stages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin",
+                        entry: "main",
+                    }];
+                    session.register_pipeline_v3(
+                        PIPELINE_KIND_COMPUTE, &stage, &[index as u8], None,
+                    )
+                }));
+            }
+            for (index, thread) in threads.into_iter().enumerate() {
+                assert_eq!(thread.join().unwrap(), Ok(index as u64 + 1));
+            }
+        });
     }
 
     /// ADR-041: a withheld pipeline translation must not stall the render

@@ -4928,3 +4928,58 @@ preboot gate runs, and zero failures or `PARTIAL` results. The M4 Max compute
 proof kept a declared sampler table in the ABI while an absent table slot
 was inert. The dispatch wrote the exact expected dwords. The depth-only blend
 refusal disappeared in Boots 108–110.
+
+## Cycle 45 — Persistent shader and Metal pipeline caches
+
+ADR-176 keeps guest VSH3 translations under a host cache root mapped through
+Wine's Z drive. The launcher supplies the default for the Metal backend.
+`VICTORY_SHADER_CACHE_DIR` can override the location or set it to `none`.
+The translator and runtime option fingerprints still govern reuse.
+
+ADR-177 reserves one authenticated pipeline socket for first bind and one for
+each of six prewarm workers. The bounded queue holds 8,192 jobs. First bind
+still claims queued work or joins in-flight work for the same PSO. The live
+VP3 path already compiles outside the device-state mutex and checks the
+registry again before insertion. The guest's VP3 `warm=false` field describes
+the guest-side pool path and is hardcoded for host translation. It does not
+measure prewarm completion or host cache hits.
+
+ADR-178 adds a persistent Metal binary archive for compute, render, and mesh
+descriptors. An immutable loaded archive serves lookups. A separately locked
+writer records successful compilations and atomically checkpoints them.
+The M4 Max validation test serialized and reloaded a synthetic compute and
+render pipeline and required two archive hits.
+
+Boots #111 and #112 ran on the M4 Max at 3840 × 2160 with matched settings
+and identical SHA-256 hashes for all three binaries. Both crossed consent.
+
+| Measurement | #111 | #112 |
+| --- | ---: | ---: |
+| VSH3 hits / misses | 0 / 2,883 | 2,765 / 1,133 |
+| Converter disk hits / misses | 16,816 / 4,244 | 22,672 / 1,108 |
+| Binary archive loaded | No | Yes |
+| Binary archive hits / misses | 0 / 9,729 | 3 / 11,535 |
+| Binary archive additions | 9,729 | 11,534 |
+| Archive saves succeeded / failed | 24 / 15 | 26 / 20 |
+| Host pipeline registrations / refusals | 9,295 / 1,654 | 10,725 / 1,681 |
+| Draws / indexed draws | 8,456 / 45,748 | 8,854 / 48,684 |
+| Mesh / compute dispatches | 21 / 2,730 | 17 / 2,874 |
+| Host refused submissions | 6 | 5 |
+| Host telemetry p50 / p95 / p99 (ms) | 0.008 / 4.421 / 4.973 | 0.008 / 4.429 / 5.005 |
+| Maximum window presents | 2,274 | 2,344 |
+| D3DMetal images or fallbacks | 0 | 0 |
+
+The VSH3 hit rate reached 70.9% in #112. All 2,765 shader keys observed
+in both boots hit, and all 1,133 warm-boot misses were new shader keys. Both guests exited with code 5 and fault `+0x23cf683`. Both
+hosts saved an archive at shutdown and exited with code 0. The last full
+readback was frame 1,800 in each boot. The frame-2,400 gate and live 3D remain
+unverified. The host percentiles describe its submission telemetry and do not
+establish world frame rate.
+
+The synthetic archive roundtrip and the live archive hit rate diverged.
+Reproduce the low hit rate with identical converter-generated functions and
+descriptor inputs across fresh host processes, and capture Metal error codes
+for archive misses and unsuccessful checkpoints.
+
+The Cycle 45 regression passed all 146 checks, including both preboot
+runs, with zero failures and zero `PARTIAL` skips.

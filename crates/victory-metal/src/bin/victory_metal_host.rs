@@ -200,10 +200,8 @@ const GRAPHICS_PIPELINE_FILE: &str = "victory-metal-host.graphics.id";
 const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded concurrent sessions (ADR-041).
 ///
-/// One slot belongs to the render peer. The remaining three can serve
-/// pipeline registrations concurrently. A peer over the cap is refused with a named
-/// reason instead of waiting for a free slot.
-const MAX_CONCURRENT_SESSIONS: usize = 4;
+/// One render peer, one first-bind peer, and six prewarm workers.
+const MAX_CONCURRENT_SESSIONS: usize = 8;
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> ExitCode {
@@ -2185,6 +2183,7 @@ fn run(args: Args) -> Result<(), String> {
     // frame-gate pipelines before the banner, so a launcher that waits for
     // `ready` can read their ids.
     let transport = open_transport(&share.path, args.frame_gate, &stats)?;
+    victory_metal::macos::registry::initialize_binary_archive(&transport);
     // One content-pipeline handle space for every session: a pipeline
     // translated on the dedicated pipeline connection must not collide with a
     // handle the render session minted in the shared device registry.
@@ -2356,6 +2355,7 @@ fn run(args: Args) -> Result<(), String> {
     }
     stop_extras.store(true, Ordering::Release);
     let _ = supervisor.join();
+    victory_metal::macos::registry::flush_binary_archive();
 
     // `--once` teardown must not hang: closing the window is a synchronous
     // orderOut/close with no nested run loop.

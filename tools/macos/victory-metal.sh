@@ -845,7 +845,16 @@ if [ "$DRY_RUN" = 1 ]; then
     exit 0
 fi
 
-prepare_builds
+if [ "${VICTORY_METAL_REUSE_BUILDS:-0}" = 1 ]; then
+    for binary in "$APP" "$HOST_BIN" "$IRCONV_BIN"; do
+        if [ ! -x "$binary" ]; then
+            echo "victory-metal.sh: required prebuilt binary is missing: $binary" >&2
+            exit 3
+        fi
+    done
+else
+    prepare_builds
+fi
 case "$GUEST" in
     [A-Za-z]:*) ;;
     *) [ -f "$GUEST" ] || { echo "victory-metal.sh: guest executable not found: $GUEST" >&2; exit 2; } ;;

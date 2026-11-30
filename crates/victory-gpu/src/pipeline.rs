@@ -1524,16 +1524,19 @@ fn prewarm_native(pipeline: &Pipeline) {
     type Job = (Arc<Mutex<Registration>>, Arc<make::Pending>, Vec<Arc<Shader>>);
     static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(512);
+        let (tx, rx) = mpsc::sync_channel::<Job>(8192);
         let rx = Arc::new(Mutex::new(rx));
-        for index in 0..3 {
+        for index in 0..crate::native_metal::client::PREWARM_WORKERS {
             let rx = Arc::clone(&rx);
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("native-psos-{index}"))
-                .spawn(move || loop {
-                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok((native, host, shaders)) = job else { break };
-                    let _ = register_native(&native, &host, &shaders);
+                .spawn(move || {
+                    crate::native_metal::client::PIPELINE_WORKER_SLOT.with(|slot| slot.set(index + 1));
+                    loop {
+                        let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((native, host, shaders)) = job else { break };
+                        let _ = register_native(&native, &host, &shaders);
+                    }
                 })
             {
                 tracing::warn!(%error, "could not start native pipeline worker");
