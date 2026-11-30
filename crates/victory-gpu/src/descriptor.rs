@@ -1589,6 +1589,112 @@ pub(crate) fn element_span(
     Some((offset, len))
 }
 
+/// `D3D12_SRV_DIMENSION_BUFFER`.
+const SRV_DIMENSION_BUFFER: u32 = 1;
+/// `D3D12_BUFFER_SRV_FLAG_RAW`.
+const BUFFER_SRV_FLAG_RAW: u32 = 1;
+
+/// One buffer view as the translated-table path decodes it: its element
+/// width, the span its `NumElements` declares, and the *reachable* span of the
+/// resource from its first element.
+///
+/// A structured-buffer view may declare fewer elements than the shader indexes:
+/// the console reads the underlying resource past `NumElements`, and the host's
+/// translated table carries only the declared span when it copies
+/// `NumElements * element`. The reachable span keeps the view's own
+/// `FirstElement` offset but extends to the resource's real end, never past it
+/// and never to a guessed constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) struct BufferSpan {
+    /// The PC format the view names (`pc_format` applied).
+    pub format: u32,
+    /// `FirstElement` from the descriptor (64-bit union member).
+    pub first_element: u64,
+    /// `NumElements` from the descriptor.
+    pub num_elements: u64,
+    /// Bytes per element: `StructureByteStride`, 4 for a raw view, else the
+    /// format's element size.
+    pub element: u64,
+    /// Byte offset of `FirstElement` inside the resource.
+    pub offset: u64,
+    /// The byte length the translated table should carry: the resource from
+    /// `offset` to its end, never shorter than the declared span.
+    pub len: u64,
+    /// `NumElements * element`: the span the view itself declares.
+    pub declared_len: u64,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl BufferSpan {
+    /// Whether the reachable span is wider than the view's declared span.
+    pub fn widened(&self) -> bool {
+        self.len > self.declared_len
+    }
+}
+
+/// Decodes the ten `D3D12_SHADER_RESOURCE_VIEW_DESC` words a buffer SRV names,
+/// with the resource's byte length, and returns the span a translated table
+/// must carry for it. `None` for a non-buffer view, an unknown element width,
+/// or a view whose first element starts past the resource.
+///
+/// The words are the title's own layout: `Format`, `ViewDimension`,
+/// `FirstElement` (64-bit, words 2 and 3), `NumElements` (word 4),
+/// `StructureByteStride` (word 5), `Flags` (word 6). `NumElements` is word 4,
+/// not the high half of `FirstElement`; this decode pins that.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn translated_buffer_span(words: &[u32; 10], resource_len: u64) -> Option<BufferSpan> {
+    let format = crate::resource::pc_format(words[0]);
+    if words[1] != SRV_DIMENSION_BUFFER {
+        return None;
+    }
+    let first_element = u64::from(words[2]) | (u64::from(words[3]) << 32);
+    let num_elements = u64::from(words[4]);
+    let structure_byte_stride = words[5];
+    let raw = words[6] & BUFFER_SRV_FLAG_RAW != 0;
+    let element = if structure_byte_stride > 0 {
+        u64::from(structure_byte_stride)
+    } else if raw {
+        4
+    } else {
+        crate::resource::element(format)?.0
+    };
+    let (offset, declared_len) = element_span(first_element, num_elements, element)?;
+    // Keep the declared span when the resource cannot reach further (a shorter
+    // resource is the resolver's to refuse by name, never shrunk here).
+    let len = resource_len.saturating_sub(offset).max(declared_len);
+    Some(BufferSpan {
+        format,
+        first_element,
+        num_elements,
+        element,
+        offset,
+        len,
+        declared_len,
+    })
+}
+
+/// Translated descriptor-table buffer entries whose reach extended past the
+/// view's declared element count (diagnostics; monotonic).
+static TRANSLATED_REACH_WIDENED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one translated-table buffer span when it reaches past the declared
+/// count. The widening is named by [`translated_buffer_span`] and is never
+/// silent: this counter is what a boot reads back.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn note_translated_buffer_span(span: &BufferSpan) {
+    if span.widened() {
+        TRANSLATED_REACH_WIDENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Widened translated-table spans seen so far.
+#[cfg(any(test, windows))]
+pub(crate) fn translated_reach_widened() -> u64 {
+    TRANSLATED_REACH_WIDENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     /// Work to run while `make_read` makes the textures of a read slot (the
@@ -1628,6 +1734,122 @@ pub(crate) mod tests {
             super::element_span(u64::MAX, 2, 64),
             None
         );
+    }
+
+    /// The ten words of a structured-buffer SRV: `Format`, `ViewDimension`,
+    /// `FirstElement` (64-bit), `NumElements`, `StructureByteStride`, `Flags`,
+    /// then the union's unused tail.
+    fn structured_buffer_words(
+        format: u32,
+        first_element: u64,
+        num_elements: u32,
+        stride: u32,
+        flags: u32,
+    ) -> [u32; 10] {
+        [
+            format,
+            1,
+            first_element as u32,
+            (first_element >> 32) as u32,
+            num_elements,
+            stride,
+            flags,
+            0,
+            0,
+            0,
+        ]
+    }
+
+    /// The live text table's measured shape: a structured buffer of 64-byte
+    /// records that declares two records (`len=0x80` in the live audit) while
+    /// its selector indexes up to record 255. The translated table must reach
+    /// the whole resource, not stop at the declared 128 bytes. The first two
+    /// records start `[0x3f800000, 0, 0, 0]` (`1.0`), which is why an audit
+    /// bounded to the view cannot see the records the shader actually reads.
+    #[test]
+    fn a_translated_buffer_view_reaches_its_resource_past_its_declared_count() {
+        let words = structured_buffer_words(0, 0, 2, 64, 0);
+        let span = super::translated_buffer_span(&words, 16 * 1024)
+            .expect("a structured buffer view decodes");
+        // The decoder's own output for the ten words above.
+        assert_eq!(span.format, 0);
+        assert_eq!(span.first_element, 0);
+        assert_eq!(span.num_elements, 2);
+        assert_eq!(span.element, 64);
+        // The view itself declares only 128 bytes ...
+        assert_eq!(span.declared_len, 128);
+        // ... but its resource reaches the selector-implied 256 records.
+        assert_eq!((span.offset, span.len), (0, 16 * 1024));
+        assert!(span.widened());
+    }
+
+    /// `NumElements` is word 4; it is not the high half of the 64-bit
+    /// `FirstElement`. A title writing `FirstElement = 0x1_0000_0000` with two
+    /// elements must decode two elements, not one.
+    #[test]
+    fn num_elements_is_word_four_not_the_first_element_high_half() {
+        let words = structured_buffer_words(0, 0x1_0000_0000, 2, 64, 0);
+        let span = super::translated_buffer_span(&words, 256)
+            .expect("a structured buffer view decodes");
+        assert_eq!(span.first_element, 0x1_0000_0000);
+        assert_eq!(span.num_elements, 2);
+        assert_eq!(span.element, 64);
+    }
+
+    /// The reach keeps the view's `FirstElement` offset. A view of two
+    /// 64-byte records starting at element 3 names bytes `192..320`, and its
+    /// resource reaches from 192 to the resource's end.
+    #[test]
+    fn the_reachable_span_keeps_the_views_first_element() {
+        let words = structured_buffer_words(0, 3, 2, 64, 0);
+        let span = super::translated_buffer_span(&words, 16 * 1024)
+            .expect("a structured buffer view decodes");
+        assert_eq!((span.offset, span.declared_len), (192, 128));
+        assert_eq!((span.offset, span.len), (192, 16 * 1024 - 192));
+        assert!(span.widened());
+    }
+
+    /// A resource that ends at the declared span is not widened: the fix
+    /// never invents a longer range than the resource covers.
+    #[test]
+    fn a_resource_as_short_as_the_declared_span_is_not_widened() {
+        let words = structured_buffer_words(0, 0, 2, 64, 0);
+        let span = super::translated_buffer_span(&words, 128)
+            .expect("a structured buffer view decodes");
+        assert_eq!((span.offset, span.len), (0, 128));
+        assert!(!span.widened());
+        // And a resource shorter than the view keeps the declared span; the
+        // resolver names the shortfall rather than a guessed longer range.
+        let short = super::translated_buffer_span(&words, 64)
+            .expect("a structured buffer view decodes");
+        assert_eq!(short.len, 128);
+        assert!(!short.widened());
+    }
+
+    /// Only a buffer view decodes; a texture SRV has no byte span here, and an
+    /// unknown element width is refused rather than guessed.
+    #[test]
+    fn a_texture_or_untyped_view_has_no_translated_buffer_span() {
+        let mut texture = structured_buffer_words(0, 0, 2, 64, 0);
+        texture[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        assert_eq!(super::translated_buffer_span(&texture, 16 * 1024), None);
+        // Typed view with an unknown format and no stride: no element width.
+        let untyped = structured_buffer_words(0xffff, 0, 2, 0, 0);
+        assert_eq!(super::translated_buffer_span(&untyped, 16 * 1024), None);
+    }
+
+    /// The counter names a widening exactly when the reach is wider than the
+    /// declared span.
+    #[test]
+    fn the_widening_counter_names_each_widened_span() {
+        let before = super::translated_reach_widened();
+        let words = structured_buffer_words(0, 0, 2, 64, 0);
+        let widened = super::translated_buffer_span(&words, 16 * 1024).unwrap();
+        super::note_translated_buffer_span(&widened);
+        assert_eq!(super::translated_reach_widened(), before + 1);
+        let exact = super::translated_buffer_span(&words, 128).unwrap();
+        super::note_translated_buffer_span(&exact);
+        assert_eq!(super::translated_reach_widened(), before + 1);
     }
 
     /// The view record a slot holds, *without* [`view`]'s null-descriptor
