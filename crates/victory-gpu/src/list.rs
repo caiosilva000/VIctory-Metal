@@ -2239,10 +2239,34 @@ fn descriptor_slot(handle: u64) -> crate::native_metal::bindings::DescriptorSlot
                 },
             )
         }
-        View::Shader(resource, _) => {
-            // The view's own range (its first element and element count), not
-            // the resource's base and full length: a translated heap read
-            // indexes records from the view's first element.
+        View::Shader(resource, described) => {
+            // The view's own first element, extended to the resource's real
+            // end. A translated shader may index past `NumElements` (the
+            // console reads the underlying resource), so a table that carried
+            // only the declared `NumElements * element` bytes stops the
+            // shader short of the records it reads. `translated_buffer_span`
+            // bounds the reach by the resource itself, never a constant, and
+            // keeps the `FirstElement` offset.
+            if let Some(words) = described
+                && let Some((base, resource_len)) =
+                    crate::resource::buffer_bytes(*resource as This)
+                && !base.is_null()
+                && resource_len != 0
+                && let Some(span) = crate::descriptor::translated_buffer_span(words, resource_len)
+                && let Some(address) = (base as u64).checked_add(span.offset)
+                && span.len != 0
+            {
+                crate::descriptor::note_translated_buffer_span(&span);
+                #[cfg(all(windows, feature = "diagnostics"))]
+                audit_native_view(&view, Some((address, span.len)));
+                return DescriptorSlot::Live(
+                    DescriptorKind::Srv,
+                    GuestBinding { address, len: span.len },
+                );
+            }
+            // No decodable buffer description: the reference path's own range
+            // (its first element and element count) stays the answer, and a
+            // texture view falls through to the resource's full range.
             if let Some((address, len)) = crate::descriptor::host::buffer_range(&*view)
                 && address != 0
                 && len != 0
@@ -2850,14 +2874,29 @@ fn publish_translated_table_entries(
                     // with the entry the native path built, this names a
                     // dropped element offset.
                     let mut read_address = view.address;
-                    if let Some(pinned) = crate::descriptor::view(handle)
-                        && let Some((range_address, range_len)) =
+                    if let Some(pinned) = crate::descriptor::view(handle) {
+                        if let Some((range_address, range_len)) =
                             crate::descriptor::host::buffer_range(&pinned)
-                    {
-                        line.push_str(&format!(
-                            " range={range_address:#x}+{range_len:#x}"
-                        ));
-                        read_address = range_address;
+                        {
+                            line.push_str(&format!(
+                                " range={range_address:#x}+{range_len:#x}"
+                            ));
+                            read_address = range_address;
+                        }
+                        // The raw `D3D12_BUFFER_SRV` words and the resource's
+                        // own byte length: what the decoder reads and what
+                        // bounds the reachable span the translated table must
+                        // carry.
+                        if let crate::descriptor::View::Shader(resource, described) = &*pinned {
+                            if let Some(words) = described {
+                                line.push_str(&format!(" desc={words:?}"));
+                            }
+                            if let Some((_, resource_len)) =
+                                crate::resource::buffer_bytes(*resource as This)
+                            {
+                                line.push_str(&format!(" resource_len={resource_len:#x}"));
+                            }
+                        }
                     }
                     // The title's buffer is CPU-addressable here (unified
                     // memory); read at most the four records the audit shows.
