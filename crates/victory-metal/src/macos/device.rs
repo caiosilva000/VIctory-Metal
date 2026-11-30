@@ -7219,20 +7219,25 @@ fn classify_copy_or_refuse(
     }))
 }
 
-/// Bytes in one row of `width` texels at `geometry`'s pixel format.
-///
-/// Block-compressed formats count whole 4x4 blocks; a block copy whose width
-/// is not a whole block is [`None`] and the caller refuses it by name. Depth
-/// planes, which the registry does not size, fall back to the render table's
-/// element size so a shadow-map upload keeps working.
-fn copy_row_bytes(geometry: &crate::macos::render::TextureGeometry, width: u32) -> Option<u64> {
+/// Exact row size and number of storage rows in a buffer upload.
+fn upload_rows(
+    geometry: &crate::macos::render::TextureGeometry,
+    width: u32,
+    height: u32,
+) -> Option<(u64, u64)> {
     if let Some(format) = TextureFormat::from_mtl_pixel_format(geometry.mtl_format)
         && let Some(row_bytes) = format.row_bytes(width)
     {
-        return Some(row_bytes);
+        let block_side = if format.is_block_compressed() { 4 } else { 1 };
+        return Some((row_bytes, u64::from(height).div_ceil(block_side)));
     }
-    PixelFormat::from_mtl_pixel_format(geometry.mtl_format)
-        .map(|format| u64::from(width) * u64::from(format.bytes_per_texel()))
+    // The registry has no CPU element size for depth planes.
+    PixelFormat::from_mtl_pixel_format(geometry.mtl_format).map(|format| {
+        (
+            u64::from(width) * u64::from(format.bytes_per_texel()),
+            u64::from(height),
+        )
+    })
 }
 
 /// ADR-069: resolves a texture handle without emitting an attachment diagnostic.
@@ -16220,8 +16225,8 @@ fn prepare_blit_segment(
                     )
                     .into());
                 }
-                let level_width = info.width >> mip.min(31);
-                let level_height = info.height >> mip.min(31);
+                let level_width = (info.width >> mip.min(31)).max(1);
+                let level_height = (info.height >> mip.min(31)).max(1);
                 if copy.origin[0]
                     .checked_add(copy.extent[0])
                     .is_none_or(|end| end > level_width)
@@ -16234,7 +16239,9 @@ fn prepare_blit_segment(
                     )
                     .into());
                 }
-                let Some(destination_row_bytes) = copy_row_bytes(&info, copy.extent[0]) else {
+                let Some((destination_row_bytes, rows)) =
+                    upload_rows(&info, copy.extent[0], copy.extent[1])
+                else {
                     return Err(MetalError::InvalidArg(
                         "buffer-to-texture copy row is not one whole texel or block",
                     )
@@ -16247,9 +16254,11 @@ fn prepare_blit_segment(
                     )
                     .into());
                 }
-                let rows = u64::from(copy.extent[1]);
+                // Only complete preceding rows consume the source pitch.
+                // The guest footprint ends after the final row's actual bytes.
                 let needed = row_bytes
-                    .checked_mul(rows)
+                    .checked_mul(rows.saturating_sub(1))
+                    .and_then(|preceding| preceding.checked_add(destination_row_bytes))
                     .ok_or(MetalError::InvalidArg("copy source range overflows"))?;
                 let (buffer, offset, _) = resolve_buffer_range(
                     state,
@@ -22872,6 +22881,169 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
                 assert_eq!(pixels, vec![[255, 0, 0, 255]; 64 * 4]);
             }
         }
+    }
+
+    #[test]
+    fn v3_packed_color_attachment_clears_and_copies() {
+        let transport = DirectMetalTransport::new().unwrap();
+        let create = || {
+            transport
+                .create_render_target_2d(64, 4, PixelFormat::Bgr5a1Unorm)
+                .unwrap()
+        };
+        let source = create();
+        let destination = create();
+        let source_id = transport.register_render_target(&source).unwrap();
+        let destination_id = transport.register_render_target(&destination).unwrap();
+        let allocations = HashMap::from([
+            ((1, 1), VmBufferId(source_id.0)),
+            ((2, 1), VmBufferId(destination_id.0)),
+        ]);
+        let attachment = ColorAttachment {
+            clear_color: [1.0; 4],
+            view_format: 86,
+            ..v3_color_attachment(1, LoadOp::Clear)
+        };
+        let submission = SubmissionV3 {
+            sequence: 1,
+            list: None,
+            commands: vec![
+                CommandV3::BeginRenderPass(BeginRenderPass {
+                    colors: vec![attachment],
+                    depth_stencil: None,
+                }),
+                CommandV3::EndRenderPass,
+                CommandV3::CopyTexture(CopyTexture {
+                    src_allocation_id: 1,
+                    src_generation: 1,
+                    src_mip: 0,
+                    src_slice: 0,
+                    dst_allocation_id: 2,
+                    dst_generation: 1,
+                    dst_mip: 0,
+                    dst_slice: 0,
+                    width: 64,
+                    height: 4,
+                    depth: 1,
+                }),
+            ],
+        };
+        let reply = transport.submit_v3(&submission, &allocations).unwrap();
+        assert_eq!(reply.status, ReplyStatus::Ok);
+        assert_eq!(
+            transport.read_render_target_bytes(&destination).unwrap(),
+            vec![0xff; 64 * 4 * 2],
+        );
+    }
+
+    #[test]
+    fn v3_block_upload_accepts_the_exact_pitched_source_range() {
+        use crate::macos::registry::{
+            TextureDesc, TextureDimension, TextureFormat, TextureSubresource, TextureUsage,
+        };
+        use crate::wire_v3::CopyBufferToTexture;
+
+        const PAGE: usize = 16 * 1024;
+        const PITCH: usize = 256;
+        const ROW: usize = 16;
+        const OFFSET: usize = PAGE - PITCH - ROW;
+        let mut page = V3Page::new(PAGE);
+        let first = [0x24; ROW];
+        let last = [0xb7; ROW];
+        page.bytes_mut()[OFFSET..OFFSET + ROW].copy_from_slice(&first);
+        page.bytes_mut()[OFFSET + PITCH..].copy_from_slice(&last);
+        let transport = DirectMetalTransport::new().unwrap();
+        // SAFETY: The page is aligned and outlives the transport.
+        let source = unsafe { transport.register_zerocopy(page.raw(), PAGE) }.unwrap();
+        transport
+            .register_registry_texture(
+                2,
+                TextureDesc {
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    array_layers: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Bc1Rgba,
+                    usage: TextureUsage::sampled(),
+                    label: None,
+                },
+            )
+            .unwrap();
+        let mut copy = CopyBufferToTexture {
+            allocation_id: 1,
+            generation: 1,
+            destination_allocation_id: 2,
+            destination_generation: 1,
+            offset: OFFSET as u64,
+            bytes_per_row: PITCH as u32,
+            bytes_per_image: 0,
+            extent: [8, 8, 1],
+            mip_level: 0,
+            slice: 0,
+            origin: [0; 3],
+        };
+        let allocations = HashMap::from([((1, 1), source), ((2, 1), VmBufferId(2))]);
+        let submission = |sequence, copy| SubmissionV3 {
+            sequence,
+            list: None,
+            commands: vec![CommandV3::CopyBufferToTexture(copy)],
+        };
+        let reply = transport
+            .submit_v3(&submission(1, copy), &allocations)
+            .unwrap();
+        assert_eq!(reply.status, ReplyStatus::Ok);
+        let read = transport
+            .read_registry_texture_region(2, TextureSubresource::single(0, 0), [0; 3], [8, 8, 1])
+            .unwrap();
+        assert_eq!(&read.bytes[..ROW], &first);
+        assert_eq!(&read.bytes[read.bytes_per_row..][..ROW], &last);
+
+        copy.offset += 8;
+        let reply = transport
+            .submit_v3(&submission(2, copy), &allocations)
+            .unwrap();
+        assert_eq!(reply.status, ReplyStatus::UnknownHandle);
+
+        transport
+            .register_registry_texture(
+                3,
+                TextureDesc {
+                    width: 8,
+                    height: 1,
+                    depth: 1,
+                    mip_levels: 4,
+                    sample_count: 1,
+                    array_layers: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::sampled(),
+                    label: None,
+                },
+            )
+            .unwrap();
+        let reply = transport
+            .submit_v3(
+                &submission(
+                    3,
+                    CopyBufferToTexture {
+                        destination_allocation_id: 3,
+                        offset: OFFSET as u64,
+                        extent: [1, 1, 1],
+                        mip_level: 3,
+                        ..copy
+                    },
+                ),
+                &HashMap::from([((1, 1), source), ((3, 1), VmBufferId(3))]),
+            )
+            .unwrap();
+        assert_eq!(reply.status, ReplyStatus::Ok);
+        let read = transport
+            .read_registry_texture_region(3, TextureSubresource::single(3, 0), [0; 3], [1; 3])
+            .unwrap();
+        assert_eq!(&read.bytes[..4], &first[..4]);
     }
 
     #[test]

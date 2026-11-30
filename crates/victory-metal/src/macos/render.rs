@@ -172,6 +172,8 @@ pub enum PixelFormat {
     R16Float,
     /// `MTLPixelFormatRG8Unorm`, a two-channel 8-bit colour target.
     Rg8Unorm,
+    /// `MTLPixelFormatBGR5A1Unorm`, a packed 16-bit colour target.
+    Bgr5a1Unorm,
     /// `MTLPixelFormatR32Uint`, a 32-bit unsigned integer colour target.
     R32Uint,
     /// `MTLPixelFormatR32Sint`, a 32-bit signed integer colour target.
@@ -226,7 +228,7 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Every attachment format, for round-trip lookups and tests.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Bgra8Unorm,
         Self::Bgra8Srgb,
         Self::Rgba8Unorm,
@@ -235,6 +237,7 @@ impl PixelFormat {
         Self::A8Unorm,
         Self::R16Float,
         Self::Rg8Unorm,
+        Self::Bgr5a1Unorm,
         Self::R32Uint,
         Self::R32Sint,
         Self::R32Float,
@@ -274,6 +277,7 @@ impl PixelFormat {
             Self::A8Unorm => TextureFormat::A8Unorm,
             Self::R16Float => TextureFormat::R16Float,
             Self::Rg8Unorm => TextureFormat::Rg8Unorm,
+            Self::Bgr5a1Unorm => TextureFormat::Bgr5a1Unorm,
             Self::R32Uint => TextureFormat::R32Uint,
             Self::R32Sint => TextureFormat::R32Sint,
             Self::R32Float => TextureFormat::R32Float,
@@ -374,6 +378,7 @@ impl PixelFormat {
             Self::A8Unorm => "a8unorm",
             Self::R16Float => "r16float",
             Self::Rg8Unorm => "rg8unorm",
+            Self::Bgr5a1Unorm => "bgr5a1unorm",
             Self::R32Uint => "r32uint",
             Self::R32Sint => "r32sint",
             Self::R32Float => "r32float",
@@ -9117,6 +9122,7 @@ mod tests {
         let expected = [
             (PixelFormat::R16Float, 25u32, 2u32),
             (PixelFormat::Rg8Unorm, 30, 2),
+            (PixelFormat::Bgr5a1Unorm, 43, 2),
             (PixelFormat::R32Uint, 53, 4),
             (PixelFormat::R32Sint, 54, 4),
             (PixelFormat::R32Float, 55, 4),

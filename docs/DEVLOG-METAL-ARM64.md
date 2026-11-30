@@ -5432,3 +5432,43 @@ with 11.1111% of pixels differing from the mode, and one uniform transparent
 blue color, respectively. Neither used the fallback clear. Rendered loading
 and 3D remain unverified. Late attachment and copy handles and rect-list
 draws without a bound position stream remain open.
+
+## Cycle 50: Packed render attachments and pitched uploads
+
+**ADR-200.** Accept B5G5R5A1_UNORM as a color attachment using Metal
+BGR5A1Unorm. The texture registration already carried the matching format,
+but the render-pass format lookup rejected it as an unknown handle. A Wire v3
+clear and copy produced the expected 16-bit pixel value throughout the target.
+
+**ADR-201.** Validate buffer-to-texture uploads against the storage row count
+and the final row's actual byte width. Block-compressed uploads advance one
+pitch per block row, and mappings can end before the final row's pitch padding.
+Mip bounds use a minimum of one texel per axis. GPU readback verified both BC1
+block rows at the end of a shared allocation and a negative control refused
+the same copy when its source range exceeded the allocation.
+
+The previous two runs returned 192 and 208 refusals across the full run.
+Each included 109 rect-list failures. The previous logs identify 36 and 56
+unknown-handle replies at render-pass start, 15 and 10 at buffer-to-texture
+copies, and one at compute pipeline selection. The attachment diagnostics
+also identify 12 and 13 occurrences of a registered format-43 texture. The
+capped logs lack a complete per-refusal handle and pipeline mapping.
+
+Two consecutive runs with matching host, guest, and converter hashes used a
+2 GiB translation cache budget, the indexed archive, and a 240 s time limit.
+The first presented 2,420 frames and logged 9 refusals. The second reached
+the 2,340-present trace and its guest recorded 105 refusals before the host
+exited with SIGSEGV in the Metal compiler filesystem cache during mesh pipeline
+creation. Both runs hit the watchdog. The second logged 40 rect-list draws
+without a position stream, 13 indirect rect-list draws, and 37 unknown-handle
+replies. Its attachment diagnostics identified a registered format-20 texture
+and no format-43 occurrence. The converter binary differed from the previous
+cycle, so translation cache warmness differed across cycles.
+
+The 2,400 full-surface analysis produced no result in the first run, which
+reached that present. The second run only verified presents through 2,340.
+The remaining requested frames begin at 2,430 and were unreached. Native
+Metal was active in both runs. Late rendered content and the two-run watchdog
+gate remain unverified. Next, recover a repeatable compiler-cache baseline,
+identify the format-20 attachment role, and lower rect lists through the
+vertex shader output when a position stream is unavailable.
