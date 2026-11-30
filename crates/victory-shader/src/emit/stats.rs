@@ -1113,12 +1113,12 @@ fn zero_stub(
                     resource::MEMORY => None,
                     resource::USER_DATA => user_data_stub(inst, address, ctx),
                     param => match ctx.layout.get(param) {
-                        Some(p)
-                            if matches!(
-                                p.root,
-                                RootType::ResourceHeap | RootType::SamplerHeap
-                            ) =>
-                        {
+                        // A resource-heap descriptor load is not a zero:
+                        // `Lower::descriptor_data` resolves the descriptor
+                        // (or its host view's address dwords) at the computed
+                        // heap index, so the value is real host data. A
+                        // sampler heap has no such data path and stays a stub.
+                        Some(p) if p.root == RootType::SamplerHeap => {
                             Some((ZeroStubClass::ConstantTable, "heap_dword"))
                         }
                         Some(_) => None,
@@ -1987,14 +1987,41 @@ mod tests {
     }
 
 
-    /// A descriptor heap's dword read as a number is the literal 0
-    /// (`Lower::user`), so it is a constant-table zero, not a user-data one.
+    /// A scalar read whose address is a resource-heap descriptor load is
+    /// real data: `Lower::descriptor_data`/`view_addresses` resolves the
+    /// descriptor (a buffer's host address, a texture's size fields) at the
+    /// computed heap index. It is not a zero stub, and counting it as one
+    /// made a live texture pipeline report a read the host had supplied.
     #[test]
-    fn a_descriptor_heap_dword_read_as_data_is_a_constant_table_zero() {
+    fn a_resource_heap_descriptor_load_is_defined_data() {
         // `s_load_dword s1, s[0:1], 0` with root parameter 0 a resource-heap
         // index in s0.
         let layout = [RootParam {
             root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let mut words = vec![0xBE81_0380, 0xF400_0040, 0xFA00_0000];
+        words.push(S_ENDPGM);
+        let stats =
+            emitted(&passes_with(&words, HwStage::Cs, &layout)).expect("the words decode");
+        assert_eq!(
+            stats.zero_stub_reads, 0,
+            "a resource-heap descriptor load is host view data"
+        );
+        assert_eq!(stats.zero_stub_classes, ZeroStubCounts::default());
+    }
+
+    /// A sampler heap's dword has no host data path: `Lower::view_addresses`
+    /// handles only a table or a resource heap, so the read really is a zero
+    /// stub and keeps its class.
+    #[test]
+    fn a_sampler_heap_dword_read_is_a_constant_table_zero() {
+        let layout = [RootParam {
+            root: RootType::SamplerHeap,
             table_offset_dwords: 0,
             sgprs: 1,
             base_register: 0,
@@ -2011,7 +2038,7 @@ mod tests {
                 constant_table: 1,
                 ..ZeroStubCounts::default()
             },
-            "a heap index read as data is the host's supplied 0"
+            "a sampler heap's dword is the host's supplied 0"
         );
         assert_eq!(
             stats.zero_stub_reasons,
@@ -2028,7 +2055,7 @@ mod tests {
     #[test]
     fn a_fresh_translation_names_every_zero_stub_class() {
         let heap_layout = [RootParam {
-            root: RootType::ResourceHeap,
+            root: RootType::SamplerHeap,
             table_offset_dwords: 0,
             sgprs: 1,
             base_register: 0,
