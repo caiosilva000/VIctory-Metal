@@ -4539,3 +4539,106 @@ observed, 2,268 presented frames, 11,295 submissions, host p50/p95/p99
 passed 95 of 95 steps with 2,004 Rust passes, zero failures and zero `PARTIAL`
 skips, including the new bindless offset proof, the sampler-heap converter
 roundtrip, the consent key parser tests and both 120-frame preboot runs.
+
+## Cycle 40 — Copy geometry, the converter's lost class, a reach that measured wrong, and consent on demand
+
+Cycle 40 took the four gates Boot #94 left and closed two and a half of them:
+compressed-texture copies now work, the compute refusals finally name
+themselves, and the privacy page is crossed deterministically (2 of 2 boots, one
+attempt each). The fourth measurement falsified the leading descriptor
+hypothesis instead of closing it, and that negative result is recorded below as
+one.
+
+**Consent is now a sequence with a known cursor.** Cycle 39 crossed once and
+then could not repeat it, and two Cycle 40 attempts found both reasons by
+measurement rather than by another key permutation. The focus ring **wraps**:
+the page has four focusable items (privacy acknowledgement, policy link, terms
+box, Confirm), so re-saturating with six Ups from Confirm lands on the policy
+link and the following press toggles nothing — that was the whole of the first
+failure (three `privacy press dropped` lines, exit 7). And the page **animates**:
+under one static focus the probe read four distinct frame CRCs alternating, so a
+CRC change cannot prove a key landed and per-key verification is not available
+on this page. The driver therefore never re-saturates — the consent page's own
+CRC is the one state whose cursor is known (both boxes unchecked, Confirm
+focused) — holds each key long enough for the guest to sample the input page on
+at least one frame, and verifies the *outcome*: the page must leave that CRC
+after Confirm. A retry is allowed only when the page reads that CRC again, which
+by construction means both boxes are unchecked, so a retry can never untick a
+box; a partial state stops the driver instead of pressing blind. Measured on two
+consecutive deep boots: crossing on attempt 1 in both, at frames 2220 and 2160.
+
+**Copy geometry stopped asking the attachment table.** The live refusal
+`mtl_format=130 error=not supported: texture format is unsupported for render
+attachments` came from a `CopyTextureRegion`: the copy path resolved a texture
+through the render-attachment format helper, whose format set is the formats a
+render pass may write. Copy and blit now read geometry and the raw
+`MTLPixelFormat` (never refusing a format) and compare raw formats for
+compatibility, while the attachment path keeps the fail-closed helper and still
+refuses an unmodelled attachment format by name. BC1 (`mtl=130`) and BC7
+(`mtl=152`) copies move exact bytes on the M4 Max with zero refusals, and a
+`BC1 -> BC7` pair still refuses by name.
+
+**A copied texture is registered, but registration never decides the copy.**
+The two remaining `UnknownHandle` copies were textures that are only ever
+copied: creation registers GPU-write targets, and the first table bind and the
+first attachment bind never happen, so nothing had registered them. The copy
+path now sends the same kind-8 registration the table and attachment paths send,
+before the command is pushed. The first form of this made an undescribable
+handle fatal, which the pre-boot gate caught immediately: its own textures are
+registered by the harness, so frame 0 aborted and both runs reported zero
+frames. Registration is now best-effort — an unresolvable or inexpressible
+handle is counted and named and the copy proceeds, and the host's own
+`UnknownHandle` remains the refusal for a handle it really does not know. Boot
+#94's three `UnknownHandle` refusals are gone; the copies now resolve and are
+refused one layer later by the format-pair rule (below), which is the next gate.
+
+**The converter's class was hidden by a 70-character head cut.** Every refused
+compute pipeline in the deep path reached telemetry as `IRCom…` because the
+combined legacy/MSC reason kept only the head of the legacy half, and the class
+sits at its end. The line now keeps the head *and* the tail, elides only the
+middle, and stays inside the pool's telemetry bound; the `IRError` payload is
+path-scrubbed before it is bounded, so a long converter temp path can no longer
+spend the budget and lose the class. Measured on the next two boots, the 224
+refusals are three named classes: **3,204 payload hits** of `symbol(s) not found
+for target 'air64-apple-macosx15.0'` at the AIR link, **241** of `referenced
+from: main in program_object_N`, **25** of a forward-thread memory-model refusal,
+and **14** naming Xbox driver-library helpers (`xbox.V_ALIGNBYTE_B32`,
+`xbox.global_load_dwordx3_with_cache`). The dominant class is not an emission
+bug: the title's DXIL calls driver-library helper functions that the converter
+does not provide, so the AIR link has nothing to resolve them to. Supplying that
+helper surface is the next compute gate; the cache question is closed (the
+shader cache's key already contains the emitter's source hash, so no
+pre-Cycle-37 entry can be served) and is pinned by a test.
+
+**The descriptor reach measured wrong on the live frame.** Cycle 39's leading
+candidate was that the glyph-record view declared two records while the shader
+indexes further. The fix — carry the buffer's real end while keeping the view's
+first element — is correct in the console's terms and its synthetic proof pairs
+`right_edge=0` with a `right_edge=64` control. On the live title it changed
+frame 180 and did not close it: `right_edge_diff_pixels` moved 39 → 86 on two
+boots and to 151 on a third, with three different frame CRCs, so the frame is no
+longer bit-stable. Reverting the change and re-measuring produced the *same*
+frame (86, identical CRC), which proves the widening is frame-neutral here and
+that the frame change comes from the now-working compressed-texture copies
+populating content that was previously refused. The change is kept — it is the
+console's own reach semantics, it is counted, and its control keeps the
+pre-fix result — but it is not the extrusion's cause, and the frame-180 probe
+must be re-baselined against a frame that now carries real texture content.
+
+**Deep path.** Two boots, both crossed consent on the first attempt: 404 and 417
+host translations, 224 refusals in both (identical class mix), 267 and 280
+compute pipelines registered, 49 and 93 compute dispatches refused, 4 and 5 host
+refusals now all `invalid-argument`, zero `UnknownHandle`, zero D3DMetal
+modules or fallbacks, host p50/p95/p99 `0.007/6.517/7.063` and
+`0.007/6.518/7.052 ms` over 2,391 and 2,337 presented frames. The guest still
+exits 5, but the fault changed shape: the write to address 0 at
+`victory-image+0x23cf683` is no longer observed, and the run now ends on a read
+fault at a non-null title address. That is the next exact fault, not a
+regression.
+
+**Verification.** Regression at the integrated head: 109 of 109 steps, zero
+failures, zero `PARTIAL` skips, including the new descriptor-range, BCn copy and
+cache-identity proofs, the extended converter roundtrip (31 construct cases
+through both the converter and the host's pipeline-state stage), the
+scrub-before-bound reason tests, and both 120-frame pre-boot runs with an
+unchanged model checksum.
