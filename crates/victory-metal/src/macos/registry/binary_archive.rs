@@ -1,5 +1,25 @@
 //! Persistent Metal pipeline binaries for the native host.
-use std::ffi::CStr;
+//!
+//! Recording is **on by default** for the native host daemon (Cycle 48): the
+//! first clean boot snapshots the compiled pipelines it did not resolve from
+//! the archive and writes
+//! `~/Library/Caches/victory-macos/cache/metal-pso-archive-v1.metallib` (or the
+//! path in `VICTORY_METAL_BINARY_ARCHIVE`) at shutdown; the next identical boot
+//! resolves those pipelines from it instead of compiling them.
+//!
+//! Two explicit opt-outs remain:
+//!
+//! - `VICTORY_METAL_BINARY_ARCHIVE=none` disables the archive completely (it is
+//!   neither loaded nor recorded);
+//! - `VICTORY_METAL_BINARY_ARCHIVE_RECORD=0` (or `false`) opens the archive
+//!   read-only, so lookups still serve hits but nothing is appended or saved.
+//!
+//! The default lives here, in the daemon's own `initialize`, rather than in the
+//! launcher, so every caller of the host binary gets the same behaviour. One
+//! archive object is opened once (Metal appends to the archive it was opened
+//! from) and a populated archive is published with an atomic temporary file and
+//! `rename`, so a failed save never touches the previous file.
+use std::ffi::{CStr, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -191,6 +211,32 @@ fn log_error(operation: &str, kind: Option<Kind>, error: Id) {
     }
 }
 
+#[link(name = "objc")]
+unsafe extern "C" {
+    /// `const char *object_getClassName(id obj)` from the Objective-C runtime.
+    fn object_getClassName(object: Id) -> *const c_char;
+}
+
+/// Names the descriptor class Metal refused and keeps the rest of the save.
+///
+/// `add*PipelineFunctionsWithDescriptor:error:` is per-descriptor, so a refused
+/// class (a descriptor shape Metal cannot pack) costs that one pipeline, not the
+/// whole archive. The refusal is always logged with its class and `NSError`;
+/// a serialization failure is reported separately by [`Recorder::save`] and is
+/// never turned into a silent success.
+fn log_add_failure(kind: Kind, descriptor: Id, error: Id) {
+    let class = unsafe { object_getClassName(descriptor) };
+    let class = if class.is_null() {
+        std::borrow::Cow::Borrowed("unknown")
+    } else {
+        unsafe { CStr::from_ptr(class) }.to_string_lossy()
+    };
+    eprintln!(
+        "victory-metal-host: binary_archive_add_refused kind={kind:?} descriptor_class={class} (skipping this descriptor)"
+    );
+    log_error("add_failure", Some(kind), error);
+}
+
 fn archive_call(archive: Id, selector: Sel, argument: Id, error: &mut Id) -> bool {
     unsafe {
         let send: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> bool =
@@ -209,12 +255,21 @@ struct BinaryArchive {
     unchecked: AtomicUsize,
 }
 
+/// Whether the daemon appends compiled pipelines to the archive.
+///
+/// Recording is the default (Cycle 48), so a clean boot produces a populated
+/// archive for the next one. Only an explicit `0`/`false` opts out; an unset or
+/// unrecognized value records.
+fn record_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|value| value == "0" || value == "false")
+}
+
 impl BinaryArchive {
     fn open(device: Id, path: PathBuf) -> Option<Self> {
         Self::open_with(
             device,
             path,
-            std::env::var_os("VICTORY_METAL_BINARY_ARCHIVE_RECORD").is_some_and(|v| v == "1"),
+            record_enabled(std::env::var_os("VICTORY_METAL_BINARY_ARCHIVE_RECORD").as_deref()),
             std::env::var_os("VICTORY_METAL_BINARY_ARCHIVE_STRICT").is_some_and(|v| v == "1"),
         )
     }
@@ -233,6 +288,9 @@ impl BinaryArchive {
                 next: AtomicUsize::new(0),
                 jobs: (0..8192).map(|_| OnceLock::new()).collect(),
                 skipped: AtomicUsize::new(0),
+                added: AtomicUsize::new(0),
+                add_failures: AtomicUsize::new(0),
+                saved: AtomicUsize::new(0),
                 once: OnceLock::new(),
             })
         } else {
@@ -352,6 +410,9 @@ struct Recorder {
     next: AtomicUsize,
     jobs: Box<[OnceLock<(Kind, ObjcObject)>]>,
     skipped: AtomicUsize,
+    added: AtomicUsize,
+    add_failures: AtomicUsize,
+    saved: AtomicUsize,
     once: OnceLock<()>,
 }
 
@@ -378,11 +439,17 @@ impl Recorder {
     /// `serializeToURL:` is all-or-nothing, and Metal refuses to pack a render
     /// pipeline that has no fragment stage (Boot #117/#118: "expecting
     /// 'fragment' stage in pipeline no. N"), so those descriptors never reach
-    /// the recorder. Everything the archiver accepts is reported, including a
-    /// failure with its error domain and code, and a failed save leaves the
-    /// previous archive in place.
+    /// the recorder. A descriptor Metal still refuses at add time is named and
+    /// skipped: the remaining snapshots are added and saved, so one unsupported
+    /// class cannot cost the boot its whole archive. Everything the archiver
+    /// accepts is reported, including a failure with its error domain and code,
+    /// and a failed save leaves the previous archive in place.
     fn save(&self) {
         let _pool = AutoreleasePool::new();
+        // The save is archive work too: with recording on, this keeps
+        // `archive_record` nonzero even on a boot whose pipelines all hit.
+        let _record =
+            crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::ArchiveRecord);
         let archive = self.object.as_raw();
         let mut added = 0;
         let mut failures = 0;
@@ -395,13 +462,15 @@ impl Recorder {
                 added += 1;
             } else {
                 if failures < 3 {
-                    log_error("add_failure", Some(*kind), error);
+                    log_add_failure(*kind, descriptor.as_raw(), error);
                 }
                 failures += 1;
             }
         }
+        self.added.store(added, Ordering::Relaxed);
+        self.add_failures.store(failures, Ordering::Relaxed);
         if added == 0 {
-            report(added, false, failures, self);
+            self.report(false);
             return;
         }
         let parent = self
@@ -436,40 +505,156 @@ impl Recorder {
             eprintln!("victory-metal-host: binary_archive_save_io_failure error={error}");
             false
         });
-        report(added, saved, failures, self);
+        self.saved.store(usize::from(saved), Ordering::Relaxed);
+        self.report(saved);
     }
-}
 
-fn report(added: usize, saved: bool, failures: usize, recorder: &Recorder) {
-    eprintln!(
-        "victory-metal-host: binary_archive_added={added} binary_archive_saved={saved} add_failures={failures} dropped={} skipped_no_fragment={}",
-        recorder
-            .next
-            .load(Ordering::Relaxed)
-            .saturating_sub(recorder.jobs.len()),
-        recorder.skipped.load(Ordering::Relaxed),
-    );
+    /// One line per boot: what was enqueued, added, refused and published.
+    ///
+    /// `added == 0` with `skipped_no_fragment == recorded` is a boot that
+    /// compiled only depth-only render pipelines; `saved=false` is always a
+    /// real refusal or I/O failure and is never hidden.
+    fn report(&self, saved: bool) {
+        eprintln!(
+            "victory-metal-host: binary_archive_added={} binary_archive_saved={saved} add_failures={} dropped={} skipped_no_fragment={}",
+            self.added.load(Ordering::Relaxed),
+            self.add_failures.load(Ordering::Relaxed),
+            self.next
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.jobs.len()),
+            self.skipped.load(Ordering::Relaxed),
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
     use super::*;
 
-    #[test]
-    fn binary_archive_compute_and_render_roundtrip() {
-        let _pool = AutoreleasePool::new();
-        let retained_device = objc::create_system_default_device().expect("Metal device");
-        let device = retained_device.as_raw();
-        let source = objc::nsstring(
-            "#include <metal_stdlib>\nusing namespace metal;\n\
-             kernel void test_kernel(device uint* out [[buffer(0)]]) { *out = 7; }\n\
-             kernel void uncached_kernel(device uint* out [[buffer(0)]]) { *out = 9; }\n\
-             vertex float4 test_vertex() { return float4(0, 0, 0, 1); }\n\
-             fragment float4 test_fragment() { return float4(1, 0, 0, 1); }",
-        )
-        .unwrap();
+    /// Shader source shared by both proofs: two compute kernels, one
+    /// vertex/fragment pair. Real Metal compiles it; nothing is prebuilt.
+    const SOURCE: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+         kernel void test_kernel(device uint* out [[buffer(0)]]) { *out = 7; }\n\
+         kernel void uncached_kernel(device uint* out [[buffer(0)]]) { *out = 9; }\n\
+         vertex float4 test_vertex() { return float4(0, 0, 0, 1); }\n\
+         fragment float4 test_fragment() { return float4(1, 0, 0, 1); }";
+
+    /// `/tmp/victory-gpu.lock`, the repository's cross-session GPU lock.
+    ///
+    /// The tests take it themselves so a direct `cargo test --lib binary_archive`
+    /// serialises against every other GPU run. A lock held by a live process for
+    /// 60 s makes the proof print `PARTIAL` and skip instead of hanging the lib
+    /// test binary.
+    struct GpuLock {
+        path: PathBuf,
+    }
+
+    impl GpuLock {
+        fn acquire(case: &str) -> Option<Self> {
+            let path = PathBuf::from("/tmp/victory-gpu.lock");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match std::fs::create_dir(&path) {
+                    Ok(()) => {
+                        let _ = std::fs::write(
+                            path.join("owner"),
+                            format!("{} 0\n", std::process::id()),
+                        );
+                        return Some(Self { path });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if lock_is_stale(&path) {
+                            let _ = std::fs::remove_dir_all(&path);
+                            continue;
+                        }
+                        if Instant::now() >= deadline {
+                            eprintln!(
+                                "PARTIAL {case}: another GPU run holds /tmp/victory-gpu.lock; proof skipped"
+                            );
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    Err(error) => {
+                        eprintln!("PARTIAL {case}: cannot take /tmp/victory-gpu.lock: {error}");
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for GpuLock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn lock_is_stale(path: &Path) -> bool {
+        let owner = std::fs::read_to_string(path.join("owner")).unwrap_or_default();
+        let pid = owner
+            .split_whitespace()
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok());
+        let Some(pid) = pid else {
+            // No parseable owner: reclaim only an old directory.
+            return std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(900));
+        };
+        !Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "victory-archive-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create archive test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // A failure-injection test may leave the directory read-only.
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_device(case: &str) -> Option<ObjcObject> {
+        match objc::create_system_default_device() {
+            Some(device) => Some(device),
+            None => {
+                eprintln!("PARTIAL {case}: no Metal device is available; proof skipped");
+                None
+            }
+        }
+    }
+
+    fn compile_library(device: Id) -> ObjcObject {
+        let source = objc::nsstring(SOURCE).unwrap();
         let mut error = objc::empty_id();
-        let library = ObjcObject::from_retained(unsafe {
+        ObjcObject::from_retained(unsafe {
             objc::msg_send_id_3_err(
                 device,
                 objc::sel(c"newLibraryWithSource:options:error:"),
@@ -478,109 +663,146 @@ mod tests {
                 &mut error,
             )
         })
-        .unwrap_or_else(|| panic!("{}", unsafe { objc::nserror_message(error) }));
-        let dir = std::env::temp_dir().join(format!("victory-archive-test-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+        .unwrap_or_else(|| panic!("{}", unsafe { objc::nserror_message(error) }))
+    }
+
+    fn function(library: &ObjcObject, entry: &str) -> ObjcObject {
+        let name = objc::nsstring(entry).unwrap();
+        ObjcObject::from_retained(unsafe {
+            objc::msg_send_id_1(
+                library.as_raw(),
+                objc::sel(c"newFunctionWithName:"),
+                name.as_raw(),
+            )
+        })
+        .unwrap_or_else(|| panic!("function {entry} not found"))
+    }
+
+    fn compute_descriptor(library: &ObjcObject, entry: &str) -> ObjcObject {
+        let descriptor = ObjcObject::from_retained(unsafe {
+            objc::msg_send_id_0(objc::class(c"MTLComputePipelineDescriptor"), objc::sel(c"new"))
+        })
+        .unwrap();
+        unsafe {
+            objc::msg_send_void_1(
+                descriptor.as_raw(),
+                objc::sel(c"setComputeFunction:"),
+                function(library, entry).as_raw(),
+            );
         }
-        let _cleanup = Cleanup(dir.clone());
-        let path = dir.join("roundtrip.metallib");
+        descriptor
+    }
+
+    /// `fragment: None` is a depth-only render descriptor: it compiles, but the
+    /// archiver refuses to pack it (ADR-186).
+    fn render_descriptor(library: &ObjcObject, fragment: Option<&str>) -> ObjcObject {
+        let descriptor = ObjcObject::from_retained(unsafe {
+            objc::msg_send_id_0(objc::class(c"MTLRenderPipelineDescriptor"), objc::sel(c"new"))
+        })
+        .unwrap();
+        unsafe {
+            objc::msg_send_void_1(
+                descriptor.as_raw(),
+                objc::sel(c"setVertexFunction:"),
+                function(library, "test_vertex").as_raw(),
+            );
+            if let Some(entry) = fragment {
+                objc::msg_send_void_1(
+                    descriptor.as_raw(),
+                    objc::sel(c"setFragmentFunction:"),
+                    function(library, entry).as_raw(),
+                );
+            }
+            // A depth-only pipeline still requires an attachment format.
+            objc::msg_send_void_usize(
+                descriptor.as_raw(),
+                objc::sel(c"setDepthAttachmentPixelFormat:"),
+                252,
+            );
+        }
+        descriptor
+    }
+
+    /// (a) A populated archive is saved, reopened and proves real hits; (b) a
+    /// fragment-less render descriptor is skipped without failing the save.
+    #[test]
+    fn binary_archive_compute_and_render_roundtrip() {
+        let case = "binary_archive_compute_and_render_roundtrip";
+        let Some(_gpu) = GpuLock::acquire(case) else {
+            return;
+        };
+        let Some(retained_device) = open_device(case) else {
+            return;
+        };
+        let _pool = AutoreleasePool::new();
+        let device = retained_device.as_raw();
+        let library = compile_library(device);
+        let dir = TempDir::new("roundtrip");
+        let path = dir.path().join("roundtrip.metallib");
         // An unreadable archive must recover to a fresh one.
         std::fs::write(&path, b"corrupt").unwrap();
         let cold = BinaryArchive::open_with(device, path.clone(), true, true).unwrap();
         assert!(cold.loaded.is_none());
 
-        let pipelines = [
-            (
-                Kind::Compute,
-                c"MTLComputePipelineDescriptor",
-                c"setComputeFunction:",
-                "test_kernel",
-            ),
-            (
-                Kind::Render,
-                c"MTLRenderPipelineDescriptor",
-                c"setVertexFunction:",
-                "test_vertex",
-            ),
-        ];
-        let descriptors: Vec<_> = pipelines
-            .into_iter()
-            .map(|(kind, class, setter, entry)| {
-                let name = objc::nsstring(entry).unwrap();
-                let function = ObjcObject::from_retained(unsafe {
-                    objc::msg_send_id_1(
-                        library.as_raw(),
-                        objc::sel(c"newFunctionWithName:"),
-                        name.as_raw(),
-                    )
-                })
-                .unwrap();
-                let descriptor = ObjcObject::from_retained(unsafe {
-                    objc::msg_send_id_0(objc::class(class), objc::sel(c"new"))
-                })
-                .unwrap();
-                unsafe {
-                    objc::msg_send_void_1(
-                        descriptor.as_raw(),
-                        objc::sel(setter),
-                        function.as_raw(),
-                    );
-                    if matches!(kind, Kind::Render) {
-                        // A render pipeline needs a fragment stage to be
-                        // archivable; a depth-only one fails the whole save.
-                        let name = objc::nsstring("test_fragment").unwrap();
-                        let fragment = ObjcObject::from_retained(objc::msg_send_id_1(
-                            library.as_raw(),
-                            objc::sel(c"newFunctionWithName:"),
-                            name.as_raw(),
-                        ))
-                        .unwrap();
-                        objc::msg_send_void_1(
-                            descriptor.as_raw(),
-                            objc::sel(c"setFragmentFunction:"),
-                            fragment.as_raw(),
-                        );
-                        // Depth-only pipelines still require an attachment format.
-                        objc::msg_send_void_usize(
-                            descriptor.as_raw(),
-                            objc::sel(c"setDepthAttachmentPixelFormat:"),
-                            252,
-                        );
-                    }
-                }
-                let raw = cold.compile(device, descriptor.as_raw(), kind, &mut error);
-                let _state = ObjcObject::from_retained(raw).unwrap_or_else(|| {
-                    panic!("{entry}: {}", unsafe { objc::nserror_message(error) })
-                });
-                (kind, descriptor)
+        let mut error = objc::empty_id();
+        let compute = compute_descriptor(&library, "test_kernel");
+        let render = render_descriptor(&library, Some("test_fragment"));
+        let descriptors = [(Kind::Compute, compute), (Kind::Render, render)];
+        for (kind, descriptor) in &descriptors {
+            let raw = cold.compile(device, descriptor.as_raw(), *kind, &mut error);
+            let _state = ObjcObject::from_retained(raw)
+                .unwrap_or_else(|| panic!("{}", unsafe { objc::nserror_message(error) }));
+        }
+
+        // (b) The depth-only descriptor compiles but is not enqueued: the save
+        // must still succeed for the archivable pipelines.
+        let depth_only = render_descriptor(&library, None);
+        let raw = cold.compile(device, depth_only.as_raw(), Kind::Render, &mut error);
+        let _depth_state = ObjcObject::from_retained(raw).unwrap_or_else(|| {
+            panic!("depth-only pipeline: {}", unsafe {
+                objc::nserror_message(error)
             })
-            .collect();
-        assert_eq!(cold.misses.load(Ordering::Relaxed), 2);
+        });
+        assert!(
+            !archivable(Kind::Render, depth_only.as_raw()),
+            "no fragment stage"
+        );
+        assert!(
+            archivable(Kind::Compute, descriptors[0].1.as_raw()),
+            "compute"
+        );
+        let recorder = cold.recorder.as_ref().expect("recording");
+        assert_eq!(
+            recorder.skipped.load(Ordering::Relaxed),
+            1,
+            "the fragment-less descriptor must be skipped, not added"
+        );
+
+        // Three cold compiles: compute, render and the skipped depth-only.
+        assert_eq!(cold.misses.load(Ordering::Relaxed), 3);
         assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
         cold.flush();
+        assert_eq!(
+            recorder.added.load(Ordering::Relaxed),
+            2,
+            "compute + render reach the archive"
+        );
+        assert_eq!(recorder.add_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            recorder.saved.load(Ordering::Relaxed),
+            1,
+            "a populated archive must serialize"
+        );
         drop(cold);
+
         let warm = BinaryArchive::open_with(device, path.clone(), false, true).unwrap();
         assert!(warm.loaded.is_some());
         for (kind, descriptor) in &descriptors {
             let raw = warm.compile(device, descriptor.as_raw(), *kind, &mut error);
             let _state = ObjcObject::from_retained(raw).expect("warm pipeline");
         }
-        assert_eq!(warm.hits.load(Ordering::Relaxed), 2);
+        assert_eq!(warm.hits.load(Ordering::Relaxed), 2, "archive hits");
         assert_eq!(warm.misses.load(Ordering::Relaxed), 0);
-
-        // The archiver refuses a render pipeline with no fragment stage, so
-        // such a descriptor must never be enqueued.
-        let depth_only = ObjcObject::from_retained(unsafe {
-            objc::msg_send_id_0(objc::class(c"MTLRenderPipelineDescriptor"), objc::sel(c"new"))
-        })
-        .unwrap();
-        assert!(!archivable(Kind::Render, depth_only.as_raw()), "no fragment stage");
-        assert!(archivable(Kind::Compute, descriptors[0].1.as_raw()), "compute");
 
         let fallback = BinaryArchive::open_with(device, path, false, false).unwrap();
         let (kind, descriptor) = &descriptors[0];
@@ -589,24 +811,87 @@ mod tests {
         fallback.probes[*kind as usize].store(8, Ordering::Relaxed);
         let cached = fallback.compile(device, descriptor.as_raw(), *kind, &mut error);
         let _cached = ObjcObject::from_retained(cached).expect("cached pipeline");
-        let name = objc::nsstring("uncached_kernel").unwrap();
-        let function = ObjcObject::from_retained(unsafe {
-            objc::msg_send_id_1(
-                library.as_raw(),
-                objc::sel(c"newFunctionWithName:"),
-                name.as_raw(),
-            )
-        })
-        .expect("uncached function");
         unsafe {
             objc::msg_send_void_1(
                 descriptor.as_raw(),
                 objc::sel(c"setComputeFunction:"),
-                function.as_raw(),
+                function(&library, "uncached_kernel").as_raw(),
             );
         }
         let uncached = fallback.compile(device, descriptor.as_raw(), *kind, &mut error);
         let _uncached = ObjcObject::from_retained(uncached).expect("fallback pipeline");
         assert_eq!(fallback.unchecked.load(Ordering::Relaxed), 2);
+    }
+
+    /// A failed serialization keeps the previous archive byte-for-byte.
+    #[test]
+    fn binary_archive_failed_save_keeps_previous_archive() {
+        let case = "binary_archive_failed_save_keeps_previous_archive";
+        let Some(_gpu) = GpuLock::acquire(case) else {
+            return;
+        };
+        let Some(retained_device) = open_device(case) else {
+            return;
+        };
+        let _pool = AutoreleasePool::new();
+        let device = retained_device.as_raw();
+        let library = compile_library(device);
+        let dir = TempDir::new("keep-previous");
+        let path = dir.path().join("keep.metallib");
+        let mut error = objc::empty_id();
+
+        // Publish one real archive.
+        let cold = BinaryArchive::open_with(device, path.clone(), true, false).unwrap();
+        let compute = compute_descriptor(&library, "test_kernel");
+        let raw = cold.compile(device, compute.as_raw(), Kind::Compute, &mut error);
+        let _state = ObjcObject::from_retained(raw).expect("cold pipeline");
+        cold.flush();
+        let recorder = cold.recorder.as_ref().unwrap();
+        assert_eq!(recorder.saved.load(Ordering::Relaxed), 1);
+        drop(cold);
+        let previous = std::fs::read(&path).unwrap();
+        assert!(!previous.is_empty(), "a saved archive must be non-empty");
+
+        // Record a new pipeline, then make the directory refuse the temp file.
+        let failing = BinaryArchive::open_with(device, path.clone(), true, false).unwrap();
+        assert!(failing.loaded.is_some(), "the saved archive must reopen");
+        let uncached = compute_descriptor(&library, "uncached_kernel");
+        let raw = failing.compile(device, uncached.as_raw(), Kind::Compute, &mut error);
+        let _state = ObjcObject::from_retained(raw).expect("second pipeline");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root (or a writable-by-policy sandbox) would not fail; only claim the
+        // failure branch when the directory really refuses a new file.
+        if std::fs::File::create(dir.path().join(".write-probe")).is_ok() {
+            let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+            eprintln!("PARTIAL {case}: the test directory is still writable; skip skipped");
+            return;
+        }
+        failing.flush();
+        let recorder = failing.recorder.as_ref().unwrap();
+        assert_eq!(recorder.added.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            recorder.saved.load(Ordering::Relaxed),
+            0,
+            "serializeToURL: must report the refusal"
+        );
+        drop(failing);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            previous,
+            "a failed save must leave the previous archive intact"
+        );
+        let leftover = dir
+            .path()
+            .join(format!(".victory-pso-{}.metallib", std::process::id()));
+        assert!(!leftover.exists(), "a failed save must remove its temp file");
+    }
+
+    #[test]
+    fn binary_archive_recording_is_on_by_default_with_explicit_opt_outs() {
+        assert!(record_enabled(None));
+        assert!(record_enabled(Some(std::ffi::OsStr::new("1"))));
+        assert!(!record_enabled(Some(std::ffi::OsStr::new("0"))));
+        assert!(!record_enabled(Some(std::ffi::OsStr::new("false"))));
     }
 }
