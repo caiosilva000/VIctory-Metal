@@ -103,6 +103,19 @@ pub trait GuestRangeResolver: Send + Sync {
     /// and backing window that covers it.
     fn resolve(&self, guest_address: u64, len: u64) -> Result<GuestRange, ResolveError>;
 
+    /// Resolves only the page that contains `guest_address`, for a caller that
+    /// needs the allocation identity and not the bytes (a kind 2
+    /// registration).
+    ///
+    /// A registration names a share allocation, and the host's length for it
+    /// is the share file's own length, so the whole multi-chunk resource need
+    /// not be one window. Defaults to a one-byte resolution; the created-range
+    /// census wrapper overrides this so an allocation probe that succeeds
+    /// after a whole-resource gap is not counted as a refusal.
+    fn resolve_prefix(&self, guest_address: u64) -> Result<GuestRange, ResolveError> {
+        self.resolve(guest_address, 1)
+    }
+
     /// Pins the backing window named by `range` until [`retire`](Self::retire).
     fn retain(&self, range: &GuestRange) -> Result<u64, ResolveError>;
 

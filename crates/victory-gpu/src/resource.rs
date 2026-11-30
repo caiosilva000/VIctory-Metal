@@ -3499,24 +3499,23 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
     };
     let address = resource.data() as u64;
     let len = desc.width.max(1);
-    let range = match resolver.resolve(address, len) {
+    // Registration names an allocation, not a byte range: the host's kind 2
+    // length comes from the share file itself. Probing only the page that
+    // contains the buffer's first byte means a multi-chunk resource whose
+    // page table has a gap outside the pages a binding touches still
+    // registers; the bind resolves its own subrange (the same rule
+    // `ExecuteIndirect`/`CopyBufferRegion` follow). A resource whose first
+    // page is itself unbacked still fails, by name.
+    let range = match resolver.resolve_prefix(address) {
         Ok(range) => range,
         Err(error) => {
             telemetry::note_registration_failure();
             // Name the branch that rejected the range: the heap table, the
             // title-mapped address table, or the share table. A heap this
             // backend created that has no host-visible backing says so by
-            // name instead of reading as an `xmem` miss.
-            //
-            // The created-range wrapper counts a failed resolve itself; a
-            // second note here made every creation-time refusal count twice
-            // (Boot #49 logged each such range as a "refused" line followed by
-            // "still refused count=2"). Only the plain share resolver, which
-            // has no census of its own, needs this call.
-            if !queue::created_range_resolver_installed() {
-                let branch = guest_range_branch(address, len);
-                queue::note_refused_guest_range(address, len, branch, &error);
-            }
+            // name instead of reading as an `xmem` miss. The probe does not
+            // count itself, so this is the one count for the buffer.
+            queue::note_creation_refusal(address, len, &error);
             return S_OK;
         }
     };

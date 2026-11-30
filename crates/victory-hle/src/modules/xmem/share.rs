@@ -1523,6 +1523,31 @@ pub(crate) fn title_committed_refusals() -> [u64; TitleCommittedCause::NAMES.len
     })
 }
 
+/// Classifies a committed-title-memory refusal from the provider state and
+/// the host's query for its first unshown page.
+///
+/// Kept separate from the counter so every cause is decidable and testable on
+/// its own, without the live process's memory. The four conditions are
+/// exclusive: no provider at all, the base of its own committed allocation,
+/// a page inside a larger committed allocation, and a page the host would not
+/// describe.
+fn classify_title_committed(
+    provider_configured: bool,
+    info: Option<MEMORY_BASIC_INFORMATION>,
+    at: usize,
+) -> TitleCommittedCause {
+    if !provider_configured {
+        return TitleCommittedCause::ProviderOff;
+    }
+    match info {
+        Some(info) if info.BaseAddress as usize == at && info.AllocationBase as usize == at => {
+            TitleCommittedCause::OutsideXmem
+        }
+        Some(_) => TitleCommittedCause::SubCommit,
+        None => TitleCommittedCause::Unclassified,
+    }
+}
+
 /// Classifies and counts one `TitleCommitted` refusal at the first unshown
 /// page, then returns it unchanged.
 ///
@@ -1530,19 +1555,7 @@ pub(crate) fn title_committed_refusals() -> [u64; TitleCommittedCause::NAMES.len
 /// why the page has no backing, which is what tells "the title's own
 /// `VirtualAlloc`" from "a commit inside a reservation the backing declines".
 fn title_committed(at: usize) -> ResolveError {
-    let cause = if directory().is_none() {
-        TitleCommittedCause::ProviderOff
-    } else {
-        match query(at) {
-            Some(info)
-                if info.BaseAddress as usize == at && info.AllocationBase as usize == at =>
-            {
-                TitleCommittedCause::OutsideXmem
-            }
-            Some(_) => TitleCommittedCause::SubCommit,
-            None => TitleCommittedCause::Unclassified,
-        }
-    };
+    let cause = classify_title_committed(directory().is_some(), query(at), at);
     let index = match cause {
         TitleCommittedCause::ProviderOff => 0,
         TitleCommittedCause::SubCommit => 1,
@@ -2229,6 +2242,187 @@ mod tests {
         assert_eq!(retire(submission).expect("the submission retires"), 1);
         assert!(!is_retained(key), "retirement drops the retained range");
         drop(lease);
+    }
+
+    /// Every `TitleCommitted` cause is decided by its own condition, so a
+    /// boot's four counters always name why a page had no share file.
+    #[test]
+    fn every_title_committed_cause_names_its_own_condition() {
+        fn description(base: usize, allocation: usize) -> MEMORY_BASIC_INFORMATION {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BaseAddress = base as *mut std::ffi::c_void;
+            info.AllocationBase = allocation as *mut std::ffi::c_void;
+            info.State = MEM_COMMIT;
+            info.Protect = PAGE_READWRITE;
+            info.RegionSize = PAGE;
+            info
+        }
+        let at = 0x10_0000usize;
+        assert_eq!(
+            classify_title_committed(false, Some(description(at, at)), at),
+            TitleCommittedCause::ProviderOff,
+            "no share directory: no file could exist"
+        );
+        assert_eq!(
+            classify_title_committed(true, Some(description(at, at)), at),
+            TitleCommittedCause::OutsideXmem,
+            "its own committed allocation, not a share commit"
+        );
+        assert_eq!(
+            classify_title_committed(true, Some(description(at, at - PAGE)), at),
+            TitleCommittedCause::SubCommit,
+            "inside a larger committed allocation"
+        );
+        assert_eq!(
+            classify_title_committed(true, None, at),
+            TitleCommittedCause::Unclassified,
+            "the host did not describe the page"
+        );
+    }
+
+    /// A provider-off session still refuses committed title memory, names the
+    /// provider cause, creates no file, and never rewrites the guest's bytes.
+    #[test]
+    fn a_provider_off_refusal_is_counted_as_its_own_cause() {
+        let _serial = serial();
+        let _share = ShareDirectory::unconfigured();
+        let size = 19_680usize;
+        // SAFETY: a plain committed allocation owned by this test.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!at.is_null(), "the allocation failed");
+        let at = at as usize;
+        let payload = 0x5au8;
+        // SAFETY: the committed allocation above.
+        unsafe { (at as *mut u8).write(payload) };
+
+        let before = title_committed_refusals();
+        assert_eq!(
+            resolve_guest_range(at, size).unwrap_err(),
+            ResolveError::TitleCommitted
+        );
+        let after = title_committed_refusals();
+        assert_eq!(after[0], before[0] + 1, "provider-off: {after:?}");
+        assert_eq!(
+            (after[1], after[2], after[3]),
+            (before[1], before[2], before[3]),
+            "no other cause moved"
+        );
+        // SAFETY: the byte written above.
+        assert_eq!(
+            unsafe { (at as *const u8).read() },
+            payload,
+            "a refusal never touches the guest's bytes"
+        );
+        // SAFETY: the committed allocation above.
+        unsafe { super::VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// Committed title memory the resolver cannot share is refused by name,
+    /// creates no file and leaves every byte exactly as the guest wrote it:
+    /// the host never fabricates or zero-fills an unshown range.
+    #[test]
+    fn committed_title_bytes_are_refused_without_a_file_or_a_write() {
+        let _serial = serial();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let size = 19_680usize;
+        // SAFETY: a plain committed allocation owned by this test.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!at.is_null(), "the allocation failed");
+        let at = at as usize;
+        let payload: Vec<u8> = (0..size).map(|index| (index * 13 + 7) as u8).collect();
+        // SAFETY: `[at, at + size)` is the committed allocation above.
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), at as *mut u8, size) };
+
+        let before = title_committed_refusals();
+        for _ in 0..4 {
+            assert_eq!(
+                resolve_guest_range(at, size).unwrap_err(),
+                ResolveError::TitleCommitted
+            );
+        }
+        let after = title_committed_refusals();
+        assert_eq!(
+            after[2],
+            before[2] + 4,
+            "the base of its own allocation is the outside-xmem class: {after:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("the share directory")
+                .count(),
+            0,
+            "a refusal creates no share file"
+        );
+        // SAFETY: the bytes written above.
+        let got = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        assert_eq!(
+            got,
+            &payload[..],
+            "a refusal never rewrites the guest's bytes"
+        );
+        // SAFETY: the committed allocation above.
+        unsafe { super::VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// A page inside a larger committed allocation (a title allocator's
+    /// sub-block) is the sub-commit class: releasing it would free memory the
+    /// title still owns, so it is refused and its bytes are left alone.
+    #[test]
+    fn a_sub_allocation_is_named_a_sub_commit_and_keeps_its_bytes() {
+        let _serial = serial();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let size = 19_680usize;
+        // SAFETY: a plain committed allocation owned by this test.
+        let region = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!region.is_null(), "the reservation failed");
+        let region = region as usize;
+        let sub = region + PAGE;
+        let payload = 0x33u8;
+        // SAFETY: `sub` is inside the committed allocation above.
+        unsafe { (sub as *mut u8).write(payload) };
+
+        let before = title_committed_refusals();
+        assert_eq!(
+            resolve_guest_range(sub, size).unwrap_err(),
+            ResolveError::TitleCommitted
+        );
+        let after = title_committed_refusals();
+        assert_eq!(after[1], before[1] + 1, "sub-commit: {after:?}");
+        assert_eq!(after[2], before[2], "not its own allocation base");
+        // SAFETY: the byte written above.
+        assert_eq!(unsafe { (sub as *const u8).read() }, payload);
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("the share directory")
+                .count(),
+            0,
+            "a refusal creates no share file"
+        );
+        // SAFETY: the committed allocation above.
+        unsafe { super::VirtualFree(region as *mut c_void, 0, MEM_RELEASE) };
     }
 
     /// Memory the title maps with its own `VirtualAlloc`, outside every
@@ -4028,6 +4222,99 @@ mod tests {
             (before.0, before.1 + 1),
             "the unshared-section counter moves, not the page-gap one"
         );
+    }
+
+    /// A registration probe resolves only the page that contains the
+    /// buffer's first byte. A real page-index gap elsewhere in the allocation
+    /// is not in the bytes a kind 2 registration names, so the buffer can
+    /// register while the whole span still (correctly) refuses.
+    #[test]
+    fn a_registration_probe_resolves_the_first_page_across_a_real_gap() {
+        let _serial = serial();
+        let share = SyntheticShare::new(4);
+        let _first = FakeView::install(
+            FAKE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        );
+        let _second = FakeView::install(
+            FAKE + PAGE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 2,
+            },
+        );
+        let before = not_contiguous_refusals();
+        assert_eq!(
+            resolve_guest_range(FAKE, 2 * PAGE).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::PageGap),
+            "the gap is in the views: pages 0 then 2 of one section"
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "the whole span is a real page-index gap"
+        );
+
+        let probe = ShareResolver
+            .resolve_prefix(FAKE as u64)
+            .expect("the page holding the first byte resolves");
+        assert_eq!((probe.byte_offset, probe.size), (0, PAGE as u64));
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "a registration probe is not a binding refusal"
+        );
+    }
+
+    /// The real page table, not a synthetic view: ascending physical pages
+    /// mapped at ascending addresses are one window, and the same pages in a
+    /// permuted order are a real page-index gap. Each page is still shareable
+    /// on its own, so the refusal is the order, never a missing backing.
+    #[test]
+    fn a_permuted_physical_mapping_is_a_real_gap_not_a_build_artifact() {
+        let _serial = serial();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let pages = allocate(4);
+        let at = reserve(4 * PAGE);
+        assert_eq!(XMemMapPhysicalPages(at, 4, pages.as_ptr()), at);
+
+        let lease = resolve_guest_range(at as usize, 4 * PAGE)
+            .expect("ascending pages of one section are one window");
+        assert_eq!(
+            (lease.range.offset, lease.range.length),
+            (0, (4 * PAGE) as u64)
+        );
+        drop(lease);
+
+        // The same four pages shown in the order 2, 0, 1, 3: the section's
+        // page indices do not increase by one at each guest page, so no one
+        // file window names the range.
+        let permuted = [pages[2], pages[0], pages[1], pages[3]];
+        assert_eq!(XMemMapPhysicalPages(at, 4, permuted.as_ptr()), at);
+        let before = not_contiguous_refusals();
+        assert_eq!(
+            resolve_guest_range(at as usize, 4 * PAGE).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::PageGap)
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "the permuted span is a real page-index gap"
+        );
+        for page in 0..4 {
+            resolve_guest_range(at as usize + page * PAGE, PAGE).unwrap_or_else(|error| {
+                panic!("page {page} of the permuted mapping is share-backed: {error}")
+            });
+        }
+
+        assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     /// A page-index gap elsewhere in a mapping does not refuse the subrange an
