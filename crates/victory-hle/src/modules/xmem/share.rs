@@ -1609,6 +1609,7 @@ fn title_committed(at: usize) -> ResolveError {
 /// views already hold; the returned lease keeps the section (and its file)
 /// alive with an `Arc`.
 pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, ResolveError> {
+    let _lookup = victory_gpu::guest_timing::guard(victory_gpu::guest_timing::Bucket::XmemLookup);
     install_if_metal();
     if len == 0 {
         return Err(ResolveError::Empty);

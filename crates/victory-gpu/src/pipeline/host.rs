@@ -283,6 +283,7 @@ impl GraphicsState {
         object_entry: Option<&str>,
         mesh: bool,
     ) -> Result<Vec<u8>, crate::native_metal::state::GuestStateError> {
+        let _state = crate::guest_timing::guard(crate::guest_timing::Bucket::StateBlob);
         use crate::native_metal::{pso, state as native_state};
         let count = (self.targets.NumRenderTargets as usize).min(8);
         let mut colors = Vec::with_capacity(count.max(1));

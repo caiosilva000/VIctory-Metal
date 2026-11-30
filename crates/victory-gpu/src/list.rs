@@ -1723,6 +1723,7 @@ fn bind_graphics_root_view(this: This, slot: u32, address: u64) {
     match recorded {
         Some(true) => {
             crate::native_metal::telemetry::note_graphics_root_argument_recorded();
+            let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRetain);
             retain_on_list(this, &tokens);
         }
         Some(false) => {
@@ -3053,7 +3054,11 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
         );
         return;
     };
-    let run = match enumerate_table_run(this, handle, "graphics") {
+    let run = match {
+        let _enumerate =
+            crate::guest_timing::guard(crate::guest_timing::Bucket::DescEnumerate);
+        enumerate_table_run(this, handle, "graphics")
+    } {
         Ok(run) => run,
         Err(error) => {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
@@ -3117,9 +3122,10 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
             }
         }
     }
-    let resolved = match bindings::descriptor_table_typed(
-        &*resolver, handle, slot, slot, run.kind, &run.entries,
-    ) {
+    let resolved = match {
+        let _resolve = crate::guest_timing::guard(crate::guest_timing::Bucket::DescResolve);
+        bindings::descriptor_table_typed(&*resolver, handle, slot, slot, run.kind, &run.entries)
+    } {
         Ok(resolved) => resolved,
         Err(error) => {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
@@ -3128,6 +3134,7 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
         }
     };
     let (table, tokens) = resolved.into_parts();
+    let _register = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRegister);
     if let Err(error) = bindings::require_registered_handles(
         &table,
         crate::native_metal::queue::texture_registered,
@@ -3167,6 +3174,7 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
     let texture_handles = table_texture_handles(&table);
     let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
     let mut recorded = None;
+    let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::DescBind);
     with_metal(this, |producer| {
         if let Some(slot) = upload_slot {
             flush_dirty_texture_uploads(producer, &texture_handles, slot);
@@ -3186,6 +3194,7 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
     match recorded {
         Some(true) => {
             crate::native_metal::telemetry::note_graphics_root_argument_recorded();
+            let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRetain);
             retain_on_list(this, &tokens);
         }
         Some(false) => {
@@ -3300,6 +3309,7 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
     let texture_handles = table_texture_handles(&table);
     let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
     let mut recorded = None;
+    let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::DescBind);
     with_metal(this, |producer| {
         if let Some(slot) = upload_slot {
             flush_dirty_texture_uploads(producer, &texture_handles, slot);
@@ -3949,6 +3959,7 @@ fn read_only_transition(b: &Barrier) -> bool {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         if !barriers.is_null() && count > 0 {
@@ -4107,6 +4118,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         let entry = census::enter(
@@ -4260,6 +4272,7 @@ fn texel_box_bytes(extent: [u32; 3], format: u32) -> u64 {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         use crate::native_metal::queue;
@@ -4480,6 +4493,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         use crate::native_metal::producer::ProducerError;
@@ -4920,6 +4934,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         let _ = format;
@@ -5016,6 +5031,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if metal_list(this) {
         use crate::native_metal::producer::ProducerError;
@@ -5123,6 +5139,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if metal_list(this) {
         use crate::native_metal::producer::ProducerError;
@@ -5335,6 +5352,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
 /// host has no use for (the ray-tracing builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     state::dispatch(this, x, y, z);
     #[cfg(not(windows))]
@@ -5407,6 +5425,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -5848,6 +5867,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             with_metal(this, |p| p.set_topology_value(topology));
             return;
@@ -5858,7 +5878,8 @@ mod state {
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
-    ) {
+    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+
         if metal() {
             let views = items(viewports, count);
             with_metal(this, |p| match views {
@@ -5880,6 +5901,7 @@ mod state {
         with_state(this, |list, s| s.viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             let rects = items(rects, count);
             with_metal(this, |p| match rects {
@@ -5894,15 +5916,18 @@ mod state {
         with_state(this, |list, s| s.scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         // SAFETY: the title passes four floats or null.
         with_state(this, |list, s| {
             s.blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         with_state(this, |list, s| s.stencil_ref(list, reference));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         let slots = items(heaps, count);
         // The native backend has no host D3D12 list, so `with_state` returns
         // before recording: audit the title's binding directly, else the bind
@@ -5925,6 +5950,7 @@ mod state {
     /// producer state (a later PSO comparison can see it). A null pointer
     /// unbinds the signature, as D3D12 allows.
     pub(super) extern "system" fn compute_root_signature(this: This, signature: This) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             with_metal(this, |p| {
                 p.commit_root_signature(RootSignatureStage::Compute, signature as usize as u64)
@@ -5935,6 +5961,7 @@ mod state {
     /// `SetGraphicsRootSignature(root signature)`: the graphics twin of
     /// [`compute_root_signature`].
     pub(super) extern "system" fn graphics_root_signature(this: This, signature: This) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             with_metal(this, |p| {
                 p.commit_root_signature(RootSignatureStage::Graphics, signature as usize as u64)
@@ -5959,7 +5986,8 @@ mod state {
         this: This,
         resource: This,
         region: *const DiscardRegion,
-    ) {
+    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+
         if !metal() {
             let _ = (this, resource, region);
             return;
@@ -6017,6 +6045,7 @@ mod state {
     /// it, so the producer records the value and counts it; the hint is never
     /// a refusal and never drops a draw.
     pub(super) extern "system" fn pixel_depth_order(this: This, order: u32) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             with_metal(this, |producer| {
                 producer.set_pixel_shader_depth_order(order)
@@ -6028,6 +6057,7 @@ mod state {
     /// producer records the value and counts it; the hint is never a refusal
     /// and never drops a draw.
     pub(super) extern "system" fn shading_rate(this: This, flags: u32) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             with_metal(this, |producer| producer.set_shading_rate(flags));
         }
@@ -6055,7 +6085,8 @@ mod state {
         values: *const [u32; 4],
         count: u32,
         rects: *const RECT,
-    ) {
+    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+
         clear_unordered(this, cpu, values, false, items(rects, count));
     }
     /// `ClearUnorderedAccessViewFloat`, the same with four floats.
@@ -6067,7 +6098,8 @@ mod state {
         values: *const [u32; 4],
         count: u32,
         rects: *const RECT,
-    ) {
+    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+
         clear_unordered(this, cpu, values, true, items(rects, count));
     }
     fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, rects: &[RECT]) {
@@ -6091,6 +6123,8 @@ mod state {
         });
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _table = crate::guest_timing::guard(crate::guest_timing::Bucket::DescriptorXlate);
         if metal() {
             super::bind_compute_descriptor_table(this, slot, handle);
             return;
@@ -6103,6 +6137,8 @@ mod state {
     /// records the Wire v3 entry. A table whose layout cannot be determined
     /// is refused, never guessed.
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _table = crate::guest_timing::guard(crate::guest_timing::Bucket::DescriptorXlate);
         if metal() {
             super::bind_graphics_descriptor_table(this, slot, handle);
             return;
@@ -6244,7 +6280,8 @@ mod state {
         start: u32,
         count: u32,
         views: *const VertexView,
-    ) {
+    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+
         if metal() {
             if views.is_null() {
                 clear_vertex_strides(start, count);
@@ -6274,7 +6311,8 @@ mod state {
         handles: *const u64,
         one_range: i32,
         depth: *const u64,
-    ) {
+    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
@@ -6352,7 +6390,9 @@ mod state {
         instances: u32,
         first: u32,
         first_instance: u32,
-    ) {
+    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_draw();
         if metal() {
             let entry = super::census::enter(
@@ -6380,6 +6420,7 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_dispatch();
         if metal() {
             let entry = super::census::enter(
@@ -6402,6 +6443,7 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -6478,6 +6520,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_draw();
         if metal() {
             let entry = super::census::enter(
@@ -6592,6 +6635,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     count_draw();
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -6969,6 +7013,7 @@ pub(crate) fn count_barrier_groups(count: u32, scanned: u32, class: &BarrierClas
 /// [`count_barrier_groups`]: a known batch is a no-op with its reason, an
 /// unrecognised group kind is still lost work and stays a drop.
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         let mut headers = [BarrierGroupHeader::default(); BARRIER_GROUP_SCAN_LIMIT as usize];

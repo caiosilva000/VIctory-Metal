@@ -92,9 +92,13 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    let full = {
+        let _hash = crate::guest_timing::guard(crate::guest_timing::Bucket::ShaderHash);
+        blake3::hash(bytes)
+    };
     let mut created = false;
     let shader = {
+        let _lock = crate::guest_timing::guard(crate::guest_timing::Bucket::LockWait);
         let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         shaders
             .get_or_insert_with(HashMap::new)
@@ -108,6 +112,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     // Written outside the lock every pipeline creation takes.
     #[cfg(windows)]
     if created {
+        let _spill = crate::guest_timing::guard(crate::guest_timing::Bucket::ShaderSpill);
         spill(&shader, full.as_bytes());
     }
     #[cfg(not(windows))]
@@ -551,6 +556,7 @@ fn idle_without_rays(container: &[u8], bvh_no_hit: bool) -> bool {
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
 fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
+    let _translate = crate::guest_timing::guard(crate::guest_timing::Bucket::Translate);
     if idle_without_rays(container, crate::shader_cache::bvh_no_hit()) {
         return (
             Err("screen-probe ray activation skipped without rays (VICTORY_BVH_NO_HIT=1)".to_owned()),
@@ -888,6 +894,7 @@ fn native_stages(
 /// (`VICTORY_SPILL_SHADERS`) once the in-memory bytes were released.
 #[cfg(windows)]
 fn container_of(shader: &Shader) -> Vec<u8> {
+    let _read = crate::guest_timing::guard(crate::guest_timing::Bucket::ContainerRead);
     let mut bytes = shader.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if bytes.is_empty()
         && let (Some(full), Some(dir)) = (shader.spilled.get(), SPILL_DIR.get())
@@ -1053,6 +1060,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
         }
     }
 
+    let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::BindRegister);
     let _priority = FirstBind::enter(&ACTIVE_FIRST_BINDS);
     #[cfg(feature = "diagnostics")]
     let start = std::time::Instant::now();
@@ -1185,6 +1193,9 @@ fn note_first_bind(
     }
     let thread = timeline::thread_index();
     let frame = crate::queue::presented() + 1;
+    let (gap_ms, gap_cpu_ms) =
+        crate::guest_timing::bind_gap(timeline::now_ms());
+    crate::guest_timing::note_gap(frame, thread, gap_ms, gap_cpu_ms);
     if elapsed.as_millis() >= FIRST_BIND_SLOW_MS {
         tracing::info!(
             thread,
@@ -1540,7 +1551,10 @@ fn register_native_inner(
         root_signature: &witness,
         ..pso::PipelineDetails::default()
     };
-    let registered = pso::register_with_stage_signatures(&programs, &details, &signatures);
+    let registered = {
+        let _upload = crate::guest_timing::guard(crate::guest_timing::Bucket::StageUpload);
+        pso::register_with_stage_signatures(&programs, &details, &signatures)
+    };
     match registered {
         Ok((id, serving)) => {
             if serving.warm {
@@ -1770,6 +1784,7 @@ fn hand_out(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _create = crate::guest_timing::guard(crate::guest_timing::Bucket::PsoCreate);
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(
@@ -1779,7 +1794,10 @@ fn hand_out(
         skip_hashes(),
     ));
     #[cfg(windows)]
-    make::early(&host);
+    {
+        let _early = crate::guest_timing::guard(crate::guest_timing::Bucket::MakeEarly);
+        make::early(&host);
+    }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],

@@ -113,6 +113,7 @@ extern "system" fn release(this: This) -> u32 {
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run (`crate::hold`; decision 0007).
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    let _submit = crate::guest_timing::guard(crate::guest_timing::Bucket::QueueSubmit);
     if lists.is_null() {
         return;
     }
@@ -419,6 +420,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// shortcut: the fence is not kept alive while the queue waits for it;
 /// Grand Theft Auto VI makes no queue wait for a fence.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+    let _wait = crate::guest_timing::guard(crate::guest_timing::Bucket::FenceWait);
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -634,6 +636,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let _submit = crate::guest_timing::guard(crate::guest_timing::Bucket::QueueSubmit);
     #[cfg(windows)]
     if crate::backend::metal_selected() {
         // The frame is complete on the guest: the registered native swapchain
@@ -646,6 +649,14 @@ extern "system" fn present(
             let gap_ms = crate::pipeline::timeline::note_present();
             if gap_ms >= 1_000 {
                 tracing::warn!(frame, gap_ms, "present gap before this frame");
+                // The present thread never binds a pipeline, so its gap is
+                // reported here: the buckets cover what it did between frames.
+                crate::guest_timing::note_gap(
+                    frame,
+                    crate::pipeline::timeline::thread_index(),
+                    gap_ms,
+                    0,
+                );
             }
         }
         #[cfg(feature = "diagnostics")]

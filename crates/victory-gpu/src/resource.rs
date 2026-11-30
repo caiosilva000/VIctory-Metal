@@ -973,6 +973,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _create = crate::guest_timing::guard(crate::guest_timing::Bucket::ResourceCreate);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -3745,6 +3746,7 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _create = crate::guest_timing::guard(crate::guest_timing::Bucket::ResourceCreate);
     let result = create_committed_impl(this, heap, heap_flags, desc, state, clear, iid, out);
     #[cfg(any(windows, test, target_os = "macos"))]
     {
@@ -3877,6 +3879,7 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _create = crate::guest_timing::guard(crate::guest_timing::Bucket::ResourceCreate);
     const COMMON: u32 = 0;
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
@@ -3935,6 +3938,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _create = crate::guest_timing::guard(crate::guest_timing::Bucket::ResourceCreate);
     // ADR-036: entry record, so a crash inside the creation is distinguishable
     // from a title that never reached the call at all.
     if !this.is_null() {
@@ -4057,6 +4061,7 @@ pub(crate) extern "system" fn create_reserved(
     _iid: *const Iid,
     _out: *mut This,
 ) -> HRESULT {
+    let _create = crate::guest_timing::guard(crate::guest_timing::Bucket::ResourceCreate);
     let hr = E_NOTIMPL;
     if !this.is_null() {
         abi_trace::record(
@@ -4145,6 +4150,7 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _create = crate::guest_timing::guard(crate::guest_timing::Bucket::ResourceCreate);
     let result = create_placed_impl(this, heap, offset, desc, state, clear, iid, out);
     #[cfg(any(windows, test, target_os = "macos"))]
     {
@@ -5040,6 +5046,7 @@ extern "system" fn write_to_subresource(
     row_pitch: u32,
     depth_pitch: u32,
 ) {
+    let _upload = crate::guest_timing::guard(crate::guest_timing::Bucket::CopyUpload);
     #[cfg(any(windows, test, target_os = "macos"))]
     {
         let entry = crate::list::census::enter(

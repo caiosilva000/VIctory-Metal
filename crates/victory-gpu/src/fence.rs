@@ -84,6 +84,7 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 extern "system" fn completed(this: This) -> u64 {
+    let _wait = crate::guest_timing::guard(crate::guest_timing::Bucket::FenceWait);
     // The native path: one Acquire load of the shared completion page, with
     // no blocking wait and no IPC. Signals whose submission the host has
     // completed move their fence here; the title's own value is read below.
@@ -97,6 +98,7 @@ extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _wait = crate::guest_timing::guard(crate::guest_timing::Bucket::FenceWait);
     #[cfg(windows)]
     if crate::backend::metal_selected() {
         crate::native_metal::queue::poll_native_fence();

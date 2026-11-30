@@ -36,6 +36,8 @@ pub mod console;
 mod copystat;
 pub mod descriptor;
 pub mod device;
+// Plain std, so its tests run everywhere (no-op outside a diagnostics guest).
+pub mod guest_timing;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;

@@ -936,6 +936,7 @@ fn queue(this: QueueRef, command: Command) {
 }
 
 extern "system" fn submit(this: QueueRef) {
+    let _submit = victory_gpu::guest_timing::guard(victory_gpu::guest_timing::Bucket::DStorage);
     // SAFETY: as above.
     let state = &unsafe { &*this }.state;
     if state.closed.load(Ordering::Acquire) {
@@ -1102,6 +1103,7 @@ static READING: AtomicU64 = AtomicU64::new(0);
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    let _read = victory_gpu::guest_timing::guard(victory_gpu::guest_timing::Bucket::DStorage);
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe {
