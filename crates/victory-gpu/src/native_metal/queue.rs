@@ -1044,6 +1044,47 @@ pub fn register_texture_with_reason(
 static TEXTURE_FORMATS: std::sync::Mutex<std::collections::BTreeMap<u64, u8>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Kind 8 registrations the copy path sent on behalf of a copied texture.
+static COPY_REGISTRATIONS_SENT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Of [`COPY_REGISTRATIONS_SENT`], how many the host refused, or how many
+/// could not be sent.
+static COPY_REGISTRATIONS_REFUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Copy-time texture registration counters.
+///
+/// A texture that is only ever copied has no creation-time registration, so
+/// the copy path registers it before pushing its command. These counters are
+/// that path's own census: every refusal is named at the call site and counted
+/// here, so a registration that never reached the host cannot hide behind a
+/// copy that was pushed anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CopyTextureRegistrationStats {
+    /// Registrations the copy path attempted.
+    pub sent: u64,
+    /// Registrations the host refused, or that could not be sent.
+    pub refused: u64,
+}
+
+/// Counts one copy-time texture registration outcome.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn note_copy_texture_registration(accepted: bool) {
+    COPY_REGISTRATIONS_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !accepted {
+        COPY_REGISTRATIONS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Snapshot of the copy-time texture registration counters.
+pub fn copy_texture_registration_stats() -> CopyTextureRegistrationStats {
+    CopyTextureRegistrationStats {
+        sent: COPY_REGISTRATIONS_SENT.load(std::sync::atomic::Ordering::Relaxed),
+        refused: COPY_REGISTRATIONS_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 #[cfg(any(windows, test, target_os = "macos"))]
 fn note_texture_format(id: u64, format: u8) {
     TEXTURE_FORMATS
