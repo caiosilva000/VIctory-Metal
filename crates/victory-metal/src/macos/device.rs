@@ -7066,9 +7066,24 @@ fn prepare_copy_plan(
     }
 }
 
+/// The first axis on which `origin + size` leaves `level`, or `None`.
+///
+/// Mirrors [`blit::TextureRegion::validate`] at prepare time, so a box that
+/// D3D12 cannot copy is refused before any blit encoder exists.
+fn level_box_axis_outside(
+    origin: [usize; 3],
+    size: [usize; 3],
+    level: [usize; 3],
+) -> Option<usize> {
+    (0..3).find(|&axis| {
+        origin[axis]
+            .checked_add(size[axis])
+            .is_none_or(|end| end > level[axis])
+    })
+}
+
 /// A block-addressed origin in texels.
-fn scale_origin(origin: [usize; 3]) -> [usize; 3] {
-    [
+fn scale_origin(origin: [usize; 3]) -> [usize; 3] {    [
         origin[0].saturating_mul(4),
         origin[1].saturating_mul(4),
         origin[2],
@@ -7098,6 +7113,8 @@ fn classify_copy_or_refuse(
     src: &crate::macos::render::TextureGeometry,
     dst: &crate::macos::render::TextureGeometry,
     size: [usize; 3],
+    source_origin: [usize; 3],
+    destination_origin: [usize; 3],
     source_level: [usize; 3],
     destination_level: [usize; 3],
 ) -> Result<blit::CopyPlan, MetalError> {
@@ -7109,6 +7126,45 @@ fn classify_copy_or_refuse(
         destination_level,
     );
     let blit::CopyRelation::Refuse(reason) = plan.relation else {
+        // A box outside its subresource is illegal in D3D12 and must be
+        // refused *before* an encoder exists. Boot #101 answered one such copy
+        // from the blit encoder, after the encoder had already been created; a
+        // validation refusal must never encode or tear down a command buffer.
+        let (source_origin, destination_origin) = match plan.relation {
+            blit::CopyRelation::TexelRecast(blit::RecastDirection::TexelToBlock) => {
+                (source_origin, scale_origin(destination_origin))
+            }
+            blit::CopyRelation::TexelRecast(blit::RecastDirection::BlockToTexel) => {
+                (scale_origin(source_origin), destination_origin)
+            }
+            _ => (source_origin, destination_origin),
+        };
+        if let Some(axis) = level_box_axis_outside(source_origin, plan.source_box, source_level) {
+            note_attachment_miss(format_args!(
+                "copy source box outside its subresource origin={source_origin:?} \
+                 size={:?} level={source_level:?} axis={axis}",
+                plan.source_box
+            ));
+            return Err(MetalError::InvalidArg(match axis {
+                0 => "copy region exceeds the source width",
+                1 => "copy region exceeds the source height",
+                _ => "copy region exceeds the source depth",
+            }));
+        }
+        if let Some(axis) =
+            level_box_axis_outside(destination_origin, plan.destination_box, destination_level)
+        {
+            note_attachment_miss(format_args!(
+                "copy destination box outside its subresource origin={destination_origin:?} \
+                 size={:?} level={destination_level:?} axis={axis}",
+                plan.destination_box
+            ));
+            return Err(MetalError::InvalidArg(match axis {
+                0 => "copy region exceeds the destination width",
+                1 => "copy region exceeds the destination height",
+                _ => "copy region exceeds the destination depth",
+            }));
+        }
         return Ok(plan);
     };
     blit::note_copy_path(blit::CopyRelation::Refuse(reason));
@@ -9965,6 +10021,14 @@ pub(crate) mod pipeline_pass_census {
                 Class::DepthFormatMismatch
             };
         }
+        // D3D12 lets an app bind more render targets than a PSO writes, but
+        // Metal does not: a pipeline state's colour-attachment count (and every
+        // format) must match the render pass it is encoded into. The guard stays
+        // exact, and a PSO that writes more or fewer attachments than the pass
+        // binds is refused by name. The pass is opened with the sRGB/linear twin
+        // the first pipeline was compiled for (see `first_pipeline_color_formats`),
+        // so a title that relabels an attachment without describing the view is
+        // served instead of refused.
         if pipeline_colors != pass_colors {
             return Class::ColorFormatMismatch;
         }
@@ -9996,6 +10060,23 @@ pub(crate) mod pipeline_pass_census {
             pass_colors,
             pass_depth,
         );
+        // A refusal is evidence, so the exact numeric pair a boot publishes
+        // must include the numbers that decided it, not only the row a first
+        // observation happened to leave. Bounded: at most `NOTES` lines.
+        if class.refusal().is_some() {
+            static REFUSAL_NOTES: AtomicU64 = AtomicU64::new(0);
+            let count = REFUSAL_NOTES.fetch_add(1, Ordering::Relaxed) + 1;
+            if count as usize <= NOTES {
+                eprintln!(
+                    "victory-metal-host: pipeline_pass_refused pipeline={pipeline_id} \
+                     pipeline_samples={pipeline_sample_count} \
+                     pipeline_colors={pipeline_colors:?} pipeline_depth={pipeline_depth} \
+                     pass_samples={pass_sample_count} pass_colors={pass_colors:?} \
+                     pass_depth={pass_depth} compatibility={}",
+                    class.word(),
+                );
+            }
+        }
         if pipeline_id == 0 {
             return class;
         }
@@ -12490,6 +12571,75 @@ fn retain_pending_for_layout(
     transport.count_abi_stale_parameters(dropped);
 }
 
+/// Queues one translated heap slice, or holds it until a pipeline declares the
+/// heap.
+///
+/// D3D12 root state persists until it is overwritten, so `SetGraphicsRoot-
+/// DescriptorTable`/`SetComputeRootDescriptorTable` may legally arrive before
+/// the pipeline that declares the parameter. Boot #101 answered four such
+/// submissions with `translated heap slice has no active ABI`; the table is
+/// valid root state, so the host keeps the latest table per wire set and
+/// queues it when the pipeline's ABI makes its stage mask known.
+fn apply_or_defer_heap_slice(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    table: &crate::wire_v3::DescriptorTableV3,
+    abi: Option<&PipelineAbi>,
+    pending: &mut AbiPending,
+    pending_heaps: &mut Vec<crate::wire_v3::DescriptorTableV3>,
+) -> Result<(), PrepareAbort> {
+    let Some(active) = abi else {
+        // The latest set of one slot wins, exactly like D3D12 root state.
+        pending_heaps.retain(|known| known.set != table.set);
+        pending_heaps.push(table.clone());
+        return Ok(());
+    };
+    queue_heap_slice(state, allocations, table, active, pending)
+}
+
+/// Queues one translated heap slice for the selected pipeline.
+///
+/// A slice whose stage mask the pipeline does not carry is inert root state:
+/// D3D12 ignores a root parameter the pipeline's root signature does not
+/// declare, so it neither binds nor refuses.
+fn queue_heap_slice(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    table: &crate::wire_v3::DescriptorTableV3,
+    active: &PipelineAbi,
+    pending: &mut AbiPending,
+) -> Result<(), PrepareAbort> {
+    let active_stages = active.heap_stage_mask();
+    let (stages, _) = crate::wire_v3::translated_heap_placement(table.base_register);
+    if stages == 0 || stages & !active_stages != 0 {
+        return Ok(());
+    }
+    pending.set_heap_slice(PendingHeapSlice::prepare(
+        state,
+        allocations,
+        table,
+        active_stages,
+    )?);
+    Ok(())
+}
+
+/// Re-queues every heap table a list set before it selected its first pipeline.
+fn apply_pending_heaps(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    pending_heaps: &[crate::wire_v3::DescriptorTableV3],
+    abi: Option<&PipelineAbi>,
+    pending: &mut AbiPending,
+) -> Result<(), PrepareAbort> {
+    let Some(active) = abi else {
+        return Ok(());
+    };
+    for table in pending_heaps {
+        queue_heap_slice(state, allocations, table, active, pending)?;
+    }
+    Ok(())
+}
+
 /// Keeps the title's persisted root arguments that a compute layout can express.
 fn retain_pending_for_compute_layout(
     transport: &DirectMetalTransport,
@@ -12769,6 +12919,8 @@ fn prepare_compute_segment(
     let mut ops = Vec::new();
     let mut abi: Option<PipelineAbi> = None;
     let mut pending = AbiPending::default();
+    // Translated heap tables set before the pipeline that declares them.
+    let mut pending_heaps: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
     let mut current_pipeline_id = 0u64;
     for &index in indexes {
         let command = &commands[index];
@@ -12777,6 +12929,13 @@ fn prepare_compute_segment(
                 let pso = resolve_compute_pipeline(state, pipeline.pipeline_id)?;
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_compute_layout(transport, &mut pending, abi.as_ref());
+                apply_pending_heaps(
+                    state,
+                    allocations,
+                    &pending_heaps,
+                    abi.as_ref(),
+                    &mut pending,
+                )?;
                 current_pipeline_id = pipeline.pipeline_id;
                 ops.push(PreparedComputeOp::Pipeline(pso.raw));
             }
@@ -12784,6 +12943,13 @@ fn prepare_compute_segment(
                 let pso = resolve_compute_pipeline(state, pipeline.pipeline_id)?;
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_compute_layout(transport, &mut pending, abi.as_ref());
+                apply_pending_heaps(
+                    state,
+                    allocations,
+                    &pending_heaps,
+                    abi.as_ref(),
+                    &mut pending,
+                )?;
                 current_pipeline_id = pipeline.pipeline_id;
                 ops.push(PreparedComputeOp::Pipeline(pso.raw));
             }
@@ -13049,17 +13215,14 @@ fn prepare_compute_segment(
                     );
                 }
                 if table.set >= crate::wire_v3::TRANSLATED_HEAP_SET {
-                    let active = abi.as_ref().ok_or(MetalError::InvalidArg(
-                        "translated heap slice has no active ABI",
-                    ))?;
-                    if active.heap_stage_mask() != 0 {
-                        pending.set_heap_slice(PendingHeapSlice::prepare(
-                            state,
-                            allocations,
-                            table,
-                            active.heap_stage_mask(),
-                        )?);
-                    }
+                    apply_or_defer_heap_slice(
+                        state,
+                        allocations,
+                        table,
+                        abi.as_ref(),
+                        &mut pending,
+                        &mut pending_heaps,
+                    )?;
                     continue;
                 }
                 if let Some(active) = abi.as_ref() {
@@ -13288,9 +13451,71 @@ fn color_attachment_view_format(base: PixelFormat, dxgi: u32) -> Result<PixelFor
     ))
 }
 
+/// The requested format when it is the sRGB (or linear) twin of `base`.
+///
+/// D3D12 addresses a typeless resource through an RTV view of either storage
+/// twin, and a PSO is compiled for the view's format. When the wire does not
+/// carry the view format (`0`), the host opens the attachment with the twin the
+/// pipeline declares, so the pair the title meant is served instead of refused.
+fn srgb_twin(requested: PixelFormat, base: PixelFormat) -> Option<PixelFormat> {
+    use PixelFormat::*;
+    matches!(
+        (base, requested),
+        (Rgba8Unorm, Rgba8Srgb)
+            | (Rgba8Srgb, Rgba8Unorm)
+            | (Bgra8Unorm, Bgra8Srgb)
+            | (Bgra8Srgb, Bgra8Unorm)
+    )
+    .then_some(requested)
+}
+
+/// Colour formats of the first pipeline a pass selects.
+///
+/// The pass descriptor is created before its draws are prepared, so the first
+/// pipeline selection is the pass's declared attachment shape. A pass that
+/// carries no selection has no opinion and keeps the resource formats.
+fn first_pipeline_color_formats(
+    state: &DeviceState,
+    commands: &[CommandV3],
+    carried: &[usize],
+    body: &Range<usize>,
+) -> Option<Vec<PixelFormat>> {
+    let formats = |formats: &[crate::macos::registry::TextureFormat]| {
+        formats
+            .iter()
+            .filter_map(|format| PixelFormat::from_mtl_pixel_format(format.mtl_pixel_format()))
+            .collect::<Vec<_>>()
+    };
+    for index in carried.iter().copied().chain(body.clone()) {
+        match &commands[index] {
+            CommandV3::SetGraphicsPipeline(pipeline) | CommandV3::SetPipeline(pipeline) => {
+                if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
+                    return Some(graphics.color_formats().to_vec());
+                }
+                if let Ok(entry) =
+                    resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Graphics)
+                {
+                    return Some(formats(&entry.state().color_formats));
+                }
+            }
+            CommandV3::SetMeshPipeline(pipeline) => {
+                if let Some(mesh) = state.mesh_pipelines.get(&pipeline.pipeline_id) {
+                    return Some(mesh.color_formats().to_vec());
+                }
+                if let Ok(entry) =
+                    resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Mesh)
+                {
+                    return Some(formats(&entry.state().color_formats));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prepare_render_segment(
-    state: &mut DeviceState,
+fn prepare_render_segment(    state: &mut DeviceState,
     transport: &DirectMetalTransport,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     commands: &[CommandV3],
@@ -13310,7 +13535,12 @@ fn prepare_render_segment(
     let mut pass_sample_count: u32 = 0;
     // ADR-053: the pass's first colour attachment is what the tracer samples.
     let mut trace_target: Option<crate::macos::trace::TraceTarget> = None;
-    for color in &pass.colors {
+    // The pass descriptor is created before its draws are prepared, so the first
+    // pipeline the pass selects declares its colour-attachment shape. A title
+    // that relabels a linear attachment through an sRGB view the wire did not
+    // describe is served with that twin rather than refused.
+    let desired_formats = first_pipeline_color_formats(state, commands, carried, &body);
+    for (index, color) in pass.colors.iter().enumerate() {
         let (texture, info) =
             resolve_texture(state, allocations, color.allocation_id, color.generation).ok_or_else(
                 || {
@@ -13341,7 +13571,13 @@ fn prepare_render_segment(
             Some(_) => {}
             None => extent = Some((info.width, info.height)),
         }
-        let format = color_attachment_view_format(info.format, color.view_format)?;
+        let mut format = color_attachment_view_format(info.format, color.view_format)?;
+        if color.view_format == 0
+            && let Some(desired) = desired_formats.as_ref().and_then(|formats| formats.get(index))
+            && let Some(twin) = srgb_twin(*desired, info.format)
+        {
+            format = twin;
+        }
         color_formats.push(format);
         let base_texture = texture;
         let texture = if format == info.format {
@@ -13978,6 +14214,8 @@ fn build_render_ops(
     // Root-signature state of the selected pipeline and its collected bindings.
     let mut abi: Option<PipelineAbi> = None;
     let mut pending = AbiPending::default();
+    // Translated heap tables set before the pipeline that declares them.
+    let mut pending_heaps: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
     // Last-applied encoder state, so a repeated Set command emits no redundant
     // Metal call inside one sub-pass.
     let mut last_rasterizer: StateDedup<RasterizerState> = StateDedup::default();
@@ -14147,6 +14385,13 @@ fn build_render_ops(
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
+                apply_pending_heaps(
+                    state,
+                    allocations,
+                    &pending_heaps,
+                    abi.as_ref(),
+                    &mut pending,
+                )?;
                 ops.push(pipeline_op(
                     state_raw,
                     depth_state,
@@ -14301,6 +14546,13 @@ fn build_render_ops(
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
+                apply_pending_heaps(
+                    state,
+                    allocations,
+                    &pending_heaps,
+                    abi.as_ref(),
+                    &mut pending,
+                )?;
                 ops.push(pipeline_op(
                     state_raw,
                     depth_state,
@@ -14409,6 +14661,13 @@ fn build_render_ops(
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), true);
+                apply_pending_heaps(
+                    state,
+                    allocations,
+                    &pending_heaps,
+                    abi.as_ref(),
+                    &mut pending,
+                )?;
                 ops.push(pipeline_op(
                     state_raw,
                     depth_state,
@@ -14721,17 +14980,14 @@ fn build_render_ops(
                     );
                 }
                 if table.set >= crate::wire_v3::TRANSLATED_HEAP_SET {
-                    let active = abi.as_ref().ok_or(MetalError::InvalidArg(
-                        "translated heap slice has no active ABI",
-                    ))?;
-                    if active.heap_stage_mask() != 0 {
-                        pending.set_heap_slice(PendingHeapSlice::prepare(
-                            state,
-                            allocations,
-                            table,
-                            active.heap_stage_mask(),
-                        )?);
-                    }
+                    apply_or_defer_heap_slice(
+                        state,
+                        allocations,
+                        table,
+                        abi.as_ref(),
+                        &mut pending,
+                        &mut pending_heaps,
+                    )?;
                     continue;
                 }
                 if let Some(active) = abi.as_ref() {
@@ -15801,6 +16057,8 @@ fn prepare_blit_segment(
                     &src_info,
                     &dst_info,
                     size,
+                    [0; 3],
+                    [0; 3],
                     copy_level_extent(&src_info, u32::from(copy.src_mip)),
                     copy_level_extent(&dst_info, u32::from(copy.dst_mip)),
                 )?;
@@ -15858,6 +16116,8 @@ fn prepare_blit_segment(
                     &src_info,
                     &dst_info,
                     size,
+                    source_origin,
+                    destination_origin,
                     copy_level_extent(&src_info, u32::from(copy.src.mip_level)),
                     copy_level_extent(&dst_info, u32::from(copy.dst.mip_level)),
                 )?;
@@ -22699,6 +22959,8 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             &geometry(130),
             &geometry(152),
             [64, 64, 1],
+            [0; 3],
+            [0; 3],
             level(64),
             level(64),
         )
