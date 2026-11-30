@@ -156,8 +156,14 @@
 //! authentication or registration frame is followed by connection close. GPU
 //! execution outcomes stay in the kind 3 [`crate::wire::Reply`] and do not close
 //! the session. Submission sequences start at 1 and increase by exactly one.
-//! Any other kind, malformed envelope, wire decode failure or out-of-order
-//! sequence is a protocol failure and closes the connection.
+//! A zero-command submission is the framed *local skip*: the guest refused the
+//! frame locally but had already committed its sequence, so it sends the no-op
+//! frame instead of leaving a hole. The skip consumes its expected sequence,
+//! executes nothing, publishes no fence transition and is answered
+//! [`crate::wire::ReplyStatus::Ok`]; it advances `local_refusals` and never
+//! `refused_submissions`. Any other kind, malformed envelope, wire decode
+//! failure or out-of-order sequence is a protocol failure and closes the
+//! connection, so strict ordering is preserved for every frame actually sent.
 //!
 //! # Pipeline files
 //!
@@ -1355,6 +1361,14 @@ pub struct SessionStats {
     pub submissions: u64,
     /// Answered frames whose status was not `Ok`.
     pub refused_submissions: u64,
+    /// Framed local skips answered without executing anything.
+    ///
+    /// A skip is a version 3 submission that names no work because the guest
+    /// refused the frame locally after it had already committed the sequence.
+    /// It consumes exactly one sequence and is answered `Ok`, so the session
+    /// stays open; it is not a host refusal and never moves
+    /// [`Self::refused_submissions`].
+    pub local_refusals: u64,
     /// Allocations registered during the session.
     pub allocations: usize,
     /// Sum of logical allocation lengths in bytes.
@@ -2287,6 +2301,12 @@ pub struct IpcHost<E: BatchExecutor> {
     submissions: u64,
     /// Answered frames whose status was not `Ok`.
     refused_submissions: u64,
+    /// Framed local skips (zero-command version 3 submissions) answered `Ok`.
+    ///
+    /// A skip keeps the sequence stream dense after a guest-side refusal but
+    /// performs no GPU work, so it is counted on its own instead of as a host
+    /// refusal: `host_refused=false` stays meaningful.
+    local_refusals: u64,
     /// Bounded reason for the last refusal or GPU failure; sticky across a
     /// later success so telemetry keeps the first diagnosable fault.
     last_error: Option<String>,
@@ -2432,6 +2452,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             next_sequence: 1,
             submissions: 0,
             refused_submissions: 0,
+            local_refusals: 0,
             last_error: None,
             compiler_pool: None,
             host_translated_stages: [0; 5],
@@ -2559,6 +2580,7 @@ impl<E: BatchExecutor> IpcHost<E> {
         SessionStats {
             submissions: self.submissions,
             refused_submissions: self.refused_submissions,
+            local_refusals: self.local_refusals,
             allocations: self.allocations.len(),
             bytes_mapped: self
                 .allocations
@@ -3581,6 +3603,32 @@ impl<E: BatchExecutor> IpcHost<E> {
             return Err(HostError::Protocol(
                 "submission sequence is not the next expected value",
             ));
+        }
+
+        // A zero-command version 3 submission is the wire's framed local skip:
+        // the guest refused the frame locally after it had committed a
+        // sequence, so it puts this no-op frame on the wire to keep the stream
+        // gap-free. It consumes its sequence, executes nothing and is answered
+        // with the defined `Ok` reply, so the session survives. It is counted
+        // as a local refusal and never as a host refusal (`host_refused=false`
+        // stays meaningful), and it publishes no fence transition because no
+        // work ran.
+        if submission.commands.is_empty() {
+            self.local_refusals = self.local_refusals.saturating_add(1);
+            write_v3_reply(
+                stream,
+                Reply {
+                    sequence: submission.sequence,
+                    status: ReplyStatus::Ok,
+                },
+                None,
+            )?;
+            self.next_sequence = submission
+                .sequence
+                .checked_add(1)
+                .ok_or(HostError::Protocol("submission sequence exhausted"))?;
+            self.submissions += 1;
+            return Ok(());
         }
 
         let reply = self.execute_or_refuse_v3(submission, request.plan.as_ref());
