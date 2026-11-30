@@ -12,6 +12,16 @@
 //! converter worker/library was available. A regression in the emitter that
 //! makes a construct unconvertible fails the test with the case name.
 //!
+//! Cycle 40 added `every_compute_metallib_loads_as_a_pipeline_state`: the
+//! second half of a host registration. Boot #94's 224 compute pipelines were
+//! refused after the converter succeeded, with Metal's own
+//! `<path> compilation failed: IRCom…` library-compiler text, which the
+//! status-only test cannot see. That test takes the converter's metallib
+//! through `newLibraryWithData:error:`, the kernel lookup and
+//! `newComputePipelineStateWithFunction:error:`, and checks the kernel's
+//! `maxTotalThreadsPerThreadgroup` against the container's `PSV0` size (the
+//! host's registration witness).
+//!
 //! Run serially: the x86_64 worker is a process and the converter is not
 //! reentrant across the pool's helper.
 
@@ -169,6 +179,11 @@ fn workspace_root() -> Option<PathBuf> {
 ///
 /// `Ok(())` is status 0; the error text is the converter's own diagnostic.
 fn convert(worker: &PathBuf, library: &PathBuf, dxil: &[u8]) -> Result<(), String> {
+    convert_metallib(worker, library, dxil).map(|_| ())
+}
+
+/// [`convert`], keeping the converter's metallib bytes.
+fn convert_metallib(worker: &PathBuf, library: &PathBuf, dxil: &[u8]) -> Result<Vec<u8>, String> {
     let worker = ProcessWorker::new(worker.clone(), library.clone());
     translate_dxil_with(
         None,
@@ -180,7 +195,7 @@ fn convert(worker: &PathBuf, library: &PathBuf, dxil: &[u8]) -> Result<(), Strin
         &TranslationOptions::default(),
         &[],
     )
-    .map(|_| ())
+    .map(|outcome| outcome.metallib)
     .map_err(|error| error.to_string())
 }
 
@@ -884,4 +899,483 @@ fn every_compute_construct_converts() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+// ----- Cycle 40: the host's second stage -----------------------------------
+//
+// The converter returning bytes is only the first half of what a compute
+// registration does. The host then hands those bytes to Metal's own library
+// compiler (`newLibraryWithData:error:`) and builds an
+// `MTLComputePipelineState` from the kernel. Boot #94's 224 compute pipelines
+// were refused at *that* stage: its reason began
+// `<path> compilation failed: IRCom…`, which is Metal's library/compiler
+// `NSError`, not the converter's `IRError`. `every_compute_construct_converts`
+// cannot see it because it stops at status 0. This test runs the whole path so
+// an emitted construct that only fails the host's second stage names itself.
+
+/// Cycle 40: every compute construct's metallib loads and builds a pipeline
+/// state on the real Metal device.
+#[test]
+fn every_compute_metallib_loads_as_a_pipeline_state() {
+    let (worker, library) = match converter_paths() {
+        Ok(paths) => paths,
+        Err(reason) => {
+            eprintln!("c40conv verdict: case=all status=skip ({reason})");
+            return;
+        }
+    };
+    let Some(_lock) = GpuLock::acquire() else {
+        eprintln!("c40conv verdict: case=all status=skip (another GPU run holds the lock)");
+        return;
+    };
+    let device = metal_device();
+    let _pool = AutoreleasePool::new();
+
+    let mut failures = Vec::new();
+    for (name, program) in cases().into_iter().chain(extra_cases()) {
+        let dxil = match emitted_dxil(&program) {
+            Ok(dxil) => dxil,
+            Err(error) => {
+                println!("c40conv verdict: case={name} status=1 (emit: {error})");
+                failures.push(format!("{name}: emit refused: {error}"));
+                continue;
+            }
+        };
+        let metallib = match convert_metallib(&worker, &library, &dxil) {
+            Ok(metallib) => metallib,
+            Err(error) => {
+                println!("c40conv verdict: case={name} status=1 (converter: {error})");
+                failures.push(format!("{name}: conversion refused: {error}"));
+                continue;
+            }
+        };
+        let declared =
+            victory_metal::macos::registry::compute_threadgroup_from_dxil_container(&dxil);
+        match load_compute_pipeline(device, &metallib, "main") {
+            Ok(pipeline_threads) => {
+                // The host registers the pipeline with the container's `PSV0`
+                // size: the kernel's own `maxTotalThreadsPerThreadgroup` must
+                // agree, or Metal refuses the PSO exactly as it refused the
+                // mesh pipeline in Boot #94 ("Kernel specified max total
+                // threads per threadgroup (X) must match compute pipeline
+                // specified max total threads per threadgroup (Y)").
+                match declared {
+                    None => {
+                        println!(
+                            "c40conv verdict: case={name} status=1 (threadgroup: PSV0 has no \
+                             compute size)"
+                        );
+                        failures.push(format!(
+                            "{name}: the container carries no PSV0 compute threadgroup"
+                        ));
+                        continue;
+                    }
+                    Some(declared) => {
+                        let declared = (declared[0] * declared[1] * declared[2]) as usize;
+                        if pipeline_threads != declared {
+                        println!(
+                            "c40conv verdict: case={name} status=1 (threadgroup: psv0={declared} \
+                             kernel={pipeline_threads})"
+                        );
+                            failures.push(format!(
+                                "{name}: PSV0 declares {declared} threads, the kernel states \
+                                 {pipeline_threads}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                println!("c40conv verdict: case={name} status=0");
+            }
+            Err(error) => {
+                println!("c40conv verdict: case={name} status=1 (metal: {error})");
+                failures.push(format!("{name}: Metal refused the metallib: {error}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} compute construct(s) passed the converter but not Metal:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Emission shapes the Cycle 37 list does not exercise: the opt-in atomic
+/// `umax` reduction on the full runtime option set, and a plain 2D image store
+/// (a texture UAV written by `image_store`, a construct a compute world's
+/// material resolve uses and Cycle 37 never covered).
+fn extra_cases() -> Vec<(&'static str, Program)> {
+    vec![
+        (
+            "image_atomic_64_umax",
+            image_atomic_64(Options {
+                atomic_locks: true,
+                atomic_lock_rounds: true,
+                atomic_umax: true,
+                view_marks: true,
+                bias_as_gradients: true,
+                host_wave32: true,
+                narrow_waves: true,
+                ..Options::default()
+            }),
+        ),
+        ("image_store_2d_xyzw", image_store_2d(0xF)),
+        ("image_store_2d_xy", image_store_2d(0x3)),
+        // A multi-dimensional console threadgroup: the container's `PSV0`
+        // size and the kernel's `maxTotalThreadsPerThreadgroup` must agree.
+        (
+            "wave64_plain_store_threads_8x4",
+            Program {
+                threads: [8, 4, 1],
+                ..wave64_plain_store(Options {
+                    host_wave32: true,
+                    narrow_waves: true,
+                    ..Options::default()
+                })
+            },
+        ),
+    ]
+}
+
+/// SMEM `s_load_dwordx8 s[dst:dst+7], s[base:base+1], offset`.
+const fn s_load_dwordx8(dst: u8, base: u8, offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 3 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        125 << 25 | offset,
+    ]
+}
+
+/// MIMG `image_store vdata, vaddr, s[srsrc:srsrc+7] dmask:2D unorm`.
+const fn mimg_store_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+    [
+        0x3C << 26 | 0x08 << 18 | 1 << 12 | (dmask as u32) << 8 | 1 << 3,
+        (srsrc as u32 >> 2) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+/// A 2D texture UAV written by two `image_store`s: the first fills all four
+/// channels, the second stores `dmask` channels. Root constants s0..s10 (the
+/// fill, the data and the texel) with the texture's table at user data 12.
+fn image_store_2d(dmask: u8) -> Program {
+    let mut w = vec![s_mov_b32(13, 0x80)]; // s13 = 0: the table's high dword
+    w.extend(s_load_dwordx8(16, 12, 0));
+    w.extend([vop1(0x001, 4, 8), vop1(0x001, 5, 9)]); // texel s8, s9
+    for k in 0..4u8 {
+        w.push(vop1(0x001, k, u16::from(k)));
+    }
+    w.extend(mimg_store_2d(0, 4, 16, 0xF));
+    for k in 0..4u8 {
+        w.push(vop1(0x001, k, u16::from(4 + k)));
+    }
+    w.extend(mimg_store_2d(0, 4, 16, dmask));
+    w.push(S_ENDPGM);
+    Program {
+        words: w,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 12,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 12,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 12,
+            slot: 1,
+        }],
+        threads: [1, 1, 1],
+        lds_bytes: 0,
+        options: Options::default(),
+    }
+}
+
+// ----- minimal Metal / Objective-C glue ------------------------------------
+
+type Id = *mut std::ffi::c_void;
+type Sel = *mut std::ffi::c_void;
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_msgSend();
+    fn objc_getClass(name: *const std::ffi::c_char) -> Id;
+    fn sel_registerName(name: *const std::ffi::c_char) -> Sel;
+    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+}
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {
+    fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
+#[link(name = "System")]
+unsafe extern "C" {
+    fn dispatch_data_create(
+        buffer: *const std::ffi::c_void,
+        size: usize,
+        queue: *mut std::ffi::c_void,
+        destructor: *mut std::ffi::c_void,
+    ) -> Id;
+}
+
+fn sel(name: &std::ffi::CStr) -> Sel {
+    // SAFETY: `name` is a valid NUL-terminated C string.
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+fn metal_device() -> Id {
+    // SAFETY: `MTLCreateSystemDefaultDevice` has no preconditions.
+    let device = unsafe { MTLCreateSystemDefaultDevice() };
+    assert!(!device.is_null(), "no Metal device");
+    device
+}
+
+struct AutoreleasePool {
+    token: *mut std::ffi::c_void,
+}
+
+impl AutoreleasePool {
+    fn new() -> Self {
+        // SAFETY: pushing an autorelease pool is valid on any OS thread.
+        let token = unsafe { objc_autoreleasePoolPush() };
+        Self { token }
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        if !self.token.is_null() {
+            // SAFETY: `token` came from the matching push on this thread.
+            unsafe { objc_autoreleasePoolPop(self.token) };
+        }
+    }
+}
+
+unsafe fn send_id0(target: Id, s: Sel) -> Id {
+    type Fn = unsafe extern "C" fn(Id, Sel) -> Id;
+    // SAFETY: caller supplies a live receiver and an object-returning selector.
+    unsafe {
+        let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s)
+    }
+}
+
+unsafe fn send_id1(target: Id, s: Sel, a0: Id) -> Id {
+    type Fn = unsafe extern "C" fn(Id, Sel, Id) -> Id;
+    // SAFETY: caller supplies a live receiver and one object argument.
+    unsafe {
+        let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s, a0)
+    }
+}
+
+unsafe fn send_id_err(target: Id, s: Sel, a0: Id, err: *mut Id) -> Id {
+    type Fn = unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id;
+    // SAFETY: caller supplies a live receiver and an `NSError **` slot.
+    unsafe {
+        let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s, a0, err)
+    }
+}
+
+unsafe fn send_id_cstr(target: Id, s: Sel, text: *const std::ffi::c_char) -> Id {
+    type Fn = unsafe extern "C" fn(Id, Sel, *const std::ffi::c_char) -> Id;
+    // SAFETY: caller supplies a live receiver and a NUL-terminated C string.
+    unsafe {
+        let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s, text)
+    }
+}
+
+unsafe fn send_usize0(target: Id, s: Sel) -> usize {
+    type Fn = unsafe extern "C" fn(Id, Sel) -> usize;
+    // SAFETY: caller supplies a live receiver and an NSUInteger selector.
+    unsafe {
+        let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s)
+    }
+}
+
+unsafe fn send_cstr0(target: Id, s: Sel) -> *const std::ffi::c_char {
+    type Fn = unsafe extern "C" fn(Id, Sel) -> *const std::ffi::c_char;
+    // SAFETY: caller supplies a live receiver and a C-string selector.
+    unsafe {
+        let f: Fn = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s)
+    }
+}
+
+fn nsstring(text: &str) -> Id {
+    let text = std::ffi::CString::new(text).expect("entry name has no NUL");
+    // SAFETY: `objc_getClass` returns the class object for a valid name.
+    let cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+    assert!(!cls.is_null(), "no NSString class");
+    // SAFETY: `cls` is `NSString` and `text` is a valid C string.
+    let string = unsafe { send_id_cstr(cls, sel(c"stringWithUTF8String:"), text.as_ptr()) };
+    assert!(!string.is_null(), "NSString creation failed");
+    string
+}
+
+fn nserror_message(error: Id) -> String {
+    if error.is_null() {
+        return "unknown Metal error".to_string();
+    }
+    // SAFETY: `error` is an `NSError *`; `localizedDescription` is autoreleased.
+    let description = unsafe { send_id0(error, sel(c"localizedDescription")) };
+    if description.is_null() {
+        return "unknown Metal error".to_string();
+    }
+    // SAFETY: `description` is an `NSString *`; `UTF8String` is valid inside the pool.
+    let utf8 = unsafe { send_cstr0(description, sel(c"UTF8String")) };
+    if utf8.is_null() {
+        return "unknown Metal error".to_string();
+    }
+    // SAFETY: `UTF8String` returns a NUL-terminated C string.
+    unsafe { std::ffi::CStr::from_ptr(utf8) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The host's compute registration tail: library, kernel, pipeline state.
+fn load_compute_pipeline(device: Id, metallib: &[u8], entry: &str) -> Result<usize, String> {
+    if metallib.is_empty() {
+        return Err("the converter returned no metallib".to_string());
+    }
+    // SAFETY: the buffer is valid for `metallib.len()` during the call; a null
+    // queue and destructor request the copying path.
+    let data = unsafe {
+        dispatch_data_create(
+            metallib.as_ptr().cast(),
+            metallib.len(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if data.is_null() {
+        return Err("dispatch_data_create failed".to_string());
+    }
+    let mut error: Id = std::ptr::null_mut();
+    // SAFETY: `device` is live, `data` a dispatch data object, `error` an out slot.
+    let library =
+        unsafe { send_id_err(device, sel(c"newLibraryWithData:error:"), data, &mut error) };
+    if library.is_null() {
+        return Err(format!(
+            "newLibraryWithData: {}",
+            nserror_message(error)
+        ));
+    }
+    let name = nsstring(entry);
+    // SAFETY: `library` is a live `MTLLibrary` and `name` an `NSString`.
+    let function = unsafe { send_id1(library, sel(c"newFunctionWithName:"), name) };
+    if function.is_null() {
+        return Err(format!("entry point `{entry}` not found"));
+    }
+    // MTLFunctionTypeKernel == 3.
+    // SAFETY: `function` is a live `MTLFunction`.
+    let kind = unsafe { send_usize0(function, sel(c"functionType")) };
+    if kind != 3 {
+        return Err(format!("entry point `{entry}` is not a kernel (type {kind})"));
+    }
+    let mut error: Id = std::ptr::null_mut();
+    // SAFETY: `device` is live, `function` a live `MTLFunction`, `error` an out slot.
+    let pipeline = unsafe {
+        send_id_err(
+            device,
+            sel(c"newComputePipelineStateWithFunction:error:"),
+            function,
+            &mut error,
+        )
+    };
+    if pipeline.is_null() {
+        return Err(format!(
+            "newComputePipelineStateWithFunction: {}",
+            nserror_message(error)
+        ));
+    }
+    // SAFETY: `pipeline` is a live `MTLComputePipelineState`.
+    let threads = unsafe { send_usize0(pipeline, sel(c"maxTotalThreadsPerThreadgroup")) };
+    Ok(threads)
+}
+
+// ----- shared GPU lock ------------------------------------------------------
+
+struct GpuLock {
+    path: PathBuf,
+}
+
+impl GpuLock {
+    /// Takes `/tmp/victory-gpu.lock` (an atomic `mkdir`), waiting up to two
+    /// minutes for another run and reclaiming a lock whose owner is gone.
+    fn acquire() -> Option<Self> {
+        let path = PathBuf::from("/tmp/victory-gpu.lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    let pid = std::process::id();
+                    let _ = std::fs::write(path.join("owner"), format!("{pid} 0\n"));
+                    return Some(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if lock_owner_is_gone(&path) {
+                        let _ = std::fs::remove_dir_all(&path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// Whether the recorded owner PID is gone (or the record is too old to trust).
+fn lock_owner_is_gone(path: &std::path::Path) -> bool {
+    let owner = std::fs::read_to_string(path.join("owner")).unwrap_or_default();
+    let pid = owner
+        .split_whitespace()
+        .next()
+        .and_then(|pid| pid.parse::<u32>().ok());
+    let Some(pid) = pid else {
+        return std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 600);
+    };
+    // SAFETY: `kill(pid, 0)` only probes for existence; it signals nothing.
+    unsafe { libc_kill(pid as i32, 0) != 0 }
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+impl Drop for GpuLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
