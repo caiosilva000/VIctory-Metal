@@ -1052,11 +1052,15 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
         ));
     }
     let p = pipeline(this);
+    // Cycle 48: was the registration still unclaimed when this bind arrived?
+    // "Owned" means the bind path does the whole host round trip itself;
+    // otherwise a prewarm worker was already inside it and the bind waits.
+    let mut owned = false;
     if let Ok(registration) = p.native.try_lock() {
         match &*registration {
             Registration::Ready(known) => return Ok(known.clone()),
             Registration::Refused(refusal) => return Err(refusal.clone()),
-            Registration::Unasked => {}
+            Registration::Unasked => owned = true,
         }
     }
 
@@ -1070,11 +1074,18 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
     #[cfg(feature = "diagnostics")]
     {
         let (slot_after_us, ipc_after_us) = crate::native_metal::client::pipeline_timing();
+        let elapsed = start.elapsed();
+        if owned {
+            crate::prewarm::note_lazy_owned(elapsed);
+        } else {
+            crate::prewarm::note_lazy_waited();
+        }
         note_first_bind(
-            start.elapsed(),
+            elapsed,
             slot_after_us.saturating_sub(slot_before_us),
             ipc_after_us.saturating_sub(ipc_before_us),
             result.is_ok(),
+            owned,
         );
     }
     result
@@ -1175,6 +1186,7 @@ fn note_first_bind(
     slot_wait_us: u64,
     ipc_us: u64,
     ok: bool,
+    lazy: bool,
 ) {
     use std::{cell::RefCell, time::Duration};
 
@@ -1182,6 +1194,7 @@ fn note_first_bind(
     struct Burst {
         frame: u64,
         count: u64,
+        lazy: u64,
         total: Duration,
         max: Duration,
         slot: Duration,
@@ -1206,6 +1219,7 @@ fn note_first_bind(
             slot_ms = slot_wait_us / 1_000,
             ipc_ms = ipc_us / 1_000,
             ok,
+            lazy,
             "first_bind slow"
         );
     }
@@ -1214,6 +1228,9 @@ fn note_first_bind(
             *burst = Burst { frame, ..Default::default() };
         }
         burst.count += 1;
+        if lazy {
+            burst.lazy += 1;
+        }
         burst.total += elapsed;
         burst.max = burst.max.max(elapsed);
         burst.slot += Duration::from_micros(slot_wait_us);
@@ -1221,10 +1238,14 @@ fn note_first_bind(
         if burst.total >= Duration::from_secs(1) && !burst.reported {
             burst.reported = true;
             let (vsh3_hits, vsh3_misses) = crate::shader_cache::counts();
+            // Cycle 48: the frame with the largest lazy share is the watchdog
+            // frame; keep it for the session summary.
+            crate::prewarm::note_frame_lazy(burst.lazy);
             tracing::info!(
                 frame,
                 thread,
                 count = burst.count,
+                lazy = burst.lazy,
                 total_ms = burst.total.as_millis() as u64,
                 max_ms = burst.max.as_millis() as u64,
                 slot_ms = burst.slot.as_millis() as u64,
@@ -1760,8 +1781,15 @@ fn prewarm_native(pipeline: &Pipeline) {
                     loop {
                         let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                         let Ok((native, host, shaders)) = job else { break };
+                        crate::prewarm::note_started();
+                        let paused = std::time::Instant::now();
                         wait_for_first_binds(&ACTIVE_FIRST_BINDS);
+                        let paused = paused.elapsed();
+                        if !paused.is_zero() {
+                            crate::prewarm::note_pause(paused);
+                        }
                         let _ = register_native(&native, &host, &shaders);
+                        crate::prewarm::note_completed();
                     }
                 })
             {
@@ -1771,11 +1799,16 @@ fn prewarm_native(pipeline: &Pipeline) {
         tx
     });
     // A full queue preserves creation latency. First bind handles overflow.
-    let _ = queue.try_send((
-        Arc::clone(&pipeline.native),
-        Arc::clone(&pipeline.host),
-        pipeline.shaders.clone(),
-    ));
+    if queue
+        .try_send((
+            Arc::clone(&pipeline.native),
+            Arc::clone(&pipeline.host),
+            pipeline.shaders.clone(),
+        ))
+        .is_ok()
+    {
+        crate::prewarm::note_queued();
+    }
 }
 
 fn hand_out(

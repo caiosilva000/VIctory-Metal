@@ -16906,8 +16906,14 @@ impl DirectMetalTransport {
         // construction runs outside the submission/resource-state lock.
         static COMPILE: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
         let shard = usize::from(key.digest()[0]) % COMPILE.len();
-        let _compiling = COMPILE[shard].lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.lock_state()?;
+        let _compiling = {
+            let _wait = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::ShardWait);
+            COMPILE[shard].lock().unwrap_or_else(|e| e.into_inner())
+        };
+        let mut state = {
+            let _lock = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::StateLock);
+            self.lock_state()?
+        };
         let pipeline = match content_pipeline_registry(self, &mut state)?.reuse(&key) {
             Some(id) => id,
             None => {

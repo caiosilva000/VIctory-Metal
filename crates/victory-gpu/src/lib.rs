@@ -65,6 +65,8 @@ mod placement;
 pub mod port_descriptors;
 #[cfg(windows)]
 mod primitive;
+/// Cycles 48: guest-side prewarm accounting (plain std, tested everywhere).
+pub mod prewarm;
 pub mod query;
 pub mod queue;
 // Plain std, so its tests run everywhere.

@@ -91,9 +91,12 @@ const FAIL_ON_ARCHIVE_MISS: usize = 1 << 2;
 static COMPILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn create_pipeline(device: Id, descriptor: Id, kind: Kind, options: usize, error: &mut Id) -> Id {
-    let _serialized = COMPILE_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let _serialized = {
+        let _wait = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::CompileWait);
+        COMPILE_LOCK.lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    };
+    let _pso = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Pso);
     unsafe {
         let send: unsafe extern "C" fn(Id, Sel, Id, usize, *mut Id, *mut Id) -> Id =
             std::mem::transmute(objc::msg_send_entry());
@@ -256,6 +259,12 @@ impl BinaryArchive {
             .loaded
             .as_ref()
             .filter(|_| unsafe { objc::msg_send_responds_to(descriptor, setter) });
+        // Cycle 48: the archive check bucket covers attaching the archive and
+        // the miss probe; it is dropped before any fallback compile so a
+        // pipeline that misses cannot be charged to the check.
+        let mut check = loaded
+            .is_some()
+            .then(|| crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::ArchiveCheck));
         if let Some(loaded) = loaded {
             unsafe {
                 let array = objc::msg_send_id_1(
@@ -282,6 +291,7 @@ impl BinaryArchive {
                 FAIL_ON_ARCHIVE_MISS,
                 &mut lookup_error,
             );
+            drop(check.take());
             if hit.is_null() {
                 if self.misses.fetch_add(1, Ordering::Relaxed) < 3 {
                     log_error("lookup_miss", Some(kind), lookup_error);
@@ -294,6 +304,7 @@ impl BinaryArchive {
                 hit
             }
         } else {
+            drop(check.take());
             if loaded.is_some() {
                 self.unchecked.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -346,6 +357,8 @@ struct Recorder {
 
 impl Recorder {
     fn enqueue(&self, kind: Kind, descriptor: Id) {
+        let _record =
+            crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::ArchiveRecord);
         if !archivable(kind, descriptor) {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return;

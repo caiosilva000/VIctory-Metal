@@ -71,6 +71,8 @@ pub fn initialize_binary_archive(transport: &DirectMetalTransport) {
 /// Persists outstanding archive entries after the daemon joins its peers.
 pub fn flush_binary_archive() {
     binary_archive::flush();
+    // Cycle 48: one summary line for the whole host registration path.
+    eprintln!("victory-metal-host: {}", crate::pipeline_timing::report());
 }
 
 use std::collections::HashMap;
@@ -5077,6 +5079,7 @@ fn load_library(
     metallib: &[u8],
     kind: &'static str,
 ) -> Result<ObjcObject, RegistryError> {
+    let _library = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Library);
     if metallib.is_empty() {
         return Err(RegistryError::InvalidMetallib(format!(
             "{kind} metallib bytes are empty"
@@ -5105,6 +5108,7 @@ fn new_function(
     entry: &str,
     expected_type: usize,
 ) -> Result<ObjcObject, RegistryError> {
+    let _function = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Function);
     if entry.is_empty() {
         return Err(RegistryError::EntryPointNotFound(String::new()));
     }

@@ -1193,6 +1193,7 @@ impl Drop for FileMapping {
 /// are rechecked on the open descriptor before reading, so replacing the path
 /// with a symlink or growing the file cannot smuggle other bytes in.
 fn read_pipeline_file(share_dir: &Path, ticket: u64) -> Result<Vec<u8>, HostError> {
+    let _read = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Read);
     let path = share_dir.join(format!("{ticket:016x}.metallib"));
     let before = std::fs::symlink_metadata(&path)?;
     if !before.file_type().is_file() {
@@ -1261,6 +1262,7 @@ fn valid_stage_file_name(name: &str) -> bool {
 /// may be up to 16 MiB, which is exactly why it never travels in the control
 /// frame.
 fn read_stage_file(share_dir: &Path, name: &str) -> Result<Vec<u8>, HostError> {
+    let _read = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Read);
     if !valid_stage_file_name(name) {
         return Err(HostError::Protocol(
             "stage file name is not a share-relative content hash",
@@ -3075,6 +3077,8 @@ impl<E: BatchExecutor> IpcHost<E> {
                 }
                 KIND_PIPELINE => {
                     let reply = self.register_pipeline(&payload);
+                    let _reply =
+                        crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Reply);
                     write_frame(&mut stream, KIND_PIPELINE_REPLY, &reply)?;
                 }
                 _ => {
@@ -4394,6 +4398,9 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// connection close: the file contents never reach the error path and the
     /// peer may retry the failed ticket or a later one.
     fn register_pipeline(&mut self, payload: &[u8]) -> Vec<u8> {
+        // Cycle 48: one scope for the whole request, so the other buckets are
+        // read against a measured total instead of a guess.
+        let _whole = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Request);
         // Cycle 46: the guest reaches the host on several independent sockets,
         // so the number handled at once says whether the host serializes the
         // pipeline path instead of the guest.
@@ -4672,6 +4679,8 @@ impl<E: BatchExecutor> IpcHost<E> {
             .compiler_pool
             .get_or_insert_with(shared_compiler_pool)
             .clone();
+        let _translate =
+            crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Translate);
         let results: Vec<Result<crate::compiler_pool::CompiledShader, PoolError>> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(request.stages.len());

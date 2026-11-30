@@ -1737,6 +1737,8 @@ impl std::fmt::Display for TelemetrySnapshot {
             self.graphics_root_arguments_dropped
         )?;
         write!(f, ", {}", self.pipeline_census.fields())?;
+        // Cycle 48: prewarm queue versus bind path over the whole boot.
+        write!(f, ", {}", crate::prewarm::fields())?;
         let (attempted, encoded, refused) = compute_dispatch_counts();
         write!(
             f,
