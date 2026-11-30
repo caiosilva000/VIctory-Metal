@@ -113,6 +113,8 @@ pub struct CopyPathTotals {
     pub view_relabel: u64,
     /// Copies through a transient buffer (one texel per 4x4 block).
     pub texel_recast: u64,
+    /// Copies of the float depth plane out of a depth/stencil texture.
+    pub depth_plane: u64,
     /// Refused copy format pairs, every one with a named class.
     pub refused: u64,
     /// Refusals by named class, bounded to [`COPY_REFUSAL_MAX_CLASSES`].
@@ -135,8 +137,8 @@ impl CopyPathTotals {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "identical={} view_relabel={} texel_recast={} refused={} classes={{{classes}}}",
-            self.identical, self.view_relabel, self.texel_recast, self.refused
+            "identical={} view_relabel={} texel_recast={} refused={} classes={{{classes}}} depth_plane={}",
+            self.identical, self.view_relabel, self.texel_recast, self.refused, self.depth_plane
         )
     }
 
@@ -160,6 +162,11 @@ impl CopyPathTotals {
             CopyRelation::TexelRecast(_) => {
                 let first = self.texel_recast == 0;
                 self.texel_recast = self.texel_recast.saturating_add(1);
+                first
+            }
+            CopyRelation::DepthPlane => {
+                let first = self.depth_plane == 0;
+                self.depth_plane = self.depth_plane.saturating_add(1);
                 first
             }
             CopyRelation::Refuse(reason) => {
@@ -432,6 +439,8 @@ pub(crate) enum CopyRelation {
     ViewRelabel,
     /// One texel of the uncompressed end is one block of the compressed end.
     TexelRecast(RecastDirection),
+    /// The float32 depth plane of a packed depth/stencil texture.
+    DepthPlane,
     /// A pair no single blit shape can move, refused by this name.
     Refuse(CopyRefusal),
 }
@@ -443,6 +452,7 @@ impl CopyRelation {
             Self::Identical => "identical",
             Self::ViewRelabel => "view-relabel",
             Self::TexelRecast(direction) => direction.name(),
+            Self::DepthPlane => "depth-plane",
             Self::Refuse(reason) => reason.name(),
         }
     }
@@ -566,6 +576,11 @@ pub(crate) fn classify_copy(
     };
     if src_mtl == dst_mtl {
         return even(CopyRelation::Identical);
+    }
+    if src_mtl == TextureFormat::Depth32FloatStencil8.mtl_pixel_format()
+        && dst_mtl == TextureFormat::Depth32Float.mtl_pixel_format()
+    {
+        return even(CopyRelation::DepthPlane);
     }
     // A depth or stencil plane has no colour twin: its bytes are not a pixel
     // buffer and no view may reinterpret them. Checked before the storage
@@ -1354,8 +1369,8 @@ pub(crate) struct TextureRecast {
     destination_origin: [usize; 3],
     /// Destination box size, in destination texels.
     destination_size: [usize; 3],
-    /// Which way the recast runs.
-    direction: RecastDirection,
+    /// The classified staging operation.
+    relation: CopyRelation,
     /// Transient buffer both hops share, owned until the copy has completed.
     buffer: ObjcObject,
     /// Aligned row pitch used on both hops, in bytes.
@@ -1377,6 +1392,7 @@ impl TextureRecast {
         destination: TextureSubresourceRef,
         destination_origin: [usize; 3],
         destination_size: [usize; 3],
+        relation: CopyRelation,
     ) -> Result<Self, MetalError> {
         let source_geometry = validate_subresource("source", source)?;
         let destination_geometry = validate_subresource("destination", destination)?;
@@ -1387,32 +1403,35 @@ impl TextureRecast {
             destination_origin,
             destination_size,
         )?;
-        let source_row = exact_row_bytes(source_geometry.pixel_format, source_size[0]).ok_or(
-            MetalError::InvalidArg("recast source row is not one whole texel or block"),
-        )?;
-        let destination_row =
-            exact_row_bytes(destination_geometry.pixel_format, destination_size[0]).ok_or(
-                MetalError::InvalidArg("recast destination row is not one whole texel or block"),
-            )?;
-        if source_row != destination_row {
-            return Err(MetalError::InvalidArg(
-                "recast source and destination rows are not byte-identical",
-            ));
-        }
-        let rows = buffer_rows(source_geometry.pixel_format, source_size[1]);
-        if rows != buffer_rows(destination_geometry.pixel_format, destination_size[1]) {
-            return Err(MetalError::InvalidArg(
-                "recast source and destination rows do not agree",
-            ));
-        }
-        let direction = match (
-            storage_bytes(source_geometry.pixel_format),
-            storage_bytes(destination_geometry.pixel_format),
-        ) {
-            (Some(StorageBytes::Texel(_)), Some(StorageBytes::Block(_))) => {
-                RecastDirection::TexelToBlock
+        let (source_row, rows) = if relation == CopyRelation::DepthPlane {
+            if source_size != destination_size || source_size[2] != 1
+                || source_geometry.sample_count != 1 || destination_geometry.sample_count != 1
+            {
+                return Err(MetalError::InvalidArg("depth-plane copy requires matching single-sample 2D boxes"));
             }
-            _ => RecastDirection::BlockToTexel,
+            let row = source_size[0].checked_mul(size_of::<f32>())
+                .ok_or(MetalError::InvalidArg("depth-plane row size overflows"))?;
+            (row, source_size[1])
+        } else {
+            let source_row = exact_row_bytes(source_geometry.pixel_format, source_size[0]).ok_or(
+                MetalError::InvalidArg("recast source row is not one whole texel or block"),
+            )?;
+            let destination_row =
+                exact_row_bytes(destination_geometry.pixel_format, destination_size[0]).ok_or(
+                    MetalError::InvalidArg("recast destination row is not one whole texel or block"),
+                )?;
+            if source_row != destination_row {
+                return Err(MetalError::InvalidArg(
+                    "recast source and destination rows are not byte-identical",
+                ));
+            }
+            let rows = buffer_rows(source_geometry.pixel_format, source_size[1]);
+            if rows != buffer_rows(destination_geometry.pixel_format, destination_size[1]) {
+                return Err(MetalError::InvalidArg(
+                    "recast source and destination rows do not agree",
+                ));
+            }
+            (source_row, rows)
         };
         let bytes_per_row = source_row.next_multiple_of(RECAST_ROW_ALIGNMENT);
         if bytes_per_row == 0 || rows == 0 {
@@ -1433,7 +1452,7 @@ impl TextureRecast {
             destination,
             destination_origin,
             destination_size,
-            direction,
+            relation,
             buffer: recast_buffer(device, len)?,
             bytes_per_row,
         })
@@ -1449,7 +1468,7 @@ pub(crate) fn copy_texture_recast(enc: objc::Id, recast: &TextureRecast) -> Resu
     if enc.is_null() {
         return Err(MetalError::InternalError("blit encoder is nil".to_string()));
     }
-    note_copy_path(CopyRelation::TexelRecast(recast.direction));
+    note_copy_path(recast.relation);
     note_copy_event(
         BlitCopyKind::CopyTextureRegion,
         recast.source.texture,
@@ -1479,6 +1498,8 @@ pub(crate) fn copy_texture_recast(enc: objc::Id, recast: &TextureRecast) -> Resu
             recast.buffer.as_raw(),
             0,
             recast.bytes_per_row,
+            // MTLBlitOptionDepthFromDepthStencil.
+            usize::from(recast.relation == CopyRelation::DepthPlane),
         );
     }
     copy_buffer_to_texture(
@@ -1512,6 +1533,7 @@ unsafe fn copy_texture_to_buffer(
     buffer: objc::Id,
     offset: usize,
     bytes_per_row: usize,
+    options: usize,
 ) {
     type Fn = unsafe extern "C" fn(
         objc::Id,
@@ -1525,6 +1547,7 @@ unsafe fn copy_texture_to_buffer(
         usize,
         usize,
         usize,
+        usize,
     );
     // SAFETY: caller supplies a live blit encoder and live Metal objects; the
     // per-image stride is `0` because one call copies one depth image.
@@ -1533,7 +1556,7 @@ unsafe fn copy_texture_to_buffer(
     unsafe {
         send(
             enc,
-            objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+            objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
             texture,
             slice,
             level,
@@ -1543,6 +1566,7 @@ unsafe fn copy_texture_to_buffer(
             offset,
             bytes_per_row,
             0,
+            options,
         );
     }
 }
@@ -1970,6 +1994,7 @@ mod tests {
         note_copy_path(CopyRelation::Identical);
         note_copy_path(CopyRelation::ViewRelabel);
         note_copy_path(CopyRelation::TexelRecast(RecastDirection::TexelToBlock));
+        note_copy_path(CopyRelation::DepthPlane);
         note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
         note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
         note_copy_path(CopyRelation::Refuse(CopyRefusal::RecastExtent));
@@ -1977,6 +2002,7 @@ mod tests {
         assert_eq!(totals.identical, 1);
         assert_eq!(totals.view_relabel, 1);
         assert_eq!(totals.texel_recast, 1);
+        assert_eq!(totals.depth_plane, 1);
         assert_eq!(totals.refused, 3);
         assert_eq!(
             totals.refusal_classes,
@@ -1985,7 +2011,7 @@ mod tests {
         assert_eq!(
             totals.summary(),
             "identical=1 view_relabel=1 texel_recast=1 refused=3 \
-             classes={copy-format-family:2,recast-extent:1}"
+             classes={copy-format-family:2,recast-extent:1} depth_plane=1"
         );
         reset_copy_trace();
         assert_eq!(copy_path_totals(), CopyPathTotals::default());

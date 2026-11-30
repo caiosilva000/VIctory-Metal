@@ -7034,14 +7034,15 @@ fn prepare_copy_plan(
                 view,
             })
         }
-        blit::CopyRelation::TexelRecast(direction) => {
-            let (source_origin, destination_origin) = match direction {
-                blit::RecastDirection::TexelToBlock => {
+        relation @ (blit::CopyRelation::TexelRecast(_) | blit::CopyRelation::DepthPlane) => {
+            let (source_origin, destination_origin) = match relation {
+                blit::CopyRelation::TexelRecast(blit::RecastDirection::TexelToBlock) => {
                     (source_origin, scale_origin(destination_origin))
                 }
-                blit::RecastDirection::BlockToTexel => {
+                blit::CopyRelation::TexelRecast(blit::RecastDirection::BlockToTexel) => {
                     (scale_origin(source_origin), destination_origin)
                 }
+                _ => (source_origin, destination_origin),
             };
             Ok(PreparedBlitOp::CopyTextureRecast(blit::TextureRecast::new(
                 source,
@@ -7050,6 +7051,7 @@ fn prepare_copy_plan(
                 destination,
                 destination_origin,
                 plan.destination_box,
+                relation,
             )?))
         }
         blit::CopyRelation::Refuse(reason) => Err(MetalError::InvalidArg(match reason {
@@ -14336,21 +14338,31 @@ fn build_render_ops(
                         depth_state = graphics.depth_state_raw().map(DepthState::Borrowed);
                     }
                 } else {
-                    // Content-hashed registry pipeline: the attachment state is
-                    // part of the content key and must match this pass exactly.
+                    // A depth-only pass may use the fragment-preserving variant
+                    // of a content pipeline declared with color attachments.
                     let entry = resolve_content_pipeline(
                         state,
                         pipeline.pipeline_id,
                         PipelineStage::Graphics,
                     )?;
                     let declared = entry.state();
+                    let depth_only = if pass_color_numbers.is_empty() && pass_depth_number != 0
+                        && declared.depth_format.is_some_and(|format| {
+                            format.mtl_pixel_format() as u32 == pass_depth_number
+                        })
+                        && entry.raster_sample_count() == pass_sample_count
+                    {
+                        entry.depth_only_raw(transport.device_raw())
+                    } else {
+                        None
+                    };
                     pipeline_color_numbers.clear();
-                    pipeline_color_numbers.extend(
-                        declared
-                            .color_formats
-                            .iter()
-                            .map(|format| format.mtl_pixel_format() as u32),
-                    );
+                    if depth_only.is_none() {
+                        pipeline_color_numbers.extend(
+                            declared.color_formats.iter()
+                                .map(|format| format.mtl_pixel_format() as u32),
+                        );
+                    }
                     check_pipeline_pass(
                         pipeline.pipeline_id,
                         entry.raster_sample_count(),
@@ -14381,7 +14393,7 @@ fn build_render_ops(
                             trace::FRAGMENT_REASON_NO_PIPELINE_BLEND,
                         );
                     }
-                    state_raw = entry.raw();
+                    state_raw = depth_only.unwrap_or_else(|| entry.raw());
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
                     // probe is off. A fixed layout needs nothing here: its
@@ -14645,7 +14657,7 @@ fn build_render_ops(
                         resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Mesh)?;
                     let declared = entry.state();
                     let depth_only = if pass_color_numbers.is_empty() && pass_depth_number != 0 {
-                        entry.depth_only_raw()
+                        entry.depth_only_raw(transport.device_raw())
                     } else {
                         None
                     };

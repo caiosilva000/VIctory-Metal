@@ -75,6 +75,7 @@ pub fn flush_binary_archive() {
     eprintln!("victory-metal-host: {}", crate::pipeline_timing::report());
 }
 
+use std::sync::{Mutex, OnceLock};
 use std::collections::HashMap;
 use std::mem;
 
@@ -1716,6 +1717,12 @@ struct TextureObjectRecord {
     texture: usize,
 }
 
+#[derive(Debug)]
+struct TextureObjectRegistration {
+    ordinal: u64,
+    handles: Vec<u64>,
+}
+
 /// Bounded host object identity census.
 ///
 /// The contract is one `MTLTexture` object per guest allocation (the kind-8
@@ -1730,7 +1737,7 @@ struct TextureObjectCensus {
     /// objects that share a descriptor can be ordered by when the host made
     /// them. It is evidence for a tie-break only: the present path never
     /// decides an alias from registration order alone.
-    registration_order: HashMap<usize, u64>,
+    registration_order: HashMap<usize, TextureObjectRegistration>,
     dropped_orders: u64,
     next_order: u64,
     dropped_handles: u64,
@@ -1776,7 +1783,7 @@ fn note_texture_object_for(id: u64, texture: usize, origin: TextureObjectOrigin)
             census
                 .per_handle
                 .insert(id, vec![TextureObjectRecord { texture }]);
-            note_registration_order(census, texture);
+            note_texture_registration(census, texture, id);
             return;
         }
         let records = census
@@ -1791,24 +1798,38 @@ fn note_texture_object_for(id: u64, texture: usize, origin: TextureObjectOrigin)
             return;
         }
         records.push(TextureObjectRecord { texture });
-        note_registration_order(census, texture);
+        note_texture_registration(census, texture, id);
         if origin == TextureObjectOrigin::View {
             census.conflicts = census.conflicts.saturating_add(1);
         }
     });
 }
 
-/// Assigns the next registration ordinal to `texture` when it is new.
-fn note_registration_order(census: &mut TextureObjectCensus, texture: usize) {
-    if census.registration_order.contains_key(&texture) {
+/// Records the reverse allocation membership and the object's first ordinal.
+fn note_texture_registration(census: &mut TextureObjectCensus, texture: usize, handle: u64) {
+    if let Some(registration) = census.registration_order.get_mut(&texture) {
+        registration.handles.push(handle);
         return;
     }
     if census.registration_order.len() >= TEXTURE_OBJECT_ORDER_MAX {
         census.dropped_orders = census.dropped_orders.saturating_add(1);
         return;
     }
-    census.registration_order.insert(texture, census.next_order);
+    census.registration_order.insert(texture, TextureObjectRegistration {
+        ordinal: census.next_order,
+        handles: vec![handle],
+    });
     census.next_order = census.next_order.saturating_add(1);
+}
+
+fn registered_textures_share_handle(census: &TextureObjectCensus, left: usize, right: usize) -> bool {
+    let (Some(left), Some(right)) = (
+        census.registration_order.get(&left),
+        census.registration_order.get(&right),
+    ) else {
+        return false;
+    };
+    left.handles.iter().any(|handle| right.handles.contains(handle))
 }
 
 /// Notes that a full-resource RTV resolved to the base object instead of a new
@@ -1853,10 +1874,7 @@ pub fn texture_objects_share_handle(left: usize, right: usize) -> bool {
     let Some(census) = guard.as_ref() else {
         return false;
     };
-    census.per_handle.values().any(|records| {
-        records.iter().any(|record| record.texture == left)
-            && records.iter().any(|record| record.texture == right)
-    })
+    registered_textures_share_handle(census, left, right)
 }
 
 /// Registration ordinal of one `MTLTexture` object the registry created.
@@ -1871,7 +1889,7 @@ pub(crate) fn texture_object_registration_order(object: usize) -> Option<u64> {
         .unwrap_or_else(|poison| poison.into_inner());
     guard
         .as_ref()
-        .and_then(|census| census.registration_order.get(&object).copied())
+        .and_then(|census| census.registration_order.get(&object).map(|registration| registration.ordinal))
 }
 
 /// Views that were resolved to the base object (one object per allocation).
@@ -3646,7 +3664,7 @@ pub struct PipelineEntry {
     key: PipelineKey,
     stage: PipelineStage,
     object: ObjcObject,
-    depth_only: Option<ObjcObject>,
+    depth_only: Option<DepthOnlyPipeline>,
     state: PipelineState,
     raw_state: Vec<u8>,
     reuse_count: u64,
@@ -3707,8 +3725,18 @@ impl PipelineEntry {
         self.raster_sample_count
     }
 
-    pub(crate) fn depth_only_raw(&self) -> Option<objc::Id> {
-        self.depth_only.as_ref().map(ObjcObject::as_raw)
+    pub(crate) fn depth_only_raw(&self, device: objc::Id) -> Option<objc::Id> {
+        let variant = self.depth_only.as_ref()?;
+        variant.object.get_or_init(|| {
+            let _pool = AutoreleasePool::new();
+            let descriptor = variant.descriptor.lock()
+                .unwrap_or_else(|poison| poison.into_inner()).take()?;
+            let mut error = objc::empty_id();
+            let raw = binary_archive::compile(
+                device, descriptor.as_raw(), variant.kind, variant.key, &mut error,
+            );
+            ObjcObject::from_retained(raw)
+        }).as_ref().map(ObjcObject::as_raw)
     }
 
     /// Raw `MTLComputePipelineState`/`MTLRenderPipelineState` handle.
@@ -3900,17 +3928,17 @@ impl PipelineRegistry {
         let _pool = AutoreleasePool::new();
         let (object, depth_only, raster_sample_count) = match stage {
             PipelineStage::Compute => (
-                create_compute_pso(self.device.as_raw(), metallib, entry)?,
+                create_compute_pso(self.device.as_raw(), key.digest(), metallib, entry)?,
                 None,
                 0,
             ),
             PipelineStage::Graphics => {
                 let built =
-                    create_graphics_pso(self.device.as_raw(), metallib, entry, &parsed_state)?;
+                    create_graphics_pso(self.device.as_raw(), key.digest(), metallib, entry, &parsed_state)?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
-                let built = create_mesh_pso(self.device.as_raw(), metallib, entry, &parsed_state)?;
+                let built = create_mesh_pso(self.device.as_raw(), key.digest(), metallib, entry, &parsed_state)?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
         };
@@ -3933,7 +3961,7 @@ impl PipelineRegistry {
         key: PipelineKey,
         stage: PipelineStage,
         object: ObjcObject,
-        depth_only: Option<ObjcObject>,
+        depth_only: Option<DepthOnlyPipeline>,
         parsed_state: PipelineState,
         state: &[u8],
         compute_threadgroup: Option<[u32; 3]>,
@@ -4138,14 +4166,14 @@ impl StagedPipelineLayout {
         let _pool = AutoreleasePool::new();
         let (object, depth_only, raster_sample_count) = match self.stage {
             PipelineStage::Graphics => {
-                let built = create_graphics_pso_stages(device, stages, &self.parsed)?;
+                let built = create_graphics_pso_stages(device, key.digest(), stages, &self.parsed)?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
-                let built = create_mesh_pso_stages(device, stages, &self.parsed)?;
+                let built = create_mesh_pso_stages(device, key.digest(), stages, &self.parsed)?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
-            PipelineStage::Compute => (create_compute_pso_stages(device, stages)?, None, 0),
+            PipelineStage::Compute => (create_compute_pso_stages(device, key.digest(), stages)?, None, 0),
         };
         Ok(PipelineEntry {
             id: PipelineId(0),
@@ -4238,17 +4266,19 @@ fn require_entries(state: &PipelineState, stage: PipelineStage) -> Result<(), Re
 
 fn create_compute_pso(
     device: objc::Id,
+    key: [u8; 32],
     metallib: &[u8],
     entry: &str,
 ) -> Result<ObjcObject, RegistryError> {
     let library = load_library(device, metallib, "compute")?;
     let function = new_function(&library, entry, MTL_FUNCTION_TYPE_KERNEL)?;
-    build_compute_pso(device, function.as_raw(), entry)
+    build_compute_pso(device, key, function.as_raw(), entry)
 }
 
 /// Creates one `MTLComputePipelineState` from an already-resolved kernel.
 fn build_compute_pso(
     device: objc::Id,
+    key: [u8; 32],
     function: objc::Id,
     entry: &str,
 ) -> Result<ObjcObject, RegistryError> {
@@ -4260,7 +4290,11 @@ fn build_compute_pso(
     }
     let mut err = objc::empty_id();
     let raw = binary_archive::compile(
-        device, descriptor.as_raw(), binary_archive::Kind::Compute, &mut err,
+        device,
+        descriptor.as_raw(),
+        binary_archive::Kind::Compute,
+        binary_archive::Key::new(key, 0),
+        &mut err,
     );
     ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
@@ -4278,8 +4312,45 @@ fn build_compute_pso(
 /// the registry assumes.
 struct CreatedPipeline {
     object: ObjcObject,
-    depth_only: Option<ObjcObject>,
+    depth_only: Option<DepthOnlyPipeline>,
     raster_sample_count: u32,
+}
+
+struct DepthOnlyPipeline {
+    object: OnceLock<Option<ObjcObject>>,
+    descriptor: Mutex<Option<ObjcObject>>,
+    kind: binary_archive::Kind,
+    key: binary_archive::Key,
+}
+
+fn depth_only_pipeline(
+    descriptor: ObjcObject,
+    state: &PipelineState,
+    kind: binary_archive::Kind,
+    key: binary_archive::Key,
+) -> Option<DepthOnlyPipeline> {
+    if state.depth_format.is_none() || state.color_formats.is_empty() {
+        return None;
+    }
+    // Keep fragment discards, resource writes and explicit depth outputs.
+    let attachments = unsafe {
+        objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"colorAttachments"))
+    };
+    for index in 0..state.color_formats.len() {
+        unsafe {
+            let attachment = objc::msg_send_id_usize(
+                attachments, objc::sel(c"objectAtIndexedSubscript:"), index,
+            );
+            objc::msg_send_void_u8(attachment, objc::sel(c"setBlendingEnabled:"), 0);
+            objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), 0);
+        }
+    }
+    Some(DepthOnlyPipeline {
+        object: OnceLock::new(),
+        descriptor: Mutex::new(Some(descriptor)),
+        kind,
+        key,
+    })
 }
 
 /// Reads `rasterSampleCount` from a live render pipeline descriptor.
@@ -4296,15 +4367,17 @@ fn descriptor_raster_sample_count(descriptor: objc::Id) -> u32 {
 /// Creates a compute pipeline from a per-stage library set.
 fn create_compute_pso_stages(
     device: objc::Id,
+    key: [u8; 32],
     stages: &[StageLibrary<'_>],
 ) -> Result<ObjcObject, RegistryError> {
     let kernel_stage = stage_with_role(stages, FunctionRole::Kernel)?;
     let (_kernel_library, kernel) = stage_function(device, kernel_stage)?;
-    build_compute_pso(device, kernel.as_raw(), kernel_stage.entry)
+    build_compute_pso(device, key, kernel.as_raw(), kernel_stage.entry)
 }
 
 fn create_graphics_pso(
     device: objc::Id,
+    key: [u8; 32],
     metallib: &[u8],
     vertex_entry: &str,
     state: &PipelineState,
@@ -4318,6 +4391,7 @@ fn create_graphics_pso(
     let fragment = new_function(&library, fragment_entry, MTL_FUNCTION_TYPE_FRAGMENT)?;
     build_graphics_pso(
         device,
+        key,
         vertex.as_raw(),
         fragment.as_raw(),
         vertex_entry,
@@ -4333,6 +4407,7 @@ fn create_graphics_pso(
 /// same file and are never concatenated.
 fn create_graphics_pso_stages(
     device: objc::Id,
+    key: [u8; 32],
     stages: &[StageLibrary<'_>],
     state: &PipelineState,
 ) -> Result<CreatedPipeline, RegistryError> {
@@ -4342,6 +4417,7 @@ fn create_graphics_pso_stages(
     let (_fragment_library, fragment) = stage_function(device, fragment_stage)?;
     build_graphics_pso(
         device,
+        key,
         vertex.as_raw(),
         fragment.as_raw(),
         vertex_stage.entry,
@@ -4353,6 +4429,7 @@ fn create_graphics_pso_stages(
 /// Creates one `MTLRenderPipelineState` from already-resolved functions.
 fn build_graphics_pso(
     device: objc::Id,
+    key: [u8; 32],
     vertex: objc::Id,
     fragment: objc::Id,
     vertex_entry: &str,
@@ -4392,8 +4469,13 @@ fn build_graphics_pso(
 
     let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
+    let mut depth_variant = 2;
     let mut raw = binary_archive::compile(
-        device, descriptor.as_raw(), binary_archive::Kind::Render, &mut err,
+        device,
+        descriptor.as_raw(),
+        binary_archive::Kind::Render,
+        binary_archive::Key::new(key, 0),
+        &mut err,
     );
     // A host whose Metal predates dynamic vertex strides refuses the whole
     // pipeline, but the guest layout is still expressible at its packed stride.
@@ -4406,10 +4488,15 @@ fn build_graphics_pso(
         && let Some(packed) = layout.with_packed_dynamic_strides()
     {
         apply_vertex_descriptor(descriptor.as_raw(), &packed)?;
+        depth_variant = 3;
         note_dynamic_stride_fallback(layout, &packed);
         err = objc::empty_id();
         raw = binary_archive::compile(
-            device, descriptor.as_raw(), binary_archive::Kind::Render, &mut err,
+            device,
+            descriptor.as_raw(),
+            binary_archive::Kind::Render,
+            binary_archive::Key::new(key, 1),
+            &mut err,
         );
     }
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
@@ -4420,7 +4507,10 @@ fn build_graphics_pso(
     })?;
     Ok(CreatedPipeline {
         object,
-        depth_only: None,
+        depth_only: depth_only_pipeline(
+            descriptor, state, binary_archive::Kind::Render,
+            binary_archive::Key::new(key, depth_variant),
+        ),
         raster_sample_count,
     })
 }
@@ -4633,6 +4723,7 @@ fn apply_vertex_descriptor(
 
 fn create_mesh_pso(
     device: objc::Id,
+    key: [u8; 32],
     metallib: &[u8],
     mesh_entry: &str,
     state: &PipelineState,
@@ -4655,6 +4746,7 @@ fn create_mesh_pso(
     };
     build_mesh_pso(
         device,
+        key,
         mesh.as_raw(),
         fragment.as_ref().map(ObjcObject::as_raw),
         object.as_ref().map(ObjcObject::as_raw),
@@ -4671,6 +4763,7 @@ fn create_mesh_pso(
 /// stage, which the role validation has already enforced.
 fn create_mesh_pso_stages(
     device: objc::Id,
+    key: [u8; 32],
     stages: &[StageLibrary<'_>],
     state: &PipelineState,
 ) -> Result<CreatedPipeline, RegistryError> {
@@ -4696,6 +4789,7 @@ fn create_mesh_pso_stages(
     };
     build_mesh_pso(
         device,
+        key,
         mesh.as_raw(),
         fragment.as_ref().map(|(_entry, function)| function.as_raw()),
         object
@@ -4710,6 +4804,7 @@ fn create_mesh_pso_stages(
 /// Creates one `MTLRenderPipelineState` with a mesh descriptor.
 fn build_mesh_pso(
     device: objc::Id,
+    key: [u8; 32],
     mesh: objc::Id,
     fragment: Option<objc::Id>,
     object: Option<objc::Id>,
@@ -4814,7 +4909,11 @@ fn build_mesh_pso(
     let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
     let raw = binary_archive::compile(
-        device, descriptor.as_raw(), binary_archive::Kind::Mesh, &mut err,
+        device,
+        descriptor.as_raw(),
+        binary_archive::Kind::Mesh,
+        binary_archive::Key::new(key, 0),
+        &mut err,
     );
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
@@ -4836,26 +4935,9 @@ fn build_mesh_pso(
     if state.object_entry.as_deref().is_some() {
         check_draw_within_declared(&object, "object", object_threads)?;
     }
-    // Keep the fragment function: discards, depth output, and resource writes
-    // still matter when the pass has no color attachments.
-    let depth_only = if state.depth_format.is_some() && !state.color_formats.is_empty() {
-        let attachments = unsafe { objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"colorAttachments")) };
-        for index in 0..state.color_formats.len() {
-            unsafe {
-                let attachment = objc::msg_send_id_usize(
-                    attachments, objc::sel(c"objectAtIndexedSubscript:"), index,
-                );
-                objc::msg_send_void_u8(attachment, objc::sel(c"setBlendingEnabled:"), 0);
-                objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), 0);
-            }
-        }
-        let raw = binary_archive::compile(
-            device, descriptor.as_raw(), binary_archive::Kind::Mesh, &mut err,
-        );
-        ObjcObject::from_retained(raw)
-    } else {
-        None
-    };
+    let depth_only = depth_only_pipeline(
+        descriptor, state, binary_archive::Kind::Mesh, binary_archive::Key::new(key, 1),
+    );
     Ok(CreatedPipeline {
         object,
         depth_only,
@@ -5015,7 +5097,7 @@ fn set_attachment_formats(
                     blend.attachments.first()
                 };
                 if let Some(entry) = entry {
-                    crate::macos::state::apply_blend_attachment(attachment, entry)?;
+                    crate::macos::state::apply_blend_attachment(attachment, pixel_format, entry)?;
                 }
             }
         }
@@ -5985,6 +6067,20 @@ mod tests {
             ),
             Err(RegistryError::InvalidSubresource(_))
         ));
+    }
+
+    #[test]
+    fn texture_alias_index_preserves_multiple_handle_memberships() {
+        let mut census = TextureObjectCensus::default();
+        for (object, handle) in [(1, 21), (2, 22), (3, 21), (3, 22), (4, 23)] {
+            note_texture_registration(&mut census, object, handle);
+        }
+        assert!(!registered_textures_share_handle(&census, 1, 2));
+        assert!(registered_textures_share_handle(&census, 1, 3));
+        assert!(registered_textures_share_handle(&census, 3, 2));
+        assert!(!registered_textures_share_handle(&census, 3, 4));
+        assert!(!registered_textures_share_handle(&census, 3, 5));
+        assert_eq!(census.registration_order[&3].ordinal, 2);
     }
 
     #[test]

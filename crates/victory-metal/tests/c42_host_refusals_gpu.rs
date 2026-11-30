@@ -1307,6 +1307,14 @@ struct DepthVariantMeshOut {
     }
 }
 
+vertex float4 depth_variant_vertex(uint id [[vertex_id]]) {
+    switch (id) {
+        case 0: return float4(-0.5, -0.5, 0.5, 1.0);
+        case 1: return float4(0.5, -0.5, 0.5, 1.0);
+        default: return float4(0.0, 0.5, 0.5, 1.0);
+    }
+}
+
 struct FragmentOutput {
     float4 color [[color(0)]];
     float depth [[depth(any)]];
@@ -1319,6 +1327,17 @@ fragment FragmentOutput depth_variant_fragment() {
 
 #[test]
 fn color_declaring_mesh_pipeline_preserves_fragment_depth_in_a_depth_only_pass() {
+    assert_depth_only_variant(PipelineStage::Mesh);
+    eprintln!("c43mesh verdict: fragment_depth=0.25 depth_only=true");
+}
+
+#[test]
+fn color_declaring_graphics_pipeline_preserves_fragment_depth_in_a_depth_only_pass() {
+    assert_depth_only_variant(PipelineStage::Graphics);
+    eprintln!("c49graphics verdict: fragment_depth=0.25 depth_only=true");
+}
+
+fn assert_depth_only_variant(stage: PipelineStage) {
     use victory_metal::wire::DispatchMesh;
     use victory_metal::wire_v3::{
         CompareFunction, DepthStencilAttachment, DepthStencilState, StencilFaceState, StencilOperation,
@@ -1357,12 +1376,37 @@ fn color_declaring_mesh_pipeline_preserves_fragment_depth_in_a_depth_only_pass()
         object_threadgroup: [1, 1, 1],
         ..PipelineState::default()
     };
-    transport
-        .register_content_hashed_mesh_pipeline(
-            pipeline, &lib, "depth_variant_mesh", &state.encode(PipelineStage::Mesh),
-            PipelineAbi::default(),
-        )
-        .unwrap();
+    let encoded = state.encode(stage);
+    let bind_and_draw = match stage {
+        PipelineStage::Mesh => {
+            transport.register_content_hashed_mesh_pipeline(
+                pipeline, &lib, "depth_variant_mesh", &encoded, PipelineAbi::default(),
+            ).unwrap();
+            [
+                CommandV3::SetMeshPipeline(PipelineRef { pipeline_id: pipeline }),
+                CommandV3::DispatchMesh(DispatchMesh {
+                    pipeline_id: pipeline,
+                    group_counts: [1, 1, 1],
+                    bindings: Vec::new(),
+                }),
+            ]
+        }
+        PipelineStage::Graphics => {
+            transport.register_content_hashed_graphics_pipeline(
+                pipeline, &lib, "depth_variant_vertex", &encoded, PipelineAbi::default(),
+            ).unwrap();
+            [
+                CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id: pipeline }),
+                CommandV3::Draw(DrawState {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    start_vertex: 0,
+                    start_instance: 0,
+                }),
+            ]
+        }
+        PipelineStage::Compute => unreachable!("compute has no depth attachment"),
+    };
     let submission = SubmissionV3 {
         sequence: 1,
         list: None,
@@ -1382,12 +1426,9 @@ fn color_declaring_mesh_pipeline_preserves_fragment_depth_in_a_depth_only_pass()
                     clear_stencil: 0,
                 }),
             }),
-            CommandV3::SetMeshPipeline(PipelineRef { pipeline_id: pipeline }),
-            CommandV3::DispatchMesh(DispatchMesh {
-                pipeline_id: pipeline,
-                group_counts: [1, 1, 1],
-                bindings: Vec::new(),
-            }),
+            CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
+            bind_and_draw[0].clone(),
+            bind_and_draw[1].clone(),
             CommandV3::EndRenderPass,
         ],
     };
@@ -1398,5 +1439,72 @@ fn color_declaring_mesh_pipeline_preserves_fragment_depth_in_a_depth_only_pass()
     let bytes = transport.read_render_target_bytes(&target).unwrap();
     assert!(bytes.chunks_exact(4).any(|pixel| pixel == 0.25f32.to_le_bytes()));
     assert!(bytes.chunks_exact(4).any(|pixel| pixel == 1.0f32.to_le_bytes()));
-    eprintln!("c43mesh verdict: fragment_depth=0.25 depth_only=true");
+}
+
+#[test]
+fn packed_depth_copy_preserves_float_depth_and_destination_bounds() {
+    use victory_metal::wire_v3::DepthStencilAttachment;
+
+    let transport = DirectMetalTransport::new().unwrap();
+    let source = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32FloatStencil8)
+        .unwrap();
+    let destination = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32Float)
+        .unwrap();
+    let source_id = transport.register_render_target(&source).unwrap().0;
+    let destination_id = transport.register_render_target(&destination).unwrap().0;
+    let clear_depth = |allocation_id, clear_depth, packed| {
+        CommandV3::BeginRenderPass(BeginRenderPass {
+            colors: Vec::new(),
+            depth_stencil: Some(DepthStencilAttachment {
+                allocation_id,
+                generation: 1,
+                mip_level: 0,
+                slice: 0,
+                depth_load: LoadOp::Clear,
+                depth_store: StoreOp::Store,
+                clear_depth,
+                stencil_load: if packed { LoadOp::Clear } else { LoadOp::DontCare },
+                stencil_store: if packed { StoreOp::Store } else { StoreOp::DontCare },
+                clear_stencil: 19,
+            }),
+        })
+    };
+    let patch = EDGE / 2;
+    let reply = transport
+        .submit_v3(
+            &SubmissionV3 {
+                sequence: 1,
+                list: None,
+                commands: vec![
+                    clear_depth(source_id, 0.25, true),
+                    CommandV3::EndRenderPass,
+                    clear_depth(destination_id, 0.75, false),
+                    CommandV3::EndRenderPass,
+                    CommandV3::CopyTextureRegion(CopyTextureRegion {
+                        src: wire_subresource(source_id),
+                        dst: wire_subresource(destination_id),
+                        src_origin: [1, 2, 0],
+                        dst_origin: [patch, patch, 0],
+                        size: [patch, patch, 1],
+                    }),
+                ],
+            },
+            &HashMap::from([
+                ((source_id, 1), VmBufferId(source_id)),
+                ((destination_id, 1), VmBufferId(destination_id)),
+            ]),
+        )
+        .expect("copy the float depth plane");
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    let bytes = transport.read_render_target_bytes(&destination).unwrap();
+    assert_eq!(bytes.len(), (EDGE * EDGE * 4) as usize);
+    for (index, cell) in bytes.chunks_exact(4).enumerate() {
+        let x = index as u32 % EDGE;
+        let y = index as u32 / EDGE;
+        let expected = if x >= patch && y >= patch { 0.25f32 } else { 0.75 };
+        assert_eq!(cell, expected.to_le_bytes(), "depth at ({x}, {y})");
+    }
+    eprintln!("c49copy verdict: depth_plane=exact untouched=exact");
 }

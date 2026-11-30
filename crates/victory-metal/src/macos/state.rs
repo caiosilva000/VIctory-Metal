@@ -464,6 +464,16 @@ pub(crate) const fn mtl_write_mask(write_mask: u8) -> usize {
         | ((mask & 0b1000) >> 3)
 }
 
+// MTLPixelFormat integer color formats. Normalized and floating-point
+// formats (including RGB10A2Unorm) keep their configured blend state.
+fn integer_color_format(format: usize) -> bool {
+    matches!(
+        format,
+        13 | 14 | 23 | 24 | 33 | 34 | 47 | 48 | 53 | 54 | 63 | 64 | 73 | 74
+            | 91 | 97 | 98 | 103 | 104 | 113 | 114 | 120 | 121 | 123 | 124
+    )
+}
+
 /// Applies one render target's blend state to an
 /// `MTLRenderPipelineColorAttachmentDescriptor`.
 ///
@@ -473,13 +483,14 @@ pub(crate) const fn mtl_write_mask(write_mask: u8) -> usize {
 /// descriptor under construction.
 pub(crate) unsafe fn apply_blend_attachment(
     attachment: objc::Id,
+    pixel_format: usize,
     state: &BlendAttachment,
 ) -> Result<(), MetalError> {
     // Translated fragment stages export only `[[color(0)]]`, so the exact
     // dual-source `MTLBlendFactorSource1*` factors would make Metal refuse the
     // pipeline. This is the one blend mapping every pipeline build uses.
     // SAFETY: the caller guarantees a live attachment descriptor.
-    unsafe { apply_blend_attachment_for(attachment, state, false) }
+    unsafe { apply_blend_attachment_for(attachment, pixel_format, state, false) }
 }
 
 /// [`apply_blend_attachment`] for a pipeline whose fragment stage may or may
@@ -492,6 +503,7 @@ pub(crate) unsafe fn apply_blend_attachment(
 /// factors.
 pub(crate) unsafe fn apply_blend_attachment_for(
     attachment: objc::Id,
+    pixel_format: usize,
     state: &BlendAttachment,
     dual_source_capable: bool,
 ) -> Result<(), MetalError> {
@@ -501,6 +513,18 @@ pub(crate) unsafe fn apply_blend_attachment_for(
         ));
     }
     let mask = mtl_write_mask(state.write_mask);
+    if integer_color_format(pixel_format) {
+        // Metal rejects blending on integer attachments. The write mask still
+        // controls which channels are stored.
+        unsafe {
+            objc::msg_send_void_u8(attachment, objc::sel(c"setBlendingEnabled:"), 0);
+            objc::msg_send_void_usize(attachment, objc::sel(c"setWriteMask:"), mask);
+        }
+        let mut effective = *state;
+        effective.enable = false;
+        crate::macos::render::state_trace::note_blend(&effective);
+        return Ok(());
+    }
     let source_rgb = blend_factor_for(state.src_color, dual_source_capable);
     let destination_rgb = blend_factor_for(state.dst_color, dual_source_capable);
     let source_alpha = blend_factor_for(state.src_alpha, dual_source_capable);
@@ -1120,5 +1144,23 @@ mod tests {
     #[test]
     fn wire_stencil_ref_is_a_byte() {
         assert_eq!(StencilRef { value: 255 }.value, 255);
+    }
+}
+
+#[cfg(test)]
+mod integer_color_tests {
+    use super::integer_color_format;
+
+    #[test]
+    fn integer_color_formats_have_no_blending() {
+        for format in [
+            13, 14, 23, 24, 33, 34, 47, 48, 53, 54, 63, 64, 73, 74, 91, 97, 98,
+            103, 104, 113, 114, 120, 121, 123, 124,
+        ] {
+            assert!(integer_color_format(format), "MTLPixelFormat {format}");
+        }
+        for format in [10, 12, 25, 30, 55, 70, 71, 72, 90, 105, 115, 125, 252] {
+            assert!(!integer_color_format(format), "MTLPixelFormat {format}");
+        }
     }
 }

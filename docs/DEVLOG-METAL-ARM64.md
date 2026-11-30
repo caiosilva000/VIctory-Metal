@@ -5376,3 +5376,59 @@ The honest summary is that this cycle removed a measured 99.5 % host
 misattribution and roughly halved translation, and did **not** break the
 watchdog: the frame is now Metal's compile tail, one lock and ~100 expensive
 compilations deep. That is the next lead, and it is named with numbers.
+
+## Cycle 49 — Indexed pipeline archives and late loading
+
+**ADR-195.** D3D12 render-target write masks still apply to integer attachments.
+The shared Metal blend mapping now disables blending for signed and unsigned
+integer color formats and keeps the write mask. Metal validation accepted
+render and mesh descriptors with an integer attachment and guest blending
+enabled.
+
+**ADR-196.** The previous recorder admitted fast descriptors and the loader
+attached the archive to every descriptor. A strict miss also left the archive
+attached for the fallback compile. The indexed version records successful
+Metal creations of at least 15 ms, timed after acquiring the compile lock.
+It skips fragment-less render and mesh descriptors, deduplicates by pipeline
+digest and descriptor variant, and limits the archive to 1,024 entries and
+less than 32 MiB. The sidecar covers only entries Metal accepted. Temporary
+files and atomic renames publish the pair. A content digest rejects mixed
+generations and unindexed archives. Unindexed requests bypass the Metal
+archive path. Indexed requests use only the strict miss option and detach
+before falling back. Both paths pass a null reflection output. The existing
+sharded registry already serializes and reuses identical content keys.
+
+**ADR-197.** A post-consent SIGBUS stopped the host in the texture allocation
+alias scan. The object census now indexes registration ordinals and allocation
+memberships by object pointer, so a lookup checks the two objects directly and
+preserves membership across multiple handles.
+
+**ADR-198.** A color-declaring graphics pipeline can run in a depth-only pass
+with a matching depth format and sample count. It selects a descriptor variant
+with color attachments disabled and the original fragment function retained.
+Graphics and mesh depth-only variants compile on first use, avoiding driver
+work during registration when the variant is never bound. Metal GPU readback
+confirmed the fragment's depth of 0.25 for both paths and 1.0 outside the draw.
+
+**ADR-199.** A copy from D32FloatS8 to D32Float stages the selected float
+depth plane through a transient Metal buffer. The two blits share an aligned
+row pitch and one command encoder. The path validates the source and
+destination boxes and requires single-sample textures. GPU readback verified
+the copied depth and the destination area outside the box.
+
+The cold retry wrote 34 entries totaling 7,554,320 bytes with zero archive
+add failures. An indexed warm run hit Compute, Render, and Mesh with zero
+strict misses. Its driver calls of at least 50 ms summed to 84.389 s across
+the run. Recording remains opt-in because consecutive warm runs did not
+establish an archive speedup or reach the 5 s compile-tail target.
+
+Two final runs used identical host, guest, and converter binaries with a
+2 GiB converter cache budget. They presented 2,440 and 2,437 frames without
+the 30 s watchdog firing. Driver calls of at least 50 ms summed to 14.508 s
+and 13.393 s across the runs. The first run ended with a clean host exit.
+The second returned exit 1 after the peer connection reset at cutoff.
+At frame 2,400 the full 3,840 × 2,160 readbacks contained two opaque colors
+with 11.1111% of pixels differing from the mode, and one uniform transparent
+blue color, respectively. Neither used the fallback clear. Rendered loading
+and 3D remain unverified. Late attachment and copy handles and rect-list
+draws without a bound position stream remain open.

@@ -1594,7 +1594,7 @@ impl GraphicsPipeline {
                         blend.attachments.first()
                     };
                     if let Some(entry) = entry {
-                        crate::macos::state::apply_blend_attachment(attachment, entry)?;
+                        crate::macos::state::apply_blend_attachment(attachment, format.mtl_pixel_format(), entry)?;
                     }
                 }
             }
