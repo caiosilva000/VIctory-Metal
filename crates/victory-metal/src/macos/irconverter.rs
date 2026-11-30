@@ -175,6 +175,9 @@ type FnIRObjectGetMetalLibBinary =
 type FnIRMetalLibGetBytecodeSize = unsafe extern "C" fn(*const IRMetalLibBinary) -> usize;
 type FnIRMetalLibGetBytecodeData = unsafe extern "C" fn(*const IRMetalLibBinary) -> *mut c_void;
 type FnIRErrorGetCode = unsafe extern "C" fn(*const IRError) -> u32;
+/// A human-readable reason for an `IRError` (e.g. "Wave size is not
+/// supported. Must be 32."). Returns null when there is none.
+type FnIRErrorGetPayload = unsafe extern "C" fn(*const IRError) -> *const c_char;
 type FnIRErrorDestroy = unsafe extern "C" fn(*mut IRError);
 /// Fills a caller-created reflection object for one shader stage.
 ///
@@ -229,12 +232,47 @@ struct Api {
     metallib_size: FnIRMetalLibGetBytecodeSize,
     metallib_data: FnIRMetalLibGetBytecodeData,
     err_code: FnIRErrorGetCode,
+    err_payload: Option<FnIRErrorGetPayload>,
     err_destroy: FnIRErrorDestroy,
     reflection_get: Option<FnIRObjectGetReflection>,
     reflection_create: Option<FnIRShaderReflectionCreate>,
     reflection_destroy: Option<FnIRShaderReflectionDestroy>,
     reflection_json: Option<FnIRShaderReflectionCopyJSONString>,
     reflection_free: Option<FnIRShaderReflectionFreeString>,
+}
+
+/// A bounded, single-line view of an `IRError` payload.
+///
+/// The payload names the converter's refusal class; control characters and
+/// runs of spaces would break a `key=value` log line, so they collapse. At
+/// most 512 characters are kept so one error stays finite.
+fn escape_error_payload(payload: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut out = String::with_capacity(payload.len().min(MAX_CHARS));
+    let mut last_space = false;
+    let mut truncated = false;
+    for (n, ch) in payload.chars().enumerate() {
+        if n == MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(mapped);
+            last_space = false;
+        }
+    }
+    let out = out.trim_end();
+    if truncated {
+        format!("{out}…")
+    } else {
+        out.to_string()
+    }
 }
 
 unsafe fn load_sym_opt<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
@@ -309,6 +347,7 @@ fn load_api(lib: DynLib) -> Result<Api, MetalError> {
             metallib_size: load_sym(h, c"IRMetalLibGetBytecodeSize")?,
             metallib_data: load_sym(h, c"IRMetalLibGetBytecodeData")?,
             err_code: load_sym(h, c"IRErrorGetCode")?,
+            err_payload: load_sym_opt(h, c"IRErrorGetPayload"),
             err_destroy: load_sym(h, c"IRErrorDestroy")?,
             reflection_get: load_sym_opt(h, c"IRObjectGetReflection"),
             reflection_create: load_sym_opt(h, c"IRShaderReflectionCreate"),
@@ -561,9 +600,24 @@ fn compile_to_binary<'a>(
     if air_raw.is_null() {
         // SAFETY: If non-null, `err_raw` is a valid `IRError` managed by `_err_guard`.
         let code = unsafe { err_raw.as_ref().map_or(0, |e| (api.err_code)(e)) };
-        return Err(MetalError::CompileFailed(format!(
-            "IRCompilerAllocCompileAndLink failed (IRError code {code})"
-        )));
+        let mut message = format!("IRCompilerAllocCompileAndLink failed (IRError code {code})");
+        // The payload names the class ("Wave size is not supported. Must be
+        // 32.", "UnsupportedInstruction: ..."), which the bare code hides.
+        // SAFETY: `err_raw` is a valid `IRError`; a non-null payload is a
+        // NUL-terminated string owned by the error, read before `_err_guard`.
+        if let Some(payload) = unsafe {
+            err_raw
+                .as_ref()
+                .and_then(|e| api.err_payload.map(|get| get(e)))
+                .filter(|p| !p.is_null())
+                .map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
+        }
+        .filter(|p| !p.is_empty())
+        {
+            message.push_str(": ");
+            message.push_str(&escape_error_payload(&payload));
+        }
+        return Err(MetalError::CompileFailed(message));
     }
     let air = Scoped {
         ptr: air_raw,
@@ -1284,6 +1338,22 @@ pub fn converter_library_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converter_error_payloads_are_bounded_and_one_line() {
+        assert_eq!(
+            escape_error_payload("Wave size is not supported.\nMust be 32."),
+            "Wave size is not supported. Must be 32."
+        );
+        assert_eq!(
+            escape_error_payload("Unsupported\tInstruction:\t  v_foo"),
+            "Unsupported Instruction: v_foo"
+        );
+        let long = "x".repeat(600);
+        let bounded = escape_error_payload(&long);
+        assert!(bounded.chars().count() <= 513, "{}", bounded.chars().count());
+        assert!(bounded.ends_with('…'));
+    }
 
     #[test]
     fn rejects_empty_and_oversized_dxil_before_loading_converter() {

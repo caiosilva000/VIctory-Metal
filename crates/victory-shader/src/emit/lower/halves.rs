@@ -343,6 +343,16 @@ impl Lower<'_> {
 /// Why a lane mask read as data stops in halves: it is written where the
 /// lanes of the group may not all be, as often, so no group barrier can pass
 /// it between the halves.
+///
+/// This is the one lane-mask shape whose guest semantic cannot be preserved on
+/// a 32-lane host. The console mask is one 64-bit number: bits 32..63 name
+/// console lanes 32..63, which run in the *other* host wave. Rebuilding it
+/// needs both halves' ballots and a group-wide exchange at a block every lane
+/// runs the same number of times. Where the read is inside a per-lane region
+/// (or a loop whose count differs between console waves) no such block exists,
+/// so a 32-bit truncation, or this half's ballot alone, would zero/change the
+/// high bits — and with them the guest's `s_bcnt1_i32_b64`, `s_ff1_i32_b64`,
+/// bit tests and every value computed from them.
 pub(super) const MASK_ACROSS: Why = "a lane mask read as data (wave64 on a 32-lane host)";
 
 /// The group-shared dwords a D3D12 compute program may declare, at most
@@ -1041,6 +1051,31 @@ mod lane_mask_tests {
                 }
             }
         }
+    }
+
+    /// The lane-mask-as-data note classifies exactly two shapes. The clean
+    /// lowering exists where both host halves reach the read the same number
+    /// of times: `ballot_across_halves` exchanges the two ballots and rebuilds
+    /// the console's 64 bits exactly. It does not exist for a read inside a
+    /// per-console-wave-divergent region, where no barrier can meet; there the
+    /// guest's bits 32..63 (console lanes 32..63, the other host wave) cannot
+    /// be recovered, so the note is kept and this test pins its classification.
+    #[test]
+    fn lane_mask_across_classification_is_pinned() {
+        assert_eq!(
+            MASK_ACROSS,
+            "a lane mask read as data (wave64 on a 32-lane host)"
+        );
+        assert_eq!(
+            outcome(&uniform_count_loop_reading_inside(), 64),
+            "translated",
+            "a read both halves reach the same number of times is lowered cleanly"
+        );
+        let refused = outcome(&per_wave_count_loop_reading_inside(), 128);
+        assert!(
+            refused.contains(MASK_ACROSS),
+            "a read inside a per-console-wave loop keeps the note: {refused}"
+        );
     }
 }
 

@@ -1038,6 +1038,62 @@ fn emit_pruned_shader(
     options: Options,
     keep: Option<&lower::KeptOutputs>,
 ) -> Result<TranslatedShader, ShaderError> {
+    // A wave64 compute program needs the console's 64 lanes for any cross-lane
+    // operation. On Apple's converter `WaveSize(64)` does not compile
+    // (`UnsupportedWaveSize`: "Wave size is not supported. Must be 32."), so a
+    // caller that has not declared the host's wave size must not get that
+    // declaration by default. Halves are exact on both 32- and 64-lane hosts
+    // (each console wave runs as two host waves, exchanging across them through
+    // group-shared memory), so try them first. Where a program reads across the
+    // halves, which only a whole 64-lane wave can do, fall back to the console's
+    // wave size: that is the caller's explicit 64-lane choice, unchanged.
+    if prefers_halves(input.native, options) {
+        let halved = Options {
+            host_wave32: true,
+            ..options
+        };
+        match emit_pruned_shader_with(input, halved, keep) {
+            Ok(translated) => return Ok(translated),
+            Err(err) if is_halves_refusal(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    emit_pruned_shader_with(input, options, keep)
+}
+
+/// Whether to try the 32-lane-halves lowering before the console's 64-lane one.
+///
+/// Only a wave64 compute stage can need `WaveSize(64)`, and only when the
+/// caller did not already choose halves (`host_wave32`) or say the host is
+/// believed to run 32-lane waves (`narrow_waves`, refused without
+/// `host_wave32`).
+fn prefers_halves(native: &NativeProgram, options: Options) -> bool {
+    native.stage == HwStage::Cs
+        && native.wave64
+        && !options.host_wave32
+        && !options.narrow_waves
+}
+
+/// Whether a halves lowering failed only because a value crosses the halves.
+///
+/// Those refusals are the `lower::halves` reasons ("... on a host of 32-lane
+/// waves", "... (wave64 on a 32-lane host)"). Any other error is a real
+/// translation failure and is reported as it is.
+fn is_halves_refusal(error: &ShaderError) -> bool {
+    match error {
+        ShaderError::Unsupported { what, .. } => {
+            what.contains("32-lane") || what.contains("halves")
+        }
+        _ => false,
+    }
+}
+
+/// The translation itself, after the halves preference above.
+fn emit_pruned_shader_with(
+    input: &EmitInput<'_>,
+    options: Options,
+    keep: Option<&lower::KeptOutputs>,
+) -> Result<TranslatedShader, ShaderError> {
     // ADR-025a: refuse an unsound host-width pair before any work, so no
     // path (translate, translate_linked, emit) reaches the lowering with it.
     // `lower_pruned` repeats the check for direct lowering.
