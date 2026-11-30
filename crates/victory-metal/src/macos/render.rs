@@ -1107,11 +1107,35 @@ pub(crate) struct TextureInfo {
     pub slices: u32,
 }
 
-/// Reads the geometry and format of a live `MTLTexture`.
-pub(crate) fn texture_info(raw: objc::Id) -> Result<TextureInfo, MetalError> {
+/// Geometry, raw pixel format and subresource counts of a live `MTLTexture`.
+///
+/// A copy or a blit only needs the shape of a texture and the pixel format
+/// Metal reports: it moves bytes and never interprets them. Keeping the raw
+/// `pixelFormat` here is what lets a block-compressed copy resolve without
+/// asking the render-attachment format table, which models only the formats a
+/// render pass may write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextureGeometry {
+    /// Level-0 width in texels (blocks for a block-compressed format).
+    pub width: u32,
+    /// Level-0 height in texels (blocks for a block-compressed format).
+    pub height: u32,
+    /// The raw `MTLPixelFormat` value the texture was created with.
+    pub mtl_format: usize,
+    /// Number of mip levels.
+    pub mip_levels: u32,
+    /// Number of array slices.
+    pub slices: u32,
+}
+
+/// Reads the geometry and raw pixel format of a live `MTLTexture`.
+///
+/// This never refuses a format: an unmodelled `MTLPixelFormat` is still a
+/// readable geometry, and a copy path must not gate on the attachment table.
+pub(crate) fn texture_geometry(raw: objc::Id) -> Result<TextureGeometry, MetalError> {
     // SAFETY: `raw` is a live `MTLTexture`; the accessors only read immutable
     // texture properties.
-    let (width, height, format, mip_levels, slices) = unsafe {
+    let (width, height, mtl_format, mip_levels, slices) = unsafe {
         (
             objc::msg_send_usize_0(raw, objc::sel(c"width")),
             objc::msg_send_usize_0(raw, objc::sel(c"height")),
@@ -1128,18 +1152,32 @@ pub(crate) fn texture_info(raw: objc::Id) -> Result<TextureInfo, MetalError> {
         .map_err(|_| MetalError::InternalError("texture mip count exceeds u32".to_string()))?;
     let slices = u32::try_from(slices)
         .map_err(|_| MetalError::InternalError("texture slice count exceeds u32".to_string()))?;
-    // A format this renderer does not model is refused by name; it is never
-    // approximated to a nearby format, because a wrong attachment format
-    // silently changes what the guest's shader writes.
-    let format = PixelFormat::from_mtl_pixel_format(format).ok_or(MetalError::NotSupported(
-        "texture format is unsupported for render attachments",
-    ))?;
-    Ok(TextureInfo {
+    Ok(TextureGeometry {
         width,
         height,
-        format,
+        mtl_format,
         mip_levels,
         slices,
+    })
+}
+
+/// Reads the geometry and attachment format of a live `MTLTexture`.
+///
+/// The render-pass path is deliberately fail-closed: a format this renderer
+/// does not model as an attachment is refused by name, because a wrong
+/// attachment format silently changes what the guest's shader writes. A copy
+/// must call [`texture_geometry`] instead.
+pub(crate) fn texture_info(raw: objc::Id) -> Result<TextureInfo, MetalError> {
+    let geometry = texture_geometry(raw)?;
+    let format = PixelFormat::from_mtl_pixel_format(geometry.mtl_format).ok_or(
+        MetalError::NotSupported("texture format is unsupported for render attachments"),
+    )?;
+    Ok(TextureInfo {
+        width: geometry.width,
+        height: geometry.height,
+        format,
+        mip_levels: geometry.mip_levels,
+        slices: geometry.slices,
     })
 }
 

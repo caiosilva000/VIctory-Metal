@@ -22,14 +22,14 @@ use crate::macos::msc::{self, MscUavDispatch};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::registry::{
     PipelineKey, PipelineRegistry, PipelineStage, RegistryError, StageLibrary, TextureDesc,
-    TextureRegistry, TextureSubresource, TextureViewKind,
+    TextureFormat, TextureRegistry, TextureSubresource, TextureViewKind,
 };
 use crate::macos::render::{
     GraphicsPipeline, IndexType, LoadAction, MTL_BARRIER_SCOPE_BUFFERS, MTL_BARRIER_SCOPE_TEXTURES,
     PixelFormat, PrimitiveType, RawColorAttachment, RawDepthAttachment, RenderAttachment,
     RenderEncoder, RenderPass, RenderTarget, RootDomain, ScissorRect as RenderScissorRect,
     SegmentKind, StoreAction, Viewport as RenderViewport, build_mrt_render_pass_descriptor,
-    plan_encoder_segments, texture_info,
+    plan_encoder_segments, texture_geometry, texture_info,
 };
 use crate::macos::residency::ResidencySet;
 use crate::macos::retire::{BackpressureBudget, RetireQueue};
@@ -6825,17 +6825,35 @@ fn resolve_buffer_range(
     ))
 }
 
-/// Resolves one texture handle and reads its geometry.
+/// Where a resolved texture handle was found, so a miss names the right map.
+#[derive(Clone, Copy)]
+enum TextureHandleSource {
+    /// The transport's own `textures` map (a registered render target).
+    Registered,
+    /// The ADR-013 texture registry behind `registry_textures`.
+    Registry,
+}
+
+impl TextureHandleSource {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Registered => "registered texture",
+            Self::Registry => "registry texture",
+        }
+    }
+}
+
+/// Resolves one texture handle to its live `MTLTexture`, naming a miss.
 ///
-/// A handle resolves through the legacy `textures` map first and then through
-/// the ADR-013 [`TextureRegistry`]; the two handle spaces are disjoint because
-/// both draw from [`DeviceState::alloc_id`].
-fn resolve_texture(
+/// This is the one handle-resolution path; the attachment caller then asks
+/// [`texture_info`] and a copy asks [`texture_geometry`], so the two can never
+/// disagree about which handle exists.
+fn resolve_texture_handle(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     allocation_id: u64,
     generation: u32,
-) -> Option<(objc::Id, crate::macos::render::TextureInfo)> {
+) -> Option<(objc::Id, TextureHandleSource)> {
     note_unknown_site("texture");
     if allocation_id == 0 || generation == 0 {
         note_attachment_miss(format_args!(
@@ -6853,18 +6871,7 @@ fn resolve_texture(
         return None;
     };
     if let Some(texture) = state.textures.get(&registered_id.0) {
-        match texture_info(texture.as_raw()) {
-            Ok(info) => return Some((texture.as_raw(), info)),
-            Err(error) => {
-                // SAFETY: a live `MTLTexture`; `pixelFormat` is immutable.
-                let mtl =
-                    unsafe { objc::msg_send_usize_0(texture.as_raw(), objc::sel(c"pixelFormat")) };
-                note_attachment_miss(format_args!(
-                    "registered texture has no readable geometry id={allocation_id:#x} mtl_format={mtl} error={error}"
-                ));
-                return None;
-            }
-        }
+        return Some((texture.as_raw(), TextureHandleSource::Registered));
     }
     let Some(raw) = resolve_registered_texture(state, registered_id.0) else {
         note_attachment_miss(format_args!(
@@ -6872,15 +6879,119 @@ fn resolve_texture(
         ));
         return None;
     };
+    Some((raw, TextureHandleSource::Registry))
+}
+
+/// The raw `MTLPixelFormat` value of a live texture, for a named refusal.
+fn raw_mtl_pixel_format(raw: objc::Id) -> usize {
+    // SAFETY: `raw` is a live `MTLTexture`; `pixelFormat` is immutable.
+    unsafe { objc::msg_send_usize_0(raw, objc::sel(c"pixelFormat")) }
+}
+
+/// The registry's name for a raw Metal pixel format.
+fn mtl_format_name(value: usize) -> &'static str {
+    TextureFormat::from_mtl_pixel_format(value).map_or("unmodelled", TextureFormat::name)
+}
+
+/// Resolves one texture handle and reads its attachment format.
+///
+/// The render-pass path is fail-closed: a format the renderer does not model
+/// as an attachment is refused by name.
+fn resolve_texture(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    allocation_id: u64,
+    generation: u32,
+) -> Option<(objc::Id, crate::macos::render::TextureInfo)> {
+    let (raw, source) = resolve_texture_handle(state, allocations, allocation_id, generation)?;
     match texture_info(raw) {
         Ok(info) => Some((raw, info)),
         Err(error) => {
             note_attachment_miss(format_args!(
-                "registry texture has no readable geometry id={allocation_id:#x} error={error}"
+                "{} has no readable geometry id={allocation_id:#x} mtl_format={} error={error}",
+                source.label(),
+                raw_mtl_pixel_format(raw),
             ));
             None
         }
     }
+}
+
+/// Resolves one texture handle and reads its raw copy geometry.
+///
+/// A copy is a blit: it needs extents, mip/slice counts and the pixel format
+/// Metal reports, never the render-attachment format enum. An unmodelled
+/// attachment format must not refuse a blit between two such textures.
+fn resolve_texture_geometry(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    allocation_id: u64,
+    generation: u32,
+) -> Option<(objc::Id, crate::macos::render::TextureGeometry)> {
+    let (raw, source) = resolve_texture_handle(state, allocations, allocation_id, generation)?;
+    match texture_geometry(raw) {
+        Ok(geometry) => Some((raw, geometry)),
+        Err(error) => {
+            note_attachment_miss(format_args!(
+                "{} has no readable geometry id={allocation_id:#x} mtl_format={} error={error}",
+                source.label(),
+                raw_mtl_pixel_format(raw),
+            ));
+            None
+        }
+    }
+}
+
+/// Whether one blit may copy `src` onto `dst`.
+///
+/// Metal's blit requires the same `MTLPixelFormat` on both ends, and this was
+/// measured rather than assumed: a copy between `BC1_RGBA_sRGB` and
+/// `BC1_RGBA` aborts under API validation ("sourceTexture pixelFormat must
+/// equal destinationTexture pixelFormat"), even though the registry pairs the
+/// two rows as one D3D12 sRGB/linear family. A copy therefore compares the raw
+/// pixel format, never the attachment enum: every BCn format and every sRGB
+/// variant copies to its own kind, and any other pair refuses by name.
+fn copy_formats_match(
+    src: &crate::macos::render::TextureGeometry,
+    dst: &crate::macos::render::TextureGeometry,
+) -> bool {
+    src.mtl_format == dst.mtl_format
+}
+
+/// Refuses a copy whose two ends are not one blit-compatible pixel format.
+fn check_copy_formats(
+    src: &crate::macos::render::TextureGeometry,
+    dst: &crate::macos::render::TextureGeometry,
+) -> Result<(), MetalError> {
+    if copy_formats_match(src, dst) {
+        return Ok(());
+    }
+    note_attachment_miss(format_args!(
+        "copy pixel formats do not match src_mtl={} src={} dst_mtl={} dst={}",
+        src.mtl_format,
+        mtl_format_name(src.mtl_format),
+        dst.mtl_format,
+        mtl_format_name(dst.mtl_format),
+    ));
+    Err(MetalError::InvalidArg(
+        "texture copy source and destination formats must match",
+    ))
+}
+
+/// Bytes in one row of `width` texels at `geometry`'s pixel format.
+///
+/// Block-compressed formats count whole 4x4 blocks; a block copy whose width
+/// is not a whole block is [`None`] and the caller refuses it by name. Depth
+/// planes, which the registry does not size, fall back to the render table's
+/// element size so a shadow-map upload keeps working.
+fn copy_row_bytes(geometry: &crate::macos::render::TextureGeometry, width: u32) -> Option<u64> {
+    if let Some(format) = TextureFormat::from_mtl_pixel_format(geometry.mtl_format)
+        && let Some(row_bytes) = format.row_bytes(width)
+    {
+        return Some(row_bytes);
+    }
+    PixelFormat::from_mtl_pixel_format(geometry.mtl_format)
+        .map(|format| u64::from(width) * u64::from(format.bytes_per_texel()))
 }
 
 /// ADR-069: resolves a texture handle without emitting an attachment diagnostic.
@@ -15482,26 +15593,21 @@ fn prepare_blit_segment(
                     )
                     .into());
                 }
-                let (src, src_info) = resolve_texture(
+                let (src, src_info) = resolve_texture_geometry(
                     state,
                     allocations,
                     copy.src_allocation_id,
                     copy.src_generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                let (dst, dst_info) = resolve_texture(
+                let (dst, dst_info) = resolve_texture_geometry(
                     state,
                     allocations,
                     copy.dst_allocation_id,
                     copy.dst_generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                if src_info.format != dst_info.format {
-                    return Err(MetalError::InvalidArg(
-                        "texture copy source and destination formats must match",
-                    )
-                    .into());
-                }
+                check_copy_formats(&src_info, &dst_info)?;
                 if u32::from(copy.src_mip) >= src_info.mip_levels
                     || u32::from(copy.src_slice) >= src_info.slices
                     || u32::from(copy.dst_mip) >= dst_info.mip_levels
@@ -15535,26 +15641,21 @@ fn prepare_blit_segment(
                 });
             }
             CommandV3::CopyTextureRegion(copy) => {
-                let (src, src_info) = resolve_texture(
+                let (src, src_info) = resolve_texture_geometry(
                     state,
                     allocations,
                     copy.src.allocation_id,
                     copy.src.generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                let (dst, dst_info) = resolve_texture(
+                let (dst, dst_info) = resolve_texture_geometry(
                     state,
                     allocations,
                     copy.dst.allocation_id,
                     copy.dst.generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                if src_info.format != dst_info.format {
-                    return Err(MetalError::InvalidArg(
-                        "texture copy source and destination formats must match",
-                    )
-                    .into());
-                }
+                check_copy_formats(&src_info, &dst_info)?;
                 let region = blit::TextureRegion {
                     source: blit::TextureSubresourceRef {
                         texture: src,
@@ -15588,7 +15689,7 @@ fn prepare_blit_segment(
             CommandV3::CopyBufferToTexture(copy) => {
                 let mip = u32::from(copy.mip_level);
                 let slice = u32::from(copy.slice);
-                let (texture, info) = resolve_texture(
+                let (texture, info) = resolve_texture_geometry(
                     state,
                     allocations,
                     copy.destination_allocation_id,
@@ -15621,9 +15722,14 @@ fn prepare_blit_segment(
                     )
                     .into());
                 }
-                let bpp = u64::from(info.format.bytes_per_texel());
+                let Some(destination_row_bytes) = copy_row_bytes(&info, copy.extent[0]) else {
+                    return Err(MetalError::InvalidArg(
+                        "buffer-to-texture copy row is not one whole texel or block",
+                    )
+                    .into());
+                };
                 let row_bytes = u64::from(copy.bytes_per_row);
-                if row_bytes < u64::from(copy.extent[0]) * bpp {
+                if row_bytes < destination_row_bytes {
                     return Err(MetalError::InvalidArg(
                         "copy source row pitch is smaller than one destination row",
                     )
@@ -15667,14 +15773,16 @@ fn prepare_blit_segment(
                 ));
             }
             CommandV3::ResolveSubresource(resolve) => {
-                let (src, _) = resolve_texture(
+                // A resolve is a blit too: the handle resolves by geometry and
+                // `validate_resolve` compares the raw pixel formats.
+                let (src, _) = resolve_texture_geometry(
                     state,
                     allocations,
                     resolve.src.allocation_id,
                     resolve.src.generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                let (dst, _) = resolve_texture(
+                let (dst, _) = resolve_texture_geometry(
                     state,
                     allocations,
                     resolve.dst.allocation_id,
@@ -15942,6 +16050,52 @@ impl DirectMetalTransport {
         state.textures.insert(id, retained);
         state.registry_textures.insert(id, id);
         Ok(())
+    }
+
+    /// Uploads raw texel blocks into a registry texture.
+    ///
+    /// Test seam for the copy proofs (`c40_bcn_copy_gpu`): it writes the same
+    /// bytes a guest upload would, through the registry's own blit, so a
+    /// texture-to-texture copy can be compared against known input. Production
+    /// uploads travel over `CommandV3::CopyBufferToTexture`.
+    #[doc(hidden)]
+    pub fn upload_registry_texture_region(
+        &self,
+        id: u64,
+        subresource: TextureSubresource,
+        bytes: &[u8],
+        bytes_per_row: usize,
+        origin: [u32; 3],
+        size: [u32; 3],
+    ) -> Result<(), MetalError> {
+        let state = self.lock_state()?;
+        let registry = state.texture_registry.as_ref().ok_or_else(|| {
+            MetalError::NotFound(format!("no texture registry holds handle {id:#x}"))
+        })?;
+        registry
+            .upload_texture_region(id, subresource, bytes, bytes_per_row, origin, size)
+            .map_err(registry_error)
+    }
+
+    /// Reads raw texel blocks back from a registry texture.
+    ///
+    /// Test seam for the copy proofs: the blit copies raw bytes and never
+    /// converts, so a BCn copy is compared block for block.
+    #[doc(hidden)]
+    pub fn read_registry_texture_region(
+        &self,
+        id: u64,
+        subresource: TextureSubresource,
+        origin: [u32; 3],
+        size: [u32; 3],
+    ) -> Result<crate::macos::registry::TextureRegionBytes, MetalError> {
+        let state = self.lock_state()?;
+        let registry = state.texture_registry.as_ref().ok_or_else(|| {
+            MetalError::NotFound(format!("no texture registry holds handle {id:#x}"))
+        })?;
+        registry
+            .read_texture_region(id, subresource, origin, size)
+            .map_err(registry_error)
     }
 
     /// Registers a distinct `MTLTexture` view object over `source_id`'s
@@ -21483,10 +21637,12 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
     use crate::macos::render::{GraphicsPipeline, RenderTarget};
     use crate::wire_v3::{
         BeginRenderPass, ColorAttachment, CommandV3, CopyBuffer, CopyTexture,
-        DepthStencilAttachment, DrawIndexedInstanced, DrawIndexedState, DrawInstanced, DrawState,
+        CopyTextureRegion, DepthStencilAttachment, DrawIndexedInstanced, DrawIndexedState,
+        DrawInstanced, DrawState,
         IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, Present, PrimitiveTopology,
-        RootConstantsV3, ScissorRect as WireScissor, StoreOp, SubmissionV3, VertexBuffer,
-        VertexBufferSet, Viewport as WireViewport,
+        RootConstantsV3, ScissorRect as WireScissor, StoreOp, SubmissionV3,
+        TextureSubresource as WireTextureSubresource, VertexBuffer, VertexBufferSet,
+        Viewport as WireViewport,
     };
 
     const V3_EDGE: u32 = 64;
@@ -22183,6 +22339,152 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             assert_eq!(reply.status, ReplyStatus::Ok, "{format:?}");
             assert_eq!(stats.blit_encoders, 1);
         }
+    }
+
+    /// Cycle 40: a copy is a blit, not an attachment.
+    ///
+    /// A BC1 and a BC7 source/destination pair resolve by the raw geometry and
+    /// pixel format Metal reports. At the base revision the copy path asked the
+    /// render-attachment format table, which does not model BCn, so this copy
+    /// was refused before the blit encoder existed.
+    #[test]
+    fn v3_copy_texture_region_accepts_bc1_and_bc7_geometry() {
+        use crate::macos::registry::{TextureDesc, TextureDimension, TextureFormat, TextureUsage};
+
+        let transport = DirectMetalTransport::new().unwrap();
+        for (sequence, format, source) in [
+            (1u32, TextureFormat::Bc1Rgba, 0x41u64),
+            (2, TextureFormat::Bc7Rgba, 0x43),
+            // The sRGB member of the same BC1 family copies to itself; Metal's
+            // blit refuses an sRGB/linear pair (measured under API validation).
+            (3, TextureFormat::Bc1RgbaSrgb, 0x45),
+        ] {
+            let destination = source + 1;
+            let desc = |format| TextureDesc {
+                width: 64,
+                height: 64,
+                depth: 1,
+                mip_levels: 1,
+                sample_count: 1,
+                array_layers: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUsage::sampled(),
+                label: None,
+            };
+            transport
+                .register_registry_texture(source, desc(format))
+                .unwrap();
+            transport
+                .register_registry_texture(destination, desc(format))
+                .unwrap();
+            let subresource = |allocation_id| WireTextureSubresource {
+                allocation_id,
+                generation: 1,
+                mip_level: 0,
+                slice: 0,
+            };
+            let submission = SubmissionV3 {
+                sequence,
+                list: None,
+                commands: vec![CommandV3::CopyTextureRegion(CopyTextureRegion {
+                    src: subresource(source),
+                    dst: subresource(destination),
+                    src_origin: [0, 0, 0],
+                    dst_origin: [0, 0, 0],
+                    size: [64, 64, 1],
+                })],
+            };
+            let allocations = HashMap::from([
+                ((source, 1), VmBufferId(source)),
+                ((destination, 1), VmBufferId(destination)),
+            ]);
+            let (reply, stats) =
+                transport.submit_v3_with_stats(&submission, &allocations).unwrap();
+            eprintln!(
+                "c40unit verdict: format={} mtl={} status={:?} blit_encoders={}",
+                format.name(),
+                format.mtl_pixel_format(),
+                reply.status,
+                stats.blit_encoders
+            );
+            assert_eq!(reply.status, ReplyStatus::Ok, "{}", format.name());
+            assert_eq!(stats.blit_encoders, 1, "{}", format.name());
+        }
+    }
+
+    /// A copy's format rule is raw Metal pixel-format equality, so every BCn
+    /// format and every sRGB variant copies to its own kind and a genuinely
+    /// mismatched pair still refuses with the same named message.
+    #[test]
+    fn a_copy_refuses_a_mismatched_pixel_format_by_name() {
+        use super::{check_copy_formats, copy_formats_match};
+        use crate::macos::render::TextureGeometry;
+
+        let geometry = |mtl_format| TextureGeometry {
+            width: 4,
+            height: 4,
+            mtl_format,
+            mip_levels: 1,
+            slices: 1,
+        };
+        // BC1..BC7 and their sRGB variants all copy to their own kind.
+        for mtl in [130usize, 131, 132, 133, 134, 135, 140, 141, 142, 143, 151, 152, 153] {
+            assert!(copy_formats_match(&geometry(mtl), &geometry(mtl)), "mtl {mtl}");
+        }
+        assert!(!copy_formats_match(&geometry(130), &geometry(152)), "BC1 vs BC7");
+        assert!(
+            !copy_formats_match(&geometry(130), &geometry(131)),
+            "Metal's blit refuses the sRGB cast"
+        );
+        assert!(!copy_formats_match(&geometry(130), &geometry(70)), "BC1 vs RGBA8");
+        let error =
+            check_copy_formats(&geometry(130), &geometry(152)).expect_err("a mismatch refuses");
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: texture copy source and destination formats must match"
+        );
+    }
+
+    /// The render-pass path stays fail-closed: a BC1 texture named as a colour
+    /// attachment is refused by name, so the copy fix never widened what a
+    /// render pass may write.
+    #[test]
+    fn an_unmodelled_attachment_format_still_refuses_a_render_pass() {
+        use crate::macos::registry::{TextureDesc, TextureDimension, TextureFormat, TextureUsage};
+
+        let transport = DirectMetalTransport::new().unwrap();
+        transport
+            .register_registry_texture(
+                0x51,
+                TextureDesc {
+                    width: 64,
+                    height: 64,
+                    depth: 1,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    array_layers: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Bc1Rgba,
+                    usage: TextureUsage::sampled(),
+                    label: None,
+                },
+            )
+            .unwrap();
+        let submission = SubmissionV3 {
+            sequence: 1,
+            list: None,
+            commands: vec![
+                CommandV3::BeginRenderPass(BeginRenderPass {
+                    colors: vec![v3_color_attachment(0x51, LoadOp::Clear)],
+                    depth_stencil: None,
+                }),
+                CommandV3::EndRenderPass,
+            ],
+        };
+        let allocations = HashMap::from([((0x51, 1), VmBufferId(0x51))]);
+        let reply = transport.submit_v3(&submission, &allocations).unwrap();
+        assert_eq!(reply.status, ReplyStatus::UnknownHandle);
     }
 
     #[test]

@@ -150,7 +150,7 @@ use victory_metal::wire_v3::{
     OP_COPY_TEXTURE, OP_COPY_TEXTURE_REGION, OP_DESCRIPTOR_TABLE, OP_DISPATCH_3D, OP_DISPATCH_MESH,
     OP_DRAW_INDEXED_INSTANCED, OP_EXECUTE_INDIRECT_DISPATCH, OP_EXECUTE_INDIRECT_DISPATCH_MESH,
     OP_EXECUTE_INDIRECT_DRAW,
-    OP_EXECUTE_INDIRECT_DRAW_INDEXED, OP_PRESENT, OP_RESOURCE_BARRIER,
+    OP_EXECUTE_INDIRECT_DRAW_INDEXED, OP_PRESENT, OP_RESOLVE_SUBRESOURCE, OP_RESOURCE_BARRIER,
     OP_ROOT_CONSTANTS, OP_SET_BLEND_FACTOR, OP_SET_INDEX_BUFFER, OP_SET_PRIMITIVE_TOPOLOGY,
     OP_SET_ROOT_BUFFER_VIEW,
     OP_SET_SCISSOR, OP_SET_VIEWPORT, OP_SET_VERTEX_BUFFERS,
@@ -4118,6 +4118,110 @@ impl MetalProducer {
 
     // ------------------------------------------------------ copies/barriers
 
+    /// The kind 8 registrations one copy needs before its command is pushed.
+    ///
+    /// A texture that is only ever copied is registered by no other path:
+    /// creation registers GPU-write targets only, and the first table bind and
+    /// the first RTV/DSV bind never happen. The guest therefore registers the
+    /// copy's textures here, through the same `TextureTableRegistration` the
+    /// table and attachment paths send (no second transport, no new request
+    /// shape).
+    ///
+    /// `lookup` resolves one guest memory base to its live title texture.
+    /// `None` is a copy that names an address no title texture starts at: a
+    /// named, counted refusal, never a silent skip.
+    #[cfg(any(windows, test))]
+    fn copy_registration_plan<F>(
+        opcode: u16,
+        textures: &[(&'static str, ResourceId)],
+        mut lookup: F,
+    ) -> Result<Vec<crate::resource::TextureTableRegistration>, ProducerError>
+    where
+        F: FnMut(u64) -> Option<Result<crate::resource::TextureTableRegistration, &'static str>>,
+    {
+        let mut plan = Vec::with_capacity(textures.len());
+        for &(role, resource) in textures {
+            match lookup(resource.allocation_id) {
+                Some(Ok(registration)) => plan.push(registration),
+                Some(Err(reason)) => {
+                    tracing::warn!(
+                        role,
+                        handle = format_args!("{:#x}", resource.allocation_id),
+                        reason,
+                        "a copied texture cannot be registered"
+                    );
+                    return Err(ProducerError::unsupported_opcode(reason, opcode));
+                }
+                None => {
+                    tracing::warn!(
+                        role,
+                        handle = format_args!("{:#x}", resource.allocation_id),
+                        "a copied texture is not a live title texture"
+                    );
+                    return Err(ProducerError::unregistered(
+                        "copy: a copied texture is not a live title texture",
+                    ));
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Sends the kind 8 registrations a copy's textures need.
+    ///
+    /// On the Win64 guest the descriptor is looked up in title memory; a macOS
+    /// build has no title memory and no host session, so it sends nothing and
+    /// the harness submissions name textures it already registered.
+    #[cfg(windows)]
+    fn register_copy_textures(
+        opcode: u16,
+        textures: &[(&'static str, ResourceId)],
+    ) -> Result<(), ProducerError> {
+        let plan = Self::copy_registration_plan(
+            opcode,
+            textures,
+            crate::resource::texture_copy_registration,
+        )?;
+        for registration in plan {
+            let outcome = registration.send();
+            let accepted = matches!(outcome, Ok((true, _)));
+            crate::native_metal::queue::note_copy_texture_registration(accepted);
+            match outcome {
+                Ok((true, _)) => {}
+                Ok((false, reason)) => {
+                    tracing::warn!(
+                        handle = format_args!("{:#x}", registration.handle),
+                        reason = reason.as_deref().unwrap_or("the host named no reason"),
+                        "the host refused a copied texture registration"
+                    );
+                    return Err(ProducerError::unregistered(
+                        "copy: the host refused a copied texture registration",
+                    ));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        handle = format_args!("{:#x}", registration.handle),
+                        %error,
+                        "a copied texture registration failed"
+                    );
+                    return Err(ProducerError::unregistered(
+                        "copy: a copied texture registration failed",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The macOS/no-title-memory arm of [`Self::register_copy_textures`].
+    #[cfg(not(windows))]
+    fn register_copy_textures(
+        _opcode: u16,
+        _textures: &[(&'static str, ResourceId)],
+    ) -> Result<(), ProducerError> {
+        Ok(())
+    }
+
     /// `CopyBufferRegion`.
     pub fn copy_buffer(
         &mut self,
@@ -4178,6 +4282,10 @@ impl MetalProducer {
         }
         self.flush_pending_clears()?;
         self.close_pass()?;
+        Self::register_copy_textures(
+            OP_COPY_TEXTURE,
+            &[("source", src), ("destination", dst)],
+        )?;
         self.push(CommandV3::CopyTexture(CopyTexture {
             src_allocation_id: src.allocation_id,
             src_generation: src.generation,
@@ -4210,7 +4318,7 @@ impl MetalProducer {
         origin: [u32; 3],
     ) -> Result<(), ProducerError> {
         ResourceId::new(source.allocation_id, source.generation)?;
-        ResourceId::new(destination.allocation_id, destination.generation)?;
+        let destination_id = ResourceId::new(destination.allocation_id, destination.generation)?;
         if extent.iter().any(|&extent| extent == 0) {
             return Err(ProducerError::unsupported_opcode(
                 "CopyTextureRegion: empty buffer-upload box",
@@ -4236,6 +4344,12 @@ impl MetalProducer {
             ));
         }
         self.close_pass()?;
+        // The destination is a texture the copy may be the only use of; the
+        // source is a registered buffer range and needs no kind 8 request.
+        Self::register_copy_textures(
+            OP_COPY_BUFFER_TO_TEXTURE,
+            &[("destination", destination_id)],
+        )?;
         self.push(CommandV3::CopyBufferToTexture(CopyBufferToTexture {
             allocation_id: source.allocation_id,
             generation: source.generation,
@@ -4265,8 +4379,8 @@ impl MetalProducer {
         dst_origin: [u32; 3],
         size: [u32; 3],
     ) -> Result<(), ProducerError> {
-        ResourceId::new(src.allocation_id, src.generation)?;
-        ResourceId::new(dst.allocation_id, dst.generation)?;
+        let src_id = ResourceId::new(src.allocation_id, src.generation)?;
+        let dst_id = ResourceId::new(dst.allocation_id, dst.generation)?;
         if size.iter().any(|&extent| extent == 0) {
             return Err(ProducerError::unsupported_opcode(
                 "CopyTextureRegion: empty extent",
@@ -4275,6 +4389,10 @@ impl MetalProducer {
         }
         self.flush_pending_clears()?;
         self.close_pass()?;
+        Self::register_copy_textures(
+            OP_COPY_TEXTURE_REGION,
+            &[("source", src_id), ("destination", dst_id)],
+        )?;
         self.push(CommandV3::CopyTextureRegion(WireCopyTextureRegion {
             src,
             dst,
@@ -4291,10 +4409,14 @@ impl MetalProducer {
         src: TextureSubresource,
         dst: TextureSubresource,
     ) -> Result<(), ProducerError> {
-        ResourceId::new(src.allocation_id, src.generation)?;
-        ResourceId::new(dst.allocation_id, dst.generation)?;
+        let src_id = ResourceId::new(src.allocation_id, src.generation)?;
+        let dst_id = ResourceId::new(dst.allocation_id, dst.generation)?;
         self.flush_pending_clears()?;
         self.close_pass()?;
+        Self::register_copy_textures(
+            OP_RESOLVE_SUBRESOURCE,
+            &[("source", src_id), ("destination", dst_id)],
+        )?;
         self.push(CommandV3::ResolveSubresource(WireResolveSubresource {
             src,
             dst,
@@ -5374,6 +5496,79 @@ mod tests {
 
     fn resource(allocation_id: u64) -> ResourceId {
         ResourceId::new(allocation_id, 1).expect("test resource identity")
+    }
+
+    /// A kind 8 request as the table path would decode it for a BC1 texture.
+    fn copy_registration(handle: u64) -> crate::resource::TextureTableRegistration {
+        crate::resource::TextureTableRegistration {
+            handle,
+            dimension: 3,
+            format: 70,
+            usage: 0,
+            sample_count: 1,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+        }
+    }
+
+    /// Cycle 40: a copy registers both of its textures, in copy order, before
+    /// the command exists.
+    #[test]
+    fn a_copy_plan_registers_both_textures_before_the_copy() {
+        let mut asked = Vec::new();
+        let plan = MetalProducer::copy_registration_plan(
+            OP_COPY_TEXTURE_REGION,
+            &[
+                ("source", resource(0x4000)),
+                ("destination", resource(0x5000)),
+            ],
+            |base| {
+                asked.push(base);
+                Some(Ok(copy_registration(base)))
+            },
+        )
+        .expect("both textures register");
+        assert_eq!(asked, vec![0x4000, 0x5000]);
+        assert_eq!(
+            plan.iter().map(|request| request.handle).collect::<Vec<_>>(),
+            vec![0x4000, 0x5000]
+        );
+        assert!(plan.iter().all(|request| request.format == 70 && request.usage == 0));
+    }
+
+    /// A copy handle no live title texture starts at is a named refusal, not a
+    /// skip: pushing the command would only make the host answer UnknownHandle.
+    #[test]
+    fn a_copy_plan_refuses_a_handle_no_live_texture_starts_at() {
+        let error = MetalProducer::copy_registration_plan(
+            OP_COPY_TEXTURE_REGION,
+            &[("source", resource(0x4000))],
+            |_| None,
+        )
+        .expect_err("a handle with no title texture refuses");
+        assert!(matches!(error, ProducerError::Unregistered { .. }), "{error:?}");
+    }
+
+    /// A descriptor kind 8 cannot express refuses under its opcode, with the
+    /// decode's own reason.
+    #[test]
+    fn a_copy_plan_names_a_shape_kind_eight_cannot_express() {
+        let error = MetalProducer::copy_registration_plan(
+            OP_COPY_TEXTURE,
+            &[("source", resource(0x4000))],
+            |_| Some(Err("a texture format with no host code")),
+        )
+        .expect_err("an unrepresentable format refuses");
+        match error {
+            ProducerError::Unsupported { opcode, operation } => {
+                assert_eq!(opcode, Some(OP_COPY_TEXTURE));
+                assert_eq!(operation, "a texture format with no host code");
+            }
+            other => panic!("expected an unsupported refusal, got {other:?}"),
+        }
     }
 
     fn targets() -> (Vec<RenderTarget>, Option<DepthTarget>) {

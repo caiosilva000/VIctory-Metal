@@ -3183,6 +3183,7 @@ fn settle_native_texture_registration(
 /// Parameters for registering a texture at its first table bind or attachment
 /// bind.
 #[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextureTableRegistration {
     /// Guest memory base, the kind 8 handle.
     pub handle: u64,
@@ -3279,6 +3280,36 @@ pub(crate) fn texture_attachment_registration(
     }
     let (base, desc) = texture_memory(this)?;
     Some(registration_from_desc(base as u64, &desc, usage))
+}
+
+/// The kind 8 registration a texture needs at its first copy.
+///
+/// A texture that is only ever copied is named by no other registration path:
+/// creation registers only GPU-write targets ([`native_texture_registration`]),
+/// and the first table bind and the first RTV/DSV bind never happen. The copy's
+/// handle is the texture's guest memory base, exactly the identity
+/// [`TextureTableRegistration`] carries, so this resolves the live title texture
+/// at `base` and decodes the same request the table and attachment paths use.
+///
+/// The request carries the sampled usage code: a blit needs no render-target
+/// or storage bit, and a later table or attachment bind widens the host
+/// texture's usage.
+/// `None` means no live texture starts at `base` (a buffer, or stale memory),
+/// which the caller refuses by name; an `Err` is a shape kind 8 cannot express.
+#[cfg(windows)]
+pub(crate) fn texture_copy_registration(
+    base: u64,
+) -> Option<Result<TextureTableRegistration, &'static str>> {
+    if base == 0 {
+        return Some(Err("a copy names no texture memory"));
+    }
+    let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+    // The map holds every live host texture's resource pointer, so a match is
+    // a live object: its entry is removed when the resource drops.
+    let at = *map.get(&base)?.first()?;
+    let resource: This = at as This;
+    let (_, desc) = texture_memory(resource)?;
+    Some(registration_from_desc(base, &desc, 0))
 }
 
 /// The kind 8 parameters for a texture of `desc` at guest `handle`.
