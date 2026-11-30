@@ -745,10 +745,10 @@ struct Pipeline {
     #[cfg(windows)]
     host: Arc<make::Pending>,
     /// The native host pipeline this PSO registered, or the explicit refusal,
-    /// decided on first use. Present on every target: creation always hands
+    /// set by background registration or first bind. Creation always hands
     /// out a non-null object, and a refusal is this state, never a null
     /// object or a host id that was not registered.
-    native: std::sync::Mutex<Registration>,
+    native: Arc<std::sync::Mutex<Registration>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -813,7 +813,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// logs it once and remembers the refusal).
 #[cfg(windows)]
 fn native_stages(
-    this: This,
+    source_shaders: &[Arc<Shader>],
 ) -> Result<
     (
         Vec<crate::native_metal::pso::StageProgram>,
@@ -822,11 +822,7 @@ fn native_stages(
     crate::native_metal::pso::PipelineError,
 > {
     use crate::native_metal::pso::{self, PipelineStage};
-    if this.is_null() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let shaders: Vec<&Arc<Shader>> = pipeline(this)
-        .shaders
+    let shaders: Vec<&Arc<Shader>> = source_shaders
         .iter()
         .filter(|shader| PipelineStage::from_name(shader.stage).is_some())
         .collect();
@@ -1027,7 +1023,7 @@ pub(crate) fn stage_names(this: This) -> Vec<&'static str> {
     pipeline(this).shaders.iter().map(|shader| shader.stage).collect()
 }
 
-/// The native host pipeline id of `this`, registering it on first use.
+/// The native host pipeline id of `this`, joining or starting registration.
 ///
 /// The registration is done once per title pipeline and its result is kept on
 /// the pipeline: a success is the id every `SetComputePipeline`/`Dispatch`
@@ -1049,13 +1045,38 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
         ));
     }
     let p = pipeline(this);
-    let mut registration = p.native.lock().unwrap_or_else(|e| e.into_inner());
+    register_native(&p.native, &p.host, &p.shaders)
+}
+
+#[cfg(windows)]
+fn register_native(
+    native: &std::sync::Mutex<Registration>,
+    host: &make::Pending,
+    shaders: &[Arc<Shader>],
+) -> Result<NativePipeline, Refusal> {
+    register_once(native, |registration| register_native_inner(registration, host, shaders))
+}
+
+#[cfg(any(windows, test))]
+fn register_once(
+    native: &std::sync::Mutex<Registration>,
+    register: impl FnOnce(&mut Registration) -> Result<NativePipeline, Refusal>,
+) -> Result<NativePipeline, Refusal> {
+    let mut registration = native.lock().unwrap_or_else(|e| e.into_inner());
     match &*registration {
-        Registration::Ready(known) => return Ok(known.clone()),
-        Registration::Refused(refusal) => return Err(refusal.clone()),
-        Registration::Unasked => {}
+        Registration::Ready(known) => Ok(known.clone()),
+        Registration::Refused(refusal) => Err(refusal.clone()),
+        Registration::Unasked => register(&mut registration),
     }
-    let all = stage_names(this);
+}
+
+#[cfg(windows)]
+fn register_native_inner(
+    registration: &mut Registration,
+    host: &make::Pending,
+    shaders: &[Arc<Shader>],
+) -> Result<NativePipeline, Refusal> {
+    let all: Vec<_> = shaders.iter().map(|shader| shader.stage).collect();
     let kind = crate::native_metal::pso::attempt_kind_of_names(&all);
     let unsupported: Vec<&str> = all
         .iter()
@@ -1083,7 +1104,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
     // Each program carries a complete DXBC container: the raw one when it
     // already holds a real DXIL module, otherwise the locally translated one
     // (never a console container whose DXIL is a 4-byte placeholder).
-    let (programs, translations) = match native_stages(this) {
+    let (programs, translations) = match native_stages(shaders) {
         Ok(stages) => stages,
         Err(error) => {
             let refusal = Refusal::new(
@@ -1093,7 +1114,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
             );
             registration.refuse(refusal.clone());
             crate::native_metal::telemetry::note_registration_failure();
-            tracing::warn!(pipeline = ?this, %error, "native pipeline stage selection failed");
+            tracing::warn!( %error, "native pipeline stage selection failed");
             return Err(refusal);
         }
     };
@@ -1115,7 +1136,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
     let mesh = programs
         .iter()
         .any(|program| program.stage == PipelineStage::Mesh);
-    let state_blob = match p.host.graphics.as_deref() {
+    let state_blob = match host.graphics.as_deref() {
         Some(graphics) => match graphics.pipeline_state(pixel_entry, object_entry, mesh) {
             Ok(mut state) => {
                 // ADR-061: carry the guest's own input layout (slots,
@@ -1131,7 +1152,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
                         }
                         Ok(None) => {}
                         Err(error) => tracing::warn!(
-                            pipeline = ?this,
+
                             %error,
                             "guest vertex layout omitted; the host will fall back to the shader signature"
                         ),
@@ -1143,8 +1164,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
                 // translation this registration already made, never from a
                 // second one.
                 if !mesh
-                    && let Some(vertex) = p
-                        .shaders
+                    && let Some(vertex) = shaders
                         .iter()
                         .find(|shader| shader.stage == "vertex")
                     && let Some(translated) = vertex.translated()
@@ -1166,7 +1186,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
                 registration.refuse(refusal.clone());
                 crate::native_metal::telemetry::note_registration_failure();
                 tracing::warn!(
-                    pipeline = ?this,
+
                     error = refusal.reason(),
                     "native pipeline registration failed"
                 );
@@ -1277,7 +1297,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
             registration.refuse(refusal.clone());
             crate::native_metal::telemetry::note_registration_failure();
             tracing::warn!(
-                pipeline = ?this,
+
                 error = refusal.reason(),
                 "native pipeline root-layout witness failed"
             );
@@ -1321,7 +1341,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
             }
             crate::native_metal::telemetry::note_pso_registered();
             tracing::info!(
-                pipeline = ?this,
+
                 id,
                 warm = serving.warm,
                 "native pipeline registered"
@@ -1342,13 +1362,40 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
             registration.refuse_counted(refusal.clone());
             crate::native_metal::telemetry::note_registration_failure();
             tracing::warn!(
-                pipeline = ?this,
+
                 error = refusal.reason(),
                 "native pipeline registration failed"
             );
             Err(refusal)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn first_bind_joins_background_native_registration() {
+    let state = std::sync::Mutex::new(Registration::Unasked);
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let state = &state;
+        let background = scope.spawn(move || {
+            register_once(state, |registration| {
+                entered.send(()).unwrap();
+                resume.recv().unwrap();
+                let pipeline = NativePipeline { id: 44, user_data: Arc::from([]) };
+                registration.register(pipeline.clone());
+                Ok(pipeline)
+            }).unwrap().id
+        });
+        ready.recv().unwrap();
+        assert!(state.try_lock().is_err());
+        let first_bind = scope.spawn(|| {
+            register_once(state, |_| panic!("duplicate registration")).unwrap().id
+        });
+        release.send(()).unwrap();
+        assert_eq!(first_bind.join().unwrap(), background.join().unwrap());
+    });
 }
 
 /// Host pipelines queued and not made yet.
@@ -1469,6 +1516,39 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
         .then(|| std::ptr::slice_from_raw_parts(code.code, code.size))
 }
 
+/// Queue owned PSO inputs so COM release can proceed independently. First
+/// bind can claim queued work directly or join an in-flight registration.
+#[cfg(windows)]
+fn prewarm_native(pipeline: &Pipeline) {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    type Job = (Arc<Mutex<Registration>>, Arc<make::Pending>, Vec<Arc<Shader>>);
+    static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(512);
+        let rx = Arc::new(Mutex::new(rx));
+        for index in 0..3 {
+            let rx = Arc::clone(&rx);
+            if let Err(error) = std::thread::Builder::new()
+                .name(format!("native-psos-{index}"))
+                .spawn(move || loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((native, host, shaders)) = job else { break };
+                    let _ = register_native(&native, &host, &shaders);
+                })
+            {
+                tracing::warn!(%error, "could not start native pipeline worker");
+            }
+        }
+        tx
+    });
+    // A full queue preserves creation latency. First bind handles overflow.
+    let _ = queue.try_send((
+        Arc::clone(&pipeline.native),
+        Arc::clone(&pipeline.host),
+        pipeline.shaders.clone(),
+    ));
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
@@ -1490,10 +1570,14 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
-        native: std::sync::Mutex::new(Registration::Unasked),
+        native: Arc::new(std::sync::Mutex::new(Registration::Unasked)),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
+    #[cfg(windows)]
+    if crate::native_metal::client::live_pipeline_session().is_some() {
+        prewarm_native(&pipeline);
+    }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 

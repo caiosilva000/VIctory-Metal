@@ -1079,6 +1079,10 @@ fn converted_vertex_descriptor_pso_links_and_draws_exact_pixels() {
 #[test]
 #[ignore = "GPU hardware proof; run with --ignored --test-threads=1"]
 fn compute_content_pso_abi_runs_exact_value() {
+    use victory_metal::macos::bindings::DescriptorTableKind;
+    use victory_metal::root_arguments::{PlanArgumentKind, RootParameterPlan, RootPlanEntry};
+    use victory_metal::wire_v3::{DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3};
+
     const THREADS: u32 = 64;
     let dir = TempDir::new("submit-v3-bindings-compute");
     let Some(metallib) = compile_metallib(dir.path(), "compute", COMPUTE_MSL) else {
@@ -1104,6 +1108,12 @@ fn compute_content_pso_abi_runs_exact_value() {
                 size: 8,
                 register: 0,
                 space: 1,
+            },
+            RootParameterSpec {
+                kind: RootParameterKind::DescriptorTable(DescriptorTableKind::Sampler),
+                size: 8,
+                register: 1,
+                space: victory_shader::emit::SAMPLER_SPACE,
             },
         ],
     )
@@ -1132,7 +1142,7 @@ fn compute_content_pso_abi_runs_exact_value() {
     let mut snapshot = HashMap::new();
     snapshot.insert((1u64, 1u32), out_id);
 
-    let submission = SubmissionV3 {
+    let mut submission = SubmissionV3 {
         sequence: 102,
         list: None,
         commands: vec![
@@ -1175,6 +1185,38 @@ fn compute_content_pso_abi_runs_exact_value() {
         let actual = unsafe { *output.ptr.cast::<u32>().add(index) };
         assert_eq!(actual, 7 + index as u32, "compute dword {index}");
     }
+
+    submission.sequence += 1;
+    submission.commands[1] = CommandV3::SetRootConstants(RootConstantsV3 {
+        slot: 0,
+        bytes: float4_bytes([13.0, 0.0, 0.0, 0.0]),
+    });
+    submission.commands.insert(3, CommandV3::SetDescriptorTable(DescriptorTableV3 {
+        set: 9,
+        base_register: 0,
+        kind: DescriptorKind::Srv,
+        bindings: vec![DescriptorTableEntryV3::Texture(0x2000)],
+    }));
+    let plan = RootParameterPlan::from_entries(vec![RootPlanEntry {
+        root_parameter: 9,
+        space: 0,
+        kind: PlanArgumentKind::DescriptorTable,
+        register: 9,
+        offset: 0,
+        size: 1,
+    }]).unwrap();
+    let (reply, stats) = transport.submit_v3_with_stats_and_plan(&submission, &snapshot, Some(&plan))
+        .expect("an undeclared compute table selection must be inert");
+    assert_eq!(reply.status, victory_metal::wire::ReplyStatus::Ok);
+    assert_eq!(stats.compute_encoders, 1);
+    assert_eq!(transport.descriptor_table_inert_acceptance_count(), 1);
+    assert_eq!(transport.descriptor_table_stale_refusal_count(), 0);
+    transport.wait_for_gpu().unwrap();
+    for index in 0..THREADS as usize {
+        // SAFETY: the shared page remains alive through GPU completion.
+        assert_eq!(unsafe { *output.ptr.cast::<u32>().add(index) }, 13 + index as u32);
+    }
+    eprintln!("c44 compute proof: stale_selection=inert dispatch_dwords=exact");
 
     transport
         .unregister_buffer(out_id)

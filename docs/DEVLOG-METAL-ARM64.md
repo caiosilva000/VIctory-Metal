@@ -4873,3 +4873,58 @@ The preboot gate passed both runs. The Metal library ran 798 passing tests,
 the shader suites 332, and the GPU library 585. The existing ignored tests
 kept their recorded status. Both GPU locks were free, and the host, guest,
 input driver and temporary boot directories had cleared at exit.
+
+## Cycle 44 — Native pipeline preparation before first bind
+
+- **ADR-173** starts native PSO registration at creation once a live Wire v3
+  session exists. Three background workers share a bounded queue and up to
+  three authenticated pipeline connections. A first bind can claim queued work
+  or wait for that PSO's in-flight result. The host compiles Metal PSOs outside
+  its device-state lock and publishes the resulting handle and ABI together.
+- **ADR-174** fingerprints the worker and converter inputs in the existing
+  metallib cache key. Cache reads verify the reflection checksum against the
+  metallib digest. Atomic publication keeps concurrent readers from seeing
+  partial files. The host reports disk cache hits and misses separately and used
+  eight converter workers on the M4 Max. Win64 forwards translation directly
+  to the live host when a share directory is configured.
+- **ADR-175** counts a planned compute descriptor-table selection as inert when
+  its receiving slot is absent. Declared slots still undergo kind and shape
+  validation. Version 2 and 3 registration accept a depth-only mesh pipeline
+  with an optional object stage, and the guest omits color blend state for it.
+
+The prior boot already recorded 1,039 shader disk-cache hits and 16 worker jobs.
+This made library loading and Metal PSO creation relevant to the watchdog even
+when conversion was cached. During this cycle, Boot 106 fired at guest frame
+2,146 after presenting 2,145 frames. Boot 107 fired at guest frame 2,296 after
+presenting 2,295 frames. The first-bind log spans at the failure frames were
+31.33 and 31.32 seconds. The converter fingerprint changed with a rebuild
+between these boots, invalidating the intended warm comparison. Both crossed
+consent and reported zero D3DMetal loads.
+
+| Boot | Presented | Watchdog frame | Disk hits / misses | Host PSOs registered / refused | Host submission refusals | Present interval p50 / p95 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 106 | 2,145 | 2,146 | 1,595 / 1,594 | 1,758 / 75 | 6 | 33.319 / 56.299 / 766.545 |
+| 107 | 2,295 | 2,296 | 1,581 / 1,633 | 1,727 / 75 | 3 | 33.338 / 35.018 / 110.282 |
+| 108 (fresh cache) | 2,300 | 2,301 | 1,692 / 1,673 | 1,908 / 10 | 1 | 33.323 / 34.310 / 63.463 |
+| 109 (same binaries, warm) | 2,378 | 2,379 | 3,784 / 613 | 2,389 / 121 | 4 | 33.338 / 34.520 / 65.159 |
+| 110 (warm) | 2,249 | 2,250 | 4,450 / 431 | 2,661 / 129 | 5 | 33.322 / 34.304 / 64.512 |
+
+The watchdog remained at
+`+0x23cf683` in all five boots, and the first-bind spans in Boots 108 and 109
+were 31.05 seconds and 30.93 seconds. Boot 109 crossed the old frame index
+and encoded 8,797 draws, 47,916 indexed draws, 2,817 compute dispatches,
+and 15 mesh dispatches. All runs recorded zero stale descriptor-table
+refusals, zero ABI refusals, and zero D3DMetal loads. No full-frame probe
+reached frame 2,400. Remaining refusals include a texture/sampler table on a
+path without a converted argument buffer and a mesh PSO with a 36,352-byte
+output footprint above the Metal limit.
+
+The next capture needs timing at PSO creation, background-queue entry, first
+bind, cache lookup, Metal library load, and Metal PSO creation. Correlating
+those timings with the watchdog frame will give a critical-path breakdown.
+
+The final regression passed 142 checks, including 2,127 test passes, two
+preboot gate runs, and zero failures or `PARTIAL` results. The M4 Max compute
+proof kept a declared sampler table in the ABI while an absent table slot
+was inert. The dispatch wrote the exact expected dwords. The depth-only blend
+refusal disappeared in Boots 108–110.

@@ -200,9 +200,8 @@ const GRAPHICS_PIPELINE_FILE: &str = "victory-metal-host.graphics.id";
 const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded concurrent sessions (ADR-041).
 ///
-/// One render session plus one dedicated pipeline-translation session is the
-/// expected production pair; four leaves room for a reconnect overlap while a
-/// closed peer is still unwinding. A peer over the cap is refused with a named
+/// One slot belongs to the render peer. The remaining three can serve
+/// pipeline registrations concurrently. A peer over the cap is refused with a named
 /// reason instead of waiting for a free slot.
 const MAX_CONCURRENT_SESSIONS: usize = 4;
 
@@ -1935,7 +1934,9 @@ fn write_telemetry(
             "  \"pool_status\": \"{pool_status}\",\n",
             "  \"pool_jobs\": {pool_jobs},\n",
             "  \"pool_cache_hits\": {pool_cache_hits},\n",
+            "  \"disk_cache_hits\": {pool_cache_hits},\n",
             "  \"pool_cache_misses\": {pool_cache_misses},\n",
+            "  \"disk_cache_misses\": {pool_cache_misses},\n",
             "  \"pool_worker_jobs\": {pool_worker_jobs},\n",
             "  \"pool_worker_starts\": {pool_worker_starts},\n",
             "  \"pool_worker_restarts\": {pool_worker_restarts},\n",
@@ -2488,10 +2489,14 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     if let Some(path) = args.telemetry_json.as_deref() {
-        let snapshot = stats
+        let mut snapshot = stats
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
+        if let Some(pool) = victory_metal::ipc_host::shared_pool_stats() {
+            snapshot.pool_status = victory_metal::ipc_host::shared_pool_status();
+            snapshot.pool = pool;
+        }
         if let Err(error) = write_telemetry(path, port, &snapshot, &loaded) {
             if outcome.is_ok() {
                 outcome = Err(error);
@@ -2580,7 +2585,7 @@ mod frame_probe_json_tests {
     use victory_metal::macos::present::{FRAME_PROBE_DEFAULT_EVERY, FrameProbeReport};
 
     /// Every key `frame_probe` must carry, in the emitted order.
-    const PROBE_KEYS: [&str; 13] = [
+    const PROBE_KEYS: [&str; 14] = [
         "sampled_frames",
         "probe_pixels",
         "last_sampled_frame",
@@ -2594,6 +2599,7 @@ mod frame_probe_json_tests {
         "fallback_clear",
         "probe_every",
         "failure",
+        "full_surface",
     ];
 
     /// The object's keys in order: every quoted token followed by a colon.
@@ -2932,13 +2938,19 @@ mod draw_trace_json_tests {
             "present_status",
             "present_checksum",
             "window_presented",
+            "window_interval_samples",
+            "window_p50_ms",
+            "window_p95_ms",
+            "window_p99_ms",
             "window_drawables",
             "window_error",
             "last_error",
             "pool_status",
             "pool_jobs",
             "pool_cache_hits",
+            "disk_cache_hits",
             "pool_cache_misses",
+            "disk_cache_misses",
             "pool_worker_jobs",
             "pool_worker_starts",
             "pool_worker_restarts",

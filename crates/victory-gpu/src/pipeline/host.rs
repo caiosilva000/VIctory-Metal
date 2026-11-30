@@ -303,7 +303,11 @@ impl GraphicsState {
         if colors.is_empty() && !depth_only_mesh {
             colors.push(pso::DEFAULT_COLOR_FORMAT);
         }
-        let blend = native_state::blend_state(&self.blend_desc())?;
+        let blend = if depth_only_mesh {
+            None
+        } else {
+            Some(native_state::blend_state(&self.blend_desc())?)
+        };
         let depth_stencil = native_state::depth_stencil_state(&self.depth_desc())?;
         let rasterizer = native_state::rasterizer_state(&self.raster_desc())?;
         Ok(if mesh {
@@ -323,7 +327,7 @@ impl GraphicsState {
                     0
                 },
                 depth,
-                Some(&blend),
+                blend.as_ref(),
                 Some(&depth_stencil),
                 Some(&rasterizer),
             )
@@ -332,7 +336,7 @@ impl GraphicsState {
                 &colors,
                 fragment_entry,
                 depth,
-                Some(&blend),
+                blend.as_ref(),
                 Some(&depth_stencil),
                 Some(&rasterizer),
             )

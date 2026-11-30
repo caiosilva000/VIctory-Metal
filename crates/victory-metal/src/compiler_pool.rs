@@ -18,8 +18,9 @@
 //! | `VICTORY_SHADER_JOB_TIMEOUT_MS` | per-job wall-clock timeout | `30000` |
 //!
 //! Invalid values (non-numeric, empty, out of range) fall back to the default
-//! instead of panicking. `VICTORY_METAL_SHADER_CACHE` selects the disk cache
-//! directory, matching [`crate::macos::irconverter`].
+//! instead of panicking. The macOS host defaults to half the available cores,
+//! clamped to two through eight workers. `VICTORY_METAL_METALLIB_CACHE_DIR`
+//! selects the disk cache directory, with `VICTORY_METAL_SHADER_CACHE` as an alias.
 //!
 //! # Worker protocol
 //!
@@ -316,9 +317,6 @@ impl PoolConfig {
             config.job_timeout =
                 Duration::from_millis(u64::try_from(millis).unwrap_or(DEFAULT_JOB_TIMEOUT_MS));
         }
-        if let Some(dir) = std::env::var_os("VICTORY_METAL_SHADER_CACHE") {
-            config.cache_dir = Some(PathBuf::from(dir));
-        }
         config
     }
 }
@@ -334,15 +332,16 @@ fn parse_bounded(raw: Option<&str>, default: usize, min: usize, max: usize) -> u
         .unwrap_or(default)
 }
 
-/// Default disk cache directory shared with [`crate::macos::irconverter`].
+/// Default disk cache directory for the persistent compiler pool.
 pub fn default_cache_dir() -> Option<PathBuf> {
-    std::env::var_os("VICTORY_METAL_SHADER_CACHE")
+    std::env::var_os("VICTORY_METAL_METALLIB_CACHE_DIR")
+        .or_else(|| std::env::var_os("VICTORY_METAL_SHADER_CACHE"))
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("Library/Caches/victory-metal/shader-cache"))
+                .map(|home| PathBuf::from(home).join("Library/Caches/victory-metal/metallib-v1"))
         })
-        .or_else(|| Some(std::env::temp_dir().join("victory-metal-shader-cache")))
+        .or_else(|| Some(std::env::temp_dir().join("victory-metal-metallib-v1")))
 }
 
 /// One translation request handed to [`CompilerPool::compile`].
@@ -977,13 +976,34 @@ impl CompilerPool {
                 let sibling = exe.parent()?.join("victory-irconverter");
                 sibling.is_file().then_some(sibling)
             });
-        Self::build(
-            PoolConfig::from_env(),
-            program,
-            converter_from_env(),
-            true,
-            MscBinding::from_environment(),
-        )
+        let converter = converter_from_env();
+        let msc = MscBinding::from_environment();
+        let config = PoolConfig::from_env();
+        #[cfg(target_os = "macos")]
+        let config = {
+            let mut config = config;
+            if std::env::var_os("VICTORY_SHADER_WORKERS").is_none() {
+                config.workers = std::thread::available_parallelism()
+                    .map_or(DEFAULT_WORKERS, |cores| (cores.get() / 2).clamp(2, MAX_WORKERS));
+            }
+            config.converter_version.push_str(":atomic-reflection-1");
+            let msc_path = match &msc {
+                MscBinding::Tool(tool) => Some(tool.path()),
+                _ => None,
+            };
+            for path in [program.as_deref(), converter.as_deref(), msc_path] {
+                config.converter_version.push(':');
+                match path {
+                    Some(path) => match std::fs::read(path) {
+                        Ok(bytes) => config.converter_version.push_str(&blake3::hash(&bytes).to_hex()),
+                        Err(_) => config.cache_dir = None,
+                    },
+                    None => config.converter_version.push_str("absent"),
+                }
+            }
+            config
+        };
+        Self::build(config, program, converter, true, msc)
     }
 
     /// Cache directory actually in use, when caching is enabled and openable.
@@ -1142,7 +1162,7 @@ impl CompilerPool {
         }
         if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
             cache.put(key, job, &reply.metallib, &self.config.converter_version);
-            cache.put_reflection(key, &reflection);
+            cache.put_reflection(key, &reply.metallib, &reflection);
         }
         self.stats.completed.fetch_add(1, Ordering::Relaxed);
         Ok(CompiledShader {
@@ -2437,15 +2457,11 @@ mod cache_bridge {
 
         /// Reads a warm entry that has both the metallib and its reflection.
         ///
-        /// The converter reflection JSON is stored next to the `.vce` entry as
-        /// `<digest>.reflection.json` (the cache entry format itself is owned
-        /// by [`crate::macos::cache`], whose eval only carries the binary
-        /// [`ReflectionPayload`]). A metallib whose sidecar is missing or
-        /// unreadable is *not* a hit: the caller must re-run the worker rather
-        /// than register a pipeline with no layout.
+        /// The reflection sidecar is checksummed together with the metallib
+        /// digest. A missing, corrupt or mismatched sidecar is a cache miss.
         pub(super) fn get_with_reflection(&self, key: &Key) -> Option<(Vec<u8>, Vec<u8>)> {
             let cached = self.0.get(&key.0)?;
-            let reflection = self.get_reflection(key)?;
+            let reflection = self.get_reflection(key, &cached.metallib)?;
             Some((cached.metallib, reflection))
         }
 
@@ -2457,51 +2473,43 @@ mod cache_bridge {
             ))
         }
 
-        fn get_reflection(&self, key: &Key) -> Option<Vec<u8>> {
-            let path = self.reflection_path(key);
-            let metadata = std::fs::metadata(&path).ok()?;
-            if !metadata.is_file() || metadata.len() == 0 {
+        fn get_reflection(&self, key: &Key, metallib: &[u8]) -> Option<Vec<u8>> {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(self.reflection_path(key)).ok()?
+                .take(super::MAX_REFLECTION_OUTPUT_BYTES as u64 + 33)
+                .read_to_end(&mut bytes).ok()?;
+            if bytes.len() <= 32 || bytes.len() > super::MAX_REFLECTION_OUTPUT_BYTES + 32 {
                 return None;
             }
-            if metadata.len() > super::MAX_REFLECTION_OUTPUT_BYTES as u64 {
-                return None;
-            }
-            let bytes = std::fs::read(&path).ok()?;
-            if bytes.is_empty() || bytes.len() > super::MAX_REFLECTION_OUTPUT_BYTES {
-                return None;
-            }
-            Some(bytes)
+            let (digest, json) = bytes.split_at(32);
+            (digest == Self::reflection_digest(metallib, json).as_bytes()).then(|| json.to_vec())
         }
 
-        /// Stores the reflection JSON through a same-directory temporary file
-        /// and an atomic rename, so a concurrent reader never sees half a
-        /// document.
-        pub(super) fn put_reflection(&self, key: &Key, reflection: &[u8]) {
+        fn reflection_digest(metallib: &[u8], reflection: &[u8]) -> blake3::Hash {
+            let mut hash = blake3::Hasher::new();
+            hash.update(blake3::hash(metallib).as_bytes());
+            hash.update(reflection);
+            hash.finalize()
+        }
+
+        /// Stores a checksummed reflection document bound to its metallib.
+        pub(super) fn put_reflection(&self, key: &Key, metallib: &[u8], reflection: &[u8]) {
             if reflection.is_empty() || reflection.len() > super::MAX_REFLECTION_OUTPUT_BYTES {
-                tracing::warn!(
-                    entry = key.0.digest_hex(),
-                    bytes = reflection.len(),
-                    "shader pool did not store an out-of-bounds reflection"
-                );
                 return;
             }
             let path = self.reflection_path(key);
             let sequence = REFLECTION_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let temporary = self.0.dir().join(format!(
-                ".{}.{}.{}.reflection.tmp",
-                key.0.digest_hex(),
-                std::process::id(),
-                sequence
+                ".{}.{}.{}.reflection.tmp", key.0.digest_hex(), std::process::id(), sequence,
             ));
-            let written = std::fs::write(&temporary, reflection)
+            let mut bytes = Self::reflection_digest(metallib, reflection).as_bytes().to_vec();
+            bytes.extend_from_slice(reflection);
+            let written = std::fs::write(&temporary, bytes)
                 .and_then(|()| std::fs::rename(&temporary, &path));
             if let Err(err) = written {
                 let _ = std::fs::remove_file(&temporary);
-                tracing::warn!(
-                    error = %err,
-                    entry = key.0.digest_hex(),
-                    "shader pool could not store the converter reflection"
-                );
+                tracing::warn!(error = %err, "shader pool could not store converter reflection");
             }
         }
 
@@ -2564,7 +2572,7 @@ mod cache_bridge {
             None
         }
 
-        pub(super) fn put_reflection(&self, _key: &Key, _reflection: &[u8]) {}
+        pub(super) fn put_reflection(&self, _key: &Key, _metallib: &[u8], _reflection: &[u8]) {}
 
         pub(super) fn put(
             &self,
@@ -3341,6 +3349,35 @@ cp "$input" "$out"
                 entry,
                 dxil,
             }
+        }
+
+        #[test]
+        fn metallib_disk_cache_survives_restart_and_rejects_corruption() {
+            let dir = Scratch::new("metallib-cache");
+            let worker = legacy_worker(dir.path());
+            let mut cfg = config(dir.path());
+            cfg.cache_dir = Some(dir.path().join("cache"));
+            let job = job(1, "legacy", b"cache-fixture");
+            let pool = CompilerPool::new(cfg.clone(), Some(worker));
+            let expected = pool.compile_with_reflection(&job).unwrap();
+            assert_eq!(pool.stats().cache_misses, 1);
+            drop(pool);
+
+            let warm = CompilerPool::new(cfg, None);
+            let actual = warm.compile_with_reflection(&job).unwrap();
+            assert_eq!(actual.metallib, expected.metallib);
+            assert_eq!(actual.reflection, expected.reflection);
+            assert_eq!(warm.stats().cache_hits, 1);
+            assert_eq!(warm.stats().worker_jobs, 0);
+            let files = std::fs::read_dir(warm.cache_dir().unwrap()).unwrap()
+                .map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+            assert_eq!(files.len(), 2, "atomic writes leave no temporary files");
+            let reflection = files.iter().find(|path| path.extension().is_some_and(|ext| ext == "json")).unwrap();
+            let mut bytes = std::fs::read(reflection).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(reflection, bytes).unwrap();
+            assert!(warm.compile_with_reflection(&job).is_err());
+            assert_eq!(warm.stats().cache_misses, 1);
         }
 
         #[test]

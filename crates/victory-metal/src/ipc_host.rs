@@ -4665,7 +4665,6 @@ impl<E: BatchExecutor> IpcHost<E> {
             .compiler_pool
             .get_or_insert_with(shared_compiler_pool)
             .clone();
-        let before = pool.stats();
         let results: Vec<Result<crate::compiler_pool::CompiledShader, PoolError>> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(request.stages.len());
@@ -4686,7 +4685,11 @@ impl<E: BatchExecutor> IpcHost<E> {
                     .map(|handle| handle.join().unwrap_or(Err(PoolError::Closed)))
                     .collect()
             });
-        let cache_hits = pool.stats().cache_hits.saturating_sub(before.cache_hits);
+        let cache_hits = results.iter().filter(|result| {
+            result.as_ref().is_ok_and(|shader| matches!(
+                shader.translation, crate::compiler_pool::TranslationPath::Cache
+            ))
+        }).count() as u64;
 
         if let Some((index, stage, error)) = request
             .stages
@@ -5979,7 +5982,7 @@ fn validate_pipeline_v3(request: &PipelineRequestV3, state: &[u8]) -> Result<(),
             }
         }
         PIPELINE_KIND_MESH => {
-            if !(2..=3).contains(&stage_count)
+            if !(1..=3).contains(&stage_count)
                 || !request.stages.iter().all(|stage| {
                     matches!(
                         stage.stage,
@@ -5987,15 +5990,16 @@ fn validate_pipeline_v3(request: &PipelineRequestV3, state: &[u8]) -> Result<(),
                     )
                 })
             {
-                return Err("a mesh pipeline needs mesh and pixel stages, optionally object");
+                return Err("a mesh pipeline needs a mesh stage, optionally pixel and object");
             }
             index_of(PIPELINE_STAGE_MESH).ok_or("a mesh pipeline needs a mesh stage")?;
-            let pixel =
-                index_of(PIPELINE_STAGE_PIXEL).ok_or("a mesh pipeline needs a pixel stage")?;
+            let pixel = index_of(PIPELINE_STAGE_PIXEL);
             let object = index_of(PIPELINE_STAGE_OBJECT);
             let state = PipelineState::decode_for(state, RegistryPipelineStage::Mesh)
                 .map_err(|_| "the mesh pipeline state is not a valid VPS1 blob")?;
-            if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str()) {
+            if state.fragment_entry.as_deref() != pixel.map(|i| request.stages[i].entry.as_str())
+                || (pixel.is_none() && (!state.color_formats.is_empty() || state.depth_format.is_none()))
+            {
                 return Err("the mesh pipeline state does not match the pixel stage");
             }
             match (object, state.object_entry.as_deref()) {
@@ -6083,7 +6087,7 @@ fn validate_pipeline_v2(request: &PipelineRequestV2) -> Result<PipelineAbi, ()> 
             }
         }
         PIPELINE_KIND_MESH => {
-            if !(2..=3).contains(&stage_count)
+            if !(1..=3).contains(&stage_count)
                 || !request.stages.iter().all(|stage| {
                     matches!(
                         stage.stage,
@@ -6094,11 +6098,13 @@ fn validate_pipeline_v2(request: &PipelineRequestV2) -> Result<PipelineAbi, ()> 
                 return Err(());
             }
             index_of(PIPELINE_STAGE_MESH).ok_or(())?;
-            let pixel = index_of(PIPELINE_STAGE_PIXEL).ok_or(())?;
+            let pixel = index_of(PIPELINE_STAGE_PIXEL);
             let object = index_of(PIPELINE_STAGE_OBJECT);
             let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Mesh)
                 .map_err(|_| ())?;
-            if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str()) {
+            if state.fragment_entry.as_deref() != pixel.map(|i| request.stages[i].entry.as_str())
+                || (pixel.is_none() && (!state.color_formats.is_empty() || state.depth_format.is_none()))
+            {
                 return Err(());
             }
             match (object, state.object_entry.as_deref()) {
@@ -10329,6 +10335,35 @@ exit 0
         let (result, host) = server.handle.join().expect("server thread");
         assert!(result.is_ok());
         assert!(host.executor.state().compute_pipelines.is_empty());
+    }
+
+    #[test]
+    fn vp3_accepts_depth_only_mesh_with_optional_object() {
+        let mesh = stage_name(b"mesh-fixture");
+        let object = stage_name(b"object-fixture");
+        for has_object in [false, true] {
+            let mut stages = vec![(PIPELINE_STAGE_MESH, mesh.as_str(), "mesh")];
+            if has_object {
+                stages.push((PIPELINE_STAGE_OBJECT, object.as_str(), "object"));
+            }
+            let mut state = PipelineState {
+                depth_format: Some(TextureFormat::Depth32Float),
+                color_formats: vec![],
+                fragment_entry: None,
+                mesh_threadgroup: [32, 1, 1],
+                object_threadgroup: [1, 1, 1],
+                object_entry: has_object.then(|| "object".to_string()),
+                ..PipelineState::default()
+            };
+            let encoded = state.encode(RegistryPipelineStage::Mesh);
+            let payload = pipeline_request_v3(PIPELINE_KIND_MESH, &stages, &encoded, None);
+            let Some(PipelineRequest::V3(request)) = decode_pipeline_request(&payload) else {
+                panic!("mesh request must decode");
+            };
+            assert_eq!(validate_pipeline_v3(&request, &encoded), Ok(()));
+            state.color_formats.push(TextureFormat::Rgba8Unorm);
+            assert!(validate_pipeline_v3(&request, &state.encode(RegistryPipelineStage::Mesh)).is_err());
+        }
     }
 
     // ---- ADR-067 regression: compute state is never validated as VPS1 ----

@@ -3812,126 +3812,52 @@ impl PipelineRegistry {
         stages: &[StageLibrary<'_>],
         state: &[u8],
     ) -> Result<PipelineId, RegistryError> {
-        let parsed = PipelineState::decode_for(state, PipelineStage::Graphics)?;
-        require_entries(&parsed, PipelineStage::Graphics)?;
-        validate_stage_set(
-            stages,
-            &[FunctionRole::Vertex, FunctionRole::Fragment],
-            PipelineStage::Graphics,
-            &parsed,
-        )?;
-        self.register_stages(key, stages, state, PipelineStage::Graphics, parsed, None)
+        self.register_stages(key, stages, state, PipelineStage::Graphics)
     }
 
-    /// Registers (or reuses) a mesh pipeline from one library per stage.
-    ///
-    /// `stages` must carry the mesh and fragment functions and, when the
-    /// [`PipelineState`] names an object entry, the object function too. Each
-    /// function is resolved in its own library.
+    /// Registers or reuses a mesh pipeline with one library per supplied stage.
     pub fn register_mesh_stages(
         &mut self,
         key: PipelineKey,
         stages: &[StageLibrary<'_>],
         state: &[u8],
     ) -> Result<PipelineId, RegistryError> {
-        let parsed = PipelineState::decode_for(state, PipelineStage::Mesh)?;
-        require_entries(&parsed, PipelineStage::Mesh)?;
-        // A depth-only mesh pipeline has no fragment stage at all; one with a
-        // fragment stage also carries the object stage when the state names
-        // one. The role list follows the state, so the created functions and
-        // the content key cannot disagree.
-        let roles: &[FunctionRole] = match (
-            parsed.object_entry.is_some(),
-            parsed.fragment_entry.is_some(),
-        ) {
-            (true, true) => &[
-                FunctionRole::Mesh,
-                FunctionRole::Object,
-                FunctionRole::Fragment,
-            ],
-            (false, true) => &[FunctionRole::Mesh, FunctionRole::Fragment],
-            (true, false) => &[FunctionRole::Mesh, FunctionRole::Object],
-            (false, false) => &[FunctionRole::Mesh],
-        };
-        validate_stage_set(stages, roles, PipelineStage::Mesh, &parsed)?;
-        self.register_stages(key, stages, state, PipelineStage::Mesh, parsed, None)
+        self.register_stages(key, stages, state, PipelineStage::Mesh)
     }
 
-    /// Registers (or reuses) a compute pipeline from one library per stage.
-    ///
-    /// A compute pipeline has one kernel function; the staged form exists so a
-    /// frame built from several stage files never has to assume the kernel is
-    /// in the first library. `state` stays opaque for compute and still
-    /// participates in the key.
+    /// Registers or reuses a compute pipeline from its kernel library.
     pub fn register_compute_stages(
         &mut self,
         key: PipelineKey,
         stages: &[StageLibrary<'_>],
         state: &[u8],
     ) -> Result<PipelineId, RegistryError> {
-        validate_stage_set(
-            stages,
-            &[FunctionRole::Kernel],
-            PipelineStage::Compute,
-            &PipelineState::default(),
-        )?;
-        let compute_threadgroup = compute_threadgroup_from_state(state)?;
-        self.register_stages(
-            key,
-            stages,
-            state,
-            PipelineStage::Compute,
-            PipelineState::default(),
-            compute_threadgroup,
-        )
+        self.register_stages(key, stages, state, PipelineStage::Compute)
     }
 
-    /// Creates (or reuses) the object for one per-stage registration.
     fn register_stages(
         &mut self,
         key: PipelineKey,
         stages: &[StageLibrary<'_>],
         state: &[u8],
         stage: PipelineStage,
-        parsed_state: PipelineState,
-        compute_threadgroup: Option<[u32; 3]>,
     ) -> Result<PipelineId, RegistryError> {
-        if stages.iter().any(|entry| entry.entry.is_empty()) {
-            return Err(RegistryError::EntryPointNotFound(String::new()));
-        }
-        let expected = PipelineKey::from_stages(stages, stage, state);
-        if key != expected {
+        let layout = StagedPipelineLayout::validate(stages, state, stage)?;
+        if key != PipelineKey::from_stages(stages, stage, state) {
             return Err(RegistryError::KeyMismatch);
         }
-        if let Some(existing) = self.pipelines.get_mut(&key) {
-            existing.reuse_count += 1;
-            self.reused += 1;
-            return Ok(existing.id);
+        if let Some(id) = self.reuse(&key) {
+            return Ok(id);
         }
+        let compiled = layout.compile(self.device.as_raw(), key, stages, state)?;
+        Ok(self.insert_entry(compiled))
+    }
 
-        let _pool = AutoreleasePool::new();
-        let (object, depth_only, raster_sample_count) = match stage {
-            PipelineStage::Graphics => {
-                let built =
-                    create_graphics_pso_stages(self.device.as_raw(), stages, &parsed_state)?;
-                (built.object, built.depth_only, built.raster_sample_count)
-            }
-            PipelineStage::Mesh => {
-                let built = create_mesh_pso_stages(self.device.as_raw(), stages, &parsed_state)?;
-                (built.object, built.depth_only, built.raster_sample_count)
-            }
-            PipelineStage::Compute => (create_compute_pso_stages(self.device.as_raw(), stages)?, None, 0),
-        };
-        Ok(self.insert_pipeline(
-            key,
-            stage,
-            object,
-            depth_only,
-            parsed_state,
-            state,
-            compute_threadgroup,
-            raster_sample_count,
-        ))
+    pub(crate) fn reuse(&mut self, key: &PipelineKey) -> Option<PipelineId> {
+        let existing = self.pipelines.get_mut(key)?;
+        existing.reuse_count += 1;
+        self.reused += 1;
+        Some(existing.id)
     }
 
     fn register(
@@ -3999,12 +3925,9 @@ impl PipelineRegistry {
         compute_threadgroup: Option<[u32; 3]>,
         raster_sample_count: u32,
     ) -> PipelineId {
-        let id = PipelineId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.created += 1;
-        let entry = PipelineEntry {
-            id,
-            key: key.clone(),
+        self.insert_entry(PipelineEntry {
+            id: PipelineId(0),
+            key,
             stage,
             object,
             depth_only,
@@ -4013,9 +3936,16 @@ impl PipelineRegistry {
             reuse_count: 0,
             compute_threadgroup,
             raster_sample_count,
-        };
-        self.by_id.insert(id.0, key.clone());
-        self.pipelines.insert(key, entry);
+        })
+    }
+
+    pub(crate) fn insert_entry(&mut self, mut entry: PipelineEntry) -> PipelineId {
+        let id = PipelineId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.created += 1;
+        entry.id = id;
+        self.by_id.insert(id.0, entry.key.clone());
+        self.pipelines.insert(entry.key.clone(), entry);
         id
     }
 
@@ -4143,6 +4073,78 @@ impl PipelineRegistry {
             objc::msg_send_void_0(cb, objc::sel(c"commit"));
         }
         wait_for_completion(cb, "registry compute dispatch")
+    }
+}
+
+/// Validated staged pipeline inputs, independent of the device registry lock.
+pub(crate) struct StagedPipelineLayout {
+    stage: PipelineStage,
+    parsed: PipelineState,
+    compute_threadgroup: Option<[u32; 3]>,
+}
+
+impl StagedPipelineLayout {
+    pub(crate) fn validate(
+        stages: &[StageLibrary<'_>],
+        state: &[u8],
+        stage: PipelineStage,
+    ) -> Result<Self, RegistryError> {
+        let (parsed, compute_threadgroup) = match stage {
+            PipelineStage::Compute => (PipelineState::default(), compute_threadgroup_from_state(state)?),
+            PipelineStage::Graphics | PipelineStage::Mesh => {
+                let parsed = PipelineState::decode_for(state, stage)?;
+                require_entries(&parsed, stage)?;
+                (parsed, None)
+            }
+        };
+        let roles: &[FunctionRole] = match stage {
+            PipelineStage::Graphics => &[FunctionRole::Vertex, FunctionRole::Fragment],
+            PipelineStage::Compute => &[FunctionRole::Kernel],
+            PipelineStage::Mesh => match (parsed.object_entry.is_some(), parsed.fragment_entry.is_some()) {
+                (true, true) => &[FunctionRole::Mesh, FunctionRole::Object, FunctionRole::Fragment],
+                (false, true) => &[FunctionRole::Mesh, FunctionRole::Fragment],
+                (true, false) => &[FunctionRole::Mesh, FunctionRole::Object],
+                (false, false) => &[FunctionRole::Mesh],
+            },
+        };
+        validate_stage_set(stages, roles, stage, &parsed)?;
+        if stages.iter().any(|entry| entry.entry.is_empty()) {
+            return Err(RegistryError::EntryPointNotFound(String::new()));
+        }
+        Ok(Self { stage, parsed, compute_threadgroup })
+    }
+
+    pub(crate) fn compile(
+        self,
+        device: objc::Id,
+        key: PipelineKey,
+        stages: &[StageLibrary<'_>],
+        state: &[u8],
+    ) -> Result<PipelineEntry, RegistryError> {
+        let _pool = AutoreleasePool::new();
+        let (object, depth_only, raster_sample_count) = match self.stage {
+            PipelineStage::Graphics => {
+                let built = create_graphics_pso_stages(device, stages, &self.parsed)?;
+                (built.object, built.depth_only, built.raster_sample_count)
+            }
+            PipelineStage::Mesh => {
+                let built = create_mesh_pso_stages(device, stages, &self.parsed)?;
+                (built.object, built.depth_only, built.raster_sample_count)
+            }
+            PipelineStage::Compute => (create_compute_pso_stages(device, stages)?, None, 0),
+        };
+        Ok(PipelineEntry {
+            id: PipelineId(0),
+            key,
+            stage: self.stage,
+            object,
+            depth_only,
+            state: self.parsed,
+            raw_state: state.to_vec(),
+            reuse_count: 0,
+            compute_threadgroup: self.compute_threadgroup,
+            raster_sample_count,
+        })
     }
 }
 

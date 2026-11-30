@@ -2090,7 +2090,8 @@ struct PipelineChannel {
     endpoint: Endpoint,
     secret: Secret,
     timeout: Duration,
-    stream: Mutex<Option<TcpStream>>,
+    // The host admits four peers, including the render connection.
+    streams: [Mutex<Option<TcpStream>>; 3],
 }
 
 impl PipelineChannel {
@@ -2099,20 +2100,19 @@ impl PipelineChannel {
             endpoint,
             secret,
             timeout,
-            stream: Mutex::new(None),
+            streams: std::array::from_fn(|_| Mutex::new(None)),
         }
     }
 
-    /// One atomic kind 4 request/reply transaction on the pipeline socket.
+    /// One atomic kind 4 request/reply transaction on a pipeline socket.
     fn exchange(
         &self,
         payload: &[u8],
         operation: &'static str,
     ) -> Result<(u8, Vec<u8>), NativeQueueError> {
-        let mut slot = self
-            .stream
-            .lock()
-            .unwrap_or_else(|failure| failure.into_inner());
+        let mut slot = self.streams.iter()
+            .find_map(|stream| stream.try_lock().ok())
+            .unwrap_or_else(|| self.streams[0].lock().unwrap_or_else(|e| e.into_inner()));
         if slot.is_none() {
             let stream = authenticate(&self.endpoint, &self.secret, self.timeout)
                 .map_err(|error| NativeQueueError::Transport(error.to_string()))?;
@@ -2137,15 +2137,12 @@ impl PipelineChannel {
         }
     }
 
-    /// Closes the pipeline socket, if open.
+    /// Closes all open pipeline sockets.
     fn close(&self) {
-        if let Some(stream) = self
-            .stream
-            .lock()
-            .unwrap_or_else(|failure| failure.into_inner())
-            .take()
-        {
-            let _ = stream.shutdown(Shutdown::Both);
+        for slot in &self.streams {
+            if let Some(stream) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
         }
     }
 }

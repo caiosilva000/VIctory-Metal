@@ -4509,9 +4509,15 @@ fn upload_host_stage(share_dir: &Path, bytes: &[u8]) -> Result<String, PipelineE
             bytes.len()
         )));
     }
-    let hash = blake3::hash(bytes).to_hex().to_string();
+    let digest = blake3::hash(bytes);
+    let hash = digest.to_hex();
     let name = format!("{HOST_STAGE_DIR}/{hash}.bin");
     let path = share_dir.join(&name);
+    // Wine can reject a rename over a stage another peer already opened.
+    // Serialize same-content publications before checking for a warm file.
+    static STAGE_WRITES: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
+    let shard = usize::from(digest.as_bytes()[0]) % STAGE_WRITES.len();
+    let _guard = STAGE_WRITES[shard].lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(metadata) = std::fs::symlink_metadata(&path)
         && metadata.is_file()
         && metadata.len() == bytes.len() as u64
@@ -4521,7 +4527,9 @@ fn upload_host_stage(share_dir: &Path, bytes: &[u8]) -> Result<String, PipelineE
     let directory = share_dir.join(HOST_STAGE_DIR);
     std::fs::create_dir_all(&directory)
         .map_err(|error| PipelineError::Write(format!("{}: {error}", directory.display())))?;
-    let temporary = directory.join(format!(".{hash}.{}.tmp", std::process::id()));
+    static STAGE_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = STAGE_TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = directory.join(format!(".{hash}.{}.{sequence}.tmp", std::process::id()));
     std::fs::write(&temporary, bytes)
         .map_err(|error| PipelineError::Write(format!("{}: {error}", temporary.display())))?;
     std::fs::rename(&temporary, &path).map_err(|error| {
@@ -4716,6 +4724,12 @@ fn register_with_details_inner(
     details: &PipelineDetails<'_>,
     stage_signatures: &[Vec<u8>],
 ) -> Result<(u64, PoolServing, AttemptOutcome), PipelineError> {
+    // The Wine guest cannot launch the macOS converter.
+    #[cfg(windows)]
+    if share_dir().is_some() {
+        return register_with_host_translation(programs, details, stage_signatures);
+    }
+
     let mut warm = true;
     let mut translated: Vec<(PipelineStage, CompiledShader, &str)> =
         Vec::with_capacity(programs.len());

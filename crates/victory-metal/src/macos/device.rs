@@ -11365,9 +11365,8 @@ fn resolve_descriptor_table_set(
                 )
                 .into());
             }
-            PlannedTable::NoTable => {
-                // The bound signature expresses no table at all: a named,
-                // counted inert acceptance, exactly as for a plan-less set.
+            PlannedTable::NoTable | PlannedTable::StaleCompute => {
+                // The bound signature has no receiving table for this set.
                 note_descriptor_table_event(
                     abi,
                     plan,
@@ -11520,6 +11519,8 @@ enum PlannedTable {
     NoTable,
     /// The signature declares tables, but none this set can name.
     Unresolved,
+    /// A compute signature leaves this previously planned wire slot unused.
+    StaleCompute,
 }
 
 /// Resolves a planned descriptor-table set, falling back to the ladder.
@@ -11547,6 +11548,15 @@ fn resolve_planned_table(
         DescriptorTableLadder::Declared(slot) => PlannedTable::Fallback(slot),
         DescriptorTableLadder::Ambiguous => PlannedTable::Ambiguous,
         DescriptorTableLadder::NoTable => PlannedTable::NoTable,
+        DescriptorTableLadder::Missing
+            if abi.stage_presence_mask() == 0b10000
+                && matches!(
+                    abi.descriptor_table_for_set(usize::from(table.set)),
+                    DescriptorTableSet::Missing
+                ) =>
+        {
+            PlannedTable::StaleCompute
+        }
         DescriptorTableLadder::Missing => PlannedTable::Unresolved,
     }
 }
@@ -16887,15 +16897,28 @@ impl DirectMetalTransport {
                 "content pipeline handle must be nonzero",
             ));
         }
+        use crate::macos::registry::StagedPipelineLayout;
+
+        let layout = StagedPipelineLayout::validate(stages, state_bytes, stage)
+            .map_err(registry_error)?;
         let key = PipelineKey::from_stages(stages, stage, state_bytes);
+        // Same-key registrations share one compilation. Metal pipeline
+        // construction runs outside the submission/resource-state lock.
+        static COMPILE: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
+        let shard = usize::from(key.digest()[0]) % COMPILE.len();
+        let _compiling = COMPILE[shard].lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.lock_state()?;
-        let registry = content_pipeline_registry(self, &mut state)?;
-        let pipeline = match stage {
-            PipelineStage::Graphics => registry.register_graphics_stages(key, stages, state_bytes),
-            PipelineStage::Mesh => registry.register_mesh_stages(key, stages, state_bytes),
-            PipelineStage::Compute => registry.register_compute_stages(key, stages, state_bytes),
-        }
-        .map_err(registry_error)?;
+        let pipeline = match content_pipeline_registry(self, &mut state)?.reuse(&key) {
+            Some(id) => id,
+            None => {
+                drop(state);
+                let entry = layout.compile(self.device_raw(), key.clone(), stages, state_bytes)
+                    .map_err(registry_error)?;
+                state = self.lock_state()?;
+                let registry = content_pipeline_registry(self, &mut state)?;
+                registry.reuse(&key).unwrap_or_else(|| registry.insert_entry(entry))
+            }
+        };
         state.content_pipelines.insert(handle, pipeline);
         note_constants_declaration(&abi, handle, pipeline_domain_word(stage));
         state.abis.insert(handle, abi);
@@ -24385,6 +24408,24 @@ mod plan_fallback_tests {
             descriptor_table_ladder(&abi, &wire),
             DescriptorTableLadder::NoTable
         );
+    }
+
+    #[test]
+    fn a_stale_compute_table_leaves_other_declared_slots_intact() {
+        let abi = PipelineAbi::compute(layout(
+            ReflectedStage::Compute,
+            &[table_spec(DescriptorTableKind::Sampler, 0, 0)],
+        ));
+        let plan = entry(9, 9, PlanArgumentKind::DescriptorTable, 0);
+        assert_eq!(
+            resolve_planned_table(&abi, &plan, &texture_table(9, DescriptorKind::Srv)),
+            PlannedTable::StaleCompute
+        );
+        assert!(matches!(
+            resolve_planned_table(&abi, &plan, &texture_table(0, DescriptorKind::Srv)),
+            PlannedTable::Fallback(slot)
+                if slot.kind() == RootParameterKind::DescriptorTable(DescriptorTableKind::Sampler)
+        ));
     }
 
     /// A signature whose only table is shape-incompatible for the wire entries
