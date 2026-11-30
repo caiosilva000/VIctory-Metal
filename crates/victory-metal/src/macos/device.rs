@@ -2514,6 +2514,228 @@ impl DirectMetalTransport {
         self.register_mesh_pipeline(pipeline)
     }
 
+    /// Creates and registers a **depth-only** mesh pipeline from MSL source.
+    ///
+    /// A shadow map or Z-prepass has no fragment stage: the descriptor gets no
+    /// fragment function and no colour attachment, only the depth attachment
+    /// `spec` declares. `spec.color_formats` must be empty and
+    /// `spec.depth_format` must be set.
+    pub fn register_mesh_pipeline_msl_depth_only(
+        &self,
+        source: &str,
+        mesh_entry: &str,
+        object_entry: Option<&str>,
+        spec: &MeshPipelineSpec,
+    ) -> Result<VmPipelineId, MetalError> {
+        let pipeline =
+            MeshPipeline::compile_msl_depth_only(self, source, mesh_entry, object_entry, spec)?;
+        self.register_mesh_pipeline(pipeline)
+    }
+
+    /// Loads precompiled mesh metallibs and registers a **depth-only** mesh
+    /// pipeline.
+    ///
+    /// The native bridge for bytes produced by the Rosetta IRConverter worker,
+    /// matching [`Self::register_mesh_pipeline_metallibs`] for the
+    /// fragment-less case: no fragment library is wanted and the descriptor has
+    /// no colour attachment.
+    pub fn register_mesh_pipeline_metallibs_depth_only(
+        &self,
+        mesh_library: &[u8],
+        mesh_entry: &str,
+        object_library: Option<(&[u8], &str)>,
+        spec: &MeshPipelineSpec,
+    ) -> Result<VmPipelineId, MetalError> {
+        let pipeline = MeshPipeline::from_metallibs_depth_only(
+            self,
+            mesh_library,
+            mesh_entry,
+            object_library,
+            spec,
+        )?;
+        self.register_mesh_pipeline(pipeline)
+    }
+
+    /// Diagnostic: encodes and runs one depth-only mesh draw.
+    ///
+    /// Opens an `MTLRenderPassDescriptor` whose only attachment is `depth`
+    /// (cleared to `1.0` and stored), binds `pipeline` — one built by
+    /// [`Self::register_mesh_pipeline_msl_depth_only`] or
+    /// [`Self::register_mesh_pipeline_metallibs_depth_only`], whose descriptor
+    /// has no fragment function and no colour attachment — dispatches
+    /// `group_counts` mesh threadgroups, commits and waits. The caller proves
+    /// the draw by depth-testing a later colour pass against the same texture.
+    ///
+    /// This exists because the v3 render-pass builder requires 1..=8 colour
+    /// attachments (it is outside this task's write scope); the pipeline object
+    /// it binds is the same one a `SetMeshPipeline` draw resolves.
+    #[doc(hidden)]
+    pub fn draw_mesh_depth_only(
+        &self,
+        pipeline: VmPipelineId,
+        depth: VmTextureId,
+        group_counts: [u32; 3],
+    ) -> Result<(), MetalError> {
+        if group_counts.contains(&0) {
+            return Err(MetalError::InvalidArg(
+                "mesh threadgroup counts must be nonzero",
+            ));
+        }
+        let (state_raw, depth_state, threads_object, threads_mesh, depth_raw, width, height) = {
+            let state = self.lock_state()?;
+            let pipeline = state.mesh_pipelines.get(&pipeline.0).ok_or_else(|| {
+                MetalError::NotFound(format!("mesh pipeline {} is not registered", pipeline.0))
+            })?;
+            let depth_texture = state.textures.get(&depth.0).ok_or_else(|| {
+                MetalError::NotFound(format!("texture {} is not registered", depth.0))
+            })?;
+            // SAFETY: the texture is a live level-0 2D texture; both accessors
+            // return documented `NSUInteger` geometry.
+            let (width, height) = unsafe {
+                (
+                    objc::msg_send_usize_0(depth_texture.as_raw(), objc::sel(c"width")),
+                    objc::msg_send_usize_0(depth_texture.as_raw(), objc::sel(c"height")),
+                )
+            };
+            (
+                pipeline.state_raw(),
+                pipeline.depth_state_raw(),
+                pipeline.threads_per_object_threadgroup(),
+                pipeline.threads_per_mesh_threadgroup(),
+                depth_texture.as_raw(),
+                width,
+                height,
+            )
+        };
+        let depth_state = depth_state.ok_or(MetalError::InvalidArg(
+            "a depth-only mesh pipeline needs a depth attachment format",
+        ))?;
+
+        let _pool = AutoreleasePool::new();
+        // SAFETY: the class factory returns an autoreleased descriptor that
+        // lives for this pool.
+        let descriptor = unsafe {
+            objc::msg_send_id_0(
+                objc::class(c"MTLRenderPassDescriptor"),
+                objc::sel(c"renderPassDescriptor"),
+            )
+        };
+        if descriptor.is_null() {
+            return Err(MetalError::InternalError(
+                "MTLRenderPassDescriptor creation returned null".to_string(),
+            ));
+        }
+        // SAFETY: `descriptor` is a live render pass descriptor and the depth
+        // texture is a live level-0 texture; no colour attachment is attached,
+        // which is exactly the depth-only pass.
+        unsafe {
+            let attachment = objc::msg_send_id_0(descriptor, objc::sel(c"depthAttachment"));
+            if attachment.is_null() {
+                return Err(MetalError::InternalError(
+                    "render pass depth attachment is nil".to_string(),
+                ));
+            }
+            objc::msg_send_void_1(attachment, objc::sel(c"setTexture:"), depth_raw);
+            // `MTLLoadActionClear` = 2 and `MTLStoreActionStore` = 1.
+            objc::msg_send_void_usize(attachment, objc::sel(c"setLoadAction:"), 2);
+            objc::msg_send_void_usize(attachment, objc::sel(c"setStoreAction:"), 1);
+            objc::msg_send_void_f64(attachment, objc::sel(c"setClearDepth:"), 1.0);
+            // A pass with no colour attachment cannot infer its render area
+            // from colour, so name it: otherwise the pass has a zero-sized
+            // render area and rasterizes nothing (not even the clear).
+            if objc::msg_send_responds_to(
+                descriptor,
+                objc::sel(c"setRenderTargetWidth:"),
+            ) {
+                objc::msg_send_void_usize(descriptor, objc::sel(c"setRenderTargetWidth:"), width);
+                objc::msg_send_void_usize(descriptor, objc::sel(c"setRenderTargetHeight:"), height);
+            }
+        }
+
+        // SAFETY: `queue_raw()` is a live queue; the command buffer is
+        // autoreleased into this pool.
+        let cb = unsafe { objc::msg_send_id_0(self.queue_raw(), objc::sel(c"commandBuffer")) };
+        if cb.is_null() {
+            return Err(MetalError::InternalError(
+                "depth-only command buffer is null".to_string(),
+            ));
+        }
+        // SAFETY: `cb` is a live uncommitted command buffer and `descriptor` is
+        // a configured render pass descriptor.
+        let enc = unsafe {
+            objc::msg_send_id_1(
+                cb,
+                objc::sel(c"renderCommandEncoderWithDescriptor:"),
+                descriptor,
+            )
+        };
+        if enc.is_null() {
+            return Err(MetalError::InternalError(
+                "depth-only render encoder is null".to_string(),
+            ));
+        }
+        // SAFETY: `enc` is a live render encoder, both states are registry-held
+        // objects, and the MTLSize values are positive.
+        unsafe {
+            objc::msg_send_void_1(enc, objc::sel(c"setRenderPipelineState:"), state_raw);
+            objc::msg_send_void_1(enc, objc::sel(c"setDepthStencilState:"), depth_state);
+            // Declare the depth texture on this encoder: a diagnostic pass is
+            // not part of a submission's residency snapshot, and a resource the
+            // encoder does not declare is not guaranteed resident.
+            objc::msg_send_use_resource(enc, depth_raw, 3);
+            // A fresh render encoder's viewport/scissor are not the attachment
+            // extent, so a depth-only pass sets both explicitly or it
+            // rasterizes nothing.
+            msg_send_set_viewport(
+                enc,
+                objc::sel(c"setViewport:"),
+                HostViewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: width as f64,
+                    height: height as f64,
+                    znear: 0.0,
+                    zfar: 1.0,
+                },
+            );
+            msg_send_set_scissor(
+                enc,
+                objc::sel(c"setScissorRect:"),
+                HostScissorRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            );
+            objc::msg_send_draw_mesh_threadgroups(
+                enc,
+                MTLSize {
+                    width: group_counts[0] as usize,
+                    height: group_counts[1] as usize,
+                    depth: group_counts[2] as usize,
+                },
+                threads_object,
+                threads_mesh,
+            );
+            objc::msg_send_void_0(enc, objc::sel(c"endEncoding"));
+            objc::msg_send_void_0(cb, objc::sel(c"commit"));
+            objc::msg_send_void_0(cb, objc::sel(c"waitUntilCompleted"));
+        }
+        // SAFETY: `cb` completed via `waitUntilCompleted`.
+        let status = unsafe { objc::msg_send_usize_0(cb, objc::sel(c"status")) };
+        if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+            // SAFETY: `[cb error]` returns null or an autoreleased `NSError *`.
+            let error_raw = unsafe { objc::msg_send_id_0(cb, objc::sel(c"error")) };
+            // SAFETY: `error_raw` is null or a valid `NSError *`.
+            let message = unsafe { objc::nserror_message(error_raw) };
+            return Err(MetalError::InternalError(format!(
+                "depth-only mesh draw failed (status={status}): {message}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Creates the shared 64x64 RGBA8 host render target on first use.
     fn ensure_host_target(&self) -> Result<(), MetalError> {
         let _pool = AutoreleasePool::new();
@@ -9418,6 +9640,11 @@ pub(crate) mod pipeline_pass_census {
     /// Sample count is checked first: no attachment format can compensate for a
     /// pipeline that rasterizes a different number of samples. Colour slots are
     /// compared in order, then depth (`0` means "no depth attachment").
+    /// A depth-only pipeline (no colour attachments) is compatible with a
+    /// depth-only pass: both sides must then agree on the depth format, and one
+    /// side having colours while the other has none is a named colour
+    /// mismatch, never `Unknown`.
+    ///
     /// `Unknown` is returned when a required fact is missing rather than
     /// assuming compatibility.
     pub(crate) fn classify(
@@ -9428,15 +9655,25 @@ pub(crate) mod pipeline_pass_census {
         pass_colors: &[u32],
         pass_depth: u32,
     ) -> Class {
-        if pipeline_sample_count == 0
-            || pass_sample_count == 0
-            || pipeline_colors.is_empty()
-            || pass_colors.is_empty()
-        {
+        if pipeline_sample_count == 0 || pass_sample_count == 0 {
             return Class::Unknown;
         }
         if pipeline_sample_count != pass_sample_count {
             return Class::SampleCountMismatch;
+        }
+        // Empty means "no colour attachment". The two sides must agree: a
+        // depth-only pipeline cannot render into a colour pass and a colour
+        // pipeline cannot render into a depth-only pass. A pair with neither
+        // colour nor depth is no render target at all.
+        if pipeline_colors.is_empty() && pass_colors.is_empty() {
+            if pipeline_depth == 0 && pass_depth == 0 {
+                return Class::Unknown;
+            }
+            return if pipeline_depth == pass_depth {
+                Class::Compatible
+            } else {
+                Class::DepthFormatMismatch
+            };
         }
         if pipeline_colors != pass_colors {
             return Class::ColorFormatMismatch;
@@ -24035,6 +24272,32 @@ mod pipeline_pass_compatibility_tests {
         assert_eq!(depth, Class::DepthFormatMismatch);
         assert_eq!(depth.word(), DEPTH_FORMAT_MISMATCH);
         assert_eq!(depth.refusal(), Some(REFUSAL_DEPTH_FORMAT));
+    }
+
+    #[test]
+    fn a_depth_only_pipeline_is_compatible_with_a_depth_only_pass() {
+        // A pixel-less mesh pipeline declares no colour attachment and a depth
+        // format; a Z-prepass binds exactly that. Empty colours on both sides
+        // are a compatible pair, not `Unknown` and not a refusal.
+        assert_eq!(
+            classify(1, &[], 250, 1, &[], 250),
+            Class::Compatible,
+            "a depth-only pipeline draws into a depth-only pass"
+        );
+        // The depth format still has to agree.
+        assert_eq!(
+            classify(1, &[], 250, 1, &[], 252),
+            Class::DepthFormatMismatch
+        );
+        // A colour pipeline cannot draw into a depth-only pass, and a
+        // depth-only pipeline cannot draw into a colour pass: a named colour
+        // mismatch in both directions.
+        assert_eq!(classify(1, &[RGBA8], 0, 1, &[], 250), Class::ColorFormatMismatch);
+        assert_eq!(classify(1, &[], 250, 1, &[RGBA8], 0), Class::ColorFormatMismatch);
+        // Neither colour nor depth is no render target at all.
+        assert_eq!(classify(1, &[], 0, 1, &[], 0), Class::Unknown);
+        // A zero sample count is still not a fact.
+        assert_eq!(classify(0, &[], 250, 1, &[], 250), Class::Unknown);
     }
 
     #[test]

@@ -1867,6 +1867,14 @@ const _: () = assert!(WIRE_STAGE_OBJECT == crate::native_metal::client::PIPELINE
 /// The mesh threadgroup encoded when a caller supplies no explicit `VPS1`
 /// state. This is the historical default (one 32-thread mesh threadgroup).
 pub const DEFAULT_MESH_THREADGROUP: [u16; 3] = [32, 1, 1];
+/// The depth attachment format encoded for a *depth-only* mesh pipeline (one
+/// with no pixel stage and no colour attachment) when the caller supplies no
+/// explicit `VPS1` state.
+///
+/// `14` is the host `TextureFormat::Depth32Float` code
+/// ([`depth_format_code`] maps `DXGI_FORMAT_D32_FLOAT` to the same value), the
+/// format shadow maps and Z-prepasses bind.
+pub const DEFAULT_MESH_DEPTH_FORMAT: u8 = 14;
 /// The object threadgroup encoded when an object stage is present and the
 /// caller supplies no explicit `VPS1` state.
 pub const DEFAULT_OBJECT_THREADGROUP: [u16; 3] = [1, 1, 1];
@@ -2726,6 +2734,13 @@ fn push_u16_string(out: &mut Vec<u8>, text: &str) {
 /// [`pipeline_kind`] accepts for it), its entry becomes the encoded object
 /// entry and the default object threadgroup and payload budget are recorded;
 /// a mesh+pixel set keeps the historical no-object state exactly.
+///
+/// A set with **no pixel stage** ([`PipelineStage::Mesh`] or
+/// `[Mesh, Object]`) is a depth-only pipeline: the state carries no fragment
+/// entry, no colour attachment and [`DEFAULT_MESH_DEPTH_FORMAT`], which is the
+/// fact the host reads to create a descriptor with no fragment function and no
+/// colour attachment. The state layout is unchanged: an empty fragment entry
+/// and an empty colour list already encode it in `VPS1`.
 fn default_mesh_state(
     stages: &[(PipelineStage, &[u8], &str)],
     color_formats: &[u8],
@@ -2739,8 +2754,9 @@ fn default_mesh_state(
         .iter()
         .find(|(stage, _, _)| *stage == PipelineStage::Object)
         .map(|(_, _, entry)| *entry);
-    encode_mesh_state_for(
-        color_formats,
+    let depth_only = fragment_entry.is_empty();
+    encode_mesh_state_for_with_render(
+        if depth_only { &[] } else { color_formats },
         fragment_entry,
         object_entry,
         DEFAULT_MESH_THREADGROUP,
@@ -2754,6 +2770,10 @@ fn default_mesh_state(
         } else {
             0
         },
+        depth_only.then_some(DEFAULT_MESH_DEPTH_FORMAT),
+        None,
+        None,
+        None,
     )
 }
 
@@ -4983,12 +5003,21 @@ fn pipeline_kind(stages: &[PipelineStage]) -> Result<PipelineKind, PipelineError
         | [PipelineStage::Pixel, PipelineStage::Vertex] => Ok(PipelineKind::Graphics),
         [PipelineStage::Mesh, PipelineStage::Pixel]
         | [PipelineStage::Pixel, PipelineStage::Mesh] => Ok(PipelineKind::Mesh),
+        // A mesh-only stage set is a depth-only pipeline: shadow maps and
+        // Z-prepasses legitimately have no fragment stage. The pipeline state
+        // it registers carries no colour attachment, no fragment entry and a
+        // depth format, which is what tells the host it is depth-only.
+        [PipelineStage::Mesh] => Ok(PipelineKind::Mesh),
         // ADR-024a: the version 2 frame carries the object/amplification stage
         // between the mesh and pixel stages, the order the host binds.
         [PipelineStage::Mesh, PipelineStage::Object, PipelineStage::Pixel] => {
             Ok(PipelineKind::Mesh)
         }
-        [PipelineStage::Object, PipelineStage::Mesh, PipelineStage::Pixel] => {
+        // A mesh + object set with no pixel stage is the same depth-only
+        // pipeline, with the object function the state names.
+        [PipelineStage::Mesh, PipelineStage::Object] => Ok(PipelineKind::Mesh),
+        [PipelineStage::Object, PipelineStage::Mesh, PipelineStage::Pixel]
+        | [PipelineStage::Object, PipelineStage::Mesh] => {
             Err(PipelineError::HostCannotRegister {
                 stage: PipelineStage::Object,
                 missing: "the object/amplification stage must follow the mesh stage and precede \
@@ -5026,8 +5055,8 @@ fn pipeline_kind(stages: &[PipelineStage]) -> Result<PipelineKind, PipelineError
                 .unwrap_or(&stages[stages.len() - 1]);
             Err(PipelineError::HostCannotRegister {
                 stage,
-                missing: "the native path registers vertex+pixel, mesh+pixel, \
-                          mesh+object+pixel or one compute stage only",
+                missing: "the native path registers vertex+pixel, mesh+pixel, mesh+object+pixel, \
+                          a depth-only mesh (mesh, or mesh+object) or one compute stage only",
             })
         }
     }
@@ -5562,6 +5591,7 @@ mod tests {
     struct DecodedState {
         stage: u8,
         colors: Vec<u8>,
+        depth: Option<u8>,
         fragment: String,
         object: Option<String>,
         mesh_threadgroup: [u16; 3],
@@ -5591,7 +5621,11 @@ mod tests {
         let stage = take!(1)[0];
         let color_count = take!(1)[0] as usize;
         let colors = take!(color_count).to_vec();
-        assert_eq!(take!(1)[0], 0, "no depth attachment");
+        let depth = match take!(1)[0] {
+            0 => None,
+            1 => Some(take!(1)[0]),
+            other => panic!("unexpected depth flag {other}"),
+        };
         let flags = take!(1)[0];
         let length = usize::from(u16_at!());
         let fragment = std::str::from_utf8(take!(length)).unwrap().to_string();
@@ -5613,6 +5647,7 @@ mod tests {
         DecodedState {
             stage,
             colors,
+            depth,
             fragment: if flags & 1 != 0 { fragment } else { String::new() },
             object: (flags & 2 != 0).then_some(object),
             mesh_threadgroup,
@@ -5658,6 +5693,118 @@ mod tests {
         );
         assert_eq!(decoded.max_total_threadgroups_per_mesh_grid, 0);
         assert_eq!(PipelineStage::Object.wire_code(), 3);
+    }
+
+    /// A pixel-less mesh stage set is a depth-only mesh pipeline: it keeps the
+    /// mesh (and optional object) function, has no fragment entry and declares
+    /// a depth attachment with no colour attachment. `[Mesh]` and
+    /// `[Mesh, Object]` behave the same way.
+    #[test]
+    fn a_pixel_less_mesh_stage_set_is_a_depth_only_mesh_pipeline() {
+        assert_eq!(
+            pipeline_kind(&[PipelineStage::Mesh]),
+            Ok(PipelineKind::Mesh)
+        );
+        assert_eq!(
+            pipeline_kind(&[PipelineStage::Mesh, PipelineStage::Object]),
+            Ok(PipelineKind::Mesh)
+        );
+
+        // No pixel stage: no fragment entry, no colour attachment, a depth
+        // attachment, and the historical mesh threadgroup.
+        let stages: [(PipelineStage, &[u8], &str); 1] =
+            [(PipelineStage::Mesh, b"mesh metallib", "ms_main")];
+        let decoded = decode_state(&default_mesh_state(&stages, &[DEFAULT_COLOR_FORMAT]));
+        assert_eq!(decoded.stage, 1, "mesh VPS1 stage code");
+        assert!(
+            decoded.colors.is_empty(),
+            "a depth-only mesh pipeline declares no colour attachment: {:?}",
+            decoded.colors
+        );
+        assert_eq!(
+            decoded.depth,
+            Some(DEFAULT_MESH_DEPTH_FORMAT),
+            "a depth-only mesh pipeline declares a depth attachment"
+        );
+        assert_eq!(decoded.fragment, "", "no fragment entry point");
+        assert_eq!(decoded.object, None);
+        assert_eq!(decoded.mesh_threadgroup, DEFAULT_MESH_THREADGROUP);
+
+        // With an object stage, the object entry and its budgets are still
+        // encoded; the fragment entry stays empty.
+        let stages: [(PipelineStage, &[u8], &str); 2] = [
+            (PipelineStage::Mesh, b"mesh metallib", "ms_main"),
+            (PipelineStage::Object, b"object metallib", "as_main"),
+        ];
+        let decoded = decode_state(&default_mesh_state(&stages, &[DEFAULT_COLOR_FORMAT]));
+        assert!(decoded.colors.is_empty());
+        assert_eq!(decoded.depth, Some(DEFAULT_MESH_DEPTH_FORMAT));
+        assert_eq!(decoded.fragment, "");
+        assert_eq!(decoded.object.as_deref(), Some("as_main"));
+        assert_eq!(decoded.object_threadgroup, DEFAULT_OBJECT_THREADGROUP);
+        assert_eq!(
+            decoded.payload_memory_length,
+            DEFAULT_PAYLOAD_MEMORY_LENGTH
+        );
+    }
+
+    /// Every stage set that cannot describe one pipeline keeps its named
+    /// refusal; accepting the depth-only mesh family weakens none of them.
+    #[test]
+    fn invalid_stage_sets_keep_their_named_refusal() {
+        // No stage at all.
+        match pipeline_kind(&[]).expect_err("an empty set is refused") {
+            PipelineError::Translation(text) => assert!(text.contains("no shader stage"), "{text}"),
+            other => panic!("expected a translation refusal, saw {other:?}"),
+        }
+        // A lone pixel stage cannot form a render pipeline.
+        match pipeline_kind(&[PipelineStage::Pixel]).expect_err("a lone pixel stage is refused") {
+            PipelineError::HostCannotRegister { stage, missing } => {
+                assert_eq!(stage, PipelineStage::Pixel);
+                assert!(missing.contains("vertex or mesh"), "{missing}");
+            }
+            other => panic!("expected a named refusal, saw {other:?}"),
+        }
+        // A lone vertex stage still needs its pixel stage.
+        match pipeline_kind(&[PipelineStage::Vertex]).expect_err("vertex-only is refused") {
+            PipelineError::HostCannotRegister { stage, missing } => {
+                assert_eq!(stage, PipelineStage::Vertex);
+                assert!(missing.contains("pixel stage"), "{missing}");
+            }
+            other => panic!("expected a named refusal, saw {other:?}"),
+        }
+        // A lone object/amplification stage is not a pipeline.
+        assert!(pipeline_kind(&[PipelineStage::Object]).is_err());
+        // Object before mesh stays refused, with and without a pixel stage.
+        for stages in [
+            vec![PipelineStage::Object, PipelineStage::Mesh],
+            vec![
+                PipelineStage::Object,
+                PipelineStage::Mesh,
+                PipelineStage::Pixel,
+            ],
+        ] {
+            match pipeline_kind(&stages).expect_err("object before mesh is refused") {
+                PipelineError::HostCannotRegister {
+                    stage: PipelineStage::Object,
+                    missing,
+                } => assert!(missing.contains("mesh, object, pixel"), "{missing}"),
+                other => panic!("expected an object-order refusal, saw {other:?}"),
+            }
+        }
+        // Two vertex stages, and compute mixed with graphics or mesh, are not
+        // one native family.
+        for stages in [
+            vec![PipelineStage::Vertex, PipelineStage::Vertex],
+            vec![PipelineStage::Vertex, PipelineStage::Pixel, PipelineStage::Pixel],
+            vec![PipelineStage::Compute, PipelineStage::Mesh],
+            vec![PipelineStage::Compute, PipelineStage::Pixel],
+        ] {
+            assert!(
+                pipeline_kind(&stages).is_err(),
+                "{stages:?} must not describe a native pipeline"
+            );
+        }
     }
 
     /// A mesh+pixel set keeps the historical no-object state exactly.

@@ -3803,14 +3803,22 @@ impl PipelineRegistry {
     ) -> Result<PipelineId, RegistryError> {
         let parsed = PipelineState::decode_for(state, PipelineStage::Mesh)?;
         require_entries(&parsed, PipelineStage::Mesh)?;
-        let roles: &[FunctionRole] = if parsed.object_entry.is_some() {
-            &[
+        // A depth-only mesh pipeline has no fragment stage at all; one with a
+        // fragment stage also carries the object stage when the state names
+        // one. The role list follows the state, so the created functions and
+        // the content key cannot disagree.
+        let roles: &[FunctionRole] = match (
+            parsed.object_entry.is_some(),
+            parsed.fragment_entry.is_some(),
+        ) {
+            (true, true) => &[
                 FunctionRole::Mesh,
                 FunctionRole::Object,
                 FunctionRole::Fragment,
-            ]
-        } else {
-            &[FunctionRole::Mesh, FunctionRole::Fragment]
+            ],
+            (false, true) => &[FunctionRole::Mesh, FunctionRole::Fragment],
+            (true, false) => &[FunctionRole::Mesh, FunctionRole::Object],
+            (false, false) => &[FunctionRole::Mesh],
         };
         validate_stage_set(stages, roles, PipelineStage::Mesh, &parsed)?;
         self.register_stages(key, stages, state, PipelineStage::Mesh, parsed, None)
@@ -4101,7 +4109,30 @@ impl PipelineRegistry {
 }
 
 fn require_entries(state: &PipelineState, stage: PipelineStage) -> Result<(), RegistryError> {
-    if state.color_formats.is_empty() || state.color_formats.len() > 8 {
+    // A mesh pipeline with no fragment stage is depth-only: it needs a depth
+    // attachment instead of colour ones. Shadow maps and Z-prepasses are
+    // legitimate, and Metal's descriptor for them has no fragment function and
+    // no colour attachment.
+    let depth_only = matches!(stage, PipelineStage::Mesh)
+        && state.fragment_entry.as_deref().is_none_or(str::is_empty);
+    if depth_only {
+        if !state.color_formats.is_empty() {
+            return Err(RegistryError::InvalidState(
+                "a depth-only mesh pipeline has no fragment stage, so it cannot write a colour \
+                 attachment",
+            ));
+        }
+        if state.depth_format.is_none() {
+            return Err(RegistryError::InvalidState(
+                "a depth-only mesh pipeline needs a depth attachment format",
+            ));
+        }
+        if state.blend.is_some() {
+            return Err(RegistryError::InvalidState(
+                "a depth-only mesh pipeline has no colour attachment to blend",
+            ));
+        }
+    } else if state.color_formats.is_empty() || state.color_formats.len() > 8 {
         return Err(RegistryError::InvalidState(
             "graphics/mesh pipelines need 1..=8 colour formats",
         ));
@@ -4138,7 +4169,7 @@ fn require_entries(state: &PipelineState, stage: PipelineStage) -> Result<(), Re
             ));
         }
     }
-    if state.fragment_entry.as_deref().is_none_or(str::is_empty) {
+    if !depth_only && state.fragment_entry.as_deref().is_none_or(str::is_empty) {
         return Err(RegistryError::InvalidState(
             "graphics/mesh pipelines need a fragment entry point",
         ));
@@ -4561,11 +4592,16 @@ fn create_mesh_pso(
 ) -> Result<CreatedPipeline, RegistryError> {
     let library = load_library(device, metallib, "mesh")?;
     let mesh = new_function(&library, mesh_entry, MTL_FUNCTION_TYPE_MESH)?;
-    let fragment_entry = state
-        .fragment_entry
-        .as_deref()
-        .ok_or(RegistryError::InvalidState("missing fragment entry point"))?;
-    let fragment = new_function(&library, fragment_entry, MTL_FUNCTION_TYPE_FRAGMENT)?;
+    // A depth-only mesh pipeline has no fragment entry: the descriptor gets no
+    // fragment function and no colour attachment.
+    let fragment = match state.fragment_entry.as_deref() {
+        Some(entry) => Some(new_function(
+            &library,
+            entry,
+            MTL_FUNCTION_TYPE_FRAGMENT,
+        )?),
+        None => None,
+    };
     let object = match state.object_entry.as_deref() {
         Some(entry) => Some(new_function(&library, entry, MTL_FUNCTION_TYPE_OBJECT)?),
         None => None,
@@ -4573,10 +4609,10 @@ fn create_mesh_pso(
     build_mesh_pso(
         device,
         mesh.as_raw(),
-        fragment.as_raw(),
+        fragment.as_ref().map(ObjcObject::as_raw),
         object.as_ref().map(ObjcObject::as_raw),
         mesh_entry,
-        fragment_entry,
+        state.fragment_entry.as_deref().unwrap_or(""),
         state,
     )
 }
@@ -4592,9 +4628,17 @@ fn create_mesh_pso_stages(
     state: &PipelineState,
 ) -> Result<CreatedPipeline, RegistryError> {
     let mesh_stage = stage_with_role(stages, FunctionRole::Mesh)?;
-    let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
     let (_mesh_library, mesh) = stage_function(device, mesh_stage)?;
-    let (_fragment_library, fragment) = stage_function(device, fragment_stage)?;
+    // Only a pipeline whose state names a fragment entry has a fragment stage;
+    // a depth-only mesh pipeline has none.
+    let fragment = match state.fragment_entry.as_deref() {
+        Some(_) => {
+            let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
+            let (_fragment_library, fragment) = stage_function(device, fragment_stage)?;
+            Some((fragment_stage.entry, fragment))
+        }
+        None => None,
+    };
     let object = match state.object_entry.as_deref() {
         Some(_) => {
             let object_stage = stage_with_role(stages, FunctionRole::Object)?;
@@ -4606,12 +4650,12 @@ fn create_mesh_pso_stages(
     build_mesh_pso(
         device,
         mesh.as_raw(),
-        fragment.as_raw(),
+        fragment.as_ref().map(|(_entry, function)| function.as_raw()),
         object
             .as_ref()
             .map(|(_library, function)| function.as_raw()),
         mesh_stage.entry,
-        fragment_stage.entry,
+        fragment.as_ref().map_or("", |(entry, _function)| *entry),
         state,
     )
 }
@@ -4620,7 +4664,7 @@ fn create_mesh_pso_stages(
 fn build_mesh_pso(
     device: objc::Id,
     mesh: objc::Id,
-    fragment: objc::Id,
+    fragment: Option<objc::Id>,
     object: Option<objc::Id>,
     mesh_entry: &str,
     fragment_entry: &str,
@@ -4680,11 +4724,15 @@ fn build_mesh_pso(
     })?;
     unsafe {
         objc::msg_send_void_1(descriptor.as_raw(), objc::sel(c"setMeshFunction:"), mesh);
-        objc::msg_send_void_1(
-            descriptor.as_raw(),
-            objc::sel(c"setFragmentFunction:"),
-            fragment,
-        );
+        // A depth-only mesh pipeline sets no fragment function: Metal renders
+        // it into the depth attachment alone (no colour attachment below).
+        if let Some(fragment) = fragment {
+            objc::msg_send_void_1(
+                descriptor.as_raw(),
+                objc::sel(c"setFragmentFunction:"),
+                fragment,
+            );
+        }
         if let Some(object) = object {
             objc::msg_send_void_1(
                 descriptor.as_raw(),
@@ -4729,9 +4777,15 @@ fn build_mesh_pso(
     };
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
-        RegistryError::Metal(MetalError::CompileFailed(format!(
-            "mesh `{mesh_entry}` / `{fragment_entry}` pipeline: {message}"
-        )))
+        if fragment_entry.is_empty() {
+            RegistryError::Metal(MetalError::CompileFailed(format!(
+                "mesh `{mesh_entry}` depth-only pipeline: {message}"
+            )))
+        } else {
+            RegistryError::Metal(MetalError::CompileFailed(format!(
+                "mesh `{mesh_entry}` / `{fragment_entry}` pipeline: {message}"
+            )))
+        }
     })?;
     Ok(CreatedPipeline {
         object,
@@ -4756,7 +4810,8 @@ fn validate_stage_set(
                 "graphics pipelines need exactly a vertex and a fragment stage"
             }
             PipelineStage::Mesh => {
-                "mesh pipelines need a mesh and fragment stage, plus the object stage the state names"
+                "mesh pipelines need a mesh stage, the fragment stage when the state names a \
+                 fragment entry, and the object stage when the state names an object entry"
             }
             PipelineStage::Compute => "compute pipelines need exactly one kernel stage",
         }));
@@ -5281,6 +5336,100 @@ mod tests {
             usage: TextureUsage::sampled(),
             label: None,
         }
+    }
+
+    /// A depth-only (pixel-less) mesh state is accepted; every other shape
+    /// keeps its named refusal. No GPU object is created here.
+    #[test]
+    fn a_depth_only_mesh_state_is_accepted_and_colour_shapes_are_not_weakened() {
+        // No fragment entry, no colour attachment, a depth attachment: the
+        // descriptor a shadow map or Z-prepass needs.
+        let state = PipelineState {
+            color_formats: Vec::new(),
+            depth_format: Some(TextureFormat::Depth32Float),
+            fragment_entry: None,
+            ..PipelineState::default()
+        };
+        require_entries(&state, PipelineStage::Mesh).expect("a depth-only mesh pipeline is valid");
+
+        // With an object entry the same holds.
+        let mut with_object = state.clone();
+        with_object.object_entry = Some("as_main".to_string());
+        require_entries(&with_object, PipelineStage::Mesh)
+            .expect("a depth-only mesh+object pipeline is valid");
+
+        // Depth-only needs a depth attachment.
+        let mut no_depth = state.clone();
+        no_depth.depth_format = None;
+        assert!(matches!(
+            require_entries(&no_depth, PipelineStage::Mesh),
+            Err(RegistryError::InvalidState(why)) if why.contains("depth attachment")
+        ));
+
+        // A fragment-less pipeline cannot claim a colour attachment (there is
+        // nothing to write it).
+        let mut colour = state.clone();
+        colour.color_formats = vec![TextureFormat::Rgba8Unorm];
+        assert!(matches!(
+            require_entries(&colour, PipelineStage::Mesh),
+            Err(RegistryError::InvalidState(why)) if why.contains("cannot write a colour")
+        ));
+
+        // A graphics pipeline still needs its fragment entry and colour.
+        let graphics = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: None,
+            ..PipelineState::default()
+        };
+        assert!(matches!(
+            require_entries(&graphics, PipelineStage::Graphics),
+            Err(RegistryError::InvalidState(why)) if why.contains("fragment entry")
+        ));
+        let no_colour = PipelineState {
+            color_formats: Vec::new(),
+            depth_format: Some(TextureFormat::Depth32Float),
+            fragment_entry: Some("ps_main".to_string()),
+            ..PipelineState::default()
+        };
+        assert!(matches!(
+            require_entries(&no_colour, PipelineStage::Graphics),
+            Err(RegistryError::InvalidState(why)) if why.contains("1..=8 colour")
+        ));
+    }
+
+    /// The mesh stage-role list follows the state: a pixel-less state expects
+    /// no fragment stage, so a frame that carries one is refused and a frame
+    /// with only the mesh (and optional object) stage is accepted.
+    #[test]
+    fn the_mesh_stage_roles_follow_the_pixel_less_state() {
+        let state = PipelineState {
+            color_formats: Vec::new(),
+            depth_format: Some(TextureFormat::Depth32Float),
+            fragment_entry: None,
+            object_entry: None,
+            ..PipelineState::default()
+        };
+        let mesh = StageLibrary {
+            role: FunctionRole::Mesh,
+            metallib: &[],
+            entry: "ms_main",
+        };
+        validate_stage_set(&[mesh], &[FunctionRole::Mesh], PipelineStage::Mesh, &state)
+            .expect("a lone mesh stage is a depth-only mesh pipeline");
+        let extra = StageLibrary {
+            role: FunctionRole::Fragment,
+            metallib: &[],
+            entry: "ps_main",
+        };
+        assert!(matches!(
+            validate_stage_set(
+                &[mesh, extra],
+                &[FunctionRole::Mesh],
+                PipelineStage::Mesh,
+                &state
+            ),
+            Err(RegistryError::InvalidState(_))
+        ));
     }
 
     #[test]
