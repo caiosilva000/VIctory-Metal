@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::abi::VmBufferId;
 use crate::macos::device::{DirectMetalTransport, RegisteredBuffer};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
+use crate::macos::registry::{FormatKind, TextureFormat};
 use crate::macos::texture::VmTextureId;
 use crate::macos::vertex_layout::{VertexBindingSelector, vertex_binding_selector};
 use crate::transport::MetalError;
@@ -37,21 +38,6 @@ use crate::wire_v3::{
     BlendState, CommandV3, DepthStencilState, IndexFormat, MAX_COLOR_ATTACHMENTS, PrimitiveTopology,
 };
 
-/// `MTLPixelFormatRGBA8Unorm`.
-const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
-const MTL_PIXEL_FORMAT_RGBA8_SRGB: usize = 71;
-const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
-/// `MTLPixelFormatBGRA8Unorm`.
-const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
-/// `MTLPixelFormatDepth32Float`.
-const MTL_PIXEL_FORMAT_DEPTH32_FLOAT: usize = 252;
-/// `MTLPixelFormatDepth32Float_Stencil8`.
-///
-/// Apple's value is **260** (`MTLPixelFormatDepth24Unorm_Stencil8` is 253).
-/// The wrong constant here made `texture_info` reject every
-/// `D32_FLOAT_S8X24_UINT` attachment, which is why Boot #26 refused all 52
-/// `BeginRenderPass` batches on one depth target (ADR-054).
-const MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8: usize = 260;
 /// `MTLStorageModeShared`.
 const MTL_STORAGE_MODE_SHARED: usize = 0;
 /// `MTLStorageModePrivate`.
@@ -160,6 +146,14 @@ struct MTLOrigin {
 }
 
 /// Supported attachment pixel formats.
+///
+/// Every variant is one row of the canonical
+/// [`TextureFormat`] table in [`crate::macos::registry`], so the guest
+/// `DXGI_FORMAT_*` -> `MTLPixelFormat` mapping is defined in exactly one
+/// place. This enum is the *attachment-facing* subset: the formats a render
+/// pass may actually bind, either as colour output or as depth. A guest
+/// format that is not in the subset (block-compressed, typeless, stencil-only,
+/// R9G9B9E5 and so on) is still refused by name rather than approximated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PixelFormat {
     /// `MTLPixelFormatBGRA8Unorm`, the common swapchain/camera format.
@@ -174,11 +168,56 @@ pub enum PixelFormat {
     R8Unorm,
     /// `MTLPixelFormatA8Unorm`.
     A8Unorm,
+    /// `MTLPixelFormatR16Float`, a 16-bit float colour target.
+    R16Float,
+    /// `MTLPixelFormatRG8Unorm`, a two-channel 8-bit colour target.
+    Rg8Unorm,
+    /// `MTLPixelFormatR32Uint`, a 32-bit unsigned integer colour target.
+    R32Uint,
+    /// `MTLPixelFormatR32Sint`, a 32-bit signed integer colour target.
+    R32Sint,
+    /// `MTLPixelFormatR32Float`, a 32-bit float colour target (G-buffer).
+    R32Float,
+    /// `MTLPixelFormatRG16Unorm`.
+    Rg16Unorm,
+    /// `MTLPixelFormatRG16Snorm`.
+    Rg16Snorm,
+    /// `MTLPixelFormatRG16Uint`.
+    Rg16Uint,
+    /// `MTLPixelFormatRG16Sint`.
+    Rg16Sint,
+    /// `MTLPixelFormatRG16Float`, a 16-bit float G-buffer target.
+    Rg16Float,
+    /// `MTLPixelFormatRGB10A2Unorm`, a packed 10-10-10-2 colour target.
+    Rgb10a2Unorm,
+    /// `MTLPixelFormatRG11B10Float`, the packed HDR colour target.
+    Rg11b10Float,
+    /// `MTLPixelFormatRG32Uint`.
+    Rg32Uint,
+    /// `MTLPixelFormatRG32Sint`.
+    Rg32Sint,
+    /// `MTLPixelFormatRG32Float`, a 32-bit float G-buffer target.
+    Rg32Float,
+    /// `MTLPixelFormatRGBA16Unorm`.
+    Rgba16Unorm,
+    /// `MTLPixelFormatRGBA16Snorm`.
+    Rgba16Snorm,
+    /// `MTLPixelFormatRGBA16Float`, the common HDR colour target.
+    Rgba16Float,
+    /// `MTLPixelFormatRGBA32Uint`.
+    Rgba32Uint,
+    /// `MTLPixelFormatRGBA32Sint`.
+    Rgba32Sint,
     /// `MTLPixelFormatRGBA32Float`.
     Rgba32Float,
     /// `MTLPixelFormatDepth32Float`, valid only for depth attachments.
     Depth32Float,
     /// `MTLPixelFormatDepth32Float_Stencil8`, a depth/stencil attachment.
+    ///
+    /// Apple's value is **260** (`MTLPixelFormatDepth24Unorm_Stencil8` is
+    /// 253). The registry table carries it; the value is asserted in this
+    /// module's tests because a wrong depth constant once made `texture_info`
+    /// reject every `D32_FLOAT_S8X24_UINT` attachment (ADR-054).
     Depth32FloatStencil8,
     /// `MTLPixelFormatDepth16Unorm`, a 16-bit depth attachment (a title's
     /// `R16_TYPELESS` resource that declares the depth-stencil flag).
@@ -186,18 +225,87 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
+    /// Every attachment format, for round-trip lookups and tests.
+    pub const ALL: [Self; 30] = [
+        Self::Bgra8Unorm,
+        Self::Bgra8Srgb,
+        Self::Rgba8Unorm,
+        Self::Rgba8Srgb,
+        Self::R8Unorm,
+        Self::A8Unorm,
+        Self::R16Float,
+        Self::Rg8Unorm,
+        Self::R32Uint,
+        Self::R32Sint,
+        Self::R32Float,
+        Self::Rg16Unorm,
+        Self::Rg16Snorm,
+        Self::Rg16Uint,
+        Self::Rg16Sint,
+        Self::Rg16Float,
+        Self::Rgb10a2Unorm,
+        Self::Rg11b10Float,
+        Self::Rg32Uint,
+        Self::Rg32Sint,
+        Self::Rg32Float,
+        Self::Rgba16Unorm,
+        Self::Rgba16Snorm,
+        Self::Rgba16Float,
+        Self::Rgba32Uint,
+        Self::Rgba32Sint,
+        Self::Rgba32Float,
+        Self::Depth32Float,
+        Self::Depth32FloatStencil8,
+        Self::Depth16Unorm,
+    ];
+
+    /// The canonical registry row this attachment format is created with.
+    ///
+    /// The mapping is total: every [`PixelFormat`] is a real renderable guest
+    /// format, so the Metal value below is always the table's own, never a
+    /// second hand-maintained constant.
+    pub const fn texture_format(self) -> TextureFormat {
+        match self {
+            Self::Bgra8Unorm => TextureFormat::Bgra8Unorm,
+            Self::Bgra8Srgb => TextureFormat::Bgra8Srgb,
+            Self::Rgba8Unorm => TextureFormat::Rgba8Unorm,
+            Self::Rgba8Srgb => TextureFormat::Rgba8Srgb,
+            Self::R8Unorm => TextureFormat::R8Unorm,
+            Self::A8Unorm => TextureFormat::A8Unorm,
+            Self::R16Float => TextureFormat::R16Float,
+            Self::Rg8Unorm => TextureFormat::Rg8Unorm,
+            Self::R32Uint => TextureFormat::R32Uint,
+            Self::R32Sint => TextureFormat::R32Sint,
+            Self::R32Float => TextureFormat::R32Float,
+            Self::Rg16Unorm => TextureFormat::Rg16Unorm,
+            Self::Rg16Snorm => TextureFormat::Rg16Snorm,
+            Self::Rg16Uint => TextureFormat::Rg16Uint,
+            Self::Rg16Sint => TextureFormat::Rg16Sint,
+            Self::Rg16Float => TextureFormat::Rg16Float,
+            Self::Rgb10a2Unorm => TextureFormat::Rgb10a2Unorm,
+            Self::Rg11b10Float => TextureFormat::Rg11g11b10Float,
+            Self::Rg32Uint => TextureFormat::Rg32Uint,
+            Self::Rg32Sint => TextureFormat::Rg32Sint,
+            Self::Rg32Float => TextureFormat::Rg32Float,
+            Self::Rgba16Unorm => TextureFormat::Rgba16Unorm,
+            Self::Rgba16Snorm => TextureFormat::Rgba16Snorm,
+            Self::Rgba16Float => TextureFormat::Rgba16Float,
+            Self::Rgba32Uint => TextureFormat::Rgba32Uint,
+            Self::Rgba32Sint => TextureFormat::Rgba32Sint,
+            Self::Rgba32Float => TextureFormat::Rgba32Float,
+            Self::Depth32Float => TextureFormat::Depth32Float,
+            Self::Depth32FloatStencil8 => TextureFormat::Depth32FloatStencil8,
+            Self::Depth16Unorm => TextureFormat::Depth16Unorm,
+        }
+    }
+
     /// Whether this format can back a colour attachment.
+    ///
+    /// Colour here is the D3D12 sense: float, unorm, snorm and integer planes
+    /// all accept colour writes. Integer planes clamp and round differently
+    /// from float ones, which [`Self::is_integer`] names separately.
     pub const fn is_color(self) -> bool {
-        matches!(
-            self,
-            Self::Bgra8Unorm
-                | Self::Bgra8Srgb
-                | Self::Rgba8Unorm
-                | Self::Rgba8Srgb
-                | Self::R8Unorm
-                | Self::A8Unorm
-                | Self::Rgba32Float
-        )
+        matches!(self.texture_format().kind(), FormatKind::Colour)
     }
 
     pub(crate) const fn is_rgba8(self) -> bool {
@@ -207,60 +315,102 @@ impl PixelFormat {
         )
     }
 
-    /// Whether this format can back a depth attachment.
-    pub const fn is_depth(self) -> bool {
+    /// Whether this is an integer colour format (UINT/SINT write semantics).
+    ///
+    /// D3D12 clamps and rounds colour writes differently for integer planes,
+    /// so callers that reason about values (rather than bytes) ask this
+    /// instead of treating every colour format as a float plane.
+    pub const fn is_integer(self) -> bool {
         matches!(
             self,
-            Self::Depth32Float | Self::Depth32FloatStencil8 | Self::Depth16Unorm
+            Self::R32Uint
+                | Self::R32Sint
+                | Self::Rg16Uint
+                | Self::Rg16Sint
+                | Self::Rg32Uint
+                | Self::Rg32Sint
+                | Self::Rgba32Uint
+                | Self::Rgba32Sint
         )
+    }
+
+    /// Whether this format can back a depth attachment.
+    pub const fn is_depth(self) -> bool {
+        self.texture_format().is_depth_stencil()
     }
 
     /// Whether this format carries a stencil plane.
     pub const fn has_stencil(self) -> bool {
-        matches!(self, Self::Depth32FloatStencil8)
+        self.texture_format().has_stencil()
     }
 
     /// Bytes per texel for the supported uncompressed formats.
     pub const fn bytes_per_texel(self) -> u32 {
-        match self {
-            Self::Bgra8Unorm | Self::Bgra8Srgb | Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
-            Self::R8Unorm | Self::A8Unorm => 1,
-            Self::Rgba32Float => 16,
-            Self::Depth32Float => 4,
-            Self::Depth32FloatStencil8 => 8,
-            Self::Depth16Unorm => 2,
+        match self.texture_format().bytes_per_pixel() {
+            Some(bytes) => bytes,
+            // The registry records no uncompressed byte size for depth
+            // planes; their element size is fixed by the depth format.
+            None => match self {
+                Self::Depth32Float => 4,
+                Self::Depth32FloatStencil8 => 8,
+                Self::Depth16Unorm => 2,
+                _ => 0,
+            },
         }
     }
 
     pub(crate) const fn mtl_pixel_format(self) -> usize {
+        self.texture_format().mtl_pixel_format()
+    }
+
+    /// Stable lower-case name used in diagnostics and draw-trace rows.
+    pub(crate) const fn name(self) -> &'static str {
         match self {
-            Self::Bgra8Unorm => MTL_PIXEL_FORMAT_BGRA8_UNORM,
-            Self::Bgra8Srgb => 81,
-            Self::Rgba8Unorm => MTL_PIXEL_FORMAT_RGBA8_UNORM,
-            Self::Rgba8Srgb => MTL_PIXEL_FORMAT_RGBA8_SRGB,
-            Self::R8Unorm => MTL_PIXEL_FORMAT_R8_UNORM,
-            Self::A8Unorm => 1,
-            Self::Rgba32Float => 125,
-            Self::Depth32Float => MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
-            Self::Depth32FloatStencil8 => MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8,
-            Self::Depth16Unorm => 250,
+            Self::Bgra8Unorm => "bgra8unorm",
+            Self::Bgra8Srgb => "bgra8srgb",
+            Self::Rgba8Unorm => "rgba8unorm",
+            Self::Rgba8Srgb => "rgba8srgb",
+            Self::R8Unorm => "r8unorm",
+            Self::A8Unorm => "a8unorm",
+            Self::R16Float => "r16float",
+            Self::Rg8Unorm => "rg8unorm",
+            Self::R32Uint => "r32uint",
+            Self::R32Sint => "r32sint",
+            Self::R32Float => "r32float",
+            Self::Rg16Unorm => "rg16unorm",
+            Self::Rg16Snorm => "rg16snorm",
+            Self::Rg16Uint => "rg16uint",
+            Self::Rg16Sint => "rg16sint",
+            Self::Rg16Float => "rg16float",
+            Self::Rgb10a2Unorm => "rgb10a2unorm",
+            Self::Rg11b10Float => "rg11b10float",
+            Self::Rg32Uint => "rg32uint",
+            Self::Rg32Sint => "rg32sint",
+            Self::Rg32Float => "rg32float",
+            Self::Rgba16Unorm => "rgba16unorm",
+            Self::Rgba16Snorm => "rgba16snorm",
+            Self::Rgba16Float => "rgba16float",
+            Self::Rgba32Uint => "rgba32uint",
+            Self::Rgba32Sint => "rgba32sint",
+            Self::Rgba32Float => "rgba32float",
+            Self::Depth32Float => "depth32float",
+            Self::Depth32FloatStencil8 => "depth32float-stencil8",
+            Self::Depth16Unorm => "depth16unorm",
         }
     }
 
+    /// Resolves a live texture's `MTLPixelFormat` to an attachment format.
+    ///
+    /// The lookup walks [`Self::ALL`] instead of a second numeric table, so a
+    /// value is accepted only when this module really models it. The walk is
+    /// order-sensitive on purpose: several registry rows share one Metal value
+    /// (a depth plane and its typed view both report 252), and the
+    /// attachment-facing variant must win over the guest row order.
     pub(crate) fn from_mtl_pixel_format(value: usize) -> Option<Self> {
-        match value {
-            MTL_PIXEL_FORMAT_BGRA8_UNORM => Some(Self::Bgra8Unorm),
-            81 => Some(Self::Bgra8Srgb),
-            MTL_PIXEL_FORMAT_RGBA8_UNORM => Some(Self::Rgba8Unorm),
-            MTL_PIXEL_FORMAT_RGBA8_SRGB => Some(Self::Rgba8Srgb),
-            MTL_PIXEL_FORMAT_R8_UNORM => Some(Self::R8Unorm),
-            1 => Some(Self::A8Unorm),
-            125 => Some(Self::Rgba32Float),
-            MTL_PIXEL_FORMAT_DEPTH32_FLOAT => Some(Self::Depth32Float),
-            MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 => Some(Self::Depth32FloatStencil8),
-            250 => Some(Self::Depth16Unorm),
-            _ => None,
-        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|format| format.mtl_pixel_format() == value)
     }
 }
 
@@ -885,7 +1035,7 @@ impl RenderTarget {
             .map_err(|_| MetalError::InvalidArg("render attachment height exceeds u32"))?;
         let pixel_format =
             PixelFormat::from_mtl_pixel_format(pixel_format).ok_or(MetalError::NotSupported(
-                "render attachment must be BGRA8Unorm, RGBA8Unorm or Depth32Float",
+                "render attachment must be a colour format or a supported depth format",
             ))?;
         Ok(Self {
             texture,
@@ -978,6 +1128,9 @@ pub(crate) fn texture_info(raw: objc::Id) -> Result<TextureInfo, MetalError> {
         .map_err(|_| MetalError::InternalError("texture mip count exceeds u32".to_string()))?;
     let slices = u32::try_from(slices)
         .map_err(|_| MetalError::InternalError("texture slice count exceeds u32".to_string()))?;
+    // A format this renderer does not model is refused by name; it is never
+    // approximated to a nearby format, because a wrong attachment format
+    // silently changes what the guest's shader writes.
     let format = PixelFormat::from_mtl_pixel_format(format).ok_or(MetalError::NotSupported(
         "texture format is unsupported for render attachments",
     ))?;
@@ -1228,13 +1381,14 @@ impl GraphicsPipeline {
         )
     }
 
-    /// Compiles `source` into a pipeline with 1..=8 colour attachments.
+    /// Compiles `source` into a pipeline with 0..=8 colour attachments.
     ///
     /// Every colour format is written into the pipeline descriptor at its
-    /// attachment index, so an MRT pass can use one pipeline state. When a
-    /// depth format is given, the pipeline owns a depth-stencil state with
-    /// `MTLCompareFunctionLess` and depth writes enabled, which is what makes
-    /// draw order respect depth instead of painting order.
+    /// attachment index, so an MRT pass can use one pipeline state. Zero
+    /// colour formats is a depth-only pipeline and requires a depth format.
+    /// When a depth format is given, the pipeline owns a depth-stencil state
+    /// with `MTLCompareFunctionLess` and depth writes enabled, which is what
+    /// makes draw order respect depth instead of painting order.
     pub fn compile_mrt(
         transport: &DirectMetalTransport,
         source: &str,
@@ -1280,21 +1434,25 @@ impl GraphicsPipeline {
                 "MSL source and both entry point names must be non-empty",
             ));
         }
-        if color_formats.is_empty() || color_formats.len() > MAX_COLOR_ATTACHMENTS {
+        // A depth-only pipeline (shadow map, Z pre-pass) declares no colour
+        // outputs and one depth format. Metal rejects a pipeline with neither.
+        if color_formats.len() > MAX_COLOR_ATTACHMENTS
+            || (color_formats.is_empty() && depth_format.is_none())
+        {
             return Err(MetalError::InvalidArg(
-                "render pipeline needs 1..=8 colour attachment formats",
+                "render pipeline needs 0..=8 colour attachment formats and, without any, a depth format",
             ));
         }
         if color_formats.iter().any(|format| !format.is_color()) {
             return Err(MetalError::InvalidArg(
-                "render pipeline colour formats must be BGRA8Unorm or RGBA8Unorm",
+                "render pipeline colour formats must be colour attachment formats",
             ));
         }
         if let Some(format) = depth_format
             && !format.is_depth()
         {
             return Err(MetalError::InvalidArg(
-                "render pipeline depth format must be Depth32Float or Depth32Float_Stencil8",
+                "render pipeline depth format must be a depth attachment format",
             ));
         }
         if let Some(blend) = blend {
@@ -3805,9 +3963,11 @@ pub(crate) fn build_mrt_render_pass_descriptor(
     colors: &[RawColorAttachment],
     depth: Option<&RawDepthAttachment>,
 ) -> Result<objc::Id, MetalError> {
-    if colors.is_empty() || colors.len() > MAX_COLOR_ATTACHMENTS {
+    // A depth-only pass (shadow map, Z pre-pass) has zero colour attachments
+    // and one depth/stencil attachment; Metal rejects a pass with neither.
+    if colors.len() > MAX_COLOR_ATTACHMENTS || (colors.is_empty() && depth.is_none()) {
         return Err(MetalError::InvalidArg(
-            "render pass needs 1..=8 colour attachments",
+            "render pass needs 0..=8 colour attachments and, without any, a depth attachment",
         ));
     }
     let cls = objc::class(c"MTLRenderPassDescriptor");
@@ -4624,8 +4784,14 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                         "BeginRenderPass while a render pass is already open",
                     ));
                 }
-                if pass.colors.is_empty() || pass.colors.len() > MAX_COLOR_ATTACHMENTS {
-                    return Err(plan_error("render pass needs 1..=8 colour attachments"));
+                // 0 colours is a depth-only pass and needs a depth attachment;
+                // 0 of both is not a pass Metal can encode.
+                if pass.colors.len() > MAX_COLOR_ATTACHMENTS
+                    || (pass.colors.is_empty() && pass.depth_stencil.is_none())
+                {
+                    return Err(plan_error(
+                        "render pass needs 0..=8 colour attachments and, without any, a depth attachment",
+                    ));
                 }
                 for color in &pass.colors {
                     if color.allocation_id == 0 || color.generation == 0 {
@@ -8902,6 +9068,107 @@ mod tests {
         }
     }
 
+    /// The HDR and integer colour formats a title binds as render targets map
+    /// to the `MTLPixelFormat` values in the Metal headers and back.
+    ///
+    /// The values are asserted literally (not read from the registry) so a
+    /// wrong table row cannot make the test agree with the bug. An attachment
+    /// format this module does not model stays refused.
+    #[test]
+    fn hdr_and_integer_attachment_formats_round_trip_to_metals_values() {
+        let expected = [
+            (PixelFormat::R16Float, 25u32, 2u32),
+            (PixelFormat::Rg8Unorm, 30, 2),
+            (PixelFormat::R32Uint, 53, 4),
+            (PixelFormat::R32Sint, 54, 4),
+            (PixelFormat::R32Float, 55, 4),
+            (PixelFormat::Rg16Unorm, 60, 4),
+            (PixelFormat::Rg16Snorm, 62, 4),
+            (PixelFormat::Rg16Uint, 63, 4),
+            (PixelFormat::Rg16Sint, 64, 4),
+            (PixelFormat::Rg16Float, 65, 4),
+            (PixelFormat::Rgb10a2Unorm, 90, 4),
+            (PixelFormat::Rg11b10Float, 92, 4),
+            (PixelFormat::Rg32Uint, 103, 8),
+            (PixelFormat::Rg32Sint, 104, 8),
+            (PixelFormat::Rg32Float, 105, 8),
+            (PixelFormat::Rgba16Unorm, 110, 8),
+            (PixelFormat::Rgba16Snorm, 112, 8),
+            (PixelFormat::Rgba16Float, 115, 8),
+            (PixelFormat::Rgba32Uint, 123, 16),
+            (PixelFormat::Rgba32Sint, 124, 16),
+        ];
+        for (format, mtl, bytes) in expected {
+            assert_eq!(format.mtl_pixel_format(), mtl as usize, "{format:?}");
+            assert_eq!(
+                PixelFormat::from_mtl_pixel_format(mtl as usize),
+                Some(format),
+                "{format:?} must resolve from MTL {mtl}"
+            );
+            assert!(format.is_color(), "{format:?} is a colour attachment");
+            assert!(!format.is_depth(), "{format:?} is not a depth attachment");
+            assert_eq!(format.bytes_per_texel(), bytes, "{format:?}");
+        }
+    }
+
+    /// The formats that were already supported keep their values, and a Metal
+    /// format this module does not model is still refused rather than guessed.
+    #[test]
+    fn existing_attachment_formats_and_unknown_metal_values_are_unchanged() {
+        let kept = [
+            (PixelFormat::Bgra8Unorm, 80usize),
+            (PixelFormat::Bgra8Srgb, 81),
+            (PixelFormat::Rgba8Unorm, 70),
+            (PixelFormat::Rgba8Srgb, 71),
+            (PixelFormat::R8Unorm, 10),
+            (PixelFormat::A8Unorm, 1),
+            (PixelFormat::Rgba32Float, 125),
+            (PixelFormat::Depth32Float, 252),
+            (PixelFormat::Depth32FloatStencil8, 260),
+            (PixelFormat::Depth16Unorm, 250),
+        ];
+        for (format, mtl) in kept {
+            assert_eq!(format.mtl_pixel_format(), mtl, "{format:?}");
+            assert_eq!(
+                PixelFormat::from_mtl_pixel_format(mtl),
+                Some(format),
+                "{format:?}"
+            );
+        }
+
+        // Stencil8 (253), BC1 (130), a video format (240) and invalid (0) are
+        // not render-attachment formats and stay refused.
+        for unsupported in [0usize, 130, 240, 253, 261, 262, 9999] {
+            assert_eq!(
+                PixelFormat::from_mtl_pixel_format(unsupported),
+                None,
+                "MTL {unsupported} must stay unsupported"
+            );
+        }
+    }
+
+    /// Integer planes name their write semantics separately from float ones,
+    /// because D3D12 clamps and rounds integer colour writes differently.
+    #[test]
+    fn integer_colour_formats_are_flagged_separately_from_float_ones() {
+        for format in PixelFormat::ALL {
+            let integer = matches!(
+                format,
+                PixelFormat::R32Uint
+                    | PixelFormat::R32Sint
+                    | PixelFormat::Rg16Uint
+                    | PixelFormat::Rg16Sint
+                    | PixelFormat::Rg32Uint
+                    | PixelFormat::Rg32Sint
+                    | PixelFormat::Rgba32Uint
+                    | PixelFormat::Rgba32Sint
+            );
+            assert_eq!(format.is_integer(), integer, "{format:?}");
+        }
+        assert!(!PixelFormat::R32Float.is_integer());
+        assert!(PixelFormat::R32Float.is_color());
+    }
+
     /// Apple's `MTLPixelFormatDepth32Float_Stencil8` is 260, not 253
     /// (`Depth24Unorm_Stencil8` is 253). The wrong constant here made every
     /// `D32_FLOAT_S8X24_UINT` render attachment unresolvable and was the true
@@ -9946,8 +10213,39 @@ mod tests {
     fn segment_plan_rejects_zero_color_attachments() {
         let error =
             plan_encoder_segments(&[segment_begin_with_colors(0), CommandV3::EndRenderPass])
-                .expect_err("an empty MRT must be refused");
+                .expect_err("an empty MRT with no depth must be refused");
         assert!(matches!(error, MetalError::InvalidArg(_)), "{error:?}");
+    }
+
+    /// 0 colour attachments + 1 depth attachment is a depth-only pass and the
+    /// encoder planner must accept it; only a pass with no attachment at all is
+    /// refused.
+    #[test]
+    fn segment_plan_accepts_a_depth_only_pass() {
+        let plan = plan_encoder_segments(&[
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: Vec::new(),
+                depth_stencil: Some(crate::wire_v3::DepthStencilAttachment {
+                    allocation_id: 1,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    depth_load: LoadOp::Clear,
+                    depth_store: StoreOp::Store,
+                    clear_depth: 1.0,
+                    stencil_load: LoadOp::DontCare,
+                    stencil_store: StoreOp::DontCare,
+                    clear_stencil: 0,
+                }),
+            }),
+            CommandV3::EndRenderPass,
+        ])
+        .expect("a depth-only pass must plan");
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            matches!(plan[0].kind, SegmentKind::Render { .. }),
+            "the planned segment is a render pass: {plan:?}"
+        );
     }
 
     #[test]

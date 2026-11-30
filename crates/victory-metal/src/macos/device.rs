@@ -519,6 +519,12 @@ fn open_graphics_segment(
 
 /// Reads a private render target back through a shared `MTLBuffer` blit.
 ///
+/// The blit copies raw texel bytes, so any uncompressed format with a texel
+/// layout (8-bit colour, HDR float, integer planes, depth) reads back without
+/// converting. The row pitch is the texel size times the width, which is why
+/// callers use a width whose product is a 256-byte multiple (Metal's macOS
+/// blit row-pitch alignment for a whole-image copy).
+///
 /// Public because a host-side diagnostic or the frame gate needs to observe
 /// what was drawn without a second render path.
 fn read_back_render_target(
@@ -527,9 +533,17 @@ fn read_back_render_target(
 ) -> Result<Vec<u8>, MetalError> {
     let width = target.width() as usize;
     let height = target.height() as usize;
-    let bytes_per_row = width.checked_mul(4).ok_or(MetalError::InvalidArg(
-        "render target row length overflows usize",
-    ))?;
+    let bytes_per_texel = target.pixel_format().bytes_per_texel() as usize;
+    if bytes_per_texel == 0 {
+        return Err(MetalError::InvalidArg(
+            "readback target format has no texel byte layout",
+        ));
+    }
+    let bytes_per_row = width
+        .checked_mul(bytes_per_texel)
+        .ok_or(MetalError::InvalidArg(
+            "render target row length overflows usize",
+        ))?;
     let len = bytes_per_row
         .checked_mul(height)
         .ok_or(MetalError::InvalidArg(
@@ -2796,6 +2810,17 @@ impl DirectMetalTransport {
             .chunks_exact(4)
             .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
             .collect())
+    }
+
+    /// Reads a colour or depth render target back as raw texel bytes.
+    ///
+    /// Row-major from the top-left corner, with no padding between rows and no
+    /// format conversion: a `R32Float` texel is its four little-endian IEEE
+    /// bytes, a `RG32Float` texel eight, and so on. Diagnostic/test helper
+    /// only; it blits into a shared buffer and waits.
+    pub fn read_render_target_bytes(&self, target: &RenderTarget) -> Result<Vec<u8>, MetalError> {
+        let _state = self.lock_state()?;
+        read_back_render_target(self, target)
     }
 
     /// Executes a submission that contains only graphics and state commands.
@@ -9640,13 +9665,10 @@ pub(crate) mod pipeline_pass_census {
     /// Sample count is checked first: no attachment format can compensate for a
     /// pipeline that rasterizes a different number of samples. Colour slots are
     /// compared in order, then depth (`0` means "no depth attachment").
-    /// A depth-only pipeline (no colour attachments) is compatible with a
-    /// depth-only pass: both sides must then agree on the depth format, and one
-    /// side having colours while the other has none is a named colour
-    /// mismatch, never `Unknown`.
-    ///
-    /// `Unknown` is returned when a required fact is missing rather than
-    /// assuming compatibility.
+    /// Zero colour slots on both sides is a depth-only pass and is compatible
+    /// when both declare the same depth format. `Unknown` is returned when a
+    /// required fact is missing (including a pair with no attachment at all)
+    /// rather than assuming compatibility.
     pub(crate) fn classify(
         pipeline_sample_count: u32,
         pipeline_colors: &[u32],
@@ -9656,6 +9678,15 @@ pub(crate) mod pipeline_pass_census {
         pass_depth: u32,
     ) -> Class {
         if pipeline_sample_count == 0 || pass_sample_count == 0 {
+            return Class::Unknown;
+        }
+        // A depth-only pass (shadow map, Z pre-pass) has no colour slots on
+        // either side and is compatible when the depth formats agree. A pair
+        // with no colour and no depth attachment at all is not a render pass
+        // Metal can encode, so it stays "unknown" (and therefore refused)
+        // rather than being waved through.
+        let colourless = pipeline_colors.is_empty() && pass_colors.is_empty();
+        if colourless && (pipeline_depth == 0 || pass_depth == 0) {
             return Class::Unknown;
         }
         if pipeline_sample_count != pass_sample_count {
@@ -12044,19 +12075,10 @@ fn fragment_texture_info(texture: usize) -> crate::macos::trace::TextureBindingI
             objc::msg_send_usize_0(raw, objc::sel(c"pixelFormat")),
         )
     };
+    // The attachment enum owns the naming, so a newly modelled HDR format is
+    // described here without a second list to fall out of date.
     let format =
-        PixelFormat::from_mtl_pixel_format(pixel_format).map_or("unknown", |format| match format {
-            PixelFormat::Bgra8Unorm => "bgra8unorm",
-            PixelFormat::Bgra8Srgb => "bgra8srgb",
-            PixelFormat::Rgba8Unorm => "rgba8unorm",
-            PixelFormat::Rgba8Srgb => "rgba8srgb",
-            PixelFormat::R8Unorm => "r8unorm",
-            PixelFormat::A8Unorm => "a8unorm",
-            PixelFormat::Rgba32Float => "rgba32float",
-            PixelFormat::Depth32Float => "depth32float",
-            PixelFormat::Depth32FloatStencil8 => "depth32float-stencil8",
-            PixelFormat::Depth16Unorm => "depth16unorm",
-        });
+        PixelFormat::from_mtl_pixel_format(pixel_format).map_or("unknown", PixelFormat::name);
     crate::macos::trace::TextureBindingInfo {
         texture,
         format,
@@ -13099,14 +13121,9 @@ fn prepare_render_segment(
                 texture: base_texture as usize,
                 width: info.width,
                 height: info.height,
-                format: match info.format {
-                    PixelFormat::Bgra8Unorm => "bgra8unorm",
-                    PixelFormat::Bgra8Srgb => "bgra8srgb",
-                    PixelFormat::Rgba8Unorm => "rgba8unorm",
-                    PixelFormat::Rgba8Srgb => "rgba8srgb",
-                    PixelFormat::R8Unorm => "r8unorm",
-                    _ => "non_colour",
-                },
+                // A traced HDR/G-buffer target names its real format; the old
+                // fallback labelled every non-8-bit colour plane "non_colour".
+                format: info.format.name(),
                 swapchain: state
                     .surfaces
                     .values()
@@ -13122,10 +13139,6 @@ fn prepare_render_segment(
             slice: usize::from(color.slice),
         });
     }
-    let (width, height) = extent.ok_or(MetalError::InvalidArg(
-        "render pass needs at least one colour attachment",
-    ))?;
-
     let mut depth_format = None;
     let depth = match &pass.depth_stencil {
         Some(depth) => {
@@ -13136,7 +13149,12 @@ fn prepare_render_segment(
                             .store(depth.allocation_id, std::sync::atomic::Ordering::Relaxed);
                         PrepareAbort::UnknownHandle
                     })?;
-            if texture_sample_count(texture) != pass_sample_count {
+            // A depth-only pass has no colour attachment to read the pass
+            // sample count from, so its depth attachment is the fact.
+            let samples = texture_sample_count(texture);
+            if pass_sample_count == 0 {
+                pass_sample_count = samples;
+            } else if samples != pass_sample_count {
                 return Err(
                     MetalError::InvalidArg("render pass depth sample-count mismatch").into(),
                 );
@@ -13146,11 +13164,16 @@ fn prepare_render_segment(
                     MetalError::InvalidArg("depth attachment must be a depth format").into(),
                 );
             }
-            if (info.width, info.height) != (width, height) {
-                return Err(MetalError::InvalidArg(
-                    "depth attachment size must match the colour attachments",
-                )
-                .into());
+            // A depth-only pass takes its extent from the depth attachment; a
+            // colour pass requires the depth plane to be the same size.
+            match extent {
+                Some(existing) if existing != (info.width, info.height) => {
+                    return Err(MetalError::InvalidArg(
+                        "depth attachment size must match the colour attachments",
+                    )
+                    .into());
+                }
+                _ => extent = Some((info.width, info.height)),
             }
             if u32::from(depth.mip_level) >= info.mip_levels
                 || u32::from(depth.slice) >= info.slices
@@ -13176,6 +13199,12 @@ fn prepare_render_segment(
         }
         None => None,
     };
+    // The pass extent is the colour attachments' extent, or the depth
+    // attachment's for a depth-only pass. The wire refuses a pass with no
+    // attachment at all; this is the host-side guard, never a silent default.
+    let (width, height) = extent.ok_or(MetalError::InvalidArg(
+        "render pass needs a colour or depth attachment",
+    ))?;
     // Cycle 31B: the depth words the pass descriptor declares. The pass line
     // publishes the *effective* load (a `Load` on an undefined attachment is
     // promoted to `Clear`); this row republishes the declaration beside the
@@ -24309,6 +24338,16 @@ mod pipeline_pass_compatibility_tests {
         assert_eq!(classify(1, &[RGBA8], 0, 1, &[RGBA8], 0), Class::Compatible);
         // A zero sample count is not a fact, so it is never "compatible".
         assert_eq!(classify(0, &[RGBA8], 0, 1, &[RGBA8], 0), Class::Unknown);
+        // Depth-only: 0 colours on both sides with one depth format.
+        assert_eq!(classify(1, &[], 252, 1, &[], 252), Class::Compatible);
+        assert_eq!(classify(1, &[], 252, 1, &[], 250), Class::DepthFormatMismatch);
+        // 0 colours on both sides with no depth at all is not a render pass.
+        assert_eq!(classify(1, &[], 0, 1, &[], 0), Class::Unknown);
+        // One side colourless and the other not is a format mismatch.
+        assert_eq!(
+            classify(1, &[], 252, 1, &[RGBA8], 252),
+            Class::ColorFormatMismatch
+        );
         assert_eq!(Class::Unknown.word(), UNKNOWN);
         assert!(Class::Unknown.refusal().is_some());
         assert_eq!(Class::Compatible.refusal(), None);

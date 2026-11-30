@@ -79,12 +79,12 @@
 //!   translation cannot take from any resource: `Lower::inst` leaves it
 //!   `Val::Missing` (a root-signature dword no parameter holds,
 //!   `Lower::user_data_smem`; a descriptor heap's dword, `Lower::user`; an
-//!   untracked descriptor, `Lower::smem`) or writes it as the constant zero
-//!   (`Lower::sop`'s `s_getpc_b64` arm writes the code offset with a zero high
-//!   dword). What the host's null view or absent root constant supplies in that
-//!   case is 0; see [`ZeroStubClass`] and [`zero_stub`]. A user-data dword a
-//!   constants block holds is resolved to that parameter first and is a read,
-//!   not a zero: the declaration the layout states decides.
+//!   untracked descriptor, `Lower::smem`). What the host's null view or absent
+//!   root constant supplies in that case is 0; see [`ZeroStubClass`] and
+//!   [`zero_stub`]. A user-data dword a constants block holds is resolved to
+//!   that parameter first and is a read, not a zero: the declaration the
+//!   layout states decides. The `s_getpc_b64` pair is **not** a stub: the
+//!   emission defines the program counter and the 0 above it.
 //!
 //! # The clip-space evaluator
 //!
@@ -168,8 +168,8 @@ pub enum ZeroStubClass {
     Descriptor,
     /// A read from title memory the host has no copy for.
     TitleMemory,
-    /// The program's own constant table: `s_getpc_b64`'s zero high dword, a
-    /// dword past the table, or a descriptor-heap dword read as a number.
+    /// The program's own constant table: a dword past the table, or a
+    /// descriptor-heap dword read as a number.
     ConstantTable,
 }
 
@@ -328,7 +328,7 @@ impl TranslationStats {
     }
 
     /// The zero stubs by class, each with its bounded reason when it has one:
-    /// ` zud=0 zds=2:untracked ztm=0 zct=1:pchigh`. Stable, `[a-z0-9_:=+]`
+    /// ` zud=0 zds=2:untracked ztm=0 zct=1:heap_dword`. Stable, `[a-z0-9_:=+]`
     /// only after the leading space, so it parses and never adds a path.
     ///
     /// Empty when there is no zero stub: `zero=0` already says so, and a row
@@ -1057,9 +1057,10 @@ fn record(mnemonics: &mut Vec<(&'static str, usize)>, name: &'static str) {
 ///
 /// The sites `emit/lower.rs` has:
 ///
-/// * `s_getpc_b64`: `Lower::sop` writes the code offset in the low dword and
-///   the constant 0 above it (`self.set(hi, Val::I32(zero))`), which is
-///   correct on a 32-bit code address and is still a zero the program reads;
+/// * `s_getpc_b64`: `Lower::sop` writes the program counter in the low dword
+///   and the constant 0 above it (`self.set(hi, Val::I32(zero))`), the code
+///   address of a 32-bit layout: both are defined values, so neither is a
+///   zero stub;
 /// * `s_load_dword*`/`s_buffer_load_dword*`: a dword no root parameter holds
 ///   (`Lower::user_data_smem`), a parameter whose `Lower::user` has no value
 ///   (a descriptor heap's literal 0), or a scalar address the tracker could
@@ -1079,8 +1080,14 @@ fn zero_stub(
 ) -> Option<(ZeroStubClass, &'static str)> {
     let name = inst.name();
     match &inst.fields {
-        Fields::Sop { .. } => (name == "s_getpc_b64")
-            .then_some((ZeroStubClass::ConstantTable, "pchigh")),
+        // A code address is modeled at address 0: `s_getpc_b64`'s low dword
+        // is the program counter and its high dword is the constant 0, both
+        // defined by the emission (`Lower::sop`). Reading them is a read of
+        // the translation's own code layout, not of missing shader data, so
+        // the two dwords are not a zero stub. Loads *through* that address are
+        // handled by the `Smem` arm below (`resource::CODE` reads the program's
+        // own literals).
+        Fields::Sop { .. } => None,
         Fields::Smem { .. } if is_scalar_read(name) => {
             let Some(res) = ctx.res else {
                 return Some((
@@ -1866,36 +1873,51 @@ mod tests {
     }
 
     #[test]
-    fn an_unbound_scalar_load_and_a_code_pc_are_zero_stubs() {
+    fn an_unbound_scalar_load_is_a_zero_stub_and_the_code_pc_is_not() {
         let mut words = vec![sop1(0x01f, 0, 0)]; // s_getpc_b64 s[0:1]
         words.extend(s_load_dword(2)); // s_load_dword s2, s[0:1], 0
         words.push(S_ENDPGM);
         let stats = program_translation_stats(&words, "vs");
         assert_eq!(
-            stats.zero_stub_reads, 2,
-            "the pc's high dword and the unbound root-signature read"
+            stats.zero_stub_reads, 1,
+            "only the unbound root-signature read is missing data; the pc's \
+             low and high dwords are the emission's own defined code address"
         );
         assert_eq!(
             stats.zero_stub_classes,
             ZeroStubCounts {
                 user_data: 1,
-                constant_table: 1,
                 ..ZeroStubCounts::default()
             },
-            "the two sites are named by class, not lumped into one count"
+            "the one site is named by class, not lumped into one count"
         );
         assert_eq!(
             stats.zero_stub_reasons,
-            [
-                (ZeroStubClass::ConstantTable, "pchigh", 1),
-                (ZeroStubClass::UserData, "no_layout", 1),
-            ]
+            [(ZeroStubClass::UserData, "no_layout", 1)]
         );
         let line = stats.summary_line();
-        assert!(line.contains("zero=2"), "{line}");
+        assert!(line.contains("zero=1"), "{line}");
         assert!(line.contains("zud=1:no_layout"), "{line}");
-        assert!(line.contains("zct=1:pchigh"), "{line}");
+        assert!(!line.contains("pchigh"), "{line}");
         assert!(line.len() <= MAX_SUMMARY, "{line}");
+    }
+
+    #[test]
+    fn a_code_address_read_is_defined_data_not_a_zero_stub() {
+        // `s_getpc_b64 s[2:3]` alone: the emission stores the program counter
+        // in the low dword and the constant 0 above it (`Lower::sop`), both
+        // defined values of the translation's own 32-bit code address. The
+        // census must not call the high dword a missing read, or a pipeline
+        // that uses inline literals is reported with a zero stub it does not
+        // have.
+        let words = vec![sop1(0x01f, 2, 0), S_ENDPGM];
+        let stats = program_translation_stats(&words, "vs");
+        assert_eq!(
+            stats.zero_stub_reads, 0,
+            "the code address is defined data: {stats:?}"
+        );
+        assert_eq!(stats.zero_stub_classes, ZeroStubCounts::default());
+        assert!(stats.zero_stub_summary().is_empty());
     }
 
     #[test]
@@ -1995,6 +2017,84 @@ mod tests {
             stats.zero_stub_reasons,
             [(ZeroStubClass::ConstantTable, "heap_dword", 1)]
         );
+    }
+
+    /// Every zero-stub class a fresh translation states must be named: the
+    /// census row prints `zclass=unknown` only for an entry restored without
+    /// its class breakdown (the shader/pipeline cache's reduced stats), never
+    /// for a translation this pass computed. A regression that stops filling
+    /// `zero_stub_classes` would make a fresh pipeline report `unknown`
+    /// again.
+    #[test]
+    fn a_fresh_translation_names_every_zero_stub_class() {
+        let heap_layout = [RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let mut heap = vec![0xBE81_0380, 0xF400_0040, 0xFA00_0000];
+        heap.push(S_ENDPGM);
+        let mut untracked = TBUFFER_LOAD.to_vec();
+        untracked.push(S_ENDPGM);
+        let mut unbound = spilled_user_data();
+        if unbound.last() != Some(&S_ENDPGM) {
+            unbound.push(S_ENDPGM);
+        }
+        let user_layout = [RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 17,
+            slot: 0,
+        }];
+        let cases = [
+            (
+                emitted(&passes_with(&unbound, HwStage::Cs, &user_layout))
+                    .expect("the spilled user-data load decodes"),
+                ZeroStubClass::UserData,
+            ),
+            (
+                emitted(&passes_with(&untracked, HwStage::Ps, &[]))
+                    .expect("the untracked buffer decodes"),
+                ZeroStubClass::Descriptor,
+            ),
+            (
+                emitted(&passes_with(&heap, HwStage::Ps, &heap_layout))
+                    .expect("the heap dword decodes"),
+                ZeroStubClass::ConstantTable,
+            ),
+        ];
+        for (stats, class) in cases {
+            assert!(
+                stats.zero_stub_reads > 0,
+                "the case must exercise a zero stub: {stats:?}"
+            );
+            assert!(
+                stats.zero_stub_classes.of(class) > 0,
+                "the stub is named {class:?}: {stats:?}"
+            );
+            let classified: usize = ZeroStubClass::ALL
+                .into_iter()
+                .map(|c| stats.zero_stub_classes.of(c))
+                .sum();
+            assert_eq!(
+                classified, stats.zero_stub_reads,
+                "every counted stub has a class: {stats:?}"
+            );
+            let summary = stats.zero_stub_summary();
+            assert!(
+                !summary.contains("zclass=unknown"),
+                "a fresh translation never prints an unknown class: {summary}"
+            );
+            assert!(
+                stats.zero_stub_reasons.iter().any(|(c, ..)| *c == class),
+                "the named class carries its bounded reason: {stats:?}"
+            );
+        }
     }
 
     /// The ordering defect: a user-data dword a constants block carries is a

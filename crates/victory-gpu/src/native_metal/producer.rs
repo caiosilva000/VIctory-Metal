@@ -95,12 +95,12 @@
 //! - A recorded attachment cleared but never drawn still clears: `flush`
 //!   materialises the recorded pass (`BeginRenderPass` + `EndRenderPass`) so
 //!   its clear load action executes.
-//! - Depth/stencil clears take the same path. The wire requires 1..=8 colour
-//!   attachments in every pass, so a depth-only clear uses the first recorded
-//!   colour attachment as a load/store anchor (the depth attachment must match
-//!   its size). A depth clear with no colour attachment to anchor its pass
-//!   cannot be expressed and is refused by name at the point it would have
-//!   been encoded; that refusal fails `Close` instead of dropping the clear.
+//! - Depth/stencil clears take the same path. The wire can express a
+//!   depth-only pass (0 colour attachments + 1 depth attachment), so a depth
+//!   clear with no recorded colour attachment is encoded directly. When a
+//!   colour target is recorded it still anchors the clear as a
+//!   loaded-and-stored attachment, keeping the historical one-colour-pass
+//!   shape.
 //!
 //! # Failure
 //!
@@ -2668,7 +2668,10 @@ impl MetalProducer {
     /// recorded set that never opened still owes its clears, so they are
     /// encoded before the new attachments replace it.
     ///
-    /// An empty `colors` slice unbinds the targets and closes any open pass.
+    /// An empty `colors` slice with no `depth` unbinds the targets and closes
+    /// any open pass. An empty `colors` slice with a `depth` target is a
+    /// depth-only pass (a shadow map or a Z pre-pass), which D3D12 titles bind
+    /// routinely and the wire encodes as 0 colour + 1 depth attachment.
     pub fn set_render_targets(
         &mut self,
         colors: &[RenderTarget],
@@ -2682,12 +2685,6 @@ impl MetalProducer {
         }
         if let Some(depth) = depth {
             ResourceId::new(depth.resource.allocation_id, depth.resource.generation)?;
-            if colors.is_empty() {
-                return Err(ProducerError::unsupported_opcode(
-                    "OMSetRenderTargets: depth without a color attachment",
-                    OP_BEGIN_RENDER_PASS,
-                ));
-            }
         }
 
         let mut next: Vec<ColorAttachment> = colors.iter().map(RenderTarget::attachment).collect();
@@ -2821,8 +2818,8 @@ impl MetalProducer {
     /// that is the recorded depth attachment folds the clear into the pass's
     /// load actions; a clear inside an open pass closes it and is encoded as
     /// its own pass; any other target is remembered and applied on bind or
-    /// encoded later. That later pass needs a colour attachment to anchor it,
-    /// because the wire has no depth-only pass.
+    /// encoded later. A clear encoded later with no colour attachment is its
+    /// own depth-only pass.
     pub fn clear_depth_stencil(
         &mut self,
         target: ResourceId,
@@ -4497,28 +4494,18 @@ impl MetalProducer {
 
     /// Encodes one standalone depth/stencil clear pass.
     ///
-    /// The wire has no depth-only pass, so the clear rides on a render pass
-    /// whose single colour attachment is the first recorded target: it is
-    /// loaded and stored unchanged. The depth attachment must match its size,
-    /// as it would in the pass the title recorded it for.
+    /// The wire can express a depth-only pass, so a clear with no recorded
+    /// colour attachment is encoded directly. When a colour target *is*
+    /// recorded it still anchors the clear as a loaded-and-stored attachment,
+    /// keeping the historical one-colour-pass shape for that case.
     fn push_depth_clear_pass(
         &mut self,
         resource: ResourceId,
         clear_depth: Option<f32>,
         clear_stencil: Option<u32>,
     ) -> Result<(), ProducerError> {
-        let Some(anchor) = self.pass.colors.first().copied() else {
-            return Err(ProducerError::unsupported_opcode(
-                "ClearDepthStencilView: no colour attachment to anchor the clear pass",
-                OP_BEGIN_RENDER_PASS,
-            ));
-        };
+        let anchor = self.pass.colors.first().copied();
         let (mip_level, slice) = self.recorded_subresource(resource);
-        let color = ColorAttachment {
-            load: LoadOp::Load,
-            store: StoreOp::Store,
-            ..anchor
-        };
         let depth = DepthStencilAttachment {
             allocation_id: resource.allocation_id,
             generation: resource.generation,
@@ -4539,8 +4526,16 @@ impl MetalProducer {
             stencil_store: StoreOp::Store,
             clear_stencil: clear_stencil.unwrap_or(0),
         };
+        let colors = match anchor {
+            Some(anchor) => vec![ColorAttachment {
+                load: LoadOp::Load,
+                store: StoreOp::Store,
+                ..anchor
+            }],
+            None => Vec::new(),
+        };
         self.push(CommandV3::BeginRenderPass(BeginRenderPass {
-            colors: vec![color],
+            colors,
             depth_stencil: Some(depth),
         }))?;
         self.push(CommandV3::EndRenderPass)
@@ -4549,23 +4544,12 @@ impl MetalProducer {
     /// Encodes every clear that no bind consumed, in recording order.
     ///
     /// Called before any work that would otherwise be encoded first and at
-    /// `flush`, so a clear is never moved after a later command. The depth
-    /// check runs before this appends anything: a call that cannot be expressed
-    /// leaves no partial stream.
+    /// `flush`, so a clear is never moved after a later command. A depth clear
+    /// with no recorded colour attachment is encoded as a depth-only pass, so
+    /// no pending clear is refused at this point.
     fn flush_pending_clears(&mut self) -> Result<(), ProducerError> {
         if self.pending_clears.is_empty() {
             return Ok(());
-        }
-        if self.pass.colors.is_empty()
-            && self
-                .pending_clears
-                .iter()
-                .any(|clear| matches!(clear, PendingClear::Depth { .. }))
-        {
-            return Err(ProducerError::unsupported_opcode(
-                "ClearDepthStencilView: no colour attachment to anchor the clear pass",
-                OP_BEGIN_RENDER_PASS,
-            ));
         }
         self.close_pass()?;
         self.ensure_room(self.pending_clears.len().saturating_mul(2))?;
@@ -4594,7 +4578,9 @@ impl MetalProducer {
     /// immediately closing the recorded set therefore executes exactly the
     /// clears that are still owed, with no draws.
     fn materialize_latent_clear(&mut self) -> Result<(), ProducerError> {
-        if self.pass_open || self.pass.colors.is_empty() {
+        // A depth-only recorded set still owes its depth clear; only a set
+        // with no attachment at all has nothing to materialise.
+        if self.pass_open || (self.pass.colors.is_empty() && self.pass.depth_stencil.is_none()) {
             return Ok(());
         }
         let color_clear = self
@@ -4616,7 +4602,9 @@ impl MetalProducer {
         if self.pass_open {
             return Ok(());
         }
-        if self.pass.colors.is_empty() {
+        // A graphics op needs an attachment to open a pass for: colour, or a
+        // depth plane for a depth-only pass.
+        if self.pass.colors.is_empty() && self.pass.depth_stencil.is_none() {
             return Err(ProducerError::NoRenderTargets { operation });
         }
         self.ensure_room(1 + graphics_state_count(&self.graphics, &self.root_constant_blocks))?;
@@ -6331,30 +6319,110 @@ mod tests {
         assert_host_planner_accepts(&submission.commands);
     }
 
-    /// The wire requires 1..=8 colour attachments in every pass, so a depth
-    /// clear that has no colour attachment to anchor its pass is refused by
-    /// name at the point it would be encoded, not dropped.
+    /// A depth clear with no colour attachment is carried by its own
+    /// depth-only pass (0 colour attachments + 1 depth attachment) instead of
+    /// being refused or dropped.
     #[test]
-    fn a_depth_clear_with_no_colour_attachment_is_refused_by_name() {
+    fn a_depth_clear_with_no_colour_attachment_is_a_depth_only_pass() {
         let mut producer = MetalProducer::new(36, 1).expect("producer");
         producer
             .clear_depth_stencil(resource(0x3000), true, 1.0, false, 0)
             .expect("the clear is remembered until the stream needs it");
         assert!(producer.commands().is_empty());
 
-        let error = producer
-            .flush()
-            .expect_err("the wire has no depth-only pass to carry the clear");
+        let submission = flush_for_wire(&mut producer);
+        let passes: Vec<_> = submission
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                CommandV3::BeginRenderPass(pass) => Some(pass),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(passes.len(), 1, "one standalone depth-only pass");
+        assert!(
+            passes[0].colors.is_empty(),
+            "the clear pass has no colour attachment"
+        );
+        let depth = passes[0]
+            .depth_stencil
+            .expect("the clear pass carries the depth attachment");
+        assert_eq!(depth.allocation_id, 0x3000);
+        assert_eq!(depth.depth_load, LoadOp::Clear);
+        assert_eq!(depth.depth_store, StoreOp::Store);
+        assert_eq!(depth.clear_depth, 1.0);
+
+        // The recorded frame must survive the wire unchanged.
+        let bytes = MetalProducer::encode(&submission).expect("encode");
+        assert_eq!(decode_submission_v3(&bytes).expect("decode"), submission);
+    }
+
+    /// `OMSetRenderTargets` with no colour attachment but a depth target opens
+    /// a depth-only pass; draws inside it are still recorded.
+    #[test]
+    fn a_depth_only_render_target_set_opens_a_depth_only_pass() {
+        let mut producer = MetalProducer::new(37, 1).expect("producer");
+        producer
+            .clear_depth_stencil(resource(0x3100), true, 1.0, false, 0)
+            .expect("depth clear");
+        producer
+            .set_render_targets(&[], Some(DepthTarget::new(resource(0x3100))))
+            .expect("a depth target without colour is accepted");
+        producer.set_pipeline(0x910).expect("pipeline");
+        record_draw(&mut producer);
+
+        let submission = flush_for_wire(&mut producer);
+        let pass = match &submission.commands[0] {
+            CommandV3::BeginRenderPass(pass) => pass,
+            other => panic!("first command is {other:?}"),
+        };
+        assert!(pass.colors.is_empty(), "depth-only pass has no colours");
+        let depth = pass.depth_stencil.expect("depth attachment");
+        assert_eq!(depth.allocation_id, 0x3100);
         assert_eq!(
-            error,
-            ProducerError::Unsupported {
-                operation: "ClearDepthStencilView: no colour attachment to anchor the clear pass",
-                opcode: Some(OP_BEGIN_RENDER_PASS),
-            }
+            depth.depth_load,
+            LoadOp::Clear,
+            "the earlier clear folds into the pass load action"
         );
         assert!(
-            producer.commands().is_empty(),
-            "a refused clear leaves no partial stream"
+            submission
+                .commands
+                .iter()
+                .any(|command| matches!(command, CommandV3::DrawIndexedInstanced(_))),
+            "the draw is recorded inside the depth-only pass"
+        );
+    }
+
+    /// `OMSetRenderTargets` with no colour and no depth unbinds the targets
+    /// and closes any open pass; it does not open a pass with no attachment.
+    #[test]
+    fn an_empty_render_target_set_unbinds_and_closes_the_pass() {
+        let mut producer = MetalProducer::new(38, 1).expect("producer");
+        producer
+            .set_render_targets(&[RenderTarget::new(resource(0x1200))], None)
+            .expect("colour targets");
+        producer.set_pipeline(0x920).expect("pipeline");
+        record_draw(&mut producer);
+        assert!(producer.has_open_pass());
+
+        producer
+            .set_render_targets(&[], None)
+            .expect("an empty set unbinds");
+        assert!(!producer.has_open_pass(), "the open pass is closed");
+
+        let submission = flush_for_wire(&mut producer);
+        assert_eq!(
+            submission
+                .commands
+                .iter()
+                .filter(|command| matches!(command, CommandV3::BeginRenderPass(_)))
+                .count(),
+            1,
+            "no second pass with no attachment is opened"
+        );
+        assert_eq!(
+            submission.commands.last().map(CommandV3::opcode),
+            Some(OP_END_RENDER_PASS)
         );
     }
 
