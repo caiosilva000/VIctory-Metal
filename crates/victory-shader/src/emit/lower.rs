@@ -847,6 +847,60 @@ fn half_outputs(io: &StageIo) -> HashMap<u8, bool> {
         .collect()
 }
 
+/// Adds the clip distances the console's stage data exports but the
+/// container's `OSG1` does not declare.
+///
+/// The container's output signature is the shader's own declaration; the
+/// console's stage data names every `exp pos<n>` parameter the program
+/// exports, including the distances its clipper consumes
+/// (`VsOutput::usage` is [`Usage::ClipDistance`]). When a title exports
+/// `pos1`/`pos2` distances without a matching container element, the current
+/// signature has no element for them: [`Lower::export`]'s `Target::Position`
+/// arm resolves to `None` and the stores are silently dropped. D3D12 then
+/// clips only at `x = ±w`, so a quad a title meant to stop at a run's edge
+/// reaches the render target's edge instead (the measured UI/2D extrusion).
+///
+/// Each console clip parameter is appended at the register row the stage data
+/// names, with the whole four-channel width; [`distance_columns`] narrows it
+/// to the columns the export actually writes and omits it when it writes
+/// none, so a console that declares the clipper's array without exporting any
+/// distance keeps the old emitted signature. Elements are added only when the
+/// container declares no distance element at all: a container that already
+/// names its distances owns their semantic order, and appending beside it
+/// would mis-index `pos1`/`pos2`.
+fn add_console_clip_distances(outputs: &mut Vec<SigElement>, io: &StageIo) {
+    let StageIo::Vs { outputs: console, .. } = io else {
+        return;
+    };
+    if outputs.iter().any(|e| matches!(e.kind, 6 | 7)) {
+        return;
+    }
+    let mut rows: Vec<u8> = console
+        .iter()
+        .filter(|o| o.usage == Usage::ClipDistance && o.param & 0x80 == 0)
+        .map(|o| o.row)
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    for (index, row) in rows.into_iter().enumerate() {
+        outputs.push(SigElement {
+            name: "SV_ClipDistance".into(),
+            index: index as u32,
+            kind: 6,
+            comp: 9,
+            // The mode the emit path gives a distance element it reads from
+            // the container (`(6 | 7, float) => 2`): linear interpolation of
+            // the exported vertex distances by the clipper.
+            interp: 2,
+            row: Some(u32::from(row)),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+    }
+}
+
 /// Drop clip and cull distance elements no export writes, and keep the
 /// element and column each `exp pos1`/`exp pos2` channel stores to.
 ///
@@ -1028,6 +1082,10 @@ impl<'a> Lower<'a> {
         // to the latter, and it is no stage-in the input assembler fetches.
         let reads_stage_in = x.inputs.iter().any(|e| e.kind == 0);
         s.outputs = x.outputs.clone();
+        // The console's stage data is the authority for the distances the
+        // program exports (`exp pos1`/`pos2`); a container signature that
+        // omits them would otherwise make those stores target nothing.
+        add_console_clip_distances(&mut s.outputs, &x.native.io);
         let mut row_map = HashMap::new();
         if let Some(keep) = keep {
             if x.native.stage == HwStage::Ps {
