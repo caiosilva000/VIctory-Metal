@@ -11267,7 +11267,6 @@ fn resolve_descriptor_table_set(
     table: &crate::wire_v3::DescriptorTableV3,
 ) -> Result<Option<RootParameterSlot>, PrepareAbort> {
     let set = table.set;
-    let wire_kind = table.kind;
     let entry = plan.and_then(|plan| plan.entry(set));
     if let Some(entry) = entry {
         if entry.kind != PlanArgumentKind::DescriptorTable {
@@ -13486,16 +13485,27 @@ fn first_pipeline_color_formats(
             .filter_map(|format| PixelFormat::from_mtl_pixel_format(format.mtl_pixel_format()))
             .collect::<Vec<_>>()
     };
+    // `SetPipeline` and `SetGraphicsPipeline` carry the same pipeline identity
+    // in two different wire payload types; both select the graphics stage.
+    let graphics_formats = |pipeline_id: u64| {
+        if let Some(graphics) = state.render_pipelines.get(&pipeline_id) {
+            return Some(graphics.color_formats().to_vec());
+        }
+        if let Ok(entry) = resolve_content_pipeline(state, pipeline_id, PipelineStage::Graphics) {
+            return Some(formats(&entry.state().color_formats));
+        }
+        None
+    };
     for index in carried.iter().copied().chain(body.clone()) {
         match &commands[index] {
-            CommandV3::SetGraphicsPipeline(pipeline) | CommandV3::SetPipeline(pipeline) => {
-                if let Some(graphics) = state.render_pipelines.get(&pipeline.pipeline_id) {
-                    return Some(graphics.color_formats().to_vec());
+            CommandV3::SetGraphicsPipeline(pipeline) => {
+                if let Some(found) = graphics_formats(pipeline.pipeline_id) {
+                    return Some(found);
                 }
-                if let Ok(entry) =
-                    resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Graphics)
-                {
-                    return Some(formats(&entry.state().color_formats));
+            }
+            CommandV3::SetPipeline(pipeline) => {
+                if let Some(found) = graphics_formats(pipeline.pipeline_id) {
+                    return Some(found);
                 }
             }
             CommandV3::SetMeshPipeline(pipeline) => {

@@ -678,10 +678,15 @@ fn an_out_of_range_heap_slice_is_still_refused_by_name() {
         text.contains("exceeds its reserved range"),
         "the control must name the range, got: {text}"
     );
+    // A heap-slice reason names the translated binding, so the fixed
+    // classifier places it in `registration` -- the same class Boot #101
+    // published for its four `translated heap slice has no active ABI`
+    // refusals. The control's job is the named reason and the unchanged
+    // target, not a second spelling of the same class.
     assert_eq!(
         classify_refusal(&format!("Metal execution failed: {text}")),
-        "invalid-argument",
-        "the control keeps its fixed class"
+        "registration",
+        "the control keeps the fixed class of the translated-heap family"
     );
     transport.wait_for_gpu().expect("GPU completes");
     let after = transport
@@ -693,7 +698,7 @@ fn an_out_of_range_heap_slice_is_still_refused_by_name() {
     );
     refused_by_name();
     verdict(
-        "invalid-argument",
+        "registration",
         "heap-range-control",
         &format!("outcome=refused-by-name reason={text}"),
     );
@@ -963,13 +968,15 @@ fn a_pipeline_shape_the_pass_cannot_serve_still_refuses() {
         .read_render_target_bytes(&fixture.target_a)
         .expect("target A readback");
 
-    // Two attachments with different formats (linear at slot 0, sRGB at slot 1)
-    // in a pass that binds linear RGBA8 twice. Slot 1 cannot be served.
+    // Two attachments whose slot 1 is a format the pass cannot serve: the pass
+    // binds linear RGBA8 twice and Rgba16Float is not its sRGB/linear twin, so
+    // the twin relabel cannot hide the mismatch. (An sRGB twin at slot 1 is a
+    // *served* case -- see `a_linear_attachment_serves_the_srgb_twin_pipeline`.)
     register_prefix_pipeline(
         &fixture.transport,
         &library,
         PIPELINE_MISMATCH,
-        vec![TextureFormat::Rgba8Unorm, TextureFormat::Rgba8Srgb],
+        vec![TextureFormat::Rgba8Unorm, TextureFormat::Rgba16Float],
         "mrt_fragment",
     );
     let error = fixture
@@ -1012,6 +1019,8 @@ fn a_pipeline_shape_the_pass_cannot_serve_still_refuses() {
 struct CopyFixture {
     transport: DirectMetalTransport,
     allocations: HashMap<(u64, u32), VmBufferId>,
+    /// Kept alive for the fixture's lifetime; no test reads it back.
+    #[allow(dead_code)]
     upload: HostPage,
     canonical: Vec<u8>,
 }
