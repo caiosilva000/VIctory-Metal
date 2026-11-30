@@ -5210,3 +5210,65 @@ thread's own processor-time delta in the same window.
 A second measured class belongs to the same path: Boot #123l logged 256
 `page-index-gap` refusals from the shared-memory resolver in one boot. A
 refused range fails its descriptor table, so the draw that named it drops.
+
+### Cycle 47 — the guest cost the profile named, and what replaced it
+
+Two fixes followed from the sub-phase buckets, and every number below is from
+a boot with the previous one applied.
+
+**Descriptor-table binding.** `Set*RootDescriptorTable` resolved every entry
+through the shared-memory seam (resolve, then retain) on every bind. The
+`native_metal::table_cache` serves a repeated bind of an unchanged table from
+a bounded, content-keyed entry (2,048 entries, 2 MiB, 4,096 pinned ranges):
+the key is the handle, slot, kind, active heap set and the resolved entry
+content, so a rewritten descriptor re-resolves; a hit takes no seam call; the
+entry owns its pin set and each recording list names a tagged lease that the
+queue releases after its completion, so an entry with a live lease is never
+evicted and its pins retire exactly once.
+
+| Fault frame | Descriptor binds | … ms |
+| --- | ---: | ---: |
+| Boot #125, before | 2,550 | 13,249 |
+| Boot #127, after | 2,002-4,098 per thread | 216-356 |
+
+**The seam's pin path.** With resolution cheap, the buckets inside the seam
+were split: `resolve` is 2.7 µs, taking the lease out of the pending map 2 µs,
+but issuing the pin token cost 577 µs and recording the pin 111 µs. Both took
+the registry lock, and every retirement held that lock while collecting and
+sorting the whole submission map (capacity 4,096) to evict one row. Retirement
+now records the id in an ascending retired set, so eviction is one bounded
+removal in id order, and issuing the token and recording the pin share one
+critical section.
+
+| Seam, Boot #126 → #127 | Before | After |
+| --- | ---: | ---: |
+| Pin tokens issued | 9,175 | 17,285 |
+| Time issuing a token (ms) | 5,293 | 21 |
+| Time recording a pin (ms) | 1,015 | 9 |
+
+**What is left.** Boot #127's fault frame still spans 29.6 s, and it is no
+longer guest bookkeeping: it is 337 lazy pipeline registrations at 54-207 ms
+each across five threads, i.e. the host round trip and the compile behind it.
+The guest's own recorded work on that frame is now 0.2-0.4 s of descriptor
+binding per thread and 4-23 s of pipeline registration. Breaking the 30 s
+watchdog from here needs the registrations to overlap with the frame, not to
+be cheaper to record — the prewarm workers are the measured place to look
+next, since a first bind pauses them while the loading frame binds
+continuously.
+
+**ADR-189.** Serve a repeated descriptor-table bind from a bounded,
+content-keyed cache whose key is the resolved descriptor content, and give the
+cache the pins while lists hold tagged leases; never key on the handle alone.
+
+**ADR-190.** Keep retirement's eviction proportional to what it evicts: a
+retired id goes into an ascending set, and a pin token is issued and recorded
+in one critical section. A 4,096-row scan and sort per retirement is not
+affordable at 18,000 pins per frame.
+
+One assumption is worth stating because the cache depends on it: a table's
+resolved descriptor content identifies it. A title that reuses one guest
+address for a different share allocation while leaving every descriptor word
+identical would be served the old binding. No boot has shown that shape, and
+the fix is cheap and known — fold the resolver's view epoch into the key —
+but it belongs in the cycle that measures how often views change, not in one
+that assumed they do not.
