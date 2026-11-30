@@ -130,7 +130,7 @@ use crate::native_metal::bindings::{
 };
 use victory_metal::wire::{
     BufferBinding, Dispatch3d, DispatchMesh, ListIdentity, Reply, ReplyStatus, ResourceBarrier,
-    WireError, MAX_BINDINGS_PER_DISPATCH,
+    WireError, MAX_BINDINGS_PER_DISPATCH, MAX_RESOURCE_LEN,
 };
 pub use victory_metal::wire::BarrierEntry;
 use victory_metal::wire_v3::{
@@ -190,6 +190,58 @@ type TranslatedTableEntries = BTreeMap<(u16, u16), Option<DescriptorTableV3>>;
 fn translated_table_handle(slot: u8, title_memory: bool, sampler: bool) -> u32 {
     victory_metal::wire_v3::translated_heap_index(slot, title_memory && !sampler)
         * if sampler { 16 } else { 32 }
+}
+
+/// Byte alignment the wire's buffer entries need
+/// (`victory_metal::macos::device::MTL_BUFFER_OFFSET_ALIGNMENT`). A translated
+/// heap slice is a wire buffer entry, so it must start at a multiple of it.
+const TRANSLATED_VIEW_ALIGN: u64 = 4;
+
+/// The `(offset, length, residual)` a translated root-view heap slice carries.
+///
+/// A translated root SRV/UAV is read as `heap[index] + ROOT_VIEW_OFFSET`, so
+/// the slice must begin at or before the view's first byte and reach its last:
+///
+/// * `offset` is the view's in-allocation offset rounded down to
+///   [`TRANSLATED_VIEW_ALIGN`] (the wire's buffer-entry alignment);
+/// * `length` is the view's own byte length plus the few bytes the rounding
+///   left in the residual — **never** the view's end offset, which is what the
+///   heap slice used to carry and which a view 5.37 GB into its allocation
+///   turns into a length past [`MAX_RESOURCE_LEN`];
+/// * `residual` is `view.offset - offset`, the byte offset the shader adds
+///   through `ROOT_VIEW_OFFSET` (`0..TRANSLATED_VIEW_ALIGN`).
+///
+/// A range this cannot express (a length past the wire limit, or an offset
+/// that does not fit) is an error; the caller refuses it by name.
+fn translated_view_slice(view: &RootBufferView) -> Result<(u64, u64, u32), &'static str> {
+    let offset = view.offset & !(TRANSLATED_VIEW_ALIGN - 1);
+    let residual = view.offset - offset;
+    let length = view
+        .length
+        .checked_add(residual)
+        .ok_or("the root view's translated range overflows u64")?;
+    if length == 0 {
+        return Err("the root view's translated range is empty");
+    }
+    if length > MAX_RESOURCE_LEN {
+        return Err("the root view's translated range exceeds one wire binding");
+    }
+    let residual = u32::try_from(residual)
+        .map_err(|_| "the root view's residual offset does not fit the user-data dword")?;
+    Ok((offset, length, residual))
+}
+
+/// The named, counted refusal for a root view whose translated heap slice the
+/// wire cannot carry.
+///
+/// The producer refuses the whole submission rather than letting the canonical
+/// encoder reject the frame: an encode failure is unnamed and (before the
+/// sequence fix) consumed a wire sequence, so it hid the real binding defect.
+fn translated_view_range_refusal(why: &'static str) -> ProducerError {
+    crate::native_metal::telemetry::note_named_refusal(
+        "a translated root view's heap range cannot be represented on the wire",
+    );
+    ProducerError::unsupported_opcode(why, OP_DESCRIPTOR_TABLE)
 }
 
 /// One stage's packed root-constant block, in user-data dword order.
@@ -2155,7 +2207,7 @@ impl MetalProducer {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn record_user_data_view(
         &mut self,
         domain: RootSignatureStage,
@@ -2289,7 +2341,7 @@ impl MetalProducer {
         self.dirty.user_data |= domain == RootSignatureStage::Graphics;
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn record_user_data_root(&mut self, domain: RootSignatureStage, slot: u16, root: UserDataRoot) {
         match domain {
             RootSignatureStage::Graphics => {
@@ -2304,7 +2356,10 @@ impl MetalProducer {
         }
     }
 
-    fn staged_tables(&self, domain: RootSignatureStage) -> Vec<DescriptorTableV3> {
+    fn staged_tables(
+        &self,
+        domain: RootSignatureStage,
+    ) -> Result<Vec<DescriptorTableV3>, ProducerError> {
         use victory_metal::wire_v3::{
             TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_SET, translated_heap_register,
         };
@@ -2326,7 +2381,7 @@ impl MetalProducer {
             ),
         };
         let Some(stages) = stages else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut slices: BTreeMap<u8, (u16, bool)> = BTreeMap::new();
         for stage in stages.iter() {
@@ -2373,9 +2428,15 @@ impl MetalProducer {
                     let Some(view) = views.get(&root) else {
                         continue;
                     };
-                    let Some(length) = view.offset.checked_add(view.length) else {
-                        continue;
-                    };
+                    // The heap slice starts at the view's own byte offset (the
+                    // shader adds the small residual the alignment leaves) and
+                    // its length is the view's length. It must never be the
+                    // view's *end offset*: a view 5.37 GB into its allocation
+                    // would then carry a 5.37 GB length, past the wire's
+                    // `MAX_RESOURCE_LEN`, and the whole submission would be
+                    // refused at encode instead of binding this one view.
+                    let (offset, length, _) = translated_view_slice(view)
+                        .map_err(translated_view_range_refusal)?;
                     commands.push(DescriptorTableV3 {
                         set,
                         base_register: translated_heap_register(mask, 0) | TRANSLATED_HEAP_RESET,
@@ -2387,14 +2448,14 @@ impl MetalProducer {
                         bindings: vec![DescriptorTableEntryV3::Buffer(BufferBinding {
                             allocation_id: view.allocation_id,
                             generation: view.generation,
-                            offset: 0,
+                            offset,
                             length,
                         })],
                     });
                 }
             }
         }
-        commands
+        Ok(commands)
     }
 
     fn staged_constants_commands(
@@ -2452,10 +2513,19 @@ impl MetalProducer {
                     (RootType::Descriptor, Some(UserDataRoot::View(_)))
                         if entry.dword == ROOT_VIEW_OFFSET =>
                     {
-                        views
-                            .get(&slot)
-                            .and_then(|view| u32::try_from(view.offset).ok())
-                            .unwrap_or(0)
+                        // The heap slice already starts at the view's aligned
+                        // offset, so the shader adds only the alignment
+                        // residual. It used to add the whole in-allocation
+                        // offset over a slice that began at 0; that slice's
+                        // length was the end offset, which a 5.37 GB view made
+                        // exceed the wire limit. The residual fits the dword by
+                        // construction, so this never silently becomes 0.
+                        match views.get(&slot) {
+                            Some(view) => translated_view_slice(view)
+                                .map_err(translated_view_range_refusal)?
+                                .2,
+                            None => 0,
+                        }
                     }
                     (RootType::Descriptor, Some(UserDataRoot::View(_)))
                         if matches!(entry.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW) =>
@@ -3435,6 +3505,15 @@ impl MetalProducer {
                 OP_SET_ROOT_BUFFER_VIEW,
             ));
         }
+        if view.length > MAX_RESOURCE_LEN {
+            crate::native_metal::telemetry::note_named_refusal(
+                "a root view's length exceeds the wire binding limit",
+            );
+            return Err(ProducerError::unsupported_opcode(
+                "SetComputeRoot*View: range length exceeds the wire binding limit",
+                OP_SET_ROOT_BUFFER_VIEW,
+            ));
+        }
         self.compute.views.insert(view.slot, view);
         self.note_bound_root_view(RootSignatureStage::Compute, &view, view.length as u32);
         self.record_root_argument(RootArgument::root_view(view.slot, space, view.length as u32))
@@ -3595,6 +3674,15 @@ impl MetalProducer {
         if view.length == 0 {
             return Err(ProducerError::unsupported_opcode(
                 "SetGraphicsRootShaderResourceView: empty range",
+                OP_SET_ROOT_BUFFER_VIEW,
+            ));
+        }
+        if view.length > MAX_RESOURCE_LEN {
+            crate::native_metal::telemetry::note_named_refusal(
+                "a root view's length exceeds the wire binding limit",
+            );
+            return Err(ProducerError::unsupported_opcode(
+                "SetGraphicsRoot*View: range length exceeds the wire binding limit",
                 OP_SET_ROOT_BUFFER_VIEW,
             ));
         }
@@ -4020,7 +4108,7 @@ impl MetalProducer {
                 self.push(CommandV3::SetRootConstants(command))?;
             }
         }
-        for table in self.staged_tables(RootSignatureStage::Graphics) {
+        for table in self.staged_tables(RootSignatureStage::Graphics)? {
             self.push(CommandV3::SetDescriptorTable(table))?;
         }
         // The host drops its graphics pipeline selection at `SetMeshPipeline`:
@@ -4858,7 +4946,7 @@ impl MetalProducer {
         }
         let dirty = std::mem::take(&mut self.dirty);
         let heap_tables = if dirty.pipeline || dirty.user_data {
-            self.staged_tables(RootSignatureStage::Graphics)
+            self.staged_tables(RootSignatureStage::Graphics)?
         } else {
             Vec::new()
         };
@@ -4976,7 +5064,7 @@ impl MetalProducer {
         for view in views {
             self.push(CommandV3::SetRootBufferView(view))?;
         }
-        let mut tables = self.staged_tables(RootSignatureStage::Compute);
+        let mut tables = self.staged_tables(RootSignatureStage::Compute)?;
         for table in self.compute.tables.values() {
             if !tables.iter().any(|slice| {
                 slice.set >= victory_metal::wire_v3::TRANSLATED_HEAP_SET
@@ -9174,6 +9262,206 @@ mod tests {
             producer
                 .root_view_report()
                 .contains("\"root_view_state\":\"declared-and-read\"")
+        );
+    }
+
+    /// A translated root view's heap slice carries the view's **length**, never
+    /// its end offset.
+    ///
+    /// Boot #100 bound a view at in-allocation offset 5,368,512,512 with
+    /// length 65,536. The heap slice the translated shader reads was encoded
+    /// with `offset = 0` and `length = offset + length = 5,368,578,048`, which
+    /// is past the wire's `MAX_RESOURCE_LEN`; the canonical encoder then
+    /// refused the whole submission and no draw ran. This fails at that base
+    /// revision at the `MetalProducer::encode` step.
+    #[test]
+    fn a_deep_root_view_encodes_a_length_not_an_end_offset() {
+        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_VIEW_OFFSET, UserData};
+
+        // A root view 5.37 GB into its allocation, one 64 KiB page wide: the
+        // Boot #100 shape, and deliberately unaligned by two bytes so the
+        // shader's residual is exercised too.
+        const DEEP_OFFSET: u64 = 5_368_512_512 + 2;
+        const VIEW_LENGTH: u64 = 65_536;
+
+        let mut producer = drawable(70);
+        producer
+            .set_graphics_root_buffer_view(RootBufferView {
+                slot: 3,
+                allocation_id: 0x40_0000,
+                generation: 1,
+                offset: DEEP_OFFSET,
+                length: VIEW_LENGTH,
+            })
+            .expect("root view");
+        // `list.rs` records the guest address beside the resolved view; that is
+        // what makes the stage's heap read resolve to this root parameter.
+        producer.record_user_data_view(RootSignatureStage::Graphics, 3, DEEP_OFFSET);
+        producer.bind_stage_user_data(
+            RootSignatureStage::Graphics,
+            Arc::from(vec![StageUserData {
+                stage: UserDataStage::Vertex,
+                dwords: 2,
+                entries: vec![
+                    UserData {
+                        index: 0,
+                        slot: 3,
+                        root: RootType::Descriptor,
+                        dword: ROOT_SRV_VIEW,
+                    },
+                    UserData {
+                        index: 1,
+                        slot: 3,
+                        root: RootType::Descriptor,
+                        dword: ROOT_VIEW_OFFSET,
+                    },
+                ],
+                title_memory: false,
+                tables: Vec::new(),
+            }]),
+        );
+        producer.set_pipeline(0x9001).expect("pipeline");
+        producer.draw(3, 1, 0, 0).expect("draw");
+
+        let submission = flush_for_wire(&mut producer);
+
+        // The translated heap slice names the view's own range: an aligned
+        // offset and the view's length plus the alignment residual.
+        let slice = submission
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                CommandV3::SetDescriptorTable(table)
+                    if table.set == victory_metal::wire_v3::TRANSLATED_HEAP_SET + 3 =>
+                {
+                    Some(table)
+                }
+                _ => None,
+            })
+            .expect("the root view's translated heap slice");
+        let DescriptorTableEntryV3::Buffer(binding) = &slice.bindings[0] else {
+            panic!("a root view slice is a buffer entry: {slice:?}");
+        };
+        assert_eq!(
+            binding.offset,
+            DEEP_OFFSET & !3,
+            "the slice starts at the view's aligned offset"
+        );
+        assert_eq!(
+            binding.length,
+            VIEW_LENGTH + 2,
+            "the slice length is the view's length plus the residual, not its end offset"
+        );
+        assert!(
+            binding.length <= MAX_RESOURCE_LEN,
+            "a length past the wire limit can never reach the frame: {binding:?}"
+        );
+
+        // The shader adds only the residual the alignment left.
+        let constants = submission
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                CommandV3::SetRootConstants(constants) => Some(constants.clone()),
+                _ => None,
+            })
+            .expect("the translated user-data block");
+        let residual = u32::from_le_bytes(constants.bytes[4..8].try_into().expect("four bytes"));
+        assert_eq!(
+            residual,
+            u32::try_from(DEEP_OFFSET & 3).expect("a small residual"),
+            "ROOT_VIEW_OFFSET carries only the residual, so the shader reads the view's first byte"
+        );
+
+        // The canonical encoder accepts the frame: the base revision refused it
+        // with `ResourceTooLarge(5_368_578_048)`.
+        let frame = MetalProducer::encode(&submission).expect("the wire accepts the frame");
+        assert_eq!(
+            decode_submission_v3(&frame).expect("the frame decodes"),
+            submission
+        );
+    }
+
+    /// A root view whose own length is past the wire's binding cap is refused
+    /// at the bind by name (counted), not at encode.
+    #[test]
+    fn an_oversized_root_view_length_is_refused_by_name() {
+        let named = crate::native_metal::telemetry::named_refusal_histogram()
+            .get("a root view's length exceeds the wire binding limit")
+            .copied()
+            .unwrap_or(0);
+        let mut producer = MetalProducer::new(71, 1).expect("producer");
+        let error = producer
+            .set_graphics_root_buffer_view(RootBufferView {
+                slot: 0,
+                allocation_id: 0x40_0000,
+                generation: 1,
+                offset: 0,
+                length: MAX_RESOURCE_LEN + 1,
+            })
+            .expect_err("a length past the wire cap is not a binding");
+        assert!(
+            format!("{error}").contains("wire binding limit"),
+            "the refusal names the limit: {error}"
+        );
+        assert!(producer.root_views().is_empty(), "a refused view binds nothing");
+        let after = crate::native_metal::telemetry::named_refusal_histogram()
+            .get("a root view's length exceeds the wire binding limit")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, named + 1, "the refusal is counted, once");
+    }
+
+    /// A root view whose aligned heap slice does not fit one wire binding is
+    /// refused at flush with a named reason, before any frame exists.
+    ///
+    /// A length at the cap plus an unaligned offset is the smallest shape the
+    /// wire cannot express; the producer must refuse the submission locally
+    /// rather than let `encode_submission_v3` reject a 4 GiB+ range.
+    #[test]
+    fn a_root_view_slice_past_the_wire_cap_is_refused_before_encoding() {
+        use victory_shader::emit::{ROOT_SRV_VIEW, UserData};
+
+        let mut producer = drawable(72);
+        producer
+            .set_graphics_root_buffer_view(RootBufferView {
+                slot: 0,
+                allocation_id: 0x40_0000,
+                generation: 1,
+                offset: 2,
+                length: MAX_RESOURCE_LEN,
+            })
+            .expect("the view length itself is at the cap");
+        producer.record_user_data_view(RootSignatureStage::Graphics, 0, 2);
+        producer.bind_stage_user_data(
+            RootSignatureStage::Graphics,
+            Arc::from(vec![StageUserData {
+                stage: UserDataStage::Vertex,
+                dwords: 1,
+                entries: vec![UserData {
+                    index: 0,
+                    slot: 0,
+                    root: RootType::Descriptor,
+                    dword: ROOT_SRV_VIEW,
+                }],
+                title_memory: false,
+                tables: Vec::new(),
+            }]),
+        );
+        producer.set_pipeline(0x9002).expect("pipeline");
+        let error = producer
+            .draw(3, 1, 0, 0)
+            .expect_err("a slice past the wire cap is not a frame");
+        assert!(
+            format!("{error}").contains("exceeds one wire binding"),
+            "the refusal names the wire limit: {error}"
+        );
+        assert!(
+            producer.commands().iter().all(|command| !matches!(
+                command,
+                CommandV3::SetDescriptorTable(_)
+            )),
+            "no unrepresentable heap slice reached the command stream"
         );
     }
 
