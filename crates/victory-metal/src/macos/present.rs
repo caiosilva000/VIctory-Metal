@@ -2753,6 +2753,67 @@ impl FullSurfaceSample {
     }
 }
 
+/// Prints a bounded ASCII luma/ink grid of one full-surface sample when
+/// `VICTORY_METAL_FRAME_GRID` is set (diagnostic only, off by default).
+///
+/// The grid is 64x36 cells. A cell mostly equal to the frame mode is `.`;
+/// otherwise its mean luma picks from ` .,:;+*#@`. It names no title data and
+/// is used to tell a static page from a scrolling or changed one.
+fn print_frame_grid(
+    pixels: &[[u8; 4]],
+    order: PixelOrder,
+    width: u32,
+    height: u32,
+    frame: u64,
+    mode_rgba: [u8; 4],
+) {
+    const GX: usize = 64;
+    const GY: usize = 36;
+    let mode = canonical_rgba(mode_rgba, order);
+    let (w, h) = (width as usize, height as usize);
+    let mut out = String::with_capacity(GX * GY + GY + 40);
+    for gy in 0..GY {
+        let y0 = gy * h / GY;
+        let y1 = (((gy + 1) * h / GY).max(y0 + 1)).min(h);
+        for gx in 0..GX {
+            let x0 = gx * w / GX;
+            let x1 = (((gx + 1) * w / GX).max(x0 + 1)).min(w);
+            let (mut sum, mut ink, mut n) = (0u64, 0u64, 0u64);
+            for y in y0..y1 {
+                let row = &pixels[y * w..];
+                for &pixel in &row[x0..x1] {
+                    let rgba = canonical_rgba(pixel, order);
+                    let luma = (u32::from(rgba[0]) * 299
+                        + u32::from(rgba[1]) * 587
+                        + u32::from(rgba[2]) * 114)
+                        / 1000;
+                    sum += u64::from(luma);
+                    ink += u64::from(pixel != mode);
+                    n += 1;
+                }
+            }
+            let ink_fraction = ink * 100 / n.max(1);
+            let luma = (sum / n.max(1)) as u8;
+            out.push(if ink_fraction < 8 {
+                '.'
+            } else {
+                match luma {
+                    0..=15 => ' ',
+                    16..=47 => ',',
+                    48..=79 => ':',
+                    80..=111 => ';',
+                    112..=143 => '+',
+                    144..=175 => '*',
+                    176..=207 => '#',
+                    _ => '@',
+                }
+            });
+        }
+        out.push('\n');
+    }
+    eprintln!("frame_grid frame={frame} width={width} height={height}\n{out}");
+}
+
 fn analyze_full_surface(
     pixels: &[[u8; 4]],
     order: PixelOrder,
@@ -2817,6 +2878,10 @@ fn analyze_full_surface(
     } else {
         None
     };
+
+    if std::env::var_os("VICTORY_METAL_FRAME_GRID").is_some() {
+        print_frame_grid(pixels, order, width, height, frame, mode_rgba);
+    }
 
     FullSurfaceSample {
         frame,
