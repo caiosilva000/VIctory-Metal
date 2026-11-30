@@ -1095,6 +1095,24 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
 static ACTIVE_FIRST_BINDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Prewarm registrations currently inside `register_native`. The gate below
+/// bounds this only while a first bind is active; with no bind it is recorded
+/// but not capped, because an idle guest is not being held up.
+#[cfg(windows)]
+static PREWARM_PROCEEDING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// While at least one first bind is active, at most this many prewarm
+/// registrations may run at once, so the queue still drains instead of every
+/// registration landing on the bind path (Cycle 48). With no bind active the
+/// gate is open: every worker may register.
+///
+/// With `PREWARM_WORKERS == 2` the current pool is not throttled at all; the
+/// bound exists so a larger pool can never starve itself of the guest thread,
+/// and so the limit is explicit rather than an accident of the pool size.
+#[cfg(any(windows, test))]
+const PREWARM_ALLOWANCE: usize = 2;
+
 #[cfg(any(windows, test))]
 struct FirstBind<'a>(&'a std::sync::atomic::AtomicUsize);
 
@@ -1113,10 +1131,82 @@ impl Drop for FirstBind<'_> {
     }
 }
 
+/// A prewarm registration that holds one place of [`PREWARM_ALLOWANCE`] while a
+/// bind is active. Dropping it gives the place back. The bind path never takes
+/// one, so a bind can never wait for a prewarm worker to release it.
 #[cfg(any(windows, test))]
-fn wait_for_first_binds(active: &std::sync::atomic::AtomicUsize) {
-    while active.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
+struct PrewarmSlot<'a> {
+    proceeding: &'a std::sync::atomic::AtomicUsize,
+    bounded: bool,
+    waited: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PrewarmSlot<'_> {
+    /// Whether the place was taken while a first bind was already active, i.e.
+    /// this registration proceeded under the bounded allowance.
+    fn bounded(&self) -> bool {
+        self.bounded
+    }
+
+    /// Whether the gate made this worker wait for a place.
+    fn waited(&self) -> bool {
+        self.waited
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for PrewarmSlot<'_> {
+    fn drop(&mut self) {
+        self.proceeding
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Admits one prewarm registration: immediately when no first bind is active,
+/// otherwise once fewer than `allowance` prewarm registrations are proceeding.
+///
+/// This replaces the hard pause that spun until every bind had left
+/// (`wait_for_first_binds`). A loading frame that binds continuously starved
+/// the whole queue (Boot #130b: 8147 pauses, 1911 ms), so every registration
+/// landed on the bind path at 100-500 ms each. A bounded number of prewarm
+/// registrations may now run beside the binds, and the rest keep waiting.
+///
+/// The bind path never calls this: it claims an `Unasked` job and its reserved
+/// socket slot exactly as before, so first-bind latency is unchanged.
+///
+/// The bound is applied at admission: a registration already running when a
+/// bind arrives is not interrupted, so the number of concurrent prewarm
+/// registrations can exceed the allowance by the ones admitted while the gate
+/// was open. That is the intended trade: a bind never waits for the gate, and
+/// the gate never pauses the whole queue again.
+#[cfg(any(windows, test))]
+fn allow_prewarm<'a>(
+    binds: &std::sync::atomic::AtomicUsize,
+    proceeding: &'a std::sync::atomic::AtomicUsize,
+    allowance: usize,
+) -> PrewarmSlot<'a> {
+    use std::sync::atomic::Ordering;
+
+    let mut waited = false;
+    loop {
+        let bounded = binds.load(Ordering::SeqCst) != 0;
+        let current = proceeding.load(Ordering::SeqCst);
+        if bounded && current >= allowance {
+            waited = true;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        if proceeding
+            .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return PrewarmSlot {
+                proceeding,
+                bounded,
+                waited,
+            };
+        }
     }
 }
 
@@ -1259,34 +1349,174 @@ fn note_first_bind(
     });
 }
 
+/// A first bind stalls the queue only until a place of
+/// [`PREWARM_ALLOWANCE`] frees, and the queue resumes while the bind is still
+/// active (Cycle 48: it used to resume only once every bind had left).
 #[cfg(test)]
 #[test]
 fn first_bind_priority_pauses_and_resumes_prewarm() {
-    use std::{sync::{atomic::AtomicUsize, mpsc}, time::Duration};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{sync::mpsc, time::Duration};
 
-    let active = AtomicUsize::new(0);
-    let first = FirstBind::enter(&active);
-    let second = FirstBind::enter(&active);
+    let binds = AtomicUsize::new(0);
+    let proceeding = AtomicUsize::new(0);
+    let bind = FirstBind::enter(&binds);
+    assert_eq!(binds.load(Ordering::SeqCst), 1);
+    // Every place is held by registrations that are already running.
+    let held: Vec<_> = (0..PREWARM_ALLOWANCE)
+        .map(|_| allow_prewarm(&binds, &proceeding, PREWARM_ALLOWANCE))
+        .collect();
+    assert_eq!(proceeding.load(Ordering::SeqCst), PREWARM_ALLOWANCE);
+
     std::thread::scope(|scope| {
-        let (started, starting) = mpsc::channel();
-        let (resumed, done) = mpsc::channel();
-        let active = &active;
+        let (proceeded, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        let (binds, proceeding) = (&binds, &proceeding);
         scope.spawn(move || {
-            started.send(()).unwrap();
-            wait_for_first_binds(active);
-            resumed.send(()).unwrap();
+            let slot = allow_prewarm(binds, proceeding, PREWARM_ALLOWANCE);
+            assert!(slot.waited(), "the full allowance must make a worker wait");
+            assert!(slot.bounded(), "the bind is still active");
+            proceeded.send(()).unwrap();
+            let _ = resume.recv();
+            drop(slot);
         });
-        let started = starting.recv_timeout(Duration::from_secs(2));
-        let before = done.recv_timeout(Duration::from_millis(20));
-        drop(first);
-        let still_paused = done.recv_timeout(Duration::from_millis(20));
-        drop(second);
-        let after = done.recv_timeout(Duration::from_secs(2));
-        assert!(started.is_ok());
+        let before = waiting.recv_timeout(Duration::from_millis(30));
+        drop(held);
+        let after = waiting.recv_timeout(Duration::from_secs(2));
         assert_eq!(before, Err(mpsc::RecvTimeoutError::Timeout));
-        assert_eq!(still_paused, Err(mpsc::RecvTimeoutError::Timeout));
-        assert!(after.is_ok());
+        assert!(after.is_ok(), "a freed place resumes the queue");
+        // The bind is still active here: this is the Cycle 48 fix.
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
     });
+    drop(bind);
+    assert_eq!(proceeding.load(Ordering::SeqCst), 0);
+}
+
+/// A worker may register while one bind is active as long as a place is free.
+#[cfg(test)]
+#[test]
+fn prewarm_proceeds_while_one_bind_is_active_when_a_place_is_free() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{sync::mpsc, time::Duration};
+
+    let binds = AtomicUsize::new(0);
+    let proceeding = AtomicUsize::new(0);
+    let bind = FirstBind::enter(&binds);
+    std::thread::scope(|scope| {
+        let (proceeded, took_place) = mpsc::channel();
+        let (binds, proceeding) = (&binds, &proceeding);
+        scope.spawn(move || {
+            let slot = allow_prewarm(binds, proceeding, PREWARM_ALLOWANCE);
+            assert!(slot.bounded(), "the bind was active when the place was taken");
+            assert!(!slot.waited(), "a free place must not wait");
+            proceeded.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        assert!(took_place.recv_timeout(Duration::from_secs(2)).is_ok());
+    });
+    assert_eq!(binds.load(Ordering::SeqCst), 1);
+    drop(bind);
+    assert_eq!(proceeding.load(Ordering::SeqCst), 0);
+}
+
+/// While binds are active, no more than [`PREWARM_ALLOWANCE`] workers register
+/// at once; the rest wait until the binds leave.
+#[cfg(test)]
+#[test]
+fn prewarm_does_not_exceed_the_allowance_while_binds_are_active() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{sync::mpsc, time::Duration};
+
+    let binds = AtomicUsize::new(0);
+    let proceeding = AtomicUsize::new(0);
+    let bind = FirstBind::enter(&binds);
+    let total = PREWARM_ALLOWANCE + 2;
+    std::thread::scope(|scope| {
+        let (proceeded, adopted) = mpsc::channel();
+        let mut releases = Vec::new();
+        for _ in 0..total {
+            let (release, resume) = mpsc::channel::<()>();
+            releases.push(release);
+            let (binds, proceeding) = (&binds, &proceeding);
+            let proceeded = proceeded.clone();
+            scope.spawn(move || {
+                let slot = allow_prewarm(binds, proceeding, PREWARM_ALLOWANCE);
+                proceeded.send(slot.bounded()).unwrap();
+                let _ = resume.recv();
+                drop(slot);
+            });
+        }
+        for index in 0..PREWARM_ALLOWANCE {
+            assert_eq!(
+                adopted.recv_timeout(Duration::from_secs(2)),
+                Ok(true),
+                "place {index} is not used while a bind is active"
+            );
+        }
+        assert_eq!(proceeding.load(Ordering::SeqCst), PREWARM_ALLOWANCE);
+        assert_eq!(
+            adopted.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "a worker registered past the allowance while a bind was active"
+        );
+        // Dropping the bind opens the gate for the workers still waiting.
+        drop(bind);
+        for _ in PREWARM_ALLOWANCE..total {
+            assert_eq!(
+                adopted.recv_timeout(Duration::from_secs(2)),
+                Ok(false),
+                "a worker that waited past the bind is not bounded by it"
+            );
+        }
+        for release in releases {
+            let _ = release.send(());
+        }
+    });
+    assert_eq!(proceeding.load(Ordering::SeqCst), 0);
+}
+
+/// With no bind active the gate is open: every worker registers, even past the
+/// allowance.
+#[cfg(test)]
+#[test]
+fn prewarm_is_unbounded_with_no_bind_active() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{sync::mpsc, time::Duration};
+
+    let binds = AtomicUsize::new(0);
+    let proceeding = AtomicUsize::new(0);
+    let total = PREWARM_ALLOWANCE + 3;
+    std::thread::scope(|scope| {
+        let (proceeded, running) = mpsc::channel();
+        let mut releases = Vec::new();
+        for _ in 0..total {
+            let (release, resume) = mpsc::channel::<()>();
+            releases.push(release);
+            let (binds, proceeding) = (&binds, &proceeding);
+            let proceeded = proceeded.clone();
+            scope.spawn(move || {
+                let slot = allow_prewarm(binds, proceeding, PREWARM_ALLOWANCE);
+                assert!(!slot.bounded());
+                assert!(!slot.waited(), "no bind must never wait");
+                proceeded.send(()).unwrap();
+                let _ = resume.recv();
+                drop(slot);
+            });
+        }
+        for index in 0..total {
+            assert!(
+                running.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "worker {index} did not register"
+            );
+        }
+        assert_eq!(proceeding.load(Ordering::SeqCst), total);
+        assert!(proceeding.load(Ordering::SeqCst) > PREWARM_ALLOWANCE);
+        for release in releases {
+            let _ = release.send(());
+        }
+    });
+    assert_eq!(proceeding.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(windows)]
@@ -1783,12 +2013,19 @@ fn prewarm_native(pipeline: &Pipeline) {
                         let Ok((native, host, shaders)) = job else { break };
                         crate::prewarm::note_started();
                         let paused = std::time::Instant::now();
-                        wait_for_first_binds(&ACTIVE_FIRST_BINDS);
-                        let paused = paused.elapsed();
-                        if !paused.is_zero() {
-                            crate::prewarm::note_pause(paused);
+                        let slot = allow_prewarm(
+                            &ACTIVE_FIRST_BINDS,
+                            &PREWARM_PROCEEDING,
+                            PREWARM_ALLOWANCE,
+                        );
+                        if slot.waited() {
+                            crate::prewarm::note_pause(paused.elapsed());
+                        }
+                        if slot.bounded() {
+                            crate::prewarm::note_allowance_used();
                         }
                         let _ = register_native(&native, &host, &shaders);
+                        drop(slot);
                         crate::prewarm::note_completed();
                     }
                 })

@@ -1,18 +1,19 @@
 //! Guest-side prewarm accounting (Cycle 48).
 //!
 //! `victory_gpu::pipeline` queues every created pipeline for a bounded pool of
-//! prewarm workers. A worker waits while any thread is inside a first bind
-//! (`wait_for_first_binds`), so a loading frame that binds continuously leaves
-//! the queue undrained and every registration lands on the bind path.
+//! prewarm workers. Cycle 48 first measured that a worker used to stop while
+//! any thread was inside a first bind (`wait_for_first_binds`), so a loading
+//! frame that binds continuously left the queue undrained and every
+//! registration landed on the bind path. Boot #127 could see that this happened
+//! (337 lazy registrations in one frame) but not how much of the queue the
+//! pause starved, so these counters separate the two paths over a whole boot and
+//! add the per-frame picture to the existing first-bind burst line.
 //!
-//! Boot #127 could see that this happened (337 lazy registrations in one frame)
-//! but not how much of the queue the pause starved, so these counters separate
-//! the two paths over a whole boot and add the per-frame picture to the existing
-//! first-bind burst line. Every value is a relaxed atomic; nothing is logged per
-//! registration, and the summary is a field list appended to the frame
-//! telemetry line.
-//!
-//! This is measurement only. It does not change when a worker runs.
+//! A worker now waits only while binds are active and the bounded allowance
+//! (`PREWARM_ALLOWANCE` in `pipeline`) is taken; a registration that proceeds
+//! under that allowance is counted in `prewarm_allowance_used`. Every value is a
+//! relaxed atomic; nothing is logged per registration, and the summary is a
+//! field list appended to the frame telemetry line.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use std::time::Duration;
 static QUEUED: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static ALLOWANCE_USED: AtomicU64 = AtomicU64::new(0);
 static PAUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 static PAUSE_US: AtomicU64 = AtomicU64::new(0);
 static PAUSE_MAX_US: AtomicU64 = AtomicU64::new(0);
@@ -52,7 +54,15 @@ pub fn note_completed() {
     add(&COMPLETED);
 }
 
-/// A prewarm worker spent `elapsed` paused behind an active first bind.
+/// A prewarm worker began registering while at least one first bind was active,
+/// i.e. it took a place of the bounded allowance instead of waiting for the
+/// binds to leave.
+pub fn note_allowance_used() {
+    add(&ALLOWANCE_USED);
+}
+
+/// A prewarm worker spent `elapsed` paused because a first bind was active and
+/// the allowance was taken. With no bind active the queue never pauses.
 pub fn note_pause(elapsed: Duration) {
     add(&PAUSE_EVENTS);
     add_us(&PAUSE_US, elapsed);
@@ -81,10 +91,11 @@ pub fn note_frame_lazy(count: u64) {
 /// The session totals as `key=value` fields for the frame telemetry line.
 pub fn fields() -> String {
     format!(
-        "prewarm_queued={} prewarm_started={} prewarm_completed={} prewarm_paused={} prewarm_paused_ms={} prewarm_pause_max_ms={} lazy_first_binds={} lazy_waited={} lazy_first_bind_ms={} lazy_frame_max={}",
+        "prewarm_queued={} prewarm_started={} prewarm_completed={} prewarm_allowance_used={} prewarm_paused={} prewarm_paused_ms={} prewarm_pause_max_ms={} lazy_first_binds={} lazy_waited={} lazy_first_bind_ms={} lazy_frame_max={}",
         QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         COMPLETED.load(Ordering::Relaxed),
+        ALLOWANCE_USED.load(Ordering::Relaxed),
         PAUSE_EVENTS.load(Ordering::Relaxed),
         PAUSE_US.load(Ordering::Relaxed) / 1_000,
         PAUSE_MAX_US.load(Ordering::Relaxed) / 1_000,
@@ -110,5 +121,13 @@ mod tests {
         assert!(PAUSE_MAX_US.load(Ordering::Relaxed) >= 3_000);
         assert!(fields().contains("prewarm_queued="));
         assert!(fields().contains("lazy_first_binds="));
+    }
+
+    #[test]
+    fn counts_allowance_used() {
+        let used = ALLOWANCE_USED.load(Ordering::Relaxed);
+        note_allowance_used();
+        assert_eq!(ALLOWANCE_USED.load(Ordering::Relaxed), used + 1);
+        assert!(fields().contains("prewarm_allowance_used="));
     }
 }
