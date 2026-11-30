@@ -215,6 +215,31 @@ pub fn copy_path_totals() -> CopyPathTotals {
         .map_or_else(|_| CopyPathTotals::default(), |trace| trace.paths.clone())
 }
 
+/// Names one refused copy box with its numeric shape (bounded).
+///
+/// The reason text stays a fixed word inside the stable class; this line is
+/// what tells a boot whether the title's box left the subresource or whether
+/// the host texture was built with another extent.
+fn note_copy_box_refusal(region: &TextureRegion, error: &MetalError) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    eprintln!(
+        "victory-metal-host: copy box refused reason={error} \
+         src_level={} src_slice={} src_origin={:?} dst_level={} dst_slice={} \
+         dst_origin={:?} size={:?}",
+        region.source.level,
+        region.source.slice,
+        region.source_origin,
+        region.destination.level,
+        region.destination.slice,
+        region.destination_origin,
+        region.size,
+    );
+}
+
 /// Records one host copy into `texture`.
 ///
 /// Counts only: the key is the texture's object address, which is process-local
@@ -809,7 +834,13 @@ pub(crate) fn copy_texture_region_from(
     if source_texture.is_null() {
         return Err(MetalError::InvalidArg("texture copy source is nil"));
     }
-    region.validate()?;
+    if let Err(error) = region.validate() {
+        // Numbers only, bounded: which box left which attachment, so a boot
+        // can tell a title box outside the subresource from a host geometry
+        // mismatch without a second run.
+        note_copy_box_refusal(region, &error);
+        return Err(error);
+    }
     note_copy_path(relation);
     note_copy_event(
         BlitCopyKind::CopyTextureRegion,

@@ -4021,6 +4021,28 @@ impl<E: BatchExecutor> IpcHost<E> {
                 self.reference_valid(copy.src_allocation_id, copy.src_generation)
                     && self.reference_valid(copy.dst_allocation_id, copy.dst_generation)
             }
+            // A region copy, a buffer upload and a resolve name textures the
+            // same way a full `CopyTexture` does. They used to fall through the
+            // catch-all below, so an unregistered destination reached the
+            // executor and was answered `UnknownHandle` there (Boot #101's one
+            // `unknown-handle` refusal was an opcode-53 upload). The session
+            // snapshot holds every kind 8 texture, so the same handle check
+            // applies here and fails before any GPU work.
+            CommandV3::CopyTextureRegion(copy) => {
+                self.reference_valid(copy.src.allocation_id, copy.src.generation)
+                    && self.reference_valid(copy.dst.allocation_id, copy.dst.generation)
+            }
+            CommandV3::CopyBufferToTexture(copy) => {
+                self.reference_valid(copy.allocation_id, copy.generation)
+                    && self.reference_valid(
+                        copy.destination_allocation_id,
+                        copy.destination_generation,
+                    )
+            }
+            CommandV3::ResolveSubresource(copy) => {
+                self.reference_valid(copy.src.allocation_id, copy.src.generation)
+                    && self.reference_valid(copy.dst.allocation_id, copy.dst.generation)
+            }
             // Draw, state, constant, topology, pipeline and present commands
             // name no allocation from the registered window map. The device
             // validates pipelines, surfaces and pass ordering before it creates
@@ -4129,6 +4151,37 @@ impl<E: BatchExecutor> IpcHost<E> {
                 view.length,
             ))
             .then_some(("root-view", view.allocation_id, view.generation)),
+            CommandV3::CopyTextureRegion(copy) => {
+                (!self.reference_valid(copy.src.allocation_id, copy.src.generation))
+                    .then_some(("copy-source", copy.src.allocation_id, copy.src.generation))
+                    .or_else(|| {
+                        (!self.reference_valid(copy.dst.allocation_id, copy.dst.generation))
+                            .then_some(("copy-destination", copy.dst.allocation_id, copy.dst.generation))
+                    })
+            }
+            CommandV3::CopyBufferToTexture(copy) => {
+                (!self.reference_valid(copy.allocation_id, copy.generation))
+                    .then_some(("upload-source", copy.allocation_id, copy.generation))
+                    .or_else(|| {
+                        (!self.reference_valid(
+                            copy.destination_allocation_id,
+                            copy.destination_generation,
+                        ))
+                        .then_some((
+                            "upload-destination",
+                            copy.destination_allocation_id,
+                            copy.destination_generation,
+                        ))
+                    })
+            }
+            CommandV3::ResolveSubresource(copy) => {
+                (!self.reference_valid(copy.src.allocation_id, copy.src.generation))
+                    .then_some(("resolve-source", copy.src.allocation_id, copy.src.generation))
+                    .or_else(|| {
+                        (!self.reference_valid(copy.dst.allocation_id, copy.dst.generation))
+                            .then_some(("resolve-destination", copy.dst.allocation_id, copy.dst.generation))
+                    })
+            }
             _ => None,
         }
     }

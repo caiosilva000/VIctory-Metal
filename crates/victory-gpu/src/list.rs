@@ -4632,6 +4632,19 @@ extern "system" fn copy_texture_region(
                     "CopyTextureRegion: destination box outside its subresource",
                 ));
             }
+            // The box is read from the source too: a title box (or a null box
+            // on a mip whose extent the guest read wrong) that leaves the
+            // source subresource is not a copy D3D12 can run. Refuse it here,
+            // by name, before it reaches the wire; Boot #101 sent one such box
+            // and the host answered `copy region exceeds the source height`.
+            if x.checked_add(size[0]).is_none_or(|end| end > from_extent[0])
+                || y.checked_add(size[1]).is_none_or(|end| end > from_extent[1])
+                || z.checked_add(size[2]).is_none_or(|end| end > from_extent[2])
+            {
+                return Err(copy_refused(
+                    "CopyTextureRegion: source box outside its subresource",
+                ));
+            }
             if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
                 crate::resource::note_copy_destination(base as u64);
             }

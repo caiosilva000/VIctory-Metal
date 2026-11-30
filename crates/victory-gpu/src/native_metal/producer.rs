@@ -4271,7 +4271,32 @@ impl MetalProducer {
             textures,
             crate::resource::texture_copy_registration,
         );
+        // A copy whose texture cannot be named to the host must not reach the
+        // wire: the host would answer `UnknownHandle` for the whole submission
+        // (Boot #101's one `unknown-handle` refusal was exactly this). A handle
+        // the session already registered is fine: it needs no second frame and
+        // the copy proceeds. Only an *unregistered* handle with no resolvable
+        // descriptor is refused, so the pre-boot gate's own registered textures
+        // keep working (Cycle 40's regression).
+        let unresolved = textures.iter().any(|(_, resource)| {
+            !crate::native_metal::queue::texture_registered(resource.allocation_id)
+                && !plan
+                    .iter()
+                    .any(|registration| registration.handle == resource.allocation_id)
+        });
+        if unresolved {
+            return Err(ProducerError::unregistered(
+                "copy: a copied texture is not registered with the host",
+            ));
+        }
         for registration in plan {
+            // Re-registering an accepted handle is a host refusal by design, so
+            // skipping it keeps every later copy of the same texture on the
+            // wire instead of dropping it locally.
+            if crate::native_metal::queue::texture_registered(registration.handle) {
+                crate::native_metal::queue::note_copy_texture_registration(true);
+                continue;
+            }
             let outcome = registration.send();
             let accepted = matches!(outcome, Ok((true, _)));
             crate::native_metal::queue::note_copy_texture_registration(accepted);
