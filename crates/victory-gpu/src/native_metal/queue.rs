@@ -43,7 +43,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use victory_metal::wire::{ListIdentity, ReplyStatus, WireError};
+use victory_metal::wire::{ListIdentity, MAGIC, ReplyStatus, WireError};
 use victory_metal::wire_v3::{CommandV3, SubmissionV3, encode_submission_v3};
 
 use crate::backend::GpuBackend;
@@ -134,6 +134,20 @@ impl NativeQueueError {
         }
     }
 }
+
+/// Sequence a frame is encoded with before its session sequence is committed.
+///
+/// The v3 codec only requires a sequence to be nonzero, so a frame encoded with
+/// this placeholder proves the whole submission is wire-valid without spending a
+/// session sequence on a frame that is refused locally before it is sent.
+const PLACEHOLDER_SEQUENCE: u32 = 1;
+
+/// Offset of the sequence field inside an encoded v3 submission frame:
+/// magic (4 bytes), protocol version (`u16`) and frame kind (`u16`).
+///
+/// Only the four sequence bytes differ between the placeholder encode and the
+/// committed frame, so the queue rewrites them in place instead of re-encoding.
+const V3_FRAME_SEQUENCE_OFFSET: usize = MAGIC.len() + 2 + 2;
 
 /// One encoded submission waiting for the transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,9 +427,16 @@ impl<S: V3Sink> NativeQueue<S> {
     /// a transport failure), so a resend after a transport error never
     /// renumbers. Nothing is coalesced: one [`SubmissionV3`]
     /// becomes one outbound frame, encoded with the canonical v3 codec. An
-    /// empty batch is refused with [`NativeQueueError::Empty`]. Nothing is
-    /// queued if any frame fails to encode, so a refused batch never leaves a
-    /// partial prefix behind.
+    /// empty batch is refused with [`NativeQueueError::Empty`].
+    ///
+    /// Sequences are committed only after the **whole batch** is proven
+    /// encodable. Each frame is first encoded against
+    /// [`PLACEHOLDER_SEQUENCE`], which spends nothing; once every frame has
+    /// encoded, each unassigned frame is given the next session sequence and
+    /// only its four sequence bytes are rewritten. A frame that a local encode
+    /// or plan refusal rejects therefore consumes no sequence, and since the
+    /// batch is all-or-nothing, a refused batch never leaves a partial prefix
+    /// or a hole the host's `expected == got` ledger would see.
     pub fn enqueue(&mut self, submissions: &[SubmissionV3]) -> Result<usize, NativeQueueError> {
         self.enqueue_with_root_arguments(submissions, &[])
     }
@@ -441,6 +462,10 @@ impl<S: V3Sink> NativeQueue<S> {
             ));
         }
         let mut encoded = Vec::with_capacity(submissions.len());
+        // Frames that still need their session sequence, with the index of the
+        // frame they belong to. They are committed only after the batch is
+        // proven encodable, so a local refusal spends nothing.
+        let mut unsequenced: Vec<(usize, SubmissionV3)> = Vec::new();
         for (index, submission) in submissions.iter().enumerate() {
             if submission.commands.is_empty() {
                 // An empty stream is not a frame: it is never handed to the
@@ -458,36 +483,52 @@ impl<S: V3Sink> NativeQueue<S> {
                 bindings::encode_root_arguments(plans.get(index).copied().unwrap_or(&[]))
                     .map_err(|error| NativeQueueError::Plan(error.to_string()))?,
             );
-            // A submitted stream leaves the producer unassigned; assign it
-            // here, exactly once, in recorded order. A frame that already
-            // carries a sequence keeps it.
-            let assigned = if submission.sequence == producer::UNASSIGNED_SEQUENCE {
-                let mut copy = submission.clone();
-                producer::ensure_sequence(&mut copy)?;
-                Some(copy)
-            } else {
-                None
-            };
-            let submission = assigned.as_ref().unwrap_or(submission);
-            let bytes = encode_submission_v3(submission).map_err(NativeQueueError::Encode)?;
+            // Encode against a placeholder sequence first. This proves the
+            // whole submission is wire-valid without spending a session
+            // sequence: a local encode refusal below returns before any
+            // sequence is committed, so the host's ledger never sees a hole.
+            let needs_sequence = submission.sequence == producer::UNASSIGNED_SEQUENCE;
+            let mut candidate = submission.clone();
+            if needs_sequence {
+                candidate.sequence = PLACEHOLDER_SEQUENCE;
+            }
+            let bytes = encode_submission_v3(&candidate).map_err(NativeQueueError::Encode)?;
             // A frame that selects a pipeline may not overtake a registration
             // that was already in flight when it was enqueued. The requirement
             // is the epoch every such registration settles at.
-            let required_epoch = selects_a_pipeline(&submission.commands).then(|| {
+            let required_epoch = selects_a_pipeline(&candidate.commands).then(|| {
                 let registration = crate::native_metal::pso::registration_snapshot();
                 registration
                     .epoch
                     .saturating_add(u64::try_from(registration.in_flight).unwrap_or(u64::MAX))
             });
-            self.highest_sequence = self.highest_sequence.max(submission.sequence);
+            let frame_index = encoded.len();
             encoded.push(OutboundFrame {
-                sequence: submission.sequence,
-                list: submission.list,
+                sequence: candidate.sequence,
+                list: candidate.list,
                 bytes,
                 plan,
-                probe: first_refusal_probe(&submission.commands),
+                probe: first_refusal_probe(&candidate.commands),
                 required_epoch,
             });
+            if needs_sequence {
+                unsequenced.push((frame_index, candidate));
+            }
+        }
+        // Every frame encoded: commit exactly one session sequence per frame
+        // that still needs one, in recorded order. The frame was encoded with
+        // the placeholder, so only its sequence bytes change; re-encoding is
+        // unnecessary and the canonical codec accepts any nonzero sequence.
+        for (frame_index, mut frame) in unsequenced {
+            frame.sequence = producer::UNASSIGNED_SEQUENCE;
+            let sequence = producer::ensure_sequence(&mut frame)?;
+            let bytes = &mut encoded[frame_index].bytes;
+            bytes[V3_FRAME_SEQUENCE_OFFSET..V3_FRAME_SEQUENCE_OFFSET + 4]
+                .copy_from_slice(&sequence.to_le_bytes());
+            encoded[frame_index].sequence = sequence;
+        }
+        for frame in &encoded {
+            self.highest_sequence = self.highest_sequence.max(frame.sequence);
         }
         let count = encoded.len();
         self.outbound.extend(encoded);
@@ -3323,7 +3364,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
-    use victory_metal::wire::Dispatch1d;
+    use victory_metal::wire::{BufferBinding, Dispatch1d, MAX_RESOURCE_LEN};
     use victory_metal::wire_v3::{CommandV3, PipelineRef, Present, decode_submission_v3};
 
     use crate::object::S_OK;
@@ -5205,6 +5246,88 @@ mod tests {
             1,
             "the first real frame is sequence 1"
         );
+    }
+
+    /// A submission the canonical codec refuses locally consumes no sequence,
+    /// because the queue commits a sequence only after the whole batch encodes.
+    ///
+    /// At base the frame below is handed a sequence before `encode_submission_v3`
+    /// rejects it, so the next real frame carries the next number and the host's
+    /// `expected == got` ledger sees a hole (the C41B Boot #100 sequence
+    /// mismatch).
+    #[test]
+    fn a_submission_refused_at_encode_consumes_no_sequence() {
+        let _serial = serialized();
+        reset_sequences(41);
+        let mut queue = NativeQueue::new(RecordingSink::default());
+
+        // A bound range over the wire's per-resource limit cannot encode.
+        let refused = SubmissionV3 {
+            sequence: UNASSIGNED_SEQUENCE,
+            list: Some(ListIdentity {
+                list_id: 501,
+                list_generation: 1,
+            }),
+            commands: vec![CommandV3::Dispatch1d(Dispatch1d {
+                pipeline_id: 7,
+                threads: 1,
+                threads_per_group: 1,
+                bindings: vec![BufferBinding {
+                    allocation_id: 1,
+                    generation: 1,
+                    offset: 0,
+                    length: MAX_RESOURCE_LEN + 1,
+                }],
+            })],
+        };
+        let error = queue
+            .submit(std::slice::from_ref(&refused))
+            .expect_err("the frame cannot encode");
+        assert!(
+            matches!(error, NativeQueueError::Encode(_)),
+            "expected an encode refusal, got {error:?}"
+        );
+        assert_eq!(
+            queue.highest_sequence(),
+            0,
+            "the locally refused frame spent no sequence"
+        );
+        assert_eq!(queue.pending(), 0, "the refused frame is not queued");
+        assert!(queue.sink().frames.is_empty(), "nothing reached the host");
+        println!(
+            "C41B-SEQUENCE-INTEGRITY guest verdict: encode refusal spent no sequence, \
+             highest_sequence=0"
+        );
+
+        // The next real submission carries the sequence the host still expects,
+        // and the placeholder encoded above was rewritten to that real value.
+        assert_eq!(queue.submit(&[submission(0, 503, 1)]), Ok(ReplyStatus::Ok));
+        assert_eq!(queue.sink().frames.len(), 1, "exactly one frame was sent");
+        assert_eq!(
+            decode_submission_v3(&queue.sink().frames[0])
+                .expect("canonical v3")
+                .sequence,
+            41,
+            "the first real frame carries the sequence the host expects"
+        );
+        assert_eq!(queue.highest_sequence(), 41);
+        println!(
+            "C41B-SEQUENCE-INTEGRITY guest verdict: next submission carried sequence=41"
+        );
+
+        // A batch with one valid frame and one refused frame is all-or-nothing:
+        // neither frame is queued and neither spends a sequence.
+        let valid = submission(UNASSIGNED_SEQUENCE, 502, 1);
+        let error = queue
+            .submit(&[valid, refused])
+            .expect_err("the second frame cannot encode");
+        assert!(matches!(error, NativeQueueError::Encode(_)));
+        assert_eq!(
+            queue.highest_sequence(),
+            41,
+            "the refused batch spent no sequence"
+        );
+        assert_eq!(queue.pending(), 0, "the refused batch is not queued");
     }
 
     // ------------------------------------------- lazy first-bind registration
