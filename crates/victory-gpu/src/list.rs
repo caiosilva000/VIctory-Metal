@@ -2060,7 +2060,7 @@ fn audit_table_first_slot(
         return;
     }
     use crate::native_metal::bindings::DescriptorSlot;
-    let (mut line, token) = match slot {
+    let (line, token) = match slot {
         DescriptorSlot::Live(kind, view) => {
             let mut line = format!(
                 "c39b1024 table handle={handle:#x} kind={kind:?} address={:#x} len={:#x}",
@@ -2080,7 +2080,7 @@ fn audit_table_first_slot(
                     }
                     let dwords: Vec<u32> = bytes[off..off + 64]
                         .chunks_exact(4)
-                        .take(4)
+                        .take(16)
                         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
                         .collect();
                     let text: Vec<String> =
@@ -2876,7 +2876,7 @@ fn publish_translated_table_entries(
                             }
                             let dwords: Vec<String> = bytes[off..off + 64]
                                 .chunks_exact(4)
-                                .take(4)
+                                .take(16)
                                 .map(|w| {
                                     format!(
                                         "{:#010x}",
@@ -3022,6 +3022,62 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
             return;
         }
     };
+    // Cycle 39C heap audit: the candidate glyph-record table a graphics draw
+    // binds — a live Srv run whose first buffer is larger than two records —
+    // with its pipeline, title range and first record. Off by default,
+    // bounded, no payload beyond one record.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
+        use crate::native_metal::bindings::DescriptorEntry;
+        use std::sync::Mutex;
+        if run.kind == victory_metal::wire_v3::DescriptorKind::Srv
+            && let Some(DescriptorEntry::Buffer(view)) = run.entries.first()
+            && view.len >= 0x100
+        {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut pipeline = None;
+            with_metal(this, |p| {
+                pipeline = p.graphics_pipeline();
+                Ok(())
+            });
+            let token = format!("{:#x}:{:#x}", view.address, view.len);
+            let fresh = {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() >= 32 || seen.iter().any(|known| *known == token) {
+                    false
+                } else {
+                    seen.push(token);
+                    true
+                }
+            };
+            if fresh {
+                let mut line = format!(
+                    "c39c bind frame={} pipeline={pipeline:?} slot={slot} handle={handle:#x} \
+                     kind={:?} null_leading={} entries={} address={:#x} len={:#x}",
+                    crate::frame::current(),
+                    run.kind,
+                    run.outcome.null_leading(),
+                    run.entries.len(),
+                    view.address,
+                    view.len,
+                );
+                let readable = usize::try_from(view.len.min(64)).unwrap_or(0);
+                if readable > 0 && view.address != 0 {
+                    // SAFETY: the guest's own title memory, bounded to one
+                    // 64-byte record.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(view.address as *const u8, readable)
+                    };
+                    let dwords: Vec<String> = bytes
+                        .chunks_exact(4)
+                        .map(|w| format!("{:#010x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                        .collect();
+                    line.push_str(&format!(" rec0=[{}]", dwords.join(",")));
+                }
+                eprintln!("{line}");
+            }
+        }
+    }
     let resolved = match bindings::descriptor_table_typed(
         &*resolver, handle, slot, slot, run.kind, &run.entries,
     ) {

@@ -177,6 +177,21 @@ enum UserDataRoot {
 
 type TranslatedTableEntries = BTreeMap<(u16, u16), Option<DescriptorTableV3>>;
 
+/// The user-data dword a translated table root carries: its run's byte offset
+/// in the translated heap, `index * descriptor size` (32 bytes for views, 16
+/// for samplers). The emitted shader recovers the index with `value >> 5`
+/// (`>> 4` for samplers) and hands it to `createHandleFromHeap`.
+///
+/// The value is host-relative: the translated heap's index base is 0 and the
+/// host places the same slot's run at the same index
+/// (`translated_heap_index(slot, title_memory)`). It is never the title's GPU
+/// descriptor handle, so neither the guest heap's `gpu_base` nor a nonzero
+/// console descriptor base is subtracted here.
+fn translated_table_handle(slot: u8, title_memory: bool, sampler: bool) -> u32 {
+    victory_metal::wire_v3::translated_heap_index(slot, title_memory && !sampler)
+        * if sampler { 16 } else { 32 }
+}
+
 /// One stage's packed root-constant block, in user-data dword order.
 #[derive(Debug, Default)]
 struct ConstantsBlock {
@@ -2450,12 +2465,37 @@ impl MetalProducer {
                     (RootType::Table, Some(UserDataRoot::Table { .. })) => {
                         tables.get(&(slot, slot)).map_or(0, |table| {
                             let sampler = table.kind == DescriptorKind::Sampler;
-                            translated_heap_index(entry.slot, stage.title_memory && !sampler)
-                                * if sampler { 16 } else { 32 }
+                            translated_table_handle(entry.slot, stage.title_memory, sampler)
                         })
                     }
                     _ => 0,
                 };
+                // Cycle 39C heap audit: the value the host writes into a
+                // user-data dword that names a table or a root view, and the
+                // heap index the emitted shader reads from it (`Table` values
+                // are byte offsets: index = value >> 5; root-view values are
+                // already indices). Off by default, bounded.
+                #[cfg(all(windows, feature = "diagnostics"))]
+                if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some()
+                    && (entry.root == RootType::Table
+                        || (entry.root == RootType::Descriptor
+                            && matches!(entry.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW)))
+                {
+                    use std::sync::atomic::{AtomicU32, Ordering};
+                    static LINES: AtomicU32 = AtomicU32::new(0);
+                    if LINES.fetch_add(1, Ordering::Relaxed) < 32 {
+                        let index = if entry.root == RootType::Table {
+                            value >> 5
+                        } else {
+                            value
+                        };
+                        eprintln!(
+                            "c39c constants root={:?} slot={} dword={} index={} \
+                             value={:#x} title_memory={}",
+                            entry.root, entry.slot, entry.dword, index, value, stage.title_memory,
+                        );
+                    }
+                }
                 let start = entry.index as usize * 4;
                 let word =
                     bytes
@@ -3061,6 +3101,12 @@ impl MetalProducer {
         Ok(())
     }
 
+    /// The graphics pipeline the next draw uses, when one is bound (read-only;
+    /// audit diagnostics only).
+    pub(crate) const fn graphics_pipeline(&self) -> Option<u64> {
+        self.graphics.pipeline
+    }
+
     /// `IASetVertexBuffers`: binds `views` from `start_slot`.
     pub fn set_vertex_buffers_at(
         &mut self,
@@ -3421,6 +3467,33 @@ impl MetalProducer {
         }
         self.flush_pending_clears()?;
         self.close_pass()?;
+        // Cycle 39C heap audit: the guest GPU handle base each bound heap
+        // indexes from. Off by default, bounded, geometry only.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static LINES: AtomicU32 = AtomicU32::new(0);
+            for (kind, heap) in [
+                ("cbv_srv_uav", heaps.cbv_srv_uav),
+                ("sampler", heaps.sampler),
+            ] {
+                let Some(heap) = heap else { continue };
+                if LINES.fetch_add(1, Ordering::Relaxed) >= 16 {
+                    break;
+                }
+                eprintln!(
+                    "c39c heap kind={kind} gpu_base={:#x} stride={} count={} \
+                     allocation_id={:#x} generation={} offset={:#x} active={}",
+                    heap.gpu_base,
+                    heap.stride,
+                    heap.count,
+                    heap.allocation_id,
+                    heap.generation,
+                    heap.offset,
+                    heap.active,
+                );
+            }
+        }
         self.descriptor_heaps = Some(heaps);
         self.emitted_descriptor_heaps = Some(heaps);
         self.push(CommandV3::SetDescriptorHeaps(heaps))
@@ -9304,5 +9377,47 @@ mod tests {
         );
         assert_eq!(entry.offset, 8, "the exact dword the program reads");
         assert_eq!(entry.size, 8, "two dwords");
+    }
+
+    /// Cycle 39C: a table's user-data dword is the translated heap byte
+    /// offset, not the title's GPU descriptor handle. The emitted shader
+    /// recovers the index with `>> 5`; the host places the same slot's run at
+    /// that index. A nonzero guest heap base (the live title's is not 0) is
+    /// never subtracted, and the reserved prefix below the first translated
+    /// slot cannot be read as root slot 0.
+    #[test]
+    fn a_table_user_data_dword_is_the_translated_heap_byte_offset() {
+        use victory_metal::wire_v3::{MAX_DESCRIPTOR_BINDINGS_V3, translated_heap_index};
+
+        for slot in 0u8..8 {
+            let index = translated_heap_index(slot, false);
+            assert_eq!(
+                index,
+                (u32::from(slot) + 1) * MAX_DESCRIPTOR_BINDINGS_V3 as u32,
+                "the translated run for root slot {slot} starts after the reserved prefix"
+            );
+            let value = translated_table_handle(slot, false, false);
+            assert_eq!(value, index * 32, "views are 32-byte descriptors");
+            assert_eq!(value >> 5, index, "the shader recovers the index with >> 5");
+            let sampler = translated_table_handle(slot, false, true);
+            assert_eq!(sampler >> 4, translated_heap_index(slot, false));
+        }
+
+        // The live pipeline's root constant is 0x400. It is the host's own
+        // offset for root slot 0 (index 32), not a title GPU handle:
+        // 0x400 >> 5 == 32, and the host places root slot 0 at index 32.
+        assert_eq!(translated_heap_index(0, false), 32);
+        assert_eq!(translated_table_handle(0, false, false), 0x400);
+        assert_eq!(translated_table_handle(0, false, false) >> 5, 32);
+
+        // Re-basing it to the reserved prefix (index 0) would be a different
+        // run: root slot 0 does not live there.
+        let rebased = 0u32;
+        assert_ne!(rebased >> 5, translated_heap_index(0, false));
+        assert_eq!(
+            translated_heap_index(0, true),
+            2 + 2 * (1 << 16) + 32,
+            "title memory reserves a larger prefix but keeps the slot ordinal"
+        );
     }
 }
