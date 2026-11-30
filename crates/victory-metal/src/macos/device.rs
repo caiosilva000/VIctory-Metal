@@ -4907,6 +4907,22 @@ enum PreparedBlitOp {
     },
     /// Explicit texel-box copy with independent origins.
     CopyTextureRegion(blit::TextureRegion),
+    /// sRGB/linear relabel: one `copyFromTexture:...toTexture:` whose source is
+    /// a pixel-format view reporting the destination's format.
+    CopyTextureViewRegion {
+        /// The box, validated against the registry's own source texture.
+        region: blit::TextureRegion,
+        /// The view the box is read from.
+        ///
+        /// Held here rather than released after encoding: the registry's
+        /// texture is never relabelled, so the view is the only owner of this
+        /// object while the copy is encoded. The command buffer also retains
+        /// every resource its commands reference (the same property the
+        /// staging-buffer upload path relies on).
+        view: crate::macos::objc::ObjcObject,
+    },
+    /// One texel per block: texture -> transient buffer -> texture.
+    CopyTextureRecast(blit::TextureRecast),
     /// Pitched upload-buffer to texture copy.
     CopyBufferToTexture(blit::BufferTextureCopy),
     /// Multisample resolve into a single-sample subresource.
@@ -6942,15 +6958,17 @@ fn resolve_texture_geometry(
     }
 }
 
-/// Whether one blit may copy `src` onto `dst`.
+/// Whether one blit may copy `src` onto `dst` with one `copyFromTexture`.
 ///
 /// Metal's blit requires the same `MTLPixelFormat` on both ends, and this was
 /// measured rather than assumed: a copy between `BC1_RGBA_sRGB` and
 /// `BC1_RGBA` aborts under API validation ("sourceTexture pixelFormat must
 /// equal destinationTexture pixelFormat"), even though the registry pairs the
-/// two rows as one D3D12 sRGB/linear family. A copy therefore compares the raw
-/// pixel format, never the attachment enum: every BCn format and every sRGB
-/// variant copies to its own kind, and any other pair refuses by name.
+/// two rows as one D3D12 sRGB/linear family. A copy therefore classifies on the
+/// raw pixel format, never the attachment enum: this predicate is the
+/// identical case of [`blit::classify_copy`], the sRGB twin becomes a
+/// pixel-format view and a one-texel-per-block pair a buffer recast.
+#[cfg(test)]
 fn copy_formats_match(
     src: &crate::macos::render::TextureGeometry,
     dst: &crate::macos::render::TextureGeometry,
@@ -6958,24 +6976,171 @@ fn copy_formats_match(
     src.mtl_format == dst.mtl_format
 }
 
-/// Refuses a copy whose two ends are not one blit-compatible pixel format.
-fn check_copy_formats(
+/// Builds the one blit op a classified copy needs.
+///
+/// The identical case keeps the original encoder shape: a `CopyTexture`
+/// command still lowers to `copyFromTexture:...toTexture:` with both origins at
+/// zero, and a region copy to the same selector with explicit origins. The
+/// relabel case creates a temporary pixel-format view of the *source* so both
+/// ends of the blit report one format, which is the only way Metal accepts an
+/// sRGB/linear pair. The recast case builds the texture -> buffer -> texture
+/// pair, and scales the compressed side's origin by four for the same reason
+/// its box is four times the addressed one: the guest addresses blocks as
+/// texels.
+#[allow(clippy::too_many_arguments)]
+fn prepare_copy_plan(
+    plan: blit::CopyPlan,
+    source: blit::TextureSubresourceRef,
+    source_origin: [usize; 3],
+    destination: blit::TextureSubresourceRef,
+    destination_origin: [usize; 3],
+    destination_mtl_format: usize,
+    size_command: bool,
+) -> Result<PreparedBlitOp, MetalError> {
+    match plan.relation {
+        blit::CopyRelation::Identical if size_command => Ok(PreparedBlitOp::CopyTexture {
+            src: source.texture,
+            src_slice: source.slice,
+            src_level: source.level,
+            dst: destination.texture,
+            dst_slice: destination.slice,
+            dst_level: destination.level,
+            width: plan.source_box[0],
+            height: plan.source_box[1],
+            depth: plan.source_box[2],
+        }),
+        blit::CopyRelation::Identical => {
+            Ok(PreparedBlitOp::CopyTextureRegion(blit::TextureRegion {
+                source,
+                source_origin,
+                destination,
+                destination_origin,
+                size: plan.source_box,
+            }))
+        }
+        blit::CopyRelation::ViewRelabel => {
+            let view = crate::macos::views::new_blit_pixel_format_view(
+                source.texture,
+                destination_mtl_format,
+            )?;
+            Ok(PreparedBlitOp::CopyTextureViewRegion {
+                region: blit::TextureRegion {
+                    source,
+                    source_origin,
+                    destination,
+                    destination_origin,
+                    size: plan.source_box,
+                },
+                view,
+            })
+        }
+        blit::CopyRelation::TexelRecast(direction) => {
+            let (source_origin, destination_origin) = match direction {
+                blit::RecastDirection::TexelToBlock => {
+                    (source_origin, scale_origin(destination_origin))
+                }
+                blit::RecastDirection::BlockToTexel => {
+                    (scale_origin(source_origin), destination_origin)
+                }
+            };
+            Ok(PreparedBlitOp::CopyTextureRecast(blit::TextureRecast::new(
+                source,
+                source_origin,
+                plan.source_box,
+                destination,
+                destination_origin,
+                plan.destination_box,
+            )?))
+        }
+        blit::CopyRelation::Refuse(reason) => Err(MetalError::InvalidArg(match reason {
+            blit::CopyRefusal::FormatFamily | blit::CopyRefusal::DepthFormat => {
+                "texture copy source and destination formats must match"
+            }
+            blit::CopyRefusal::RecastTexelSize => {
+                "a texture copy between these formats is not one texel per block"
+            }
+            blit::CopyRefusal::RecastExtent => {
+                "a texture copy between these formats does not cover one texel per block"
+            }
+        })),
+    }
+}
+
+/// A block-addressed origin in texels.
+fn scale_origin(origin: [usize; 3]) -> [usize; 3] {
+    [
+        origin[0].saturating_mul(4),
+        origin[1].saturating_mul(4),
+        origin[2],
+    ]
+}
+
+/// Level extent of one mip in texels (blocks for a block-compressed format).
+fn copy_level_extent(geometry: &crate::macos::render::TextureGeometry, mip: u32) -> [usize; 3] {
+    let shift = mip.min(31);
+    [
+        usize::try_from(geometry.width >> shift).unwrap_or(0).max(1),
+        usize::try_from(geometry.height >> shift)
+            .unwrap_or(0)
+            .max(1),
+        1,
+    ]
+}
+
+/// Classifies one copy and refuses an illegal pair by name.
+///
+/// Three relations are possible ([`blit::CopyRelation`]): identical pixel
+/// formats, an sRGB/linear relabel through a pixel-format view, and a
+/// one-texel-per-block recast through a transient buffer. Anything else is a
+/// named, counted refusal - never a silent no-op and never a widened
+/// render-attachment format table.
+fn classify_copy_or_refuse(
     src: &crate::macos::render::TextureGeometry,
     dst: &crate::macos::render::TextureGeometry,
-) -> Result<(), MetalError> {
-    if copy_formats_match(src, dst) {
-        return Ok(());
-    }
+    size: [usize; 3],
+    source_level: [usize; 3],
+    destination_level: [usize; 3],
+) -> Result<blit::CopyPlan, MetalError> {
+    let plan = blit::classify_copy(
+        src.mtl_format,
+        dst.mtl_format,
+        size,
+        source_level,
+        destination_level,
+    );
+    let blit::CopyRelation::Refuse(reason) = plan.relation else {
+        return Ok(plan);
+    };
+    blit::note_copy_path(blit::CopyRelation::Refuse(reason));
     note_attachment_miss(format_args!(
-        "copy pixel formats do not match src_mtl={} src={} dst_mtl={} dst={}",
+        "copy pixel formats do not match src_mtl={} src={} dst_mtl={} dst={} \
+         src_level={}x{} dst_level={}x{} size={}x{}x{} relation={}",
         src.mtl_format,
         mtl_format_name(src.mtl_format),
         dst.mtl_format,
         mtl_format_name(dst.mtl_format),
+        source_level[0],
+        source_level[1],
+        destination_level[0],
+        destination_level[1],
+        size[0],
+        size[1],
+        size[2],
+        reason.name(),
     ));
-    Err(MetalError::InvalidArg(
-        "texture copy source and destination formats must match",
-    ))
+    Err(MetalError::InvalidArg(match reason {
+        // A pair in different byte families keeps the wording a boot already
+        // greps, so the refusal stays the same argument error it always was.
+        blit::CopyRefusal::FormatFamily | blit::CopyRefusal::DepthFormat => {
+            "texture copy source and destination formats must match"
+        }
+        blit::CopyRefusal::RecastTexelSize => {
+            "a texture copy between these formats is not one texel per block"
+        }
+        blit::CopyRefusal::RecastExtent => {
+            "a texture copy between these formats does not cover one texel per block"
+        }
+    }))
 }
 
 /// Bytes in one row of `width` texels at `geometry`'s pixel format.
@@ -15607,7 +15772,6 @@ fn prepare_blit_segment(
                     copy.dst_generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                check_copy_formats(&src_info, &dst_info)?;
                 if u32::from(copy.src_mip) >= src_info.mip_levels
                     || u32::from(copy.src_slice) >= src_info.slices
                     || u32::from(copy.dst_mip) >= dst_info.mip_levels
@@ -15628,17 +15792,37 @@ fn prepare_blit_segment(
                     )
                     .into());
                 }
-                ops.push(PreparedBlitOp::CopyTexture {
-                    src,
-                    src_slice: usize::from(copy.src_slice),
-                    src_level: usize::from(copy.src_mip),
-                    dst,
-                    dst_slice: usize::from(copy.dst_slice),
-                    dst_level: usize::from(copy.dst_mip),
-                    width: copy.width as usize,
-                    height: copy.height as usize,
-                    depth: copy.depth as usize,
-                });
+                let size = [
+                    copy.width as usize,
+                    copy.height as usize,
+                    copy.depth as usize,
+                ];
+                let plan = classify_copy_or_refuse(
+                    &src_info,
+                    &dst_info,
+                    size,
+                    copy_level_extent(&src_info, u32::from(copy.src_mip)),
+                    copy_level_extent(&dst_info, u32::from(copy.dst_mip)),
+                )?;
+                let source = blit::TextureSubresourceRef {
+                    texture: src,
+                    slice: usize::from(copy.src_slice),
+                    level: usize::from(copy.src_mip),
+                };
+                let destination = blit::TextureSubresourceRef {
+                    texture: dst,
+                    slice: usize::from(copy.dst_slice),
+                    level: usize::from(copy.dst_mip),
+                };
+                ops.push(prepare_copy_plan(
+                    plan,
+                    source,
+                    [0; 3],
+                    destination,
+                    [0; 3],
+                    dst_info.mtl_format,
+                    true,
+                )?);
             }
             CommandV3::CopyTextureRegion(copy) => {
                 let (src, src_info) = resolve_texture_geometry(
@@ -15655,36 +15839,47 @@ fn prepare_blit_segment(
                     copy.dst.generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                check_copy_formats(&src_info, &dst_info)?;
-                let region = blit::TextureRegion {
-                    source: blit::TextureSubresourceRef {
-                        texture: src,
-                        slice: usize::from(copy.src.slice),
-                        level: usize::from(copy.src.mip_level),
-                    },
-                    source_origin: [
-                        copy.src_origin[0] as usize,
-                        copy.src_origin[1] as usize,
-                        copy.src_origin[2] as usize,
-                    ],
-                    destination: blit::TextureSubresourceRef {
-                        texture: dst,
-                        slice: usize::from(copy.dst.slice),
-                        level: usize::from(copy.dst.mip_level),
-                    },
-                    destination_origin: [
-                        copy.dst_origin[0] as usize,
-                        copy.dst_origin[1] as usize,
-                        copy.dst_origin[2] as usize,
-                    ],
-                    size: [
-                        copy.size[0] as usize,
-                        copy.size[1] as usize,
-                        copy.size[2] as usize,
-                    ],
+                let size = [
+                    copy.size[0] as usize,
+                    copy.size[1] as usize,
+                    copy.size[2] as usize,
+                ];
+                let source_origin = [
+                    copy.src_origin[0] as usize,
+                    copy.src_origin[1] as usize,
+                    copy.src_origin[2] as usize,
+                ];
+                let destination_origin = [
+                    copy.dst_origin[0] as usize,
+                    copy.dst_origin[1] as usize,
+                    copy.dst_origin[2] as usize,
+                ];
+                let plan = classify_copy_or_refuse(
+                    &src_info,
+                    &dst_info,
+                    size,
+                    copy_level_extent(&src_info, u32::from(copy.src.mip_level)),
+                    copy_level_extent(&dst_info, u32::from(copy.dst.mip_level)),
+                )?;
+                let source = blit::TextureSubresourceRef {
+                    texture: src,
+                    slice: usize::from(copy.src.slice),
+                    level: usize::from(copy.src.mip_level),
                 };
-                region.validate()?;
-                ops.push(PreparedBlitOp::CopyTextureRegion(region));
+                let destination = blit::TextureSubresourceRef {
+                    texture: dst,
+                    slice: usize::from(copy.dst.slice),
+                    level: usize::from(copy.dst.mip_level),
+                };
+                ops.push(prepare_copy_plan(
+                    plan,
+                    source,
+                    source_origin,
+                    destination,
+                    destination_origin,
+                    dst_info.mtl_format,
+                    false,
+                )?);
             }
             CommandV3::CopyBufferToTexture(copy) => {
                 let mip = u32::from(copy.mip_level);
@@ -17597,6 +17792,7 @@ impl DirectMetalTransport {
                             } => {
                                 // SAFETY: both textures are registry-held and
                                 // every mip/slice/extent was validated.
+                                blit::note_copy_path(blit::CopyRelation::Identical);
                                 unsafe {
                                     msg_send_copy_texture(
                                         enc,
@@ -17618,6 +17814,17 @@ impl DirectMetalTransport {
                             }
                             PreparedBlitOp::CopyTextureRegion(region) => {
                                 blit::copy_texture_region(enc, region)?;
+                            }
+                            PreparedBlitOp::CopyTextureViewRegion { region, view } => {
+                                blit::copy_texture_region_from(
+                                    enc,
+                                    region,
+                                    view.as_raw(),
+                                    blit::CopyRelation::ViewRelabel,
+                                )?;
+                            }
+                            PreparedBlitOp::CopyTextureRecast(recast) => {
+                                blit::copy_texture_recast(enc, recast)?;
                             }
                             PreparedBlitOp::CopyBufferToTexture(copy) => {
                                 blit::copy_buffer_to_texture(enc, copy)?;
@@ -22413,12 +22620,14 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
         }
     }
 
-    /// A copy's format rule is raw Metal pixel-format equality, so every BCn
-    /// format and every sRGB variant copies to its own kind and a genuinely
+    /// A copy's format rule is the three-way classification: one raw Metal
+    /// pixel format copies plainly, an sRGB/linear twin copies through a view,
+    /// one texel per block recasts through a buffer, and a genuinely
     /// mismatched pair still refuses with the same named message.
     #[test]
     fn a_copy_refuses_a_mismatched_pixel_format_by_name() {
-        use super::{check_copy_formats, copy_formats_match};
+        use super::{copy_formats_match, copy_level_extent};
+        use crate::macos::blit::{CopyRefusal, CopyRelation, RecastDirection, classify_copy};
         use crate::macos::render::TextureGeometry;
 
         let geometry = |mtl_format| TextureGeometry {
@@ -22429,21 +22638,77 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             slices: 1,
         };
         // BC1..BC7 and their sRGB variants all copy to their own kind.
-        for mtl in [130usize, 131, 132, 133, 134, 135, 140, 141, 142, 143, 151, 152, 153] {
+        for mtl in [
+            130usize, 131, 132, 133, 134, 135, 140, 141, 142, 143, 151, 152, 153,
+        ] {
             assert!(copy_formats_match(&geometry(mtl), &geometry(mtl)), "mtl {mtl}");
         }
-        assert!(!copy_formats_match(&geometry(130), &geometry(152)), "BC1 vs BC7");
+        assert!(
+            !copy_formats_match(&geometry(130), &geometry(152)),
+            "BC1 vs BC7"
+        );
         assert!(
             !copy_formats_match(&geometry(130), &geometry(131)),
             "Metal's blit refuses the sRGB cast"
         );
-        assert!(!copy_formats_match(&geometry(130), &geometry(70)), "BC1 vs RGBA8");
-        let error =
-            check_copy_formats(&geometry(130), &geometry(152)).expect_err("a mismatch refuses");
+        assert!(
+            !copy_formats_match(&geometry(130), &geometry(70)),
+            "BC1 vs RGBA8"
+        );
+
+        let level = |value: usize| [value, value, 1];
+        let relation = |src: usize, dst: usize, size: [usize; 3]| {
+            classify_copy(src, dst, size, level(64), level(64)).relation
+        };
+        // An sRGB/linear pair is a view relabel, in both directions.
+        assert_eq!(relation(70, 71, [64, 64, 1]), CopyRelation::ViewRelabel);
+        assert_eq!(relation(71, 70, [64, 64, 1]), CopyRelation::ViewRelabel);
+        assert_eq!(relation(130, 131, [64, 64, 1]), CopyRelation::ViewRelabel);
+        // One texel per block is a recast, in both directions.
+        assert_eq!(
+            relation(103, 130, [16, 16, 1]),
+            CopyRelation::TexelRecast(RecastDirection::TexelToBlock)
+        );
+        assert_eq!(
+            relation(130, 103, [16, 16, 1]),
+            CopyRelation::TexelRecast(RecastDirection::BlockToTexel)
+        );
+        // A sRGB BC1 destination keeps the relabel, not the recast.
+        assert_eq!(relation(131, 135, [64, 64, 1]), CopyRelation::Refuse(CopyRefusal::FormatFamily));
+        // BC1 -> BC7 is neither a twin nor a texel-per-block pair.
+        assert_eq!(
+            relation(130, 152, [64, 64, 1]),
+            CopyRelation::Refuse(CopyRefusal::FormatFamily)
+        );
+        // A pair whose texel is not one block refuses the recast by name.
+        assert_eq!(
+            relation(123, 130, [64, 64, 1]),
+            CopyRelation::Refuse(CopyRefusal::RecastTexelSize)
+        );
+        // A recast whose source box is not exactly one texel per block refuses.
+        assert_eq!(
+            relation(103, 130, [32, 32, 1]),
+            CopyRelation::Refuse(CopyRefusal::RecastExtent)
+        );
+        // A depth plane has no byte-identical colour twin.
+        assert_eq!(
+            relation(252, 253, [64, 64, 1]),
+            CopyRelation::Refuse(CopyRefusal::DepthFormat)
+        );
+        let error = super::classify_copy_or_refuse(
+            &geometry(130),
+            &geometry(152),
+            [64, 64, 1],
+            level(64),
+            level(64),
+        )
+        .expect_err("a mismatch refuses");
         assert_eq!(
             error.to_string(),
             "invalid argument: texture copy source and destination formats must match"
         );
+        assert_eq!(copy_level_extent(&geometry(130), 0), [4, 4, 1]);
+        assert_eq!(copy_level_extent(&geometry(130), 4), [1, 1, 1]);
     }
 
     /// The render-pass path stays fail-closed: a BC1 texture named as a colour

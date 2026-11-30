@@ -1249,6 +1249,44 @@ fn format_compatible(
     }
 }
 
+/// Creates a pixel-format view over a live `MTLTexture` for one blit copy.
+///
+/// `newTextureViewWithPixelFormat:` returns a distinct `MTLTexture` object over
+/// the same allocation, with the same mip and slice counts, that reports
+/// `pixel_format`. A blit can therefore copy between an sRGB texture and its
+/// linear twin - a pair Metal otherwise refuses because the two objects report
+/// different formats - without reading or rewriting one byte on the CPU and
+/// without relabelling the registry's own texture.
+///
+/// The caller owns both invariants this factory cannot check: the parent was
+/// created with `MTLTextureUsagePixelFormatView` (the host registry always sets
+/// that bit) and the two formats keep the same storage layout.
+pub(crate) fn new_blit_pixel_format_view(
+    texture: objc::Id,
+    pixel_format: usize,
+) -> Result<ObjcObject, MetalError> {
+    if texture.is_null() {
+        return Err(MetalError::InvalidArg("texture is nil"));
+    }
+    // SAFETY: `texture` is a live `MTLTexture`; the selector takes one
+    // documented `MTLPixelFormat` argument and returns a retained (+1) view or
+    // nil.
+    let view = unsafe {
+        type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, usize) -> objc::Id;
+        let factory: Fn = mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        factory(
+            texture,
+            objc::sel(c"newTextureViewWithPixelFormat:"),
+            pixel_format,
+        )
+    };
+    ObjcObject::from_retained(view).ok_or_else(|| {
+        MetalError::InternalError(format!(
+            "newTextureViewWithPixelFormat returned null for MTLPixelFormat {pixel_format}"
+        ))
+    })
+}
+
 /// Validates an upload region against a live texture.
 fn validate_upload_region(
     info: &TextureInfo,
