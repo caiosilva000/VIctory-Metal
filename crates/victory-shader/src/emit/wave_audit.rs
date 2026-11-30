@@ -253,3 +253,28 @@
 //! Each of these has a negative test in `lower/halves.rs`
 //! (`cross_half_tests::wave_corpus_tests` for both option sets, and the two
 //! admit/refuse tables) asserting the exact reason string it keeps.
+//!
+//! # Cycle 37: the note's classification, and the default that hid it
+//!
+//! The note is not a missing lowering: the clean wave32 equivalent exists
+//! wherever both host halves reach the read the same number of times
+//! (`Lower::ballot_across_halves`, exercised by
+//! `lower/halves.rs::lane_mask_tests::lane_mask_across_classification_is_pinned`
+//! and the Metal proof in `victory-metal/tests/wave_lower_gpu.rs`). It is kept
+//! only for the per-lane/divergent shape, and the exact guest semantic that
+//! cannot be preserved is the mask's high dword: bits 32..63 name console
+//! lanes 32..63, which run in the other host wave, and without a block both
+//! halves reach the same number of times no barrier can combine the two
+//! ballots. Truncating to 32 bits (or this half's ballot alone) would change
+//! `s_bcnt1_i32_b64`, `s_ff1_i32_b64`, bit tests and every value derived from
+//! them, so it is refused rather than lowered wrong.
+//!
+//! Separately, the *default* translation used to declare `WaveSize(64)` for
+//! every wave64 compute program that needed the console's lanes. Apple's
+//! converter rejects that declaration outright (`IRError code 6`:
+//! "Wave size is not supported. Must be 32."), which is the `IRCom…`
+//! registration class. The emitter now tries the sound halves lowering first
+//! when the caller has not declared the host's wave size
+//! (`emit::emit_pruned_shader`), and falls back to the console's 64-lane wave
+//! only where halves refuse a cross-half read. The runtime's explicit
+//! `host_wave32` path is unchanged.

@@ -191,6 +191,16 @@ pub const MAX_WORKER_STDERR_TELEMETRY_CHARS: usize = 200;
 pub const NO_CONVERTER_LIBRARY: &str =
     "no converter library (set VICTORY_METAL_IRCONVERTER or D3DMETAL_RES)";
 
+/// Environment flag that records the *untruncated* legacy failure reason.
+///
+/// The default combined telemetry line shortens each side so it stays one
+/// line; a live diagnosis of a converter refusal needs the whole diagnostic.
+/// When this is set to a non-empty value other than `0`, the pool also logs
+/// the path-scrubbed legacy reason at [`MAX_WORKER_STDERR_BYTES`] under the
+/// stable field `legacy_failure_full`. Unset leaves the log byte-for-byte
+/// unchanged.
+pub const FULL_REASON_ENV: &str = "VICTORY_CONVERTER_REASON_FULL";
+
 /// Placeholder that replaces an absolute path in reported worker stderr.
 const REDACTED_PATH: &str = "<path>";
 
@@ -1184,6 +1194,16 @@ impl CompilerPool {
                     }
                     Err(msc_failure) => {
                         self.stats.msc_failures.fetch_add(1, Ordering::Relaxed);
+                        if let Some(full) =
+                            full_legacy_reason(full_reason_requested(), &legacy)
+                        {
+                            tracing::warn!(
+                                job_id = job.id,
+                                stage = job.stage,
+                                legacy_failure_full = %full,
+                                "legacy shader translation failed: full path-scrubbed reason"
+                            );
+                        }
                         let combined = combined_fallback_reason(&legacy, &msc_failure);
                         record_worker_stderr(&self.last_stderr, &combined);
                         self.remember_translation(
@@ -1202,7 +1222,18 @@ impl CompilerPool {
                     }
                 }
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                let legacy = bounded_legacy_failure(&err);
+                if let Some(full) = full_legacy_reason(full_reason_requested(), &legacy) {
+                    tracing::warn!(
+                        job_id = job.id,
+                        stage = job.stage,
+                        legacy_failure_full = %full,
+                        "legacy shader translation failed: full path-scrubbed reason"
+                    );
+                }
+                Err(err)
+            }
         }
     }
 
@@ -1628,6 +1659,23 @@ fn bounded_legacy_failure(error: &PoolError) -> String {
         other => other.to_string(),
     };
     escape_worker_stderr(raw.as_bytes(), false)
+}
+
+/// Whether [`FULL_REASON_ENV`] asks for the untruncated legacy reason.
+fn full_reason_requested() -> bool {
+    std::env::var_os(FULL_REASON_ENV)
+        .is_some_and(|value| !value.is_empty() && value != std::ffi::OsStr::new("0"))
+}
+
+/// The full, path-scrubbed legacy reason for live diagnosis, when opted in.
+///
+/// `None` unless the flag is enabled, so the default telemetry line is
+/// unchanged. The returned text is the legacy failure without the 70-character
+/// summary cut, still escaped and bounded by [`MAX_WORKER_STDERR_BYTES`] (the
+/// same bound the pool applies to worker stderr), and marked `[truncated]`
+/// only if that bound actually cut it.
+fn full_legacy_reason(enabled: bool, legacy: &str) -> Option<String> {
+    enabled.then(|| escape_worker_stderr(legacy.as_bytes(), false))
 }
 
 /// Combines both path outcomes into one short telemetry line.
@@ -2626,6 +2674,62 @@ mod tests {
             text.len()
         );
         assert!(text.ends_with(" [truncated]"), "{text}");
+    }
+
+    /// The opt-in flag keeps the whole scrubbed reason; the default drops it.
+    #[test]
+    fn full_reason_flag_keeps_the_whole_scrubbed_legacy_failure() {
+        let raw = "status 1: conversion failed: /var/folders/title/shader.dxil \
+                   compilation failed: IRCompiler: unsupported construct at line 42 \
+                   (the tail the 70-character summary would drop)";
+        assert_eq!(
+            full_legacy_reason(false, raw),
+            None,
+            "the default must not emit a second reason"
+        );
+        let full = full_legacy_reason(true, raw).expect("the flag keeps the reason");
+        assert!(
+            full.contains("IRCompiler: unsupported construct at line 42"),
+            "the full diagnostic must survive: {full}"
+        );
+        assert!(full.contains("the tail the 70-character summary would drop"));
+        assert!(!full.contains("/var/folders"), "paths must be scrubbed: {full}");
+        assert!(
+            !full.ends_with('…'),
+            "the flag must not apply the 70-character cut: {full}"
+        );
+    }
+
+    /// The flag still honours the pool's bound on an over-long reason.
+    #[test]
+    fn full_reason_flag_still_bounds_an_over_long_message() {
+        let raw = format!("status 1: {}", "x".repeat(MAX_WORKER_STDERR_BYTES * 2));
+        let full = full_legacy_reason(true, &raw).expect("the flag keeps the reason");
+        assert!(
+            full.len() <= MAX_WORKER_STDERR_BYTES,
+            "{} bytes exceeds the pool bound",
+            full.len()
+        );
+        assert!(
+            full.ends_with(" [truncated]"),
+            "the bound must be marked: {full}"
+        );
+    }
+
+    /// The default combined line still applies its 70-character cut.
+    #[test]
+    fn the_default_combined_line_still_shortens_the_legacy_side() {
+        let legacy = format!("status 1: conversion failed: {}", "y".repeat(200));
+        let combined = combined_fallback_reason(&legacy, "msc missing");
+        assert!(combined.starts_with("legacy: status 1: conversion failed: yyyy"));
+        assert!(
+            combined.contains('…'),
+            "the summary line must keep its head cut: {combined}"
+        );
+        assert!(
+            combined.chars().count() <= MAX_WORKER_STDERR_TELEMETRY_CHARS,
+            "the summary line must stay one telemetry line: {combined}"
+        );
     }
 
     #[test]
