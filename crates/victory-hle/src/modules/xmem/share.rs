@@ -1981,7 +1981,8 @@ fn install_for_backend(backend: GpuBackend) {
 }
 
 /// Drops the one install and its resolver, so an install test can start from
-/// a known state. Tests run with `--test-threads=1`.
+/// a known state. Callers hold `test_support::serial`, which orders every
+/// test that reads or changes the process-wide resolver.
 #[cfg(test)]
 pub(crate) fn uninstall_for_test() {
     let _guard = crate::modules::lock(&INSTALL_LOCK);
@@ -2018,6 +2019,8 @@ impl Drop for TestDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::test_support::serial;
 
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
@@ -2083,6 +2086,7 @@ mod tests {
     /// view resolves to it.
     #[test]
     fn configured_directory_backs_sections_in_every_build() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let before = live();
@@ -2123,6 +2127,7 @@ mod tests {
     /// real size so the padding tail never resolves.
     #[test]
     fn non_page_multiple_sizes_round_up_instead_of_falling_back() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let size = PAGE + 0x321;
@@ -2164,6 +2169,7 @@ mod tests {
     /// bytes resolve while the padding tail does not.
     #[test]
     fn a_sub_page_commit_resolves_its_own_bytes_and_refuses_the_padding_tail() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let before = live();
@@ -2230,6 +2236,7 @@ mod tests {
     /// precisely, creates nothing, and never fabricates a window.
     #[test]
     fn title_virtual_alloc_memory_is_refused_by_name_and_never_mapped() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let size = 19_680usize;
@@ -2285,6 +2292,7 @@ mod tests {
     /// window. A gap between chunks still refuses, never a partial mapping.
     #[test]
     fn adjacent_chunks_of_one_mapping_resolve_and_a_gap_refuses() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let pages = allocate(4);
@@ -2339,6 +2347,7 @@ mod tests {
     /// so explicitly.
     #[test]
     fn an_unconfigured_directory_leaves_sections_on_the_pagefile() {
+        let _serial = serial();
         let _share = ShareDirectory::unconfigured();
         let pages = allocate(1);
         let at = reserve(PAGE);
@@ -2364,6 +2373,7 @@ mod tests {
     /// fabricated share range.
     #[test]
     fn a_failed_provider_is_a_pagefile_error_not_a_fabricated_range() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let not_a_directory = directory.path().join("regular-file");
         std::fs::write(&not_a_directory, b"x").expect("a regular file");
@@ -2393,6 +2403,7 @@ mod tests {
     /// unmap, and retirement still drops it.
     #[test]
     fn provider_backed_sections_keep_leases_until_retirement() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let pages = allocate(1);
@@ -2420,6 +2431,7 @@ mod tests {
     /// file's id, offset and length. No GPU work.
     #[test]
     fn configured_directory_backs_pages_and_resolves_guest_ranges() {
+        let _serial = serial();
         let Ok(directory) = std::env::var(DIRECTORY) else {
             eprintln!("skipped: {DIRECTORY} is not set");
             return;
@@ -2545,6 +2557,7 @@ mod tests {
     /// section.
     #[test]
     fn byte_ranges_cross_adjacent_views_and_refuse_rounding_grants() {
+        let _serial = serial();
         let Ok(directory) = std::env::var(DIRECTORY) else {
             eprintln!("skipped: {DIRECTORY} is not set");
             return;
@@ -2671,6 +2684,7 @@ mod tests {
     /// retirement releases it (no pin is leaked by the walk).
     #[test]
     fn multi_view_ranges_of_one_section_resolve_exactly_and_balance_pins() {
+        let _serial = serial();
         let share = SyntheticShare::new(4);
         let id = share.section.share.as_ref().expect("a share backing").id;
         // Page 0-1 in one view, then one view per page: the boundaries are
@@ -2756,6 +2770,7 @@ mod tests {
     /// and creates no pin.
     #[test]
     fn cross_backing_is_named_and_counted_once_per_request() {
+        let _serial = serial();
         let first = SyntheticShare::new(1);
         let second = SyntheticShare::new(1);
         let first_id = first.section.share.as_ref().expect("a backing").id;
@@ -2839,6 +2854,7 @@ mod tests {
     /// share-backed one.
     #[test]
     fn multi_view_walk_preserves_gap_bounds_and_pagefile_refusals() {
+        let _serial = serial();
         let share = SyntheticShare::new(2);
         // Page index 0 then 2: both pages are mapped at adjacent addresses but
         // the section run has a hole, so no window may name it.
@@ -2915,6 +2931,7 @@ mod tests {
     /// test file) must never resolve as if it had an id.
     #[test]
     fn pagefile_backed_sections_are_reported_not_shared() {
+        let _serial = serial();
         let file = tempfile::tempfile().expect("a temporary file");
         file.set_len(PAGE as u64).expect("one page");
         crate::modules::xmem::tests::SECTION_FILE
@@ -3050,6 +3067,7 @@ mod tests {
     /// are explicit errors, never a zero-filled range.
     #[test]
     fn retained_ranges_outlive_freed_pages_and_unmapped_views() {
+        let _serial = serial();
         let (section, path, _directory, size) = SyntheticShare::new(2).into_section();
         let id = section.share.as_ref().expect("a share backing").id;
         let pages = allocate(2);
@@ -3129,6 +3147,7 @@ mod tests {
     /// in either order.
     #[test]
     fn two_submissions_share_a_range_until_the_last_retires() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let lease = share.lease(0, PAGE);
         let first = fresh_submission();
@@ -3161,6 +3180,7 @@ mod tests {
     /// range intact.
     #[test]
     fn release_order_does_not_matter() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let lease = share.lease(0, PAGE);
         let earlier = fresh_submission();
@@ -3180,6 +3200,7 @@ mod tests {
     /// table forged, is an explicit error.
     #[test]
     fn stale_generations_are_explicit_errors() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let lease = share.lease(0, PAGE);
         let submission = fresh_submission();
@@ -3218,6 +3239,7 @@ mod tests {
     /// claims to show it; a span that fits still resolves.
     #[test]
     fn ranges_crossing_a_section_end_are_refused() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let view = FakeView::install(
             FAKE,
@@ -3241,6 +3263,7 @@ mod tests {
     /// explicit errors (the documented policy), not silent no-ops.
     #[test]
     fn double_release_is_an_explicit_error() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let lease = share.lease(0, PAGE);
         let submission = fresh_submission();
@@ -3277,6 +3300,7 @@ mod tests {
     /// order because of this; the numbers are now per test.
     #[test]
     fn a_retired_submission_number_never_names_a_new_lease() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let lease = share.lease(0, PAGE);
         let retired = fresh_submission();
@@ -3322,6 +3346,7 @@ mod tests {
     /// retains afterwards.
     #[test]
     fn a_pin_token_is_never_swallowed_by_a_newer_retirement() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let lease = share.lease(0, PAGE);
         let explicit_before = bounds().watermark;
@@ -3383,6 +3408,7 @@ mod tests {
     /// retirement.
     #[test]
     fn a_live_pin_retires_once_and_a_reused_list_pins_again() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let view = FakeView::install(
             FAKE,
@@ -3434,6 +3460,7 @@ mod tests {
     /// refused. No GPU work.
     #[test]
     fn share_resolver_pins_unaligned_ranges_until_retire() {
+        let _serial = serial();
         let share = SyntheticShare::new(2);
         let view = FakeView::install(
             FAKE,
@@ -3499,6 +3526,7 @@ mod tests {
     /// reports it instead of naming a file that does not exist.
     #[test]
     fn share_resolver_reports_pagefile_and_stale_backing() {
+        let _serial = serial();
         let file = tempfile::tempfile().expect("a temporary file");
         file.set_len(PAGE as u64).expect("one page");
         let section = super::super::file_section(&file, PAGE, None).expect("a pagefile section");
@@ -3548,6 +3576,7 @@ mod tests {
     /// still resolves ranges from the page registry.
     #[test]
     fn device_creation_installs_the_resolver_only_for_metal_and_once() {
+        let _serial = serial();
         uninstall_for_test();
         install_for_backend(GpuBackend::D3d12);
         assert!(
@@ -3574,6 +3603,7 @@ mod tests {
     /// the backend switch is read once per process.
     #[test]
     fn device_creation_entry_installs_under_a_metal_session() {
+        let _serial = serial();
         let metal = std::env::var("VICTORY_BACKEND")
             .map(|value| value.trim().eq_ignore_ascii_case("metal"))
             .unwrap_or(false);
@@ -3595,6 +3625,7 @@ mod tests {
     /// range by name instead of fabricating one.
     #[test]
     fn the_installed_resolver_uses_the_real_id_and_refuses_unknown_ranges() {
+        let _serial = serial();
         let share = SyntheticShare::new(1);
         let at = FAKE + 16 * PAGE;
         let view = FakeView::install(
@@ -3639,6 +3670,7 @@ mod tests {
     /// a positive integer; the registry seeds itself with the result.
     #[test]
     fn retired_capacity_defaults_and_parses() {
+        let _serial = serial();
         assert_eq!(parse_capacity(None), SUBMISSIONS_CAPACITY);
         assert_eq!(parse_capacity(Some("")), SUBMISSIONS_CAPACITY);
         assert_eq!(parse_capacity(Some("0")), SUBMISSIONS_CAPACITY);
@@ -3664,6 +3696,7 @@ mod tests {
     /// deterministic and independent of the process registry's contents.
     #[test]
     fn sustained_streaming_bounds_the_retired_submission_map() {
+        let _serial = serial();
         const CYCLES: u64 = 10_000;
         const CAPACITY: usize = 64;
 
@@ -3796,6 +3829,7 @@ mod tests {
     /// spans several slices, this range would be refused, and it is not.
     #[test]
     fn a_multi_hundred_megabyte_range_across_many_slices_resolves_with_no_refusals() {
+        let _serial = serial();
         let pages = 3000; // 187.5 MiB
         let share = SyntheticShare::new(pages);
         let before = not_contiguous_refusals();
@@ -3842,6 +3876,7 @@ mod tests {
     /// stayed at zero).
     #[test]
     fn two_sections_over_one_share_file_resolve_as_one_window() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let id = next_id().expect("a share id");
         let (first, path) =
@@ -3899,6 +3934,7 @@ mod tests {
     /// allocation" word the census greps, and each moves only its own counter.
     #[test]
     fn page_gap_and_unshared_section_cross_the_seam_distinguishably() {
+        let _serial = serial();
         const WORD: &str = "not one contiguous shared allocation";
         let gap = seam_resolve_error(
             ResolveError::NotContiguous(NotContiguous::PageGap),
@@ -3999,6 +4035,7 @@ mod tests {
     /// retires cleanly, while the whole span still refuses.
     #[test]
     fn a_touched_subrange_of_a_gapped_mapping_pins_and_retires() {
+        let _serial = serial();
         let share = SyntheticShare::new(4);
         let _first = FakeView::install(
             FAKE,
@@ -4055,6 +4092,7 @@ mod tests {
     /// 13-event class), and the fixed reason word is unchanged.
     #[test]
     fn a_commit_inside_a_larger_reservation_keeps_the_fixed_reason_and_is_named() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let size = 19_680usize;
@@ -4123,6 +4161,7 @@ mod tests {
     /// resolves: the shareable half of the 13-event shape, at commit time.
     #[test]
     fn a_whole_shareable_commit_records_a_share_and_resolves() {
+        let _serial = serial();
         let directory = tempfile::tempdir().expect("a temporary directory");
         let _share = ShareDirectory::configured(directory.path());
         let before = commit_outcome_counts();
@@ -4152,6 +4191,7 @@ mod tests {
     /// spelling: a page with no share file is a different fix from a page gap.
     #[test]
     fn an_unshared_section_beside_a_shared_one_is_counted_apart() {
+        let _serial = serial();
         let file = tempfile::tempfile().expect("a temporary file");
         file.set_len(PAGE as u64).expect("one page");
         let pagefile = super::super::file_section(&file, PAGE, None).expect("a pagefile section");

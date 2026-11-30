@@ -44,6 +44,7 @@
 use super::{PAGE, PAGES_64K};
 
 use crate::modules::xmem::share;
+use crate::test_support::serial;
 use victory_metal::guest_ipc::SECRET_LEN;
 use victory_metal::wire::{
     BufferBinding, Command, Dispatch1d, DrawIndexed, ListIdentity, ReplyStatus, RootConstants,
@@ -81,6 +82,7 @@ fn secret() -> Option<[u8; SECRET_LEN]> {
 
 #[test]
 fn two_ordered_host_dispatches_write_the_real_guest_alias() {
+    let _serial = serial();
     let Some(directory) = env("VICTORY_METAL_SHARE_DIR") else {
         eprintln!("skipped: VICTORY_METAL_SHARE_DIR is not set");
         return;
@@ -307,6 +309,7 @@ fn two_ordered_host_dispatches_write_the_real_guest_alias() {
 /// native id for the requested entry point.
 #[test]
 fn registered_metallib_pipeline_dispatches_and_rejection_stays_inert() {
+    let _serial = serial();
     let Some(directory) = env("VICTORY_METAL_SHARE_DIR") else {
         eprintln!("skipped: VICTORY_METAL_SHARE_DIR is not set");
         return;
@@ -587,6 +590,7 @@ const FRAME_COMPUTE_OUTPUT: u32 = FRAME_COMPUTE_INPUT * 3 + 7;
 /// refused replay.
 #[test]
 fn wine_guest_draws_and_computes_through_native_frame_gate() {
+    let _serial = serial();
     let Some(directory) = env("VICTORY_METAL_SHARE_DIR") else {
         eprintln!("skipped: VICTORY_METAL_SHARE_DIR is not set");
         return;
@@ -865,6 +869,7 @@ fn wine_guest_draws_and_computes_through_native_frame_gate() {
 /// refused by name, and a large reservation creates no file at all.
 #[test]
 fn a_committed_xmem_region_resolves_a_buffer_subrange_and_a_reservation_stays_unbacked() {
+    let _serial = serial();
     let directory = tempfile::tempdir().expect("a temporary directory");
     let _share = share::test_directory(directory.path());
     share::install_for_test();

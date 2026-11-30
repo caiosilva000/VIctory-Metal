@@ -1259,6 +1259,7 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+    use crate::test_support::serial;
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
@@ -1415,6 +1416,7 @@ mod tests {
 
     #[test]
     fn raw_and_zlib_reads_from_a_file() {
+        let _serial = serial();
         let plain = pattern(300_000);
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
         let mut contents = plain.clone();
@@ -1447,6 +1449,7 @@ mod tests {
 
     #[test]
     fn memory_sources_inflate_too() {
+        let _serial = serial();
         let plain = pattern(70_000);
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
         let (queue, array) = (new_queue(1), status_array(1));
@@ -1469,6 +1472,7 @@ mod tests {
 
     #[test]
     fn statuses_complete_in_order_with_the_first_failure() {
+        let _serial = serial();
         let contents = pattern(4096);
         let (_dir, file) = file_with(&contents);
         let (queue, array) = (new_queue(0), status_array(3));
@@ -1502,6 +1506,7 @@ mod tests {
 
     #[test]
     fn half_a_queue_submits_itself() {
+        let _serial = serial();
         let (_dir, file) = file_with(&pattern(64));
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
@@ -1630,6 +1635,7 @@ mod tests {
 
     #[test]
     fn zlib_then_bcpack() {
+        let _serial = serial();
         with_test_tables();
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
         let (_dir, file) = file_with(&packed);
@@ -1691,6 +1697,7 @@ mod tests {
 
     #[test]
     fn bcpack_requests_unpack_into_the_destination() {
+        let _serial = serial();
         with_test_tables();
         let mut contents = pattern(100);
         contents.extend_from_slice(&BC4_STREAM);
@@ -1709,6 +1716,7 @@ mod tests {
 
     #[test]
     fn a_closed_queue_completes_nothing() {
+        let _serial = serial();
         let (_dir, file) = file_with(&pattern(64));
         let (queue, array) = (new_queue(0), status_array(1));
         let mut out = [0u8; 16];
@@ -1723,6 +1731,7 @@ mod tests {
 
     #[test]
     fn physical_page_destinations() {
+        let _serial = serial();
         use crate::modules::xmem;
         let mut pages = [0usize; 2];
         let mut n = 2;
@@ -1765,6 +1774,7 @@ mod tests {
     }
     #[test]
     fn a_page_list_filled_after_its_request_starts() {
+        let _serial = serial();
         use crate::modules::xmem;
         let (mut given, mut page) = (1usize, [0usize; 1]);
         assert_eq!(
@@ -1812,6 +1822,7 @@ mod tests {
 
     #[test]
     fn a_page_list_never_filled_fails_its_request() {
+        let _serial = serial();
         let list = [0usize; 1];
         let plain = pattern(4096);
         let (queue, array) = (new_queue(1), status_array(1));
@@ -1855,6 +1866,7 @@ mod tests {
 
     #[test]
     fn a_page_list_the_title_changes_before_its_submit() {
+        let _serial = serial();
         use crate::modules::xmem;
         let (mut given, mut pages) = (2usize, [0usize; 2]);
         assert_eq!(
@@ -1919,6 +1931,7 @@ mod tests {
 
     #[test]
     fn zlib_into_pages_in_place_and_across_allocations() {
+        let _serial = serial();
         use crate::modules::xmem;
         let allocate = |n: usize| {
             let (mut pages, mut given) = (vec![0usize; n], n);
@@ -1978,6 +1991,7 @@ mod tests {
 
     #[test]
     fn identical_descriptions_share_one_lane() {
+        let _serial = serial();
         let desc = QueueDesc {
             source_type: 0x0c09_0001,
             capacity: 64,
@@ -2056,6 +2070,7 @@ mod tests {
 
     #[test]
     fn queues_sharing_a_lane_submit_together() {
+        let _serial = serial();
         let contents = pattern(64);
         let (_dir, file) = file_with(&contents);
         let desc = QueueDesc {

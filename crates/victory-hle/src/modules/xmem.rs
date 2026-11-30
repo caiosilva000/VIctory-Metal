@@ -1429,6 +1429,8 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    use crate::test_support::serial;
+
     thread_local! {
         /// The file the next allocation in this thread makes its section
         /// from; production allocates from the pagefile or the share
@@ -1450,6 +1452,7 @@ mod tests {
 
     #[test]
     fn file_backed_pages_keep_bytes_at_a_nonzero_section_offset() {
+        let _serial = serial();
         // Three pages of a real file: the page at section offset 64 KiB has
         // a distinct pattern, so reading it cannot read page 0.
         const MARK: usize = 0x100;
@@ -1551,6 +1554,7 @@ mod tests {
     /// so the default suite is unchanged.
     #[test]
     fn external_fixture_alias_write_for_native_gpu() {
+        let _serial = serial();
         use windows_sys::Win32::System::Memory::FlushViewOfFile;
 
         const OFFSET: usize = PAGE; // 64 KiB from the start of the fixture.
@@ -1686,6 +1690,7 @@ mod tests {
 
     #[test]
     fn alloc_honours_alignment_and_frees() {
+        let _serial = serial();
         for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
             let attributes = field << ALIGNMENT_SHIFT | 1 << 29; // a graphics type
             let p = XMemAlloc(100, attributes);
@@ -1702,6 +1707,7 @@ mod tests {
 
     #[test]
     fn virtual_alloc_meets_console_constraints() {
+        let _serial = serial();
         const GPU_READ_WRITE: u32 = 0x2000;
         let p = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -1752,6 +1758,7 @@ mod tests {
 
     #[test]
     fn transfers_shrink_the_title_budget() {
+        let _serial = serial();
         let mut before = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
         assert!(before.title_used > 0);
@@ -1799,6 +1806,7 @@ mod tests {
 
     #[test]
     fn mapping_what_shows_already_maps_nothing() {
+        let _serial = serial();
         let pages = allocate(2);
         let reserve = || {
             XMemVirtualAlloc(
@@ -1875,6 +1883,7 @@ mod tests {
 
     #[test]
     fn physical_pages_map_alias_and_unmap() {
+        let _serial = serial();
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -1973,6 +1982,7 @@ mod tests {
 
     #[test]
     fn mapping_no_pages_changes_nothing() {
+        let _serial = serial();
         let pages = allocate(2);
         let a = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -2031,6 +2041,7 @@ mod tests {
 
     #[test]
     fn runs_group_consecutive_pages_of_one_allocation() {
+        let _serial = serial();
         let (a, b) = (allocate(3), allocate(1));
         let lengths = |pages: &[usize], offset, len| {
             runs(pages, offset, len).map(|r| r.iter().map(|&(_, n)| n).collect::<Vec<_>>())
@@ -2058,6 +2069,7 @@ mod tests {
 
     #[test]
     fn writes_cross_runs_and_allocations() {
+        let _serial = serial();
         let (a, b) = (allocate(2), allocate(1));
         let pages = [a[0], a[1], b[0]];
         let data: Vec<u8> = (0..2 * PAGE + 64).map(|i| (i * 7 % 251) as u8).collect();
@@ -2083,6 +2095,7 @@ mod tests {
     /// stopped showing it meanwhile is not.
     #[test]
     fn page_windows_report_where_the_pages_show_when_done() {
+        let _serial = serial();
         let pages = allocate(1);
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (a, b) = (reserve(), reserve());
@@ -2108,6 +2121,7 @@ mod tests {
 
     #[test]
     fn page_windows_cover_one_run_in_place() {
+        let _serial = serial();
         let (a, b) = (allocate(3), allocate(1));
         let mut window = page_window(&a, PAGE + 3, PAGE).expect("one run");
         assert_eq!(window.bytes().len(), PAGE);
@@ -2130,6 +2144,7 @@ mod tests {
 
     #[test]
     fn page_writes_share_one_view_of_their_section() {
+        let _serial = serial();
         let a = allocate(3);
         let slice = |p| physical().pages.get(&p).cloned().expect("known page");
         let section = Arc::downgrade(&slice(a[0]).section);

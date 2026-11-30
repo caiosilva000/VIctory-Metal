@@ -16,6 +16,9 @@ pub mod modules;
 mod registry;
 pub mod runtime;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
