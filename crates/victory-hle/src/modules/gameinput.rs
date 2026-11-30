@@ -1367,44 +1367,74 @@ mod host {
         }
     }
 
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
-    /// 0.2 s that long after input starts, with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    /// In every build, so that unattended runs can get past the title's
-    /// prompts; unset, it holds nothing.
+    /// Default time a scripted key is held.
+    const SCRIPT_HOLD: Duration = Duration::from_millis(200);
+    /// Bounds for an explicit hold, in milliseconds.
+    const SCRIPT_HOLD_MIN_MS: u64 = 50;
+    const SCRIPT_HOLD_MAX_MS: u64 = 5000;
+
+    /// Parses `VICTORY_KEYS=<seconds>:<key>[:<hold_ms>],...` into
+    /// `(at, virtual_key, hold)`. The hold is clamped to 50..=5000 ms and
+    /// defaults to 200 ms; malformed entries are skipped.
+    fn parse_script(list: &str) -> Vec<(Duration, u8, Duration)> {
+        list.split(',').filter_map(|entry| {
+            let mut parts = entry.split(':');
+            let at = parts.next()?;
+            let key = parts.next()?;
+            let hold = parts.next();
+            if parts.next().is_some() {
+                return None;
+            }
+            let vk = match key.trim() {
+                "Enter" => 0x0D,
+                "Esc" => 0x1B,
+                "Tab" => 0x09,
+                "Back" => 0x08,
+                "Up" => 0x26,
+                "Down" => 0x28,
+                "Left" => 0x25,
+                "Right" => 0x27,
+                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                    k.as_bytes()[0].to_ascii_uppercase()
+                }
+                _ => return None,
+            };
+            let at = Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?;
+            let hold = match hold {
+                None => SCRIPT_HOLD,
+                Some(ms) => Duration::from_millis(
+                    ms.trim()
+                        .parse::<u64>()
+                        .ok()?
+                        .clamp(SCRIPT_HOLD_MIN_MS, SCRIPT_HOLD_MAX_MS),
+                ),
+            };
+            Some((at, vk, hold))
+        })
+        .collect()
+    }
+
+    /// Scripted keys held `now` after input starts; the window is `[at, at+hold)`.
+    fn scripted_at(keys: &[(Duration, u8, Duration)], now: Duration) -> Vec<u8> {
+        keys.iter()
+            .filter(|&&(at, _, hold)| now >= at && now - at < hold)
+            .map(|&(_, vk, _)| vk)
+            .collect()
+    }
+
+    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>[:<hold_ms>],...` holds
+    /// each key for `hold_ms` (default 0.2 s) that long after input starts,
+    /// with or without focus. A key is a letter, a digit, or `Enter`, `Esc`,
+    /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right` (the stand-in pad's table
+    /// maps them to buttons). In every build, so that unattended runs can get
+    /// past the title's prompts; unset, it holds nothing.
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
+        static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8, Duration)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
-                    "Enter" => 0x0D,
-                    "Esc" => 0x1B,
-                    "Tab" => 0x09,
-                    "Back" => 0x08,
-                    "Up" => 0x26,
-                    "Down" => 0x28,
-                    "Left" => 0x25,
-                    "Right" => 0x27,
-                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                        k.as_bytes()[0].to_ascii_uppercase()
-                    }
-                    _ => return None,
-                };
-                Some((
-                    Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                    vk,
-                ))
-            });
-            (Instant::now(), keys.collect())
+            (Instant::now(), parse_script(&list))
         });
         let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
-            .map(|&(_, vk)| vk)
-            .collect()
+        scripted_at(keys, start.elapsed())
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1437,6 +1467,72 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+
+    #[test]
+    fn script_existing_form_keeps_the_default_hold() {
+        let keys = parse_script("1.5:Enter,2:Down");
+        assert_eq!(
+            keys,
+            vec![
+                (Duration::from_millis(1500), 0x0D, Duration::from_millis(200)),
+                (Duration::from_millis(2000), 0x28, Duration::from_millis(200)),
+            ]
+        );
+        // The original window is `[at, at + 0.2 s)`.
+        assert_eq!(scripted_at(&keys, Duration::from_millis(1500)), vec![0x0D]);
+        assert_eq!(scripted_at(&keys, Duration::from_millis(1699)), vec![0x0D]);
+        assert!(scripted_at(&keys, Duration::from_millis(1700)).is_empty());
+        assert!(scripted_at(&keys, Duration::from_millis(1499)).is_empty());
+    }
+
+    #[test]
+    fn script_explicit_hold_extends_the_window() {
+        let keys = parse_script("3:K:1500");
+        assert_eq!(
+            keys,
+            vec![(Duration::from_millis(3000), b'K', Duration::from_millis(1500))]
+        );
+        assert_eq!(scripted_at(&keys, Duration::from_millis(3000)), vec![b'K']);
+        assert_eq!(scripted_at(&keys, Duration::from_millis(4499)), vec![b'K']);
+        assert!(scripted_at(&keys, Duration::from_millis(4500)).is_empty());
+    }
+
+    #[test]
+    fn script_hold_clamps_at_both_ends() {
+        assert_eq!(parse_script("0:K:1")[0].2, Duration::from_millis(50));
+        assert_eq!(parse_script("0:K:49")[0].2, Duration::from_millis(50));
+        assert_eq!(parse_script("0:K:50")[0].2, Duration::from_millis(50));
+        assert_eq!(parse_script("0:K:5000")[0].2, Duration::from_millis(5000));
+        assert_eq!(parse_script("0:K:5001")[0].2, Duration::from_millis(5000));
+        assert_eq!(parse_script("0:K:999999")[0].2, Duration::from_millis(5000));
+    }
+
+    #[test]
+    fn script_ignores_malformed_entries() {
+        // Bad time, bad key, too many fields, non-numeric hold, and empty
+        // entries all drop; the one complete entry survives.
+        let keys = parse_script("nope:Enter,1:Nope,1:Enter:10:9,1:Enter:nan,,1");
+        assert!(keys.is_empty());
+        let keys = parse_script("bad,1:Enter:notms,2.5:Tab");
+        assert_eq!(
+            keys,
+            vec![(Duration::from_millis(2500), 0x09, Duration::from_millis(200))]
+        );
+    }
+
+    #[test]
+    fn held_key_stays_on_for_the_whole_window_and_off_outside() {
+        let keys = parse_script("10:K:1200");
+        let (at, vk, hold) = keys[0];
+        assert_eq!((vk, hold), (b'K', Duration::from_millis(1200)));
+        assert_eq!(scripted_at(&keys, at), vec![b'K']);
+        assert_eq!(
+            scripted_at(&keys, at + hold - Duration::from_millis(1)),
+            vec![b'K']
+        );
+        assert!(scripted_at(&keys, at + hold).is_empty());
+        assert!(scripted_at(&keys, at - Duration::from_millis(1)).is_empty());
     }
 }
 
