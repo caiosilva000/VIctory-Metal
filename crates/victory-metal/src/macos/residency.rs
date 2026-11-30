@@ -280,12 +280,36 @@ impl ResidencySet {
         Ok(())
     }
 
-    /// Adds a texture from an already-resolved raw `MTLTexture`.
-    #[allow(dead_code)]
-    pub(crate) fn add_texture_raw(&mut self, texture: objc::Id) -> Result<(), ResidencyError> {
-        let object = retain(texture)?;
-        self.add_allocation(object, 0);
+    /// Adds a texture while its owner is borrowed through the retain.
+    pub(crate) fn add_owned_texture(&mut self, texture: &ObjcObject) -> Result<(), ResidencyError> {
+        let raw = texture.as_raw();
+        if !self.allocations.iter().any(|entry| entry.object.as_raw() == raw) {
+            self.add_allocation(retain(raw)?, 0);
+        }
         Ok(())
+    }
+
+    /// Removes textures absent from the current device state. The caller
+    /// ensures that no outstanding command buffer can use these allocations.
+    pub(crate) fn prune_textures(&mut self, live: &std::collections::HashSet<objc::Id>) {
+        let removed: Vec<_> = self
+            .allocations
+            .extract_if(.., |entry| entry.len == 0 && !live.contains(&entry.object.as_raw()))
+            .collect();
+        if let Some(set) = self.native.as_ref() {
+            for entry in &removed {
+                unsafe {
+                    objc::msg_send_void_1(
+                        set.as_raw(),
+                        objc::sel(c"removeAllocation:"),
+                        entry.object.as_raw(),
+                    );
+                }
+            }
+            if !removed.is_empty() {
+                self.commit();
+            }
+        }
     }
 
     /// Adds every allocation recorded by `other`.

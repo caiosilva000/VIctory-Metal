@@ -1279,3 +1279,124 @@ fn a_buffer_upload_to_a_registered_texture_moves_every_byte() {
         &format!("outcome=accepted blit_encoders={} bytes={}", stats.blit_encoders, expected.len()),
     );
 }
+
+
+const DEPTH_VARIANT_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct DepthVariantMeshOut {
+    float4 position [[position]];
+};
+
+[[mesh]] void depth_variant_mesh(
+        mesh<DepthVariantMeshOut, void, 3, 1, topology::triangle> out,
+        uint tid [[thread_index_in_threadgroup]]) {
+    if (tid == 0) {
+        DepthVariantMeshOut v;
+        v.position = float4(-0.5, -0.5, 0.5, 1.0);
+        out.set_vertex(0, v);
+        v.position = float4(0.5, -0.5, 0.5, 1.0);
+        out.set_vertex(1, v);
+        v.position = float4(0.0, 0.5, 0.5, 1.0);
+        out.set_vertex(2, v);
+        out.set_index(0, 0);
+        out.set_index(1, 1);
+        out.set_index(2, 2);
+        out.set_primitive_count(1);
+    }
+}
+
+struct FragmentOutput {
+    float4 color [[color(0)]];
+    float depth [[depth(any)]];
+};
+
+fragment FragmentOutput depth_variant_fragment() {
+    return {float4(1), 0.25};
+}
+"#;
+
+#[test]
+fn color_declaring_mesh_pipeline_preserves_fragment_depth_in_a_depth_only_pass() {
+    use victory_metal::wire::DispatchMesh;
+    use victory_metal::wire_v3::{
+        CompareFunction, DepthStencilAttachment, DepthStencilState, StencilFaceState, StencilOperation,
+    };
+
+    let temp = TempDir::new("depth-variant");
+    let lib = compile_metallib(temp.path(), "depth-variant", DEPTH_VARIANT_MSL)
+        .expect("Metal toolchain is required for the depth-only variant proof");
+    let transport = DirectMetalTransport::new().unwrap();
+    let target = transport
+        .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32Float)
+        .unwrap();
+    let depth = transport.register_render_target(&target).unwrap().0;
+    let pipeline = 0xC430_1001;
+    let stencil = StencilFaceState {
+        fail: StencilOperation::Keep,
+        depth_fail: StencilOperation::Keep,
+        pass: StencilOperation::Keep,
+        func: CompareFunction::Always,
+        read_mask: 0xff,
+        write_mask: 0xff,
+    };
+    let state = PipelineState {
+        color_formats: vec![TextureFormat::Rgba8Unorm],
+        depth_format: Some(TextureFormat::Depth32Float),
+        fragment_entry: Some("depth_variant_fragment".to_string()),
+        depth_stencil: Some(DepthStencilState {
+            depth_enable: true,
+            depth_write: true,
+            depth_func: CompareFunction::Less,
+            stencil_enable: false,
+            front: stencil,
+            back: stencil,
+        }),
+        mesh_threadgroup: [1, 1, 1],
+        object_threadgroup: [1, 1, 1],
+        ..PipelineState::default()
+    };
+    transport
+        .register_content_hashed_mesh_pipeline(
+            pipeline, &lib, "depth_variant_mesh", &state.encode(PipelineStage::Mesh),
+            PipelineAbi::default(),
+        )
+        .unwrap();
+    let submission = SubmissionV3 {
+        sequence: 1,
+        list: None,
+        commands: vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: Vec::new(),
+                depth_stencil: Some(DepthStencilAttachment {
+                    allocation_id: depth,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    depth_load: LoadOp::Clear,
+                    depth_store: StoreOp::Store,
+                    clear_depth: 1.0,
+                    stencil_load: LoadOp::DontCare,
+                    stencil_store: StoreOp::DontCare,
+                    clear_stencil: 0,
+                }),
+            }),
+            CommandV3::SetMeshPipeline(PipelineRef { pipeline_id: pipeline }),
+            CommandV3::DispatchMesh(DispatchMesh {
+                pipeline_id: pipeline,
+                group_counts: [1, 1, 1],
+                bindings: Vec::new(),
+            }),
+            CommandV3::EndRenderPass,
+        ],
+    };
+    let reply = transport
+        .submit_v3(&submission, &HashMap::from([((depth, 1), VmBufferId(depth))]))
+        .unwrap();
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    let bytes = transport.read_render_target_bytes(&target).unwrap();
+    assert!(bytes.chunks_exact(4).any(|pixel| pixel == 0.25f32.to_le_bytes()));
+    assert!(bytes.chunks_exact(4).any(|pixel| pixel == 1.0f32.to_le_bytes()));
+    eprintln!("c43mesh verdict: fragment_depth=0.25 depth_only=true");
+}

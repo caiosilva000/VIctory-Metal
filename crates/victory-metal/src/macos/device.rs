@@ -7118,12 +7118,30 @@ fn classify_copy_or_refuse(
     source_level: [usize; 3],
     destination_level: [usize; 3],
 ) -> Result<blit::CopyPlan, MetalError> {
+    let source_plan_origin = if TextureFormat::from_mtl_pixel_format(src.mtl_format)
+        .is_some_and(TextureFormat::is_block_compressed)
+    {
+        scale_origin(source_origin)
+    } else {
+        source_origin
+    };
+    let destination_plan_origin = if TextureFormat::from_mtl_pixel_format(dst.mtl_format)
+        .is_some_and(TextureFormat::is_block_compressed)
+    {
+        scale_origin(destination_origin)
+    } else {
+        destination_origin
+    };
+    // Recast coordinates on the compressed side address blocks. Plan against
+    // the remaining mip extent so only the final block can be partial.
     let plan = blit::classify_copy(
         src.mtl_format,
         dst.mtl_format,
         size,
-        source_level,
-        destination_level,
+        std::array::from_fn(|axis| source_level[axis].saturating_sub(source_plan_origin[axis])),
+        std::array::from_fn(|axis| {
+            destination_level[axis].saturating_sub(destination_plan_origin[axis])
+        }),
     );
     let blit::CopyRelation::Refuse(reason) = plan.relation else {
         // A box outside its subresource is illegal in D3D12 and must be
@@ -14616,13 +14634,20 @@ fn build_render_ops(
                     let entry =
                         resolve_content_pipeline(state, pipeline.pipeline_id, PipelineStage::Mesh)?;
                     let declared = entry.state();
+                    let depth_only = if pass_color_numbers.is_empty() && pass_depth_number != 0 {
+                        entry.depth_only_raw()
+                    } else {
+                        None
+                    };
                     pipeline_color_numbers.clear();
-                    pipeline_color_numbers.extend(
-                        declared
-                            .color_formats
-                            .iter()
-                            .map(|format| format.mtl_pixel_format() as u32),
-                    );
+                    if depth_only.is_none() {
+                        pipeline_color_numbers.extend(
+                            declared
+                                .color_formats
+                                .iter()
+                                .map(|format| format.mtl_pixel_format() as u32),
+                        );
+                    }
                     check_pipeline_pass(
                         pipeline.pipeline_id,
                         entry.raster_sample_count(),
@@ -14636,7 +14661,7 @@ fn build_render_ops(
                     )?;
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     selected_blend = Some(None);
-                    state_raw = entry.raw();
+                    state_raw = depth_only.unwrap_or_else(|| entry.raw());
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
                     // probe is off. A fixed layout needs nothing here: its
@@ -16608,14 +16633,7 @@ impl DirectMetalTransport {
                     desc.format,
                 )
                 .map_err(registry_error)?;
-            // SAFETY: the view owns a live `MTLTexture`; retain it before the
-            // temporary `TextureView` drops and releases the object.
-            ObjcObject::from_retained(unsafe {
-                objc::msg_send_id_0(view.raw(), objc::sel(c"retain"))
-            })
-            .ok_or(MetalError::InternalError(
-                "texture view retain returned null".to_string(),
-            ))?
+            view.into_object()
         };
         state.texture_views.insert(id, retained);
         Ok(())
@@ -16902,27 +16920,24 @@ impl DirectMetalTransport {
         let residency = state.residency.as_mut().ok_or(MetalError::InternalError(
             "residency set was not created".to_string(),
         ))?;
+        // Keep retired objects resident while any command buffer may still
+        // reference them. The caller holds the device state lock, so no new
+        // submission can start between this check and the residency commit.
+        let can_prune = self.async_submit.lock().is_ok_and(|pending| pending.held.is_empty());
+        let textures = state.textures.values().chain(state.texture_views.values());
+        if can_prune {
+            let live = textures.clone().map(|texture| texture.as_raw()).collect();
+            residency.prune_textures(&live);
+        }
         for buffer in state.buffers.values() {
             residency
                 .add_buffer_raw(buffer.buffer.as_raw(), buffer.len)
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
         }
-        for texture in state.textures.values() {
+        for texture in textures {
             residency
-                .add_texture_raw(texture.as_raw())
+                .add_owned_texture(texture)
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
-        }
-        for view in state.texture_views.values() {
-            residency
-                .add_texture_raw(view.as_raw())
-                .map_err(|error| MetalError::InternalError(error.to_string()))?;
-        }
-        if let Some(registry) = state.texture_registry.as_ref() {
-            for id in state.registry_textures.values() {
-                residency
-                    .add_texture(registry, *id)
-                    .map_err(|error| MetalError::InternalError(error.to_string()))?;
-            }
         }
         residency.commit();
         Ok(())
@@ -20109,6 +20124,41 @@ mod tests {
         self, BufferBinding, Command, Dispatch1d, DrawIndexed, Reply, ReplyStatus, RootConstants,
         SetPipeline, Submission,
     };
+
+    #[test]
+    fn sync_residency_retires_replaced_texture_views() {
+        use crate::macos::registry::{TextureDesc, TextureDimension, TextureFormat, TextureUsage};
+
+        let transport = DirectMetalTransport::new().expect("a Metal device is required");
+        let desc = TextureDesc {
+            width: 8,
+            height: 8,
+            depth: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            array_layers: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::sampled(),
+            label: None,
+        };
+        const VIEW: u64 = 1000;
+        for texture in 1..=128 {
+            transport.register_registry_texture(texture, desc.clone()).unwrap();
+            transport.register_registry_texture_view(VIEW, texture).unwrap();
+            let mut state = transport.lock_state().unwrap();
+            if texture > 1 {
+                let previous = texture - 1;
+                state.textures.remove(&previous).unwrap();
+                state.registry_textures.remove(&previous).unwrap();
+                state.texture_registry.as_mut().unwrap().destroy(previous).unwrap();
+            }
+            transport.sync_residency(&mut state).unwrap();
+            let residency = state.residency.as_ref().unwrap();
+            assert!(residency.is_native());
+            assert_eq!(residency.allocation_count(), 2);
+        }
+    }
 
     /// Cycle 29: the residency stage mask a prepared argument buffer declares.
     ///

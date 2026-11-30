@@ -545,8 +545,8 @@ fn storage_bytes(mtl: usize) -> Option<StorageBytes> {
 /// * an sRGB/linear twin must be the *other* pixel format exactly, so the view
 ///   changes interpretation and not one stored byte;
 /// * a recast needs `bytes_per_texel(uncompressed) == bytes_per_block(compressed)`;
-/// * a recast's compressed box must be exactly four times the uncompressed box
-///   in X and Y, fit the compressed level, and start block-aligned.
+/// * each uncompressed texel maps to one compressed block, including a
+///   partial block at a block-aligned mip edge.
 pub(crate) fn classify_copy(
     src_mtl: usize,
     dst_mtl: usize,
@@ -594,13 +594,17 @@ pub(crate) fn classify_copy(
     if size.contains(&0) {
         return refuse(CopyRefusal::RecastExtent);
     }
-    // One texel is one block: the compressed box is four times the addressed
-    // box in each axis and is therefore always whole 4x4 blocks.
-    let block_box = [
-        size[0].saturating_mul(4),
-        size[1].saturating_mul(4),
-        size[2],
-    ];
+    let compressed_level = match direction {
+        RecastDirection::TexelToBlock => destination_level,
+        RecastDirection::BlockToTexel => source_level,
+    };
+    let mut block_box = size;
+    for axis in 0..2 {
+        if size[axis] > compressed_level[axis].div_ceil(4) {
+            return refuse(CopyRefusal::RecastExtent);
+        }
+        block_box[axis] = size[axis].saturating_mul(4).min(compressed_level[axis]);
+    }
     let (source_box, destination_box) = match direction {
         RecastDirection::TexelToBlock => (size, block_box),
         RecastDirection::BlockToTexel => (block_box, size),
@@ -1313,12 +1317,7 @@ fn recast_buffer(device: objc::Id, len: usize) -> Result<ObjcObject, MetalError>
 fn exact_row_bytes(mtl: usize, width: usize) -> Option<usize> {
     match storage_bytes(mtl)? {
         StorageBytes::Texel(bytes) => width.checked_mul(bytes),
-        StorageBytes::Block(bytes) => {
-            if !width.is_multiple_of(4) {
-                return None;
-            }
-            (width / 4).checked_mul(bytes)
-        }
+        StorageBytes::Block(bytes) => width.div_ceil(4).checked_mul(bytes),
     }
 }
 
@@ -1328,7 +1327,7 @@ fn exact_row_bytes(mtl: usize, width: usize) -> Option<usize> {
 /// 8-texel-tall BC box is two rows.
 fn buffer_rows(mtl: usize, height: usize) -> usize {
     match storage_bytes(mtl) {
-        Some(StorageBytes::Block(_)) => height / 4,
+        Some(StorageBytes::Block(_)) => height.div_ceil(4),
         _ => height,
     }
 }
@@ -1923,6 +1922,14 @@ mod tests {
         );
         assert_eq!(plan.source_box, [64, 64, 1]);
         assert_eq!(plan.destination_box, [16, 16, 1]);
+        for edge in [1usize, 2, 3, 5, 7] {
+            let blocks = edge.div_ceil(4);
+            let plan = classify_copy(
+                123, 153, [blocks, blocks, 1], [blocks, blocks, 1], [edge, edge, 1],
+            );
+            assert_eq!(plan.relation, CopyRelation::TexelRecast(RecastDirection::TexelToBlock));
+            assert_eq!(plan.destination_box, [edge, edge, 1]);
+        }
         // A 16-byte texel against an 8-byte block is not one texel per block.
         assert_eq!(
             classify_copy(123, 130, [64, 64, 1], level, level).relation,

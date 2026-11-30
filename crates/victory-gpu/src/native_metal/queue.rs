@@ -863,11 +863,17 @@ pub fn dispatch_measured_with_root_arguments<S: V3Sink>(
 static LAST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A fence signal waiting for the host to complete `sequence`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct PendingSignal {
     fence: usize,
     value: u64,
     sequence: u64,
+}
+
+impl Drop for PendingSignal {
+    fn drop(&mut self) {
+        crate::fence::let_go(self.fence as crate::object::This);
+    }
 }
 
 /// Fence signals whose host submission has not completed yet.
@@ -888,6 +894,7 @@ fn pending_signals() -> std::sync::MutexGuard<'static, Vec<PendingSignal>> {
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn signal_native(fence: crate::object::This, value: u64) {
     let sequence = LAST_SEQUENCE.load(Ordering::Acquire);
+    crate::fence::keep(fence);
     pending_signals().push(PendingSignal {
         fence: fence as usize,
         value,
@@ -954,6 +961,9 @@ pub fn native_queue_install_client(client: WireV3Client) {
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn native_queue_reset() {
     native_queue().reset(NativeSink::Disconnected(DisconnectedSink));
+    LAST_SEQUENCE.store(0, Ordering::Release);
+    let abandoned = std::mem::take(&mut *pending_signals());
+    drop(abandoned);
     deferred_batches_reset();
     TEXTURE_FORMATS
         .lock()
@@ -4443,6 +4453,12 @@ mod tests {
             S_OK
         );
         signal_native(fence, 9);
+        // The queue owns a reference even if the caller releases its own
+        // before the shared completion page advances.
+        assert_eq!(crate::object::refs(fence), 2);
+        crate::fence::let_go(fence);
+        assert_eq!(crate::object::refs(fence), 1);
+        crate::fence::keep(fence);
         assert_eq!(
             crate::fence::value(fence),
             0,
@@ -4455,6 +4471,7 @@ mod tests {
         host_page.publish(7);
         poll_native_fence();
         assert_eq!(crate::fence::value(fence), 9, "completed with one load");
+        assert_eq!(crate::object::refs(fence), 1);
 
         native_queue_reset();
         drop(handle);

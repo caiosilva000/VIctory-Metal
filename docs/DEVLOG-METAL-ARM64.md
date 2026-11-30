@@ -4803,3 +4803,73 @@ unique RGBA values spread across the whole frame.
 including the new fail-safe PSO unit suite, the nine-case host-refusal hardware suite under Metal
 API Validation, the unmasked-converter roundtrip, the helper-class conversion harness, both boot
 runners' hygiene checks, and both pre-boot gate runs (`--runs 2`, PASS).
+
+## Cycle 43 — BC mip tails, depth-only mesh variants, and fence ownership
+
+- **ADR-169 — BC recasts at mip edges.** Compute the compressed extent in
+  blocks from the remaining mip extent after the block-addressed origin.
+  Both staging hops use ceiling block counts, including a partial last block.
+  Oversized boxes and incompatible storage widths still refuse. Metal API
+  Validation on Apple M4 Max verified full-level copies and byte-exact
+  RGBA32_UINT → BC7 → RGBA32_UINT round trips at 2×2 and 1×1 mips.
+- **ADR-170 — Depth-only mesh variants.** A content-hashed mesh pipeline with
+  color and depth formats can build a second Metal state without color
+  attachments. Bind it only for a depth-only pass when it exists. Validate
+  depth and sample count through the normal pass check. Retain the fragment
+  function and its bindings to preserve depth output, discard and side
+  effects. Metal API Validation verified that fragment depth 0.25 landed inside
+  the triangle and the uncovered depth remained 1.0.
+- **ADR-171 — Residency ownership.** Move the owned texture view into device
+  state, retain newly resident objects through their owner, and keep stale
+  textures alive through the native removal commit. Prune only when the
+  tracked command buffers have retired. A 128-cycle replacement test exercised
+  the native set. Neither live boot reproduced the prior invalid-isa crash.
+  Its original cause and long-run stability remain unconfirmed.
+- **ADR-172 — Pending fence ownership.** Native queue signals hold a fence
+  reference while waiting for the shared completion watermark and release it
+  on completion or session reset. The shared-page test releases the caller's
+  reference while the signal is pending. A pre-encode refusal remains an
+  error. A committed buffer that retires with a GPU error advances the
+  completion watermark and increments the GPU failure count. Native queue
+  `Wait` and device-removal reporting still lack the reference backend's
+  dependency and status paths.
+
+Both 240-second-budget boots crossed consent with a 300-second outer guard.
+The native backend recorded 72 recasts and zero recast-extent or
+pipeline/pass color-format refusals in each boot. Neither original refusal
+reason recurred. The new refusals included five stale compute
+descriptor-table selections on pipeline 28, wire set 1. The host census
+classified these as `missing-pipeline` even though the detail named the
+descriptor table. Boot 104 also reported one graphics root-signature mismatch
+and one unknown buffer from a buffer-to-texture upload.
+
+| Metric | Boot 104 | Boot 105 |
+| --- | ---: | ---: |
+| Presented frames | 2,278 | 2,336 |
+| Full probes at or after frame 2,400 | 0 | 0 |
+| Host translation successes | 697 | 715 |
+| Compute pipelines registered | 360 | 377 |
+| Compute registration refusals in guest log | 86 | 106 |
+| Host submission refusals | 7 | 5 |
+| Encoded draws / indexed draws / mesh dispatches | 8,540 / 47,714 / 13 | 8,671 / 47,829 / 12 |
+| Compute dispatches encoded / refused | 2,681 / 185 | 2,728 / 202 |
+| Host submit p50 / p95 / p99 (ms) | 0.006 / 4.564 / 5.095 | 0.006 / 4.458 / 5.033 |
+| D3DMetal fallback count | 0 | 0 |
+
+Both boots ended on the null write at +0x23cf683. The last 50 timestamped
+GPU/HLE records for each fault are preserved in the local cycle evidence.
+They show PSO registration and bindings, including successful compute
+registrations near the exception. The last logged host refusal was 19.1 s
+before the final timestamped record in Boot 104 and 30.1 s before it in Boot
+105. The fault-adjacent records contain no fence or storage event that
+identifies the faulting thread's dependency. The
+reference and native guest both use a zero inline PSO packet, so that shared
+implementation detail alone gives no differential. Compute translation still
+fails closed for cross-half masks where neither half can rendezvous safely.
+The post-consent loading and 3D gate remains open.
+
+Regression passed all 138 steps with zero failures and zero PARTIAL skips.
+The preboot gate passed both runs. The Metal library ran 798 passing tests,
+the shader suites 332, and the GPU library 585. The existing ignored tests
+kept their recorded status. Both GPU locks were free, and the host, guest,
+input driver and temporary boot directories had cleared at exit.

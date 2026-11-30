@@ -517,3 +517,50 @@ fn a_mis_shaped_recast_still_refuses_by_name() {
         paths.summary()
     );
 }
+
+#[test]
+fn bcn_recast_mip_tails_round_trip_exact_bytes() {
+    let transport = open_transport();
+    let compressed = DESTINATION;
+    let output = DESTINATION + 1;
+    for id in [SOURCE, output] {
+        transport
+            .register_registry_texture(id, texture_desc(TextureFormat::Rgba32Uint, 1))
+            .unwrap();
+    }
+    let mut desc = texture_desc(TextureFormat::Bc7RgbaSrgb, 4);
+    desc.mip_levels = 3;
+    transport.register_registry_texture(compressed, desc).unwrap();
+
+    let ids = allocations(&[SOURCE, compressed, output]);
+    for mip in [1, 2] {
+        let mut input = pattern(16);
+        input[0] = mip as u8;
+        transport
+            .upload_registry_texture_region(
+                SOURCE, registry_subresource(), &input, 16, [0; 3], [1; 3],
+            )
+            .unwrap();
+
+        reset_copy_trace_for_test();
+        let mut round_trip = copy_submission(u32::from(mip), SOURCE, compressed, [1; 3]);
+        let CommandV3::CopyTextureRegion(forward) = &mut round_trip.commands[0] else {
+            unreachable!();
+        };
+        forward.dst.mip_level = mip;
+        let mut reverse = *forward;
+        reverse.src = forward.dst;
+        reverse.dst = wire_subresource(output);
+        round_trip.commands.push(CommandV3::CopyTextureRegion(reverse));
+        let (reply, _) = transport.submit_v3_with_stats(&round_trip, &ids).unwrap();
+        assert_eq!(reply.status, ReplyStatus::Ok);
+        let read = transport
+            .read_registry_texture_region(output, registry_subresource(), [0; 3], [1; 3])
+            .unwrap();
+        assert_eq!(exact_rows(&read, 16, 1), input, "mip {mip}");
+        let paths = copy_path_totals();
+        assert_eq!(paths.texel_recast, 2);
+        assert_eq!(paths.refused, 0);
+        eprintln!("c43copy verdict: mip={mip} round_trip=exact");
+    }
+}

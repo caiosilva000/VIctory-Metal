@@ -1681,6 +1681,10 @@ impl TextureView {
     pub(crate) fn raw(&self) -> objc::Id {
         self.texture.as_raw()
     }
+
+    pub(crate) fn into_object(self) -> ObjcObject {
+        self.texture
+    }
 }
 
 /// Why a second `MTLTexture` object exists for one registered handle.
@@ -3628,6 +3632,7 @@ pub struct PipelineEntry {
     key: PipelineKey,
     stage: PipelineStage,
     object: ObjcObject,
+    depth_only: Option<ObjcObject>,
     state: PipelineState,
     raw_state: Vec<u8>,
     reuse_count: u64,
@@ -3686,6 +3691,10 @@ impl PipelineEntry {
     /// state, so a future descriptor change publishes its real value here.
     pub fn raster_sample_count(&self) -> u32 {
         self.raster_sample_count
+    }
+
+    pub(crate) fn depth_only_raw(&self) -> Option<objc::Id> {
+        self.depth_only.as_ref().map(ObjcObject::as_raw)
     }
 
     /// Raw `MTLComputePipelineState`/`MTLRenderPipelineState` handle.
@@ -3901,22 +3910,23 @@ impl PipelineRegistry {
         }
 
         let _pool = AutoreleasePool::new();
-        let (object, raster_sample_count) = match stage {
+        let (object, depth_only, raster_sample_count) = match stage {
             PipelineStage::Graphics => {
                 let built =
                     create_graphics_pso_stages(self.device.as_raw(), stages, &parsed_state)?;
-                (built.object, built.raster_sample_count)
+                (built.object, built.depth_only, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
                 let built = create_mesh_pso_stages(self.device.as_raw(), stages, &parsed_state)?;
-                (built.object, built.raster_sample_count)
+                (built.object, built.depth_only, built.raster_sample_count)
             }
-            PipelineStage::Compute => (create_compute_pso_stages(self.device.as_raw(), stages)?, 0),
+            PipelineStage::Compute => (create_compute_pso_stages(self.device.as_raw(), stages)?, None, 0),
         };
         Ok(self.insert_pipeline(
             key,
             stage,
             object,
+            depth_only,
             parsed_state,
             state,
             compute_threadgroup,
@@ -3948,19 +3958,20 @@ impl PipelineRegistry {
         }
 
         let _pool = AutoreleasePool::new();
-        let (object, raster_sample_count) = match stage {
+        let (object, depth_only, raster_sample_count) = match stage {
             PipelineStage::Compute => (
                 create_compute_pso(self.device.as_raw(), metallib, entry)?,
+                None,
                 0,
             ),
             PipelineStage::Graphics => {
                 let built =
                     create_graphics_pso(self.device.as_raw(), metallib, entry, &parsed_state)?;
-                (built.object, built.raster_sample_count)
+                (built.object, built.depth_only, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
                 let built = create_mesh_pso(self.device.as_raw(), metallib, entry, &parsed_state)?;
-                (built.object, built.raster_sample_count)
+                (built.object, built.depth_only, built.raster_sample_count)
             }
         };
 
@@ -3968,6 +3979,7 @@ impl PipelineRegistry {
             key,
             stage,
             object,
+            depth_only,
             parsed_state,
             state,
             compute_threadgroup,
@@ -3981,6 +3993,7 @@ impl PipelineRegistry {
         key: PipelineKey,
         stage: PipelineStage,
         object: ObjcObject,
+        depth_only: Option<ObjcObject>,
         parsed_state: PipelineState,
         state: &[u8],
         compute_threadgroup: Option<[u32; 3]>,
@@ -3994,6 +4007,7 @@ impl PipelineRegistry {
             key: key.clone(),
             stage,
             object,
+            depth_only,
             state: parsed_state,
             raw_state: state.to_vec(),
             reuse_count: 0,
@@ -4247,6 +4261,7 @@ fn build_compute_pso(
 /// the registry assumes.
 struct CreatedPipeline {
     object: ObjcObject,
+    depth_only: Option<ObjcObject>,
     raster_sample_count: u32,
 }
 
@@ -4398,6 +4413,7 @@ fn build_graphics_pso(
     })?;
     Ok(CreatedPipeline {
         object,
+        depth_only: None,
         raster_sample_count,
     })
 }
@@ -4818,8 +4834,34 @@ fn build_mesh_pso(
     if state.object_entry.as_deref().is_some() {
         check_draw_within_declared(&object, "object", object_threads)?;
     }
+    // Keep the fragment function: discards, depth output, and resource writes
+    // still matter when the pass has no color attachments.
+    let depth_only = if state.depth_format.is_some() && !state.color_formats.is_empty() {
+        let attachments = unsafe { objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"colorAttachments")) };
+        for index in 0..state.color_formats.len() {
+            unsafe {
+                let attachment = objc::msg_send_id_usize(
+                    attachments, objc::sel(c"objectAtIndexedSubscript:"), index,
+                );
+                objc::msg_send_void_u8(attachment, objc::sel(c"setBlendingEnabled:"), 0);
+                objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), 0);
+            }
+        }
+        let raw = unsafe {
+            objc::msg_send_id_err(
+                device,
+                objc::sel(c"newRenderPipelineStateWithMeshDescriptor:error:"),
+                descriptor.as_raw(),
+                &mut err,
+            )
+        };
+        ObjcObject::from_retained(raw)
+    } else {
+        None
+    };
     Ok(CreatedPipeline {
         object,
+        depth_only,
         raster_sample_count,
     })
 }
