@@ -2219,6 +2219,14 @@ impl GuestRangeResolver for CreatedRangeResolver {
         }
     }
 
+    /// A registration probe: the allocation containing `guest_address`, with
+    /// no refusal counted here. The caller (buffer creation) counts a genuine
+    /// failure once with the buffer's own length, and a probe that succeeds
+    /// after a gap elsewhere in the resource is not a refusal at all.
+    fn resolve_prefix(&self, guest_address: u64) -> Result<GuestRange, ResolveError> {
+        self.inner.resolve(guest_address, 1)
+    }
+
     fn retain(&self, range: &GuestRange) -> Result<u64, ResolveError> {
         self.inner.retain(range)
     }
@@ -2226,6 +2234,21 @@ impl GuestRangeResolver for CreatedRangeResolver {
     fn retire(&self, token: u64) -> Result<(), ResolveError> {
         self.inner.retire(token)
     }
+}
+
+/// Counts one creation-time allocation probe that failed, once and by name.
+///
+/// [`CreatedRangeResolver::resolve_prefix`] deliberately does not count its
+/// own failure (a probe is not a binding), so the creation path reports it
+/// here with the buffer's real length. That keeps the created-range classes
+/// and the distinct-range census exact whether or not the wrapper is
+/// installed, without counting the same failed probe twice.
+#[cfg(windows)]
+pub(crate) fn note_creation_refusal(address: u64, len: u64, error: &ResolveError) {
+    let branch = crate::resource::guest_range_branch(address, len);
+    let reason = created_range_refusal_reason(branch, error);
+    created_range_refusals::note(reason);
+    note_refused_guest_range(address, len, branch, error);
 }
 
 /// The fixed census class of one created-range refusal.
@@ -2292,18 +2315,6 @@ pub(crate) fn install_created_range_resolver() {
         }
         None => CREATED_RANGE_RESOLVER_INSTALLED.store(false, Ordering::Release),
     }
-}
-
-/// Whether [`CreatedRangeResolver`] is the installed resolver.
-///
-/// The wrapper is the one place a resolve failure is counted. A caller that
-/// also reports the failure it saw (the buffer registration path does, because
-/// it must work when no heap was created and the plain share resolver is
-/// installed) asks this first, so one failed resolve is counted once rather
-/// than twice.
-#[cfg(windows)]
-pub(crate) fn created_range_resolver_installed() -> bool {
-    CREATED_RANGE_RESOLVER_INSTALLED.load(Ordering::Acquire)
 }
 
 #[cfg(any(windows, test, target_os = "macos"))]
@@ -5765,6 +5776,74 @@ mod tests {
         );
 
         crate::resource::clear_created_ranges_for_test();
+        created_range_refusals::reset();
+        reset_guest_range_refusals();
+    }
+
+    /// A registration probe resolves only the page that contains the buffer's
+    /// first byte and never counts a refusal: a whole-resource gap elsewhere
+    /// is not a refusal of the allocation a kind 2 registration names. A real
+    /// binding that crosses the gap is still counted, once, when it resolves.
+    #[test]
+    fn a_registration_probe_counts_no_refusal() {
+        /// A resolver whose one-byte probe succeeds but whose multi-page
+        /// range has a page-index gap.
+        struct Probed;
+
+        impl GuestRangeResolver for Probed {
+            fn resolve(&self, _: u64, len: u64) -> Result<GuestRange, ResolveError> {
+                if len == 1 {
+                    Ok(GuestRange {
+                        allocation_id: 1,
+                        generation: 1,
+                        byte_offset: 0,
+                        size: crate::native_metal::bindings::PAGE,
+                    })
+                } else {
+                    Err(ResolveError::Invalid(
+                        "the range is not one contiguous shared allocation: its pages are not \
+                         consecutive in the section",
+                    ))
+                }
+            }
+
+            fn retain(&self, _: &GuestRange) -> Result<u64, ResolveError> {
+                Ok(1)
+            }
+
+            fn retire(&self, _: u64) -> Result<(), ResolveError> {
+                Ok(())
+            }
+        }
+
+        let _serial = serialized();
+        reset_guest_range_refusals();
+        created_range_refusals::reset();
+        crate::resource::clear_created_ranges_for_test();
+        let wrapped = CreatedRangeResolver {
+            inner: Arc::new(Probed),
+        };
+
+        let range = wrapped
+            .resolve_prefix(0x10_0000)
+            .expect("the first page resolves");
+        assert_eq!(range.allocation_id, 1);
+        assert_eq!(
+            created_range_refusals::counts(),
+            [0; created_range_refusals::NAMES.len()],
+            "a registration probe is not a binding refusal"
+        );
+
+        // The whole range is a real binding and is counted when it refuses.
+        wrapped
+            .resolve(0x10_0000, 2 * crate::native_metal::bindings::PAGE)
+            .expect_err("the whole range crosses the gap");
+        assert_eq!(
+            created_range_refusals::counts()[created_range_refusals::FRAGMENTED_XMEM],
+            1,
+            "a real binding that crosses a gap is counted once"
+        );
+
         created_range_refusals::reset();
         reset_guest_range_refusals();
     }

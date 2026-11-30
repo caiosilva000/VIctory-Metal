@@ -3971,9 +3971,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 }
                 // Register the source and destination before recording; the
                 // returned ranges name the share allocations the wire carries.
+                // Only the bytes this copy moves are resolved: a gap elsewhere
+                // in a multi-chunk buffer cannot refuse a copy that does not
+                // touch it.
                 let (source, destination) = queue::register_copy_buffers(
-                    (from as u64, from_size),
-                    (to as u64, to_size),
+                    (from as u64, length),
+                    (to as u64, length),
                 )
                 .map_err(|error| {
                     registration_refusal(
@@ -4208,10 +4211,17 @@ extern "system" fn copy_texture_region(
                     );
                 }
                 // The staging buffer is a guest buffer like any other: resolve
-                // and register its share allocation before the upload names it.
+                // and register its share allocation before the upload names
+                // it. Only the footprint's own bytes are resolved: a gap
+                // elsewhere in the buffer cannot refuse an upload that does
+                // not touch it, and the wire still names the exact
+                // in-allocation offset.
+                let upload_address = (address as u64)
+                    .checked_add(footprint.offset)
+                    .ok_or(copy_refused("CopyTextureRegion: the upload address overflows"))?;
                 let source = crate::native_metal::queue::register_guest_buffer(
-                    address as u64,
-                    size,
+                    upload_address,
+                    needed.max(1),
                 )
                 .map_err(|error| {
                     registration_refusal(
