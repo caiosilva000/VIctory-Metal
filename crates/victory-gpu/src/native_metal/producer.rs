@@ -1716,6 +1716,22 @@ pub struct MetalProducer {
     emitted_descriptor_heaps: Option<DescriptorHeapsV3>,
 }
 
+/// The stage whose title PSO the native host refused to register.
+///
+/// The list's `SetPipelineState` clears the corresponding binding with this and
+/// then records the refusal, so a following draw or dispatch cannot run with a
+/// pipeline id the host never registered (the previous bind, if any, is
+/// dropped with it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusedStage {
+    /// Graphics pipelines selected by `SetPipeline`/`Draw*`.
+    Graphics,
+    /// The pipeline selected by `SetComputePipeline`/`Dispatch`.
+    Compute,
+    /// Mesh pipelines selected by `SetMeshPipeline`/`DispatchMesh`.
+    Mesh,
+}
+
 impl MetalProducer {
     /// Starts a producer for one recorded list generation.
     pub fn new(list_id: u64, list_generation: u32) -> Result<Self, ProducerError> {
@@ -3158,6 +3174,45 @@ impl MetalProducer {
         Ok(())
     }
 
+    /// `SetPipelineState` named a PSO the native host refused to register.
+    ///
+    /// The stage's previous pipeline is cleared, so the next draw or dispatch
+    /// is refused by name (and counted) instead of running with an id the host
+    /// does not have. An explicitly chosen compute threadgroup size survives
+    /// (the title set it independently of the PSO); a size this producer
+    /// applied automatically for the previous PSO does not.
+    pub fn set_pipeline_refused(&mut self, stage: RefusedStage) {
+        match stage {
+            RefusedStage::Compute => {
+                self.compute.pipeline = None;
+                if self.compute.local_size_auto {
+                    self.compute.local_size = None;
+                    self.compute.local_size_auto = false;
+                }
+            }
+            RefusedStage::Graphics => self.graphics.pipeline = None,
+            RefusedStage::Mesh => {
+                self.mesh_pipeline = None;
+                // A mesh bind also clears the host's graphics selection; a
+                // following draw must not reuse the id either.
+                self.graphics.pipeline = None;
+            }
+        }
+    }
+
+    /// `SetPipelineState(NULL)`: no stage has a pipeline until the title binds
+    /// one. An explicitly chosen compute threadgroup size survives, as it does
+    /// through [`set_pipeline_refused`](Self::set_pipeline_refused).
+    pub fn clear_pipeline_state(&mut self) {
+        self.graphics.pipeline = None;
+        self.mesh_pipeline = None;
+        self.compute.pipeline = None;
+        if self.compute.local_size_auto {
+            self.compute.local_size = None;
+            self.compute.local_size_auto = false;
+        }
+    }
+
     /// `SetPipelineState`: the stage is chosen by the first draw or dispatch
     /// that uses it, as in D3D12.
     pub fn set_pipeline(&mut self, pipeline_id: u64) -> Result<(), ProducerError> {
@@ -4096,6 +4151,7 @@ impl MetalProducer {
             ));
         }
         let Some(pipeline_id) = self.mesh_pipeline else {
+            crate::native_metal::telemetry::note_draw_refused();
             return Err(ProducerError::MissingPipeline { stage: "mesh" });
         };
         self.open_pass("DispatchMesh")?;
@@ -4632,9 +4688,17 @@ impl MetalProducer {
     // ----------------------------------------------------------- lowering
 
     fn require_graphics_pipeline(&self) -> Result<u64, ProducerError> {
-        self.graphics
-            .pipeline
-            .ok_or(ProducerError::MissingPipeline { stage: "graphics" })
+        match self.graphics.pipeline {
+            Some(pipeline) => Ok(pipeline),
+            None => {
+                // A draw with no graphics pipeline is skipped, never encoded
+                // with a stale or invented id. Count it beside the compute
+                // dispatch refusals so a refused PSO cannot disappear into a
+                // silent frame.
+                crate::native_metal::telemetry::note_draw_refused();
+                Err(ProducerError::MissingPipeline { stage: "graphics" })
+            }
+        }
     }
 
     /// Applies the clear of any attachment `next` binds and forgets it.

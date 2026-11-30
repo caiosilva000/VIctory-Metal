@@ -744,12 +744,11 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
-    /// The native host pipeline this PSO registered, registered on first use.
-    /// `None`: not asked for yet; `Some(Ok(id))`: the host's pipeline id;
-    /// `Some(Err(why))`: the explicit reason registration failed (the list
-    /// refuses the bind rather than naming a pointer the host cannot resolve).
-    #[cfg(windows)]
-    native: std::sync::Mutex<Option<Result<NativePipeline, String>>>,
+    /// The native host pipeline this PSO registered, or the explicit refusal,
+    /// decided on first use. Present on every target: creation always hands
+    /// out a non-null object, and a refusal is this state, never a null
+    /// object or a host id that was not registered.
+    native: std::sync::Mutex<Registration>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -855,7 +854,11 @@ fn native_stages(
     let mut programs = Vec::with_capacity(shaders.len());
     let mut translations = Vec::with_capacity(shaders.len());
     for shader in shaders {
-        let stage = PipelineStage::from_name(shader.stage).expect("the stages were filtered by name");
+        // The list was filtered by the same names; a stage that no longer
+        // maps is skipped rather than panicking inside title code.
+        let Some(stage) = PipelineStage::from_name(shader.stage) else {
+            continue;
+        };
         let raw = container_of(shader);
         // A stage whose raw container already carries a real module is passed
         // through; translating it anyway would only change bytes the Win64
@@ -893,11 +896,119 @@ fn container_of(shader: &Shader) -> Vec<u8> {
 }
 
 /// Registration and the user-data layout of the exact translations it used.
-#[cfg(windows)]
 #[derive(Clone)]
 pub(crate) struct NativePipeline {
     pub id: u64,
     pub user_data: Arc<[crate::native_metal::producer::StageUserData]>,
+}
+
+/// Why a title PSO has no native host pipeline: the bounded reason, the stable
+/// refusal class and the attempt family it was counted under.
+///
+/// The refusal is kept, not retried: registering the same content again reaches
+/// the same host answer, and the pipeline-attempt census counts a refusal once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    reason: String,
+    class: crate::native_metal::pso::RefusalClass,
+    kind: crate::native_metal::pso::AttemptKind,
+}
+
+impl Refusal {
+    pub(crate) fn new(
+        kind: crate::native_metal::pso::AttemptKind,
+        class: crate::native_metal::pso::RefusalClass,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            reason: reason.into(),
+            class,
+            kind,
+        }
+    }
+
+    pub(crate) fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    pub(crate) fn class(&self) -> crate::native_metal::pso::RefusalClass {
+        self.class
+    }
+
+    pub(crate) fn kind(&self) -> crate::native_metal::pso::AttemptKind {
+        self.kind
+    }
+}
+
+/// A title PSO's native-registration state.
+///
+/// A refused PSO is still a valid, non-null COM object (creation never waits
+/// on registration); this state is what later binds and commands consult. It
+/// never names a host pipeline id that was not registered.
+#[derive(Clone, Default)]
+pub(crate) enum Registration {
+    /// The host was not asked for this PSO yet.
+    #[default]
+    Unasked,
+    /// The host registered it under `NativePipeline::id`.
+    Ready(NativePipeline),
+    /// The host refused it; every later bind names this refusal instead of
+    /// registering again.
+    Refused(Refusal),
+}
+
+impl Registration {
+    /// The registered host pipeline, if any.
+    pub(crate) fn ready(&self) -> Option<&NativePipeline> {
+        match self {
+            Self::Ready(pipeline) => Some(pipeline),
+            Self::Unasked | Self::Refused(_) => None,
+        }
+    }
+
+    /// The refusal, if this PSO has one.
+    pub(crate) fn refusal(&self) -> Option<&Refusal> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Unasked | Self::Ready(_) => None,
+        }
+    }
+
+    /// Whether the host refused this PSO.
+    pub(crate) fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+
+    /// Stores `refusal` and counts it in the pipeline-attempt census exactly
+    /// once. A state that already registered or refused is left unchanged, so
+    /// a repeated bind neither refuses again nor undoes a registration.
+    pub(crate) fn refuse(&mut self, refusal: Refusal) {
+        if matches!(self, Self::Unasked) {
+            crate::native_metal::pso::note_refused(
+                refusal.kind(),
+                refusal.class(),
+                refusal.reason(),
+            );
+            *self = Self::Refused(refusal);
+        }
+    }
+
+    /// Stores `refusal` without counting it: the registrant
+    /// ([`crate::native_metal::pso::register`]) already recorded this attempt
+    /// and its class, so counting here would double the census.
+    pub(crate) fn refuse_counted(&mut self, refusal: Refusal) {
+        if matches!(self, Self::Unasked) {
+            *self = Self::Refused(refusal);
+        }
+    }
+
+    /// Stores the host pipeline once it is registered. A PSO that already
+    /// refused never becomes ready.
+    pub(crate) fn register(&mut self, pipeline: NativePipeline) {
+        if matches!(self, Self::Unasked) {
+            *self = Self::Ready(pipeline);
+        }
+    }
 }
 
 /// Every stage name `this` carries, including the ones the native path cannot
@@ -914,23 +1025,32 @@ pub(crate) fn stage_names(this: This) -> Vec<&'static str> {
 ///
 /// The registration is done once per title pipeline and its result is kept on
 /// the pipeline: a success is the id every `SetComputePipeline`/`Dispatch`
-/// names, and a failure is the explicit reason the list refuses the bind with.
+/// names, and a failure is the explicit [`Refusal`] the list refuses the bind
+/// with. A refused PSO stays a valid, non-null COM object; nothing about it is
+/// retried, and no command ever names a host id that was not registered.
 /// Translation goes through the persistent IRConverter pool
 /// ([`crate::native_metal::pso`]), so a repeated creation of the same shader is
 /// served by a warm worker or the disk cache instead of a new Rosetta process.
 /// The MSL `shader_cache` path is untouched: it keeps serving the draw path it
 /// always served, and is never a native pipeline registration.
 #[cfg(windows)]
-pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
+pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
     if this.is_null() {
-        return Err("no pipeline to register".to_string());
+        return Err(Refusal::new(
+            crate::native_metal::pso::AttemptKind::Graphics,
+            crate::native_metal::pso::RefusalClass::UnsupportedStage,
+            "no pipeline to register",
+        ));
     }
     let p = pipeline(this);
-    let mut cell = p.native.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(known) = cell.as_ref() {
-        return known.clone();
+    let mut registration = p.native.lock().unwrap_or_else(|e| e.into_inner());
+    match &*registration {
+        Registration::Ready(known) => return Ok(known.clone()),
+        Registration::Refused(refusal) => return Err(refusal.clone()),
+        Registration::Unasked => {}
     }
     let all = stage_names(this);
+    let kind = crate::native_metal::pso::attempt_kind_of_names(&all);
     let unsupported: Vec<&str> = all
         .iter()
         .copied()
@@ -942,17 +1062,17 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
              stages only; this PSO also carries {}",
             unsupported.join(", ")
         );
-        // The attempt never reaches the PSO registrant, so its census entry is
-        // recorded here: the boot states that the title asked for a pipeline
-        // this host cannot make, and names the stage.
-        crate::native_metal::pso::note_refused(
-            crate::native_metal::pso::attempt_kind_of_names(&all),
+        // The attempt never reaches the PSO registrant, so the state records
+        // the census entry (exactly once): the boot states that the title asked
+        // for a pipeline this host cannot make, and names the stage.
+        let refusal = Refusal::new(
+            kind,
             crate::native_metal::pso::RefusalClass::UnsupportedStage,
-            &error,
+            error,
         );
+        registration.refuse(refusal.clone());
         crate::native_metal::telemetry::note_registration_failure();
-        *cell = Some(Err(error.clone()));
-        return Err(error);
+        return Err(refusal);
     }
     // Each program carries a complete DXBC container: the raw one when it
     // already holds a real DXIL module, otherwise the locally translated one
@@ -960,16 +1080,15 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
     let (programs, translations) = match native_stages(this) {
         Ok(stages) => stages,
         Err(error) => {
-            crate::native_metal::pso::note_refused(
-                crate::native_metal::pso::attempt_kind_of_names(&all),
+            let refusal = Refusal::new(
+                kind,
                 crate::native_metal::pso::RefusalClass::of(&error),
-                &error.to_string(),
+                error.to_string(),
             );
+            registration.refuse(refusal.clone());
             crate::native_metal::telemetry::note_registration_failure();
             tracing::warn!(pipeline = ?this, %error, "native pipeline stage selection failed");
-            let error = error.to_string();
-            *cell = Some(Err(error.clone()));
-            return Err(error);
+            return Err(refusal);
         }
     };
     // The guest render state is part of the content-hashed state blob, so a
@@ -1033,16 +1152,19 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
                 Some(state)
             }
             Err(error) => {
-                crate::native_metal::pso::note_refused(
-                    crate::native_metal::pso::attempt_kind_of_names(&all),
+                let refusal = Refusal::new(
+                    kind,
                     crate::native_metal::pso::RefusalClass::RenderState,
-                    &format!("pipeline render state is not representable: {error}"),
+                    format!("pipeline render state is not representable: {error}"),
                 );
+                registration.refuse(refusal.clone());
                 crate::native_metal::telemetry::note_registration_failure();
-                let error = format!("pipeline render state is not representable: {error}");
-                tracing::warn!(pipeline = ?this, %error, "native pipeline registration failed");
-                *cell = Some(Err(error.clone()));
-                return Err(error);
+                tracing::warn!(
+                    pipeline = ?this,
+                    error = refusal.reason(),
+                    "native pipeline registration failed"
+                );
+                return Err(refusal);
             }
         },
         None => None,
@@ -1139,9 +1261,21 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
     let (signatures, witness) = match signatures {
         Ok(signatures) => signatures,
         Err(error) => {
-            let error = error.to_string();
-            *cell = Some(Err(error.clone()));
-            return Err(error);
+            // Before Cycle 42 this path cached the error without a census
+            // entry, so a PSO refused here was counted as no attempt at all.
+            let refusal = Refusal::new(
+                kind,
+                crate::native_metal::pso::RefusalClass::Reflection,
+                error.to_string(),
+            );
+            registration.refuse(refusal.clone());
+            crate::native_metal::telemetry::note_registration_failure();
+            tracing::warn!(
+                pipeline = ?this,
+                error = refusal.reason(),
+                "native pipeline root-layout witness failed"
+            );
+            return Err(refusal);
         }
     };
     let user_data: Arc<[StageUserData]> = programs
@@ -1187,15 +1321,26 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, String> {
                 "native pipeline registered"
             );
             let pipeline = NativePipeline { id, user_data };
-            *cell = Some(Ok(pipeline.clone()));
+            registration.register(pipeline.clone());
             Ok(pipeline)
         }
         Err(error) => {
+            // The registrant (`pso::register_with_stage_signatures`) already
+            // recorded this attempt and its class; store the same refusal
+            // without counting it a second time.
+            let refusal = Refusal::new(
+                kind,
+                crate::native_metal::pso::RefusalClass::of(&error),
+                error.to_string(),
+            );
+            registration.refuse_counted(refusal.clone());
             crate::native_metal::telemetry::note_registration_failure();
-            tracing::warn!(pipeline = ?this, %error, "native pipeline registration failed");
-            let error = error.to_string();
-            *cell = Some(Err(error.clone()));
-            Err(error)
+            tracing::warn!(
+                pipeline = ?this,
+                error = refusal.reason(),
+                "native pipeline registration failed"
+            );
+            Err(refusal)
         }
     }
 }
@@ -1339,8 +1484,7 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
-        #[cfg(windows)]
-        native: std::sync::Mutex::new(None),
+        native: std::sync::Mutex::new(Registration::Unasked),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2149,6 +2293,215 @@ mod tests {
         let line =
             census::translation_stats_line(7, &[&translated.host.dxil]).expect("still remembered");
         assert!(line.contains("unavailable=undecodable"), "{line}");
+    }
+
+    /// Cycle 42: creation never waits on translation or registration, so a
+    /// description that cannot translate still becomes a valid, non-null COM
+    /// pipeline state. The refusal is a state on that object, not a null out.
+    #[test]
+    fn creation_hands_out_a_non_null_pso_for_an_untranslatable_description() {
+        let bytes = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03];
+        let compute_desc = ComputeHead {
+            root: std::ptr::null(),
+            stage: Bytecode {
+                code: bytes.as_ptr(),
+                size: bytes.len(),
+            },
+        };
+        let iid = PIPELINE_IIDS[0];
+        let mut compute: This = std::ptr::null();
+        assert_eq!(
+            create_compute(std::ptr::null(), &compute_desc, &iid, &mut compute),
+            S_OK,
+            "c42failsafe verdict: compute creation must be S_OK even when translation fails"
+        );
+        assert!(
+            !compute.is_null(),
+            "c42failsafe verdict: compute creation must write a non-null object"
+        );
+
+        let graphics_desc = GraphicsHead {
+            root: std::ptr::null(),
+            stages: std::array::from_fn(|_| Bytecode {
+                code: bytes.as_ptr(),
+                size: bytes.len(),
+            }),
+        };
+        let mut graphics: This = std::ptr::null();
+        assert_eq!(
+            create_graphics(std::ptr::null(), &graphics_desc, &iid, &mut graphics),
+            S_OK,
+            "c42failsafe verdict: graphics creation must be S_OK even when translation fails"
+        );
+        assert!(
+            !graphics.is_null(),
+            "c42failsafe verdict: graphics creation must write a non-null object"
+        );
+
+        // The same holds for a stream: creation keeps the description, and a
+        // stage that cannot translate is decided on first bind, never here.
+        let mut stream = [0u8; 24];
+        stream[0..4].copy_from_slice(&1u32.to_le_bytes()); // vertex shader
+        stream[8..16].copy_from_slice(&(bytes.as_ptr() as usize).to_le_bytes());
+        stream[16..24].copy_from_slice(&(bytes.len() as usize).to_le_bytes());
+        let stream_desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut from_stream: This = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &stream_desc, &iid, &mut from_stream),
+            S_OK,
+            "c42failsafe verdict: stream creation must be S_OK even when translation fails"
+        );
+        assert!(
+            !from_stream.is_null(),
+            "c42failsafe verdict: stream creation must write a non-null object"
+        );
+
+        object::release_ref(compute);
+        object::release_ref(graphics);
+        object::release_ref(from_stream);
+    }
+
+    fn refused_census() -> u64 {
+        crate::native_metal::pso::census().refused
+    }
+
+    fn refusal_bucket(kind: &str, class: &str) -> u64 {
+        crate::native_metal::pso::census()
+            .refusals
+            .get(&(kind, class))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A refusal is stored on the object and counted in the PSO census exactly
+    /// once; a repeated bind keeps the first refusal and counts nothing.
+    #[test]
+    fn a_refusal_is_stored_and_counted_exactly_once() {
+        let bytes = [0u8; 4];
+        let desc = ComputeHead {
+            root: std::ptr::null(),
+            stage: Bytecode {
+                code: bytes.as_ptr(),
+                size: bytes.len(),
+            },
+        };
+        let iid = PIPELINE_IIDS[0];
+        let mut out: This = std::ptr::null();
+        assert_eq!(create_compute(std::ptr::null(), &desc, &iid, &mut out), S_OK);
+        assert!(!out.is_null());
+
+        let before = refused_census();
+        let translation_before = refusal_bucket("compute", "translation");
+        let host_refused_before = refusal_bucket("compute", "host-refused");
+        {
+            let p = pipeline(out);
+            let mut state = p.native.lock().unwrap_or_else(|e| e.into_inner());
+            state.refuse(Refusal::new(
+                crate::native_metal::pso::AttemptKind::Compute,
+                crate::native_metal::pso::RefusalClass::Translation,
+                "c42 test-only failing translation",
+            ));
+            assert!(
+                state.is_refused(),
+                "c42failsafe verdict: a refused PSO must be marked Refused"
+            );
+            let after = refused_census();
+            assert_eq!(
+                after,
+                before + 1,
+                "c42failsafe verdict: a refusal must increment pipeline_refused once"
+            );
+
+            // A repeated bind of the same PSO is not a second attempt.
+            state.refuse(Refusal::new(
+                crate::native_metal::pso::AttemptKind::Compute,
+                crate::native_metal::pso::RefusalClass::HostRefused,
+                "a different refusal",
+            ));
+            assert_eq!(
+                refused_census(),
+                after,
+                "c42failsafe verdict: a repeated bind must not count the refusal again"
+            );
+            let kept = state.refusal().expect("the refusal is kept");
+            assert_eq!(
+                kept.class(),
+                crate::native_metal::pso::RefusalClass::Translation,
+                "c42failsafe verdict: the first refusal must be the one kept"
+            );
+        }
+        assert_eq!(
+            refusal_bucket("compute", "translation") - translation_before,
+            1,
+            "c42failsafe verdict: census bucket compute/translation must move by one"
+        );
+        assert_eq!(
+            refusal_bucket("compute", "host-refused") - host_refused_before,
+            0,
+            "c42failsafe verdict: a repeated bind must not move a second bucket"
+        );
+        object::release_ref(out);
+    }
+
+    /// Negative control: a pipeline that registered is ready, never refused,
+    /// and a later refusal attempt does not overwrite it or move the census.
+    #[test]
+    fn a_registered_pipeline_is_never_marked_refused() {
+        let mut state = Registration::Unasked;
+        state.register(NativePipeline {
+            id: 0xC42_0007,
+            user_data: Arc::from(Vec::new()),
+        });
+        assert_eq!(
+            state.ready().map(|pipeline| pipeline.id),
+            Some(0xC42_0007),
+            "c42failsafe verdict: a registered pipeline must be ready"
+        );
+        assert!(
+            !state.is_refused(),
+            "c42failsafe verdict: a registered pipeline must not be marked Refused"
+        );
+
+        let before = refused_census();
+        state.refuse(Refusal::new(
+            crate::native_metal::pso::AttemptKind::Compute,
+            crate::native_metal::pso::RefusalClass::Translation,
+            "must not replace a registration",
+        ));
+        assert_eq!(
+            refused_census(),
+            before,
+            "c42failsafe verdict: a registration must not be counted as a refusal"
+        );
+        assert!(
+            state.ready().is_some() && !state.is_refused(),
+            "c42failsafe verdict: a registration must survive a later refusal"
+        );
+    }
+
+    /// A refusal the registrant already counted is stored without a second
+    /// census entry (the host registration records its own outcome).
+    #[test]
+    fn a_registrant_counted_refusal_is_never_counted_twice() {
+        let before = refused_census();
+        let mut state = Registration::Unasked;
+        state.refuse_counted(Refusal::new(
+            crate::native_metal::pso::AttemptKind::Graphics,
+            crate::native_metal::pso::RefusalClass::HostTranslation,
+            "the host already counted this refusal",
+        ));
+        assert!(
+            state.is_refused(),
+            "c42failsafe verdict: a counted refusal must still mark the PSO Refused"
+        );
+        assert_eq!(
+            refused_census(),
+            before,
+            "c42failsafe verdict: an already-counted refusal must not increment pipeline_refused again"
+        );
     }
 }
 
