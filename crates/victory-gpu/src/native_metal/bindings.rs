@@ -1586,7 +1586,10 @@ pub fn root_buffer_view(
     let range = resolver.resolve(address, len)?;
     checked_range(&range)?;
     let offset = binding_offset(&range, address, len)?;
-    let token = resolver.retain(&range)?;
+    let token = {
+        let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamRetain);
+        resolver.retain(&range)?
+    };
     Ok(Resolved {
         entry: RootBufferView {
             slot,
@@ -1628,7 +1631,10 @@ pub fn root_buffer_view_page(
         return Err(ResolveError::Unsupported("the root view is too large"));
     }
     let offset = binding_offset(&range, address, len)?;
-    let token = resolver.retain(&range)?;
+    let token = {
+        let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamRetain);
+        resolver.retain(&range)?
+    };
     Ok(Resolved {
         entry: RootBufferView {
             slot,
@@ -1831,10 +1837,16 @@ fn resolve_descriptor(
     if descriptor.len > MAX_RESOURCE_LEN {
         return Err(ResolveError::Unsupported("a descriptor range is too large"));
     }
-    let range = resolver.resolve(descriptor.address, descriptor.len)?;
+    let range = {
+        let _resolve = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamResolve);
+        resolver.resolve(descriptor.address, descriptor.len)?
+    };
     checked_range(&range)?;
     let offset = binding_offset(&range, descriptor.address, descriptor.len)?;
-    let token = resolver.retain(&range)?;
+    let token = {
+        let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamRetain);
+        resolver.retain(&range)?
+    };
     Ok((
         BufferBinding {
             allocation_id: range.allocation_id,
@@ -1905,7 +1917,10 @@ pub fn vertex_buffer(
     checked_range(&range)?;
     check_generation(&range)?;
     let offset = binding_offset(&range, address, len)?;
-    let token = resolver.retain(&range)?;
+    let token = {
+        let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamRetain);
+        resolver.retain(&range)?
+    };
     Ok(Resolved {
         entry: VertexBuffer {
             allocation_id: range.allocation_id,
@@ -1942,7 +1957,10 @@ pub fn index_buffer(
     checked_range(&range)?;
     check_generation(&range)?;
     let offset = binding_offset(&range, address, len)?;
-    let token = resolver.retain(&range)?;
+    let token = {
+        let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamRetain);
+        resolver.retain(&range)?
+    };
     Ok(Resolved {
         entry: IndexBufferBinding {
             allocation_id: range.allocation_id,

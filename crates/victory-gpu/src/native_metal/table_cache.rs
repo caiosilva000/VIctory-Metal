@@ -516,6 +516,20 @@ impl TableCache {
                 });
             }
             inner.stats.misses += 1;
+            if inner.stats.misses % 4096 == 0 {
+                // A run whose tables are mostly distinct resolves every bind,
+                // so the miss side is worth one bounded line as well.
+                tracing::info!(
+                    hits = inner.stats.hits,
+                    misses = inner.stats.misses,
+                    admitted = inner.stats.admitted,
+                    not_admitted = inner.stats.not_admitted,
+                    entries = inner.entries.len(),
+                    bytes = inner.bytes,
+                    pinned = inner.pinned,
+                    "descriptor table cache"
+                );
+            }
         }
         // The seam is slow (7,271 ms over 1,697 tables on the measured frame),
         // so it never runs under this lock: another thread's hit cannot wait on

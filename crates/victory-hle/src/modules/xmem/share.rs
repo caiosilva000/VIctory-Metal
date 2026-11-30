@@ -403,6 +403,16 @@ struct Registry {
     /// so a reused number still cannot resurrect a stale range and a duplicate
     /// retirement is visible.
     submissions: HashMap<u64, Submission>,
+    /// Every retired row's id, ascending.
+    ///
+    /// Retirement is the only way a row becomes evictable and ids are issued
+    /// monotonically, so this set is exactly the eviction order: the oldest
+    /// retired row is its first element. Keeping it means a retirement that
+    /// pushes the map past capacity costs one bounded removal instead of a
+    /// full scan and sort of `submissions` (Cycle 47 measured 577 us per pin
+    /// token issued while every retirement paid that scan while the registry
+    /// lock was held).
+    retired: std::collections::BTreeSet<u64>,
     /// Highest retired *explicit* submission id (below [`TOKEN_BASE`]) ever
     /// evicted, or `None` before the first eviction. Monotonic: eviction is
     /// lowest-id-first and never lowers it.
@@ -429,6 +439,7 @@ impl Registry {
         Self {
             retained: HashMap::new(),
             submissions: HashMap::new(),
+            retired: std::collections::BTreeSet::new(),
             retired_watermark: None,
             token_watermark: None,
             next_token: TOKEN_BASE,
@@ -534,28 +545,16 @@ impl Registry {
     /// retired forever. The two spaces are independent (see
     /// [`Self::watermark_for`]).
     fn evict_to(&mut self, target: usize) {
-        if self.submissions.len() <= target {
-            return;
-        }
-        let mut retired: Vec<u64> = self
-            .submissions
-            .iter()
-            .filter(|(_, state)| matches!(state, Submission::Retired))
-            .map(|(submission, _)| *submission)
-            .collect();
-        retired.sort_unstable();
-        let mut excess = self.submissions.len() - target;
-        for submission in retired {
-            if excess == 0 {
+        let mut excess = self.submissions.len().saturating_sub(target);
+        while excess > 0 {
+            let Some(submission) = self.retired.first().copied() else {
                 break;
-            }
+            };
             debug_assert!(
-                !self
-                    .retained
-                    .values()
-                    .any(|entry| entry.submissions.contains_key(&submission)),
-                "retired submission {submission} is still referenced by a retained range"
+                matches!(self.submissions.get(&submission), Some(Submission::Retired)),
+                "the retired set names a row that is not retired"
             );
+            self.retired.remove(&submission);
             self.submissions.remove(&submission);
             self.advance_watermark(submission);
             excess -= 1;
@@ -657,6 +656,7 @@ impl Registry {
             drop_one(self, key, submission);
         }
         self.submissions.insert(submission, Submission::Retired);
+        self.retired.insert(submission);
         // Deterministic eviction point: the fence callback that retires this
         // submission is where a retired row becomes evictable. No timers and
         // no best-effort heuristics: only rows at or below `capacity` survive,
@@ -1931,7 +1931,10 @@ impl GuestRangeResolver for ShareResolver {
     }
 
     fn retain(&self, range: &GuestRange) -> Result<u64, SeamError> {
+        let _all = victory_gpu::guest_timing::guard(victory_gpu::guest_timing::Bucket::SeamRetain);
         let lease = {
+            let _pending =
+                victory_gpu::guest_timing::guard(victory_gpu::guest_timing::Bucket::SeamPending);
             let mut pending = crate::modules::lock(&PENDING);
             let leases = pending.get_mut(range).ok_or(SeamError::Retain(
                 "the range was not resolved by this process, or was already pinned",
@@ -1944,8 +1947,24 @@ impl GuestRangeResolver for ShareResolver {
             }
             lease
         };
-        let token = next_token()?;
-        if let Err(error) = lease.retain(token) {
+        // Issue the token and record the pin in one critical section: the two
+        // took the registry lock separately, and Boot #126 measured the token
+        // half waiting 5.3 s over 9,175 pins behind retirements that held the
+        // same lock.
+        let (token, recorded) = {
+            let _token =
+                victory_gpu::guest_timing::guard(victory_gpu::guest_timing::Bucket::SeamToken);
+            let mut registry = registry();
+            let token = registry.issue_token().map_err(seam_retain_error)?;
+            let recorded = {
+                let _registry = victory_gpu::guest_timing::guard(
+                    victory_gpu::guest_timing::Bucket::SeamRegistry,
+                );
+                registry.retain(&lease, token)
+            };
+            (token, recorded)
+        };
+        if let Err(error) = recorded {
             // The token was issued live; a pin that cannot commit it retires
             // it, so an abandoned token is a retired (evictable) row and not a
             // permanently open one.

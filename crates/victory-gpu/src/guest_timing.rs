@@ -91,6 +91,16 @@ pub enum Bucket {
     DescBind,
     /// Pinning a table's leases on the list.
     DescRetain,
+    /// Asking the shared-memory seam to resolve one descriptor's range.
+    SeamResolve,
+    /// Asking the seam to pin one resolved range.
+    SeamRetain,
+    /// Taking one lease out of the seam's pending map.
+    SeamPending,
+    /// Issuing a pin token.
+    SeamToken,
+    /// Recording one pin in the seam's registry.
+    SeamRegistry,
     /// Waiting on a Victory mutex (the shader table, a translation, a
     /// registration).
     LockWait,
@@ -125,6 +135,11 @@ impl Bucket {
             Bucket::DescRegister => "descreg",
             Bucket::DescBind => "descbind",
             Bucket::DescRetain => "descretain",
+            Bucket::SeamResolve => "seamresolve",
+            Bucket::SeamRetain => "seamretain",
+            Bucket::SeamPending => "seampending",
+            Bucket::SeamToken => "seamtoken",
+            Bucket::SeamRegistry => "seamregistry",
             Bucket::LockWait => "lock",
             Bucket::Count => "count",
         }
@@ -146,7 +161,7 @@ impl Bucket {
     }
 
     /// Every real bucket, in reporting order.
-    pub const ALL: [Bucket; 24] = [
+    pub const ALL: [Bucket; 29] = [
         Bucket::PsoCreate,
         Bucket::ListRecord,
         Bucket::ResourceCreate,
@@ -170,6 +185,11 @@ impl Bucket {
         Bucket::DescRegister,
         Bucket::DescBind,
         Bucket::DescRetain,
+        Bucket::SeamResolve,
+        Bucket::SeamRetain,
+        Bucket::SeamPending,
+        Bucket::SeamToken,
+        Bucket::SeamRegistry,
         Bucket::LockWait,
     ];
 }
