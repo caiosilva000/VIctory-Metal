@@ -4285,3 +4285,97 @@ reported with `zclass=unknown` from cached translation stats.
 The full regression passed 74 of 74 steps, including both 120-frame
 preboot runs. Top-level harnesses reported 1,944 passes, zero failures
 and 21 baseline ignores. The regression logged zero PARTIAL skips.
+
+## Cycle 37 — The four refusal clusters of a loading-path capture
+
+A read-only capture of a live run that crossed the policy prompt and reached
+frame 4,353 with 223 compiled pipelines (3,500-instruction 3D pixel shaders, no
+unimplemented operations and no zero-stub reads) was clustered into four
+refusal families. Cycle 37 fixed three of them, proved the fixes on the M4 Max,
+and disproved the fourth's first hypothesis.
+
+**ADR-142.** A render attachment's format comes from the one canonical
+`TextureFormat` table. The HDR/G-buffer set (`R32Float`, `RG16Float`,
+`RG32Float`, `R16Float`, `RG8Unorm`, `R32Uint/Sint`, `RG16Unorm/Snorm/Uint/Sint`,
+`RGB10A2Unorm`, `RG11B10Float`, `RG32Uint/Sint`, `RGBA16Unorm/Snorm/Float`,
+`RGBA32Uint/Sint`) is renderable; integer planes are named separately and a
+format outside the set is still refused by name. A pass with zero colour
+attachments and one depth attachment is a depth-only pass end to end - guest
+producer, Wire v3 encoder and decoder, and host binding - while a pass with no
+attachment at all stays refused on both sides of the wire.
+
+**ADR-143.** When the container's `OSG1` declares no distance element but the
+console stage data exports `pos1`/`pos2` clip distances, the vertex signature
+now declares them at the register row the stage data names, and the existing
+narrowing still prunes a distance no export writes. This is a general
+correctness fix; for the measured 2D text pipeline it is inert, because that
+shader exports no distance at all (`clip=none:undefined_vgpr`).
+
+**ADR-144.** `ExecuteIndirect` and `CopyBufferRegion` resolve the subrange the
+command touches - the argument window at its offset, the copied byte count at
+each side's offset - instead of the whole bound resource, and carry the exact
+in-allocation offset. A page-index gap inside one section and a page with no
+share file now carry distinguishable classes while the census word stays
+`not one contiguous shared allocation`. A touched subrange that really spans two
+share files is still refused.
+
+**ADR-145.** Pin tokens are issued and recorded live by the registry inside one
+critical section, so a retirement that evicts an older row can no longer mark an
+uncommitted token retired; token and explicit-fence watermarks are separate. The
+capture's `the pin's submission already retired` came from a token allocated
+outside the lock whose watermark newer retirements had advanced past.
+
+**ADR-146.** A mesh stage set without a pixel stage is a depth-only mesh
+pipeline on both sides of the wire: no fragment function, no colour attachment,
+one depth format. The mesh builder re-classifies its own `Less` depth state as
+explicit; without that the encoder suppressed it as invented and a mesh draw
+wrote no depth at all.
+
+**ADR-147.** A fragment stage that exports only `[[color(0)]]` never enables
+`MTLBlendFactorSource1*`. `Src1Color`/`InvSrc1Color`/`Src1Alpha`/`InvSrc1Alpha`
+map to their single-source equivalents, with one counter and one first-occurrence
+log line recording the approximation.
+
+**ADR-148.** The emitter prefers the exact 32-lane halves lowering for a wave64
+compute program instead of requesting `WaveSize(64)`, which the IRConverter
+refuses (`IRError code 6: Wave size is not supported. Must be 32.`). The
+converter's own `IRError` payload is read, `VICTORY_CONVERTER_REASON_FULL=1`
+records the complete path-scrubbed reason, and the pixel zero-stub class
+breakdown survives the VSH3 shader cache into per-pipeline telemetry.
+
+**ADR-149.** `victory-hle` tests that observe process-wide state (live section
+counts, the physical page map, the share directory override, scheduler lane
+statistics) serialize on one guard, so the crate's suite is deterministic at the
+default thread count.
+
+| Refusal family | Capture | Boot #81 | Boot #82 |
+| --- | ---: | ---: | ---: |
+| unsupported render-attachment format | 3 | 0 | 0 |
+| depth-only `OMSetRenderTargets` | 27 | 0 | 0 |
+| `the pin's submission already retired` | 182 classes | 0 | 0 |
+| mesh PSO without a pixel stage | 6 | 0 | 0 |
+| mesh PSO `index(1)` blend refusal | 59 | 0 | 0 |
+| converter `IRCom` refusal | 1,453 | 0 | 0 |
+| `not one contiguous shared allocation` | 116+ | 17 | 17 |
+| committed title memory, no share backing | 221 | 27 | 27 |
+
+Boot #81 and Boot #82 were clean presenting boots with zero host submission
+refusals, zero D3DMetal modules or fallbacks, zero surviving processes and zero
+crash. Boot #81 presented 4,151 frames with host frame p50/p95/p99
+`0.006/5.07/5.44 ms`; Boot #82, which scripted four key presses, presented 5,063
+frames with `5.759/5.946` p95/p99. Neither boot crossed the title's policy
+prompt, so the deep loading path was not reached: both compiled at most eight
+pipelines. The deep-path counters above therefore say "no refusal of that family
+occurred in the reachable path", not "the family is proven gone under load".
+
+The 2D text extrusion is **not** fixed. Frame 180 is bit-identical to Cycle 36
+(CRC `16236237352620583503`, 326 distinct RGBA values, bounds
+`[2461,2044,3839,2104]`, 39 differing pixels in column 3839). The cycle's
+evidence narrows the cause: the text vertex shader exports no clip distance and
+reads its instance index from `v3`, so the draw is per-instance, and Cycle 36's
+audit covered indices rather than instance records. `C37B-P6-INSTANCE-EXTENTS`
+is registered to audit per-instance data and the draw's instance count.
+
+The full regression passed 84 of 84 steps, including both 120-frame preboot
+runs and the four new Cycle 37 hardware proofs. Top-level harnesses reported
+1,979 passes, zero failures and 21 baseline ignores, with zero `PARTIAL` skips.
