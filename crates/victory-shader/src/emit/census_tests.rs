@@ -11,7 +11,7 @@ use crate::native::{HwStage, NativeProgram, StageIo};
 use crate::{ShaderError, gfx10, io, ir, resource, structure};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-fn program(instr: &[u32]) -> NativeProgram {
+pub(super) fn program(instr: &[u32]) -> NativeProgram {
     let mut words = vec![0x7E02_0285];
     words.extend_from_slice(instr);
     words.extend_from_slice(&[0xF800_1883, 0x0000_0100, 0xBF81_0000]);
@@ -31,7 +31,7 @@ fn program(instr: &[u32]) -> NativeProgram {
     }
 }
 
-fn output_signature() -> Container<'static> {
+pub(super) fn output_signature() -> Container<'static> {
     let el = |name: &str, kind, comp| SigElement {
         name: name.into(),
         index: 0,
@@ -53,7 +53,7 @@ fn output_signature() -> Container<'static> {
 /// are inline constants and registers read as v0: the census measures
 /// whether the pipeline can shape and express the operation, not its
 /// operands.
-fn words(family: &str, op: u16) -> Vec<u32> {
+pub(super) fn words(family: &str, op: u16) -> Vec<u32> {
     let op = u32::from(op);
     match family {
         "SOP2" => vec![0x8000_0000 | op << 23 | 128 | 128 << 8],
@@ -81,7 +81,7 @@ fn words(family: &str, op: u16) -> Vec<u32> {
 
 /// `v_madmk_f32` and its siblings consume the following dword as their
 /// inline constant, and `s_setreg_imm32_b32` the dword after it.
-fn eats_a_literal(name: &str) -> bool {
+pub(super) fn eats_a_literal(name: &str) -> bool {
     matches!(
         name,
         "v_madmk_f32"
@@ -96,7 +96,7 @@ fn eats_a_literal(name: &str) -> bool {
     )
 }
 
-fn families() -> Vec<(&'static str, &'static [(u16, &'static str)])> {
+pub(super) fn families() -> Vec<(&'static str, &'static [(u16, &'static str)])> {
     vec![
         ("SOP2", opcodes::SOP2),
         ("SOPK", opcodes::SOPK),
@@ -121,7 +121,7 @@ fn families() -> Vec<(&'static str, &'static [(u16, &'static str)])> {
 }
 
 /// Translate one program; `Ok` if the pipeline emits a shader.
-fn translate(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+pub(super) fn translate(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;

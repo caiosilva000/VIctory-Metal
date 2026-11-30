@@ -245,6 +245,8 @@
 mod bitcode;
 #[cfg(test)]
 mod census_tests;
+#[cfg(test)]
+mod xbox_helpers_tests;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 mod container;

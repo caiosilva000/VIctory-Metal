@@ -560,6 +560,31 @@ impl CompiledBinary<'_> {
     }
 }
 
+/// Names the console driver-library helpers (`xbox.*`) a module carries.
+///
+/// Microsoft's console toolchain declares a driver-library function for the
+/// few AMD ISA operations DXIL cannot express (`xbox.V_ALIGNBYTE_B32`,
+/// `xbox.global_load_dwordx3_with_cache`) and calls it; Apple's converter links
+/// AIR against no such definition, so the AIR link refuses the module and names
+/// the symbol. Nothing in this workspace writes those names, but a boot must be
+/// able to say which ones a refused module carried: this census is
+/// count-only (no instruction, constant or metadata is decoded) and runs on the
+/// bytes the converter itself is about to receive.
+///
+/// Resolution is the emitter's job — a stage translated from the console ISA
+/// gets the standard lowering there — so this never suppresses the refusal; it
+/// makes the class explicit and countable on both conversion paths.
+fn driver_helpers(dxil: &[u8]) -> Option<String> {
+    let helpers = victory_shader::xbox_helpers::helpers(dxil);
+    let line = victory_shader::xbox_helpers::describe(&helpers)?;
+    tracing::warn!(
+        xbox_helpers = %line,
+        count = helpers.len(),
+        "the module declares console driver-library helpers the AIR link cannot resolve"
+    );
+    Some(line)
+}
+
 fn compile_to_binary<'a>(
     api: &'a Api,
     dxil: &[u8],
@@ -586,9 +611,11 @@ fn compile_to_binary<'a>(
     let input_raw =
         unsafe { (api.from_dxil)(dxil.as_ptr(), dxil.len(), IR_BYTECODE_OWNERSHIP_COPY) };
     if input_raw.is_null() {
-        return Err(MetalError::CompileFailed(
-            "IRObjectCreateFromDXIL returned null".to_string(),
-        ));
+        let mut message = "IRObjectCreateFromDXIL returned null".to_string();
+        if let Some(helpers) = driver_helpers(dxil) {
+            message.push_str(&format!("; console driver-library helpers: {helpers}"));
+        }
+        return Err(MetalError::CompileFailed(message));
     }
     let input = Scoped {
         ptr: input_raw,
@@ -624,6 +651,13 @@ fn compile_to_binary<'a>(
         {
             message.push_str(": ");
             message.push_str(&escape_error_payload(&payload));
+        }
+        // The AIR link resolves the module against a driver library; the one
+        // class this host cannot provide is the console's `xbox.*` helper
+        // surface. Naming it here is the only way a boot can count the class:
+        // the converter's own text is bounded and may have lost the symbol.
+        if let Some(helpers) = driver_helpers(dxil) {
+            message.push_str(&format!("; console driver-library helpers: {helpers}"));
         }
         return Err(MetalError::CompileFailed(message));
     }
@@ -1346,6 +1380,85 @@ pub fn converter_library_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bitstream-shaped buffer whose bytes are the `Char6` characters of
+    /// `name` after a three-character record prelude: the encoding a console
+    /// module's symbol table uses. Enough to pin the census the refusal runs,
+    /// with no console payload anywhere.
+    fn char6_name(name: &str) -> Vec<u8> {
+        const ALPHABET: &[u8; 64] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+        let mut bits: Vec<(u32, usize)> = vec![(1, 6), (2, 6), (3, 6)];
+        for byte in name.bytes() {
+            let code = ALPHABET.iter().position(|&c| c == byte).expect("char6") as u32;
+            bits.push((code, 6));
+        }
+        let total: usize = bits.iter().map(|&(_, width)| width).sum();
+        let mut out = vec![0u8; total.div_ceil(8)];
+        let mut at = 0usize;
+        for (value, width) in bits {
+            for i in 0..width {
+                if (value >> i) & 1 == 1 {
+                    out[(at + i) / 8] |= 1 << ((at + i) % 8);
+                }
+            }
+            at += width;
+        }
+        out
+    }
+
+    /// `char6_name` behind the LLVM bitcode magic, which a `DXIL` part must
+    /// start with.
+    fn module(name: &str) -> Vec<u8> {
+        let mut bitcode = b"BC\xc0\xde".to_vec();
+        bitcode.extend(char6_name(name));
+        bitcode
+    }
+
+    /// A PC-layout `DXBC` container holding one `DXIL` part around `bitcode`.
+    fn container(bitcode: &[u8]) -> Vec<u8> {
+        use victory_shader::FourCC;
+        let padded = bitcode.len().next_multiple_of(4);
+        let mut part = Vec::with_capacity(24 + padded);
+        part.extend_from_slice(&((5u32 << 16) | 0x66).to_le_bytes()); // cs_6_6
+        part.extend_from_slice(&(((24 + padded) / 4) as u32).to_le_bytes());
+        part.extend_from_slice(b"DXIL");
+        part.extend_from_slice(&0x106u32.to_le_bytes());
+        part.extend_from_slice(&16u32.to_le_bytes());
+        part.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+        part.extend_from_slice(bitcode);
+        part.resize(24 + padded, 0);
+        let table = 0x20 + 4;
+        let mut out = Vec::with_capacity(table + 8 + part.len());
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0; 16]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&((table + 8 + part.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(table as u32).to_le_bytes());
+        out.extend_from_slice(&FourCC::DXIL.0);
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        out.extend_from_slice(&part);
+        out
+    }
+
+    /// The choke point names the class it cannot link, from the module bytes it
+    /// was given: that is what makes a boot countable on both conversion paths
+    /// (the in-process converter and the pool worker both call this function).
+    #[test]
+    fn the_driver_helper_census_names_the_class_from_the_modules_bytes() {
+        let named = container(&module("xbox.V_ALIGNBYTE_B32"));
+        let line = driver_helpers(&named).expect("the class is named");
+        // `describe` appends `x<count>` when a name occurs more than once; the
+        // count is an alignment artefact of the census, the name is not.
+        assert!(line.starts_with("xbox.V_ALIGNBYTE_B32"), "{line}");
+        let ordinary = container(&module("dx.op.bufferLoad.i32"));
+        assert!(
+            driver_helpers(&ordinary).is_none(),
+            "an ordinary DXIL module names no helper"
+        );
+    }
 
     #[test]
     fn converter_error_payloads_are_bounded_and_one_line() {
