@@ -3641,9 +3641,18 @@ pub fn stage_program(
 /// The program one stage must register, choosing between the raw console
 /// container and the container translated locally.
 ///
-/// The rule (Cycle 14): a raw container that already carries a real DXIL
-/// module ([`carries_real_dxil`]) is passed through unchanged, so the Win64
-/// D3D12 reference path and the synthetic converter tests keep byte parity.
+/// The rule (Cycle 14, extended in Cycle 42): a raw container that already
+/// carries a real DXIL module ([`carries_real_dxil`]) is passed through
+/// unchanged, so the Win64 D3D12 reference path and the synthetic converter
+/// tests keep byte parity — **unless** that module names a console
+/// driver-library helper (`xbox.*`, [`victory_shader::xbox_helpers::needs_console_isa`]).
+/// Apple's AIR link has no definition for those names, so the module as given
+/// can never convert; when the emitter's translation of the same container is
+/// usable it is selected instead and counted as translated locally. A helper
+/// module with no usable translation keeps the pass-through, so the converter's
+/// own refusal — which names the symbol — is preserved rather than replaced by
+/// a weaker local error.
+///
 /// Otherwise `translated` (the complete `DXBC` container
 /// `victory_shader::emit::translate` produced, normally
 /// [`crate::pipeline::Shader::translated`]'s `host.dxil`) is validated and
@@ -3661,7 +3670,10 @@ pub fn select_stage_program(
     raw: &[u8],
     translated: Option<&[u8]>,
 ) -> Result<StageProgram, PipelineError> {
-    if carries_real_dxil(raw) {
+    let helper_class = victory_shader::xbox_helpers::needs_console_isa(raw);
+    let prefer_translation =
+        helper_class && translated.is_some_and(|bytes| carries_usable_dxil(bytes));
+    if carries_real_dxil(raw) && !prefer_translation {
         let program = stage_program(stage, raw)?;
         // The vertex and pixel facts of the console payload are only in hand
         // here: both are read once, from the bytes the guest handed over.
@@ -7148,6 +7160,62 @@ mod tests {
         let census = census();
         assert_eq!(census.stages_passed_through, 1);
         assert_eq!(census.stages_translated_locally, 0);
+    }
+
+    /// Cycle 42: a raw module that *names a console driver-library helper*
+    /// cannot link in Apple's converter, so the emitter's translation of the
+    /// same container is preferred over byte parity. When no usable translation
+    /// exists the raw module is still selected: the converter's own refusal
+    /// names the symbol and is never replaced by a weaker local error.
+    #[test]
+    fn a_helper_carrying_raw_module_prefers_the_isa_translation() {
+        use victory_shader::FourCC;
+
+        let raw = helper_named_fixture(PipelineStage::Compute);
+        assert!(
+            victory_shader::xbox_helpers::needs_console_isa(&raw),
+            "the fixture carries an xbox.* name"
+        );
+        let translated = dxbc_container(&[(
+            FourCC::DXIL,
+            &dxil_part_with_bitcode(5, 6, 6, &vec![0x7e; 600]),
+        )]);
+
+        reset_census();
+        let program = select_stage_program(PipelineStage::Compute, &raw, Some(&translated))
+            .expect("the translated module is selected");
+        assert_eq!(
+            program.dxil, translated,
+            "the helper-naming module is not sent"
+        );
+        assert_eq!(program.entry, "main");
+        let selected = census();
+        assert_eq!(selected.stages_translated_locally, 1);
+        assert_eq!(selected.stages_passed_through, 0);
+
+        // No translation: pass-through is preserved, so the converter names the
+        // missing symbol instead of the host inventing a reason.
+        reset_census();
+        let program = select_stage_program(PipelineStage::Compute, &raw, None)
+            .expect("a helper module with no translation keeps the raw module");
+        assert_eq!(program.dxil, raw);
+        let after = census();
+        assert_eq!(after.stages_passed_through, 1);
+        assert_eq!(after.stages_translated_locally, 0);
+    }
+
+    /// A container whose DXIL part is a real-sized module (over the pass-through
+    /// floor) that names an `xbox.*` helper: the class the converter cannot
+    /// link. Only the name is synthesized; no console payload is involved.
+    fn helper_named_fixture(stage: PipelineStage) -> Vec<u8> {
+        assert_eq!(stage, PipelineStage::Compute);
+        let mut bitcode = vec![0x42, 0x43, 0xC0, 0xDE];
+        bitcode.resize(REAL_DXIL_BITCODE_FLOOR as usize + 96, 0x11);
+        bitcode.extend_from_slice(b"xbox.BFI");
+        dxbc_container(&[(
+            victory_shader::FourCC::DXIL,
+            &dxil_part_with_bitcode(5, 6, 6, &bitcode),
+        )])
     }
 
     /// A stub with no translation is a named `Translation` refusal: no bytes
