@@ -136,6 +136,27 @@ pub fn compute_dispatch_counts() -> (u64, u64, u64) {
     )
 }
 
+/// `Draw*` calls the producer refused because no graphics (or mesh) pipeline
+/// was bound.
+///
+/// A title PSO the native host refused to register is bound as an explicit
+/// refusal state: the list clears the stage's previous pipeline, so the next
+/// draw cannot silently run with an id the host never registered. This counter
+/// names those draws; it is the draw twin of the compute-dispatch refusal and
+/// is published beside it in the native frame telemetry line.
+static DRAWS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Records one draw the producer refused for want of a graphics/mesh pipeline.
+pub fn note_draw_refused() {
+    DRAWS_REFUSED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Draws the producer refused for want of a graphics/mesh pipeline this
+/// session.
+pub fn draws_refused_count() -> u64 {
+    DRAWS_REFUSED.load(Ordering::Relaxed)
+}
+
 /// Maximum bytes of a host error reason kept in telemetry and logged.
 ///
 /// Matches [`victory_metal::wire::MAX_REPLY_REASON_BYTES`] so the guest never
@@ -1720,7 +1741,8 @@ impl std::fmt::Display for TelemetrySnapshot {
         write!(
             f,
             ", compute_dispatch_attempted={attempted} compute_dispatch_encoded={encoded} \
-             compute_dispatch_refused={refused}"
+             compute_dispatch_refused={refused} draws_refused={}",
+            draws_refused_count()
         )?;
         write!(f, ", {}", self.heaps.fields())?;
         write!(f, "{}", opcode_list(&self.opcodes, "opcodes"))?;

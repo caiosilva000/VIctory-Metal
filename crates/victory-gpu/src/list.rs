@@ -5417,9 +5417,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// answers with (kind 129) is what the producer records for
 /// `SetComputePipeline`, `SetPipeline` or `SetMeshPipeline`.
 ///
-/// A refusal is an explicit HRESULT naming the stage. The underlying reason
-/// (`vertex`, `pixel`, `mesh` or an unsupported stage) is in the log; nothing
-/// is silently skipped and nothing falls back to D3DMetal.
+/// A refusal is a fail-safe state, not a failed creation: the PSO stays a
+/// valid, non-null COM object, the stage's previous host pipeline is cleared so
+/// a following draw or dispatch is refused (and counted) instead of running
+/// with an id the host never registered, and the refusal is counted exactly
+/// once with its class. Nothing is silently skipped and nothing falls back to
+/// D3DMetal.
 #[cfg(windows)]
 fn set_native_pipeline(list: This, pipeline: This) {
     use victory_metal::wire_v3::{
@@ -5428,6 +5431,9 @@ fn set_native_pipeline(list: This, pipeline: This) {
 
     if pipeline.is_null() {
         with_metal(list, |producer| {
+            // `SetPipelineState(NULL)` leaves no stage bound: a following draw
+            // or dispatch must not reuse the previous pipeline.
+            producer.clear_pipeline_state();
             producer.refuse("SetPipelineState(null)", Some(OP_SET_GRAPHICS_PIPELINE))
         });
         return;
@@ -5444,14 +5450,28 @@ fn set_native_pipeline(list: This, pipeline: This) {
                     producer.set_compute_pipeline(pipeline.id)
                 });
             }
-            Err(error) => {
+            Err(refusal) => {
+                // A PSO with no stage is counted as graphics by the census;
+                // only a real compute attempt clears the compute binding.
+                let refused = if refusal.kind() == crate::native_metal::pso::AttemptKind::Compute {
+                    crate::native_metal::producer::RefusedStage::Compute
+                } else {
+                    crate::native_metal::producer::RefusedStage::Graphics
+                };
                 with_metal(list, |producer| {
+                    // Clear the stage first: a dispatch after this bind must be
+                    // refused, never run with the previous (registered) id.
+                    producer.set_pipeline_refused(refused);
                     producer.refuse(
                         "SetPipelineState: the compute PSO could not be registered with the host",
                         Some(OP_SET_COMPUTE_PIPELINE),
                     )
                 });
-                tracing::warn!(error, "native compute pipeline registration refused");
+                tracing::warn!(
+                    error = refusal.reason(),
+                    class = refusal.class().name(),
+                    "native compute pipeline registration refused"
+                );
             }
         }
         return;
@@ -5477,28 +5497,38 @@ fn set_native_pipeline(list: This, pipeline: This) {
                 }
             });
         }
-        Err(error) => {
+        Err(refusal) => {
             tracing::warn!(
                 ?pipeline,
                 stage,
-                %error,
+                error = refusal.reason(),
+                class = refusal.class().name(),
                 "VICTORY_BACKEND=metal: the {stage} PSO could not be registered with the host"
             );
-            crate::native_metal::telemetry::note_registration_failure();
-            // The refusal names the failing stage, not just the family: the
-            // HRESULT the title sees must say which shader blocked it.
-            let operation = if error.contains("Vertex") {
+            // `native_pipeline` already counted this refusal exactly once
+            // (the registrant records its own outcome; the earlier paths
+            // record through the pipeline's `Registration`), so nothing is
+            // counted again here.
+            let operation = if refusal.reason().contains("Vertex") {
                 "SetPipelineState: the vertex stage could not be registered with the host"
-            } else if error.contains("Pixel") {
+            } else if refusal.reason().contains("Pixel") {
                 "SetPipelineState: the pixel stage could not be registered with the host"
-            } else if error.contains("Mesh") {
+            } else if refusal.reason().contains("Mesh") {
                 "SetPipelineState: the mesh stage could not be registered with the host"
             } else if stage == "mesh" {
                 "SetPipelineState: the mesh PSO could not be registered with the host"
             } else {
                 "SetPipelineState: the graphics PSO could not be registered with the host"
             };
-            with_metal(list, |producer| producer.refuse(operation, Some(opcode)));
+            let refused = if stage == "mesh" {
+                crate::native_metal::producer::RefusedStage::Mesh
+            } else {
+                crate::native_metal::producer::RefusedStage::Graphics
+            };
+            with_metal(list, |producer| {
+                producer.set_pipeline_refused(refused);
+                producer.refuse(operation, Some(opcode))
+            });
         }
     }
 }
