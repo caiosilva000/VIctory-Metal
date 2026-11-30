@@ -570,6 +570,11 @@ impl CompiledBinary<'_> {
 /// gets the standard lowering there — so this never suppresses the refusal; it
 /// makes the class explicit and countable on both conversion paths.
 fn driver_helpers(dxil: &[u8]) -> Option<String> {
+    // The option metadata shares the namespace but is not a symbol the link
+    // can miss; only a real helper name makes this the class.
+    if !victory_shader::xbox_helpers::needs_console_isa(dxil) {
+        return None;
+    }
     let helpers = victory_shader::xbox_helpers::helpers(dxil);
     let line = victory_shader::xbox_helpers::describe(&helpers)?;
     tracing::warn!(
@@ -1464,6 +1469,14 @@ mod tests {
         assert!(
             driver_helpers(&ordinary).is_none(),
             "an ordinary DXIL module names no helper"
+        );
+        // The compiler's option metadata shares the namespace; it is not a
+        // symbol the AIR link can miss, so it must not make a refusal look
+        // like this class.
+        let metadata = container(&module("xbox.compiler.options"));
+        assert!(
+            driver_helpers(&metadata).is_none(),
+            "the option metadata is not a driver-library helper"
         );
     }
 

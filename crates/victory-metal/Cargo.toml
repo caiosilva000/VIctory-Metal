@@ -24,5 +24,8 @@ victory-shader = { path = "../victory-shader" }
 workspace = true
 
 [dev-dependencies]
+# Cycle 42 fixture: packs the synthetic console program the way the console
+# container stores it (zlib inside `XBCH` inside `XDAT`).
+miniz_oxide.workspace = true
 # Host-side shader proofs: the mesh/compute unblocking tasks translate real
 # DXIL and then execute it through IRConverter on the ARM64 Metal GPU.

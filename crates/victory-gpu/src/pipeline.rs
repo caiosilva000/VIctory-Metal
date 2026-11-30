@@ -862,8 +862,14 @@ fn native_stages(
         let raw = container_of(shader);
         // A stage whose raw container already carries a real module is passed
         // through; translating it anyway would only change bytes the Win64
-        // reference path expects to stay identical.
-        let translated = if pso::carries_real_dxil(&raw) {
+        // reference path expects to stay identical. The exception is the
+        // console driver-library helper class (`xbox.*` in the raw DXIL): the
+        // AIR link cannot resolve those symbols, so the emitter's translation
+        // of the same container is the only form that can convert. When that
+        // translation is unavailable the selection keeps the raw module and the
+        // converter's own named refusal.
+        let helper_class = victory_shader::xbox_helpers::needs_console_isa(&raw);
+        let translated = if pso::carries_real_dxil(&raw) && !helper_class {
             None
         } else {
             let linked = match shader.stage {
