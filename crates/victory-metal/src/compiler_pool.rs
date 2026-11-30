@@ -109,7 +109,7 @@
 //! stored metallib without starting or waking any worker, a miss fills the
 //! cache after the worker replies.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -458,6 +458,24 @@ pub struct PoolStats {
     /// Legacy failures whose fallback could not run because no usable MSC
     /// executable resolved.
     pub msc_unavailable: u64,
+    /// Disk-cache probes whose `.vce` entry was absent.
+    pub disk_entry_missing: u64,
+    /// Disk-cache probes whose `.vce` entry existed but failed validation.
+    pub disk_entry_invalid: u64,
+    /// Disk-cache probes whose `.vce` entry was stored for another key digest.
+    pub disk_entry_key_mismatch: u64,
+    /// Warm entries whose reflection sidecar was absent (never counted as a
+    /// served ABI).
+    pub disk_reflection_missing: u64,
+    /// Warm entries whose reflection sidecar existed but did not validate
+    /// against the metallib.
+    pub disk_reflection_invalid: u64,
+    /// In-process memo answers that avoided both a disk read and a worker.
+    pub memo_hits: u64,
+    /// Memo probes that had no usable entry and fell through to disk/worker.
+    pub memo_misses: u64,
+    /// Memo entries dropped to stay inside the memo's byte/entry bound.
+    pub memo_evictions: u64,
 }
 
 /// Per-worker lifetime counters and wall-time instrumentation.
@@ -482,6 +500,145 @@ impl WorkerTiming {
     /// Average wall time of jobs after the first, when there is one.
     pub fn subsequent_avg_micros(&self) -> Option<u64> {
         (self.subsequent_jobs > 0).then(|| self.subsequent_job_micros_total / self.subsequent_jobs)
+    }
+}
+
+/// Upper bound on memoized translated shaders (entries).
+///
+/// Cycle 48 measured 15,960 disk-cache hits and 2,232 worker translations in
+/// one boot over a translation working set whose mean entry is 44,475 bytes.
+/// 4,096 entries covers the hot repeat set (the `compile_with_reflection` path
+/// re-registers the same content many times) without pinning an unbounded
+/// process image; the byte bound below is the real limiter for large entries.
+pub const MEMO_MAX_ENTRIES: usize = 4096;
+
+/// Upper bound on memoized bytes (192 MiB).
+///
+/// 4,096 entries at the measured 44,475-byte mean is about 178 MiB, so this
+/// byte bound lets the entry cap bind for typical shaders while still refusing
+/// a working set of unusually large metallibs. Exceeding either bound evicts
+/// the least-recently-used entry.
+pub const MEMO_MAX_BYTES: usize = 192 * 1024 * 1024;
+
+/// Why a disk-cache probe did not serve a translated shader.
+///
+/// [`PoolStats`] counts each variant, so a boot can prove whether misses are
+/// evicted entries, corrupt entries or missing/invalid reflection sidecars
+/// instead of guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheProbeStatus {
+    /// A validated entry (and, for the reflection path, its sidecar) answered.
+    Hit,
+    /// No `.vce` file for the content key.
+    EntryMissing,
+    /// The `.vce` file exists but fails validation.
+    EntryInvalid,
+    /// The `.vce` file belongs to another key digest.
+    EntryKeyMismatch,
+    /// The entry is valid but its reflection sidecar is absent.
+    ReflectionMissing,
+    /// The entry is valid but its reflection sidecar does not match it.
+    ReflectionInvalid,
+}
+
+/// One memoized translation: the metallib and the converter reflection JSON.
+struct MemoEntry {
+    metallib: Vec<u8>,
+    reflection: Vec<u8>,
+    generation: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct MemoInner {
+    entries: HashMap<[u8; 32], MemoEntry>,
+    /// Insertion access order, oldest generation first, for O(log n) eviction.
+    order: BTreeMap<u64, [u8; 32]>,
+    bytes: usize,
+    next_generation: u64,
+}
+
+/// Bounded in-process memo of translated shaders, keyed by the disk cache's
+/// content digest.
+///
+/// A repeat registration inside one boot must not read disk or wake a worker.
+/// The memo is keyed by the same [`crate::macos::cache::TranslationKey`] digest
+/// the `.vce` entry uses, holds `(metallib, reflection)`, and is bounded by
+/// [`MEMO_MAX_ENTRIES`] and [`MEMO_MAX_BYTES`]. It is per-process only: a fresh
+/// boot starts empty and warms from the disk cache.
+struct ShaderMemo {
+    inner: Mutex<MemoInner>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ShaderMemo {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(MemoInner::default()),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    /// Returns a clone of a memoized shader and marks it most-recently-used.
+    fn get(&self, key: &[u8; 32]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let mut inner = self.inner.lock().ok()?;
+        let generation = inner.entries.get(key)?.generation;
+        inner.order.remove(&generation);
+        let next = inner.next_generation;
+        inner.next_generation = inner.next_generation.wrapping_add(1);
+        if let Some(entry) = inner.entries.get_mut(key) {
+            entry.generation = next;
+        }
+        inner.order.insert(next, *key);
+        let entry = inner.entries.get(key)?;
+        Some((entry.metallib.clone(), entry.reflection.clone()))
+    }
+
+    /// Inserts a translated shader, evicting least-recently-used entries to stay
+    /// inside the bounds. Returns the number of entries evicted.
+    fn insert(&self, key: [u8; 32], metallib: &[u8], reflection: &[u8]) -> u64 {
+        let bytes = metallib.len() + reflection.len() + std::mem::size_of::<MemoEntry>();
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        if let Some(old) = inner.entries.remove(&key) {
+            inner.order.remove(&old.generation);
+            inner.bytes = inner.bytes.saturating_sub(old.bytes);
+        }
+        let generation = inner.next_generation;
+        inner.next_generation = inner.next_generation.wrapping_add(1);
+        inner.entries.insert(
+            key,
+            MemoEntry {
+                metallib: metallib.to_vec(),
+                reflection: reflection.to_vec(),
+                generation,
+                bytes,
+            },
+        );
+        inner.order.insert(generation, key);
+        inner.bytes = inner.bytes.saturating_add(bytes);
+        let mut evicted = 0u64;
+        while (inner.bytes > self.max_bytes || inner.entries.len() > self.max_entries)
+            && inner.entries.len() > 1
+        {
+            let Some((&generation, &victim)) = inner.order.iter().next() else {
+                break;
+            };
+            inner.order.remove(&generation);
+            if let Some(entry) = inner.entries.remove(&victim) {
+                inner.bytes = inner.bytes.saturating_sub(entry.bytes);
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        evicted
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.lock().map(|inner| inner.entries.len()).unwrap_or(0)
     }
 }
 
@@ -709,6 +866,29 @@ struct AtomicStats {
     msc_translations: AtomicU64,
     msc_failures: AtomicU64,
     msc_unavailable: AtomicU64,
+    disk_entry_missing: AtomicU64,
+    disk_entry_invalid: AtomicU64,
+    disk_entry_key_mismatch: AtomicU64,
+    disk_reflection_missing: AtomicU64,
+    disk_reflection_invalid: AtomicU64,
+    memo_hits: AtomicU64,
+    memo_misses: AtomicU64,
+    memo_evictions: AtomicU64,
+}
+
+impl AtomicStats {
+    /// Counts a disk-cache probe outcome, except a hit (the caller counts hits).
+    fn record_cache_probe(&self, status: CacheProbeStatus) {
+        let counter = match status {
+            CacheProbeStatus::Hit => return,
+            CacheProbeStatus::EntryMissing => &self.disk_entry_missing,
+            CacheProbeStatus::EntryInvalid => &self.disk_entry_invalid,
+            CacheProbeStatus::EntryKeyMismatch => &self.disk_entry_key_mismatch,
+            CacheProbeStatus::ReflectionMissing => &self.disk_reflection_missing,
+            CacheProbeStatus::ReflectionInvalid => &self.disk_reflection_invalid,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// How this pool can reach the Metal Shader Converter fallback.
@@ -769,6 +949,8 @@ pub struct CompilerPool {
     /// Last job's path and bounded failure reasons, for telemetry.
     last_translation: Arc<Mutex<Option<TranslationReport>>>,
     cache: Option<cache_bridge::Slot>,
+    /// In-process memo of translated shaders, keyed by the disk cache digest.
+    memo: ShaderMemo,
     slots: Vec<Arc<WorkerSlot>>,
     senders: Vec<SyncSender<JobFrame>>,
     handles: Vec<JoinHandle<()>>,
@@ -892,6 +1074,7 @@ impl CompilerPool {
             msc,
             last_translation: Arc::new(Mutex::new(None)),
             cache,
+            memo: ShaderMemo::new(MEMO_MAX_ENTRIES, MEMO_MAX_BYTES),
             slots,
             senders,
             handles,
@@ -1031,6 +1214,14 @@ impl CompilerPool {
             msc_translations: load(&self.stats.msc_translations),
             msc_failures: load(&self.stats.msc_failures),
             msc_unavailable: load(&self.stats.msc_unavailable),
+            disk_entry_missing: load(&self.stats.disk_entry_missing),
+            disk_entry_invalid: load(&self.stats.disk_entry_invalid),
+            disk_entry_key_mismatch: load(&self.stats.disk_entry_key_mismatch),
+            disk_reflection_missing: load(&self.stats.disk_reflection_missing),
+            disk_reflection_invalid: load(&self.stats.disk_reflection_invalid),
+            memo_hits: load(&self.stats.memo_hits),
+            memo_misses: load(&self.stats.memo_misses),
+            memo_evictions: load(&self.stats.memo_evictions),
         }
     }
 
@@ -1126,16 +1317,40 @@ impl CompilerPool {
                 );
                 cache_bridge::Slot::key(job, &self.config.converter_version)
             });
+        let memo_key = cache_key.as_ref().map(cache_bridge::Key::digest);
+
+        // In-process memo before any disk or worker work: a repeated
+        // registration of the same content must not touch either.
+        if let Some(key) = memo_key {
+            if let Some((metallib, reflection)) = self.memo.get(&key) {
+                self.stats.memo_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.completed.fetch_add(1, Ordering::Relaxed);
+                return Ok(CompiledShader {
+                    metallib,
+                    reflection,
+                    translation: TranslationPath::Cache,
+                });
+            }
+            self.stats.memo_misses.fetch_add(1, Ordering::Relaxed);
+        }
+
         if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
-            let hit = {
+            let (hit, status) = {
                 let _cache = crate::pipeline_timing::Scope::new(
                     crate::pipeline_timing::Bucket::TranslateCache,
                 );
-                cache.get_with_reflection(key)
+                cache.get_with_reflection_status(key)
             };
+            self.stats.record_cache_probe(status);
             if let Some((metallib, reflection)) = hit {
                 self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.completed.fetch_add(1, Ordering::Relaxed);
+                if let Some(key) = memo_key {
+                    self.stats
+                        .memo_evictions
+                        .fetch_add(self.memo.insert(key, &metallib, &reflection), Ordering::Relaxed);
+                }
                 return Ok(CompiledShader {
                     metallib,
                     reflection,
@@ -1179,6 +1394,12 @@ impl CompilerPool {
         if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
             cache.put(key, job, &reply.metallib, &self.config.converter_version);
             cache.put_reflection(key, &reply.metallib, &reflection);
+        }
+        if let Some(key) = memo_key {
+            self.stats.memo_evictions.fetch_add(
+                self.memo.insert(key, &reply.metallib, &reflection),
+                Ordering::Relaxed,
+            );
         }
         self.stats.completed.fetch_add(1, Ordering::Relaxed);
         Ok(CompiledShader {
@@ -1415,10 +1636,39 @@ impl CompilerPool {
         }
         best
     }
+
+    /// Emits one bounded cache-diagnostic line at shutdown, when any job ran.
+    ///
+    /// Cycle 48 needs the read-path counters to name *why* a warm boot missed.
+    /// The host's JSON telemetry lives in `victory_metal_host.rs` (outside this
+    /// task's write scope); this single structured line puts the same numbers in
+    /// the boot log without a per-call log. Field names are stable so the next
+    /// boot can be compared field by field.
+    fn log_cache_diagnostics(&self) {
+        let stats = self.stats();
+        if stats.jobs == 0 {
+            return;
+        }
+        tracing::info!(
+            pool_jobs = stats.jobs,
+            pool_cache_hits = stats.cache_hits,
+            pool_cache_misses = stats.cache_misses,
+            memo_hits = stats.memo_hits,
+            memo_misses = stats.memo_misses,
+            memo_evictions = stats.memo_evictions,
+            disk_entry_missing = stats.disk_entry_missing,
+            disk_entry_invalid = stats.disk_entry_invalid,
+            disk_entry_key_mismatch = stats.disk_entry_key_mismatch,
+            disk_reflection_missing = stats.disk_reflection_missing,
+            disk_reflection_invalid = stats.disk_reflection_invalid,
+            "shader pool cache diagnostics"
+        );
+    }
 }
 
 impl Drop for CompilerPool {
     fn drop(&mut self) {
+        self.log_cache_diagnostics();
         // Closing the queues ends every dispatcher loop.
         self.senders.clear();
         // Kill any live child so a blocked read cannot outlive the pool.
@@ -2419,13 +2669,16 @@ mod cache_bridge {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::CompileJob;
+    use super::{CacheProbeStatus, CompileJob};
     use crate::macos::cache::{
-        Cached, DiskCache, ReflectionPayload, TranslationKey, TranslationOptions,
+        Cached, DiskCache, ReadStatus, ReflectionPayload, TranslationKey, TranslationOptions,
+        DEFAULT_MAX_TOTAL_BYTES, REFLECTION_SIDECAR_SUFFIX,
     };
 
-    /// Suffix of the reflection JSON stored next to the `.vce` entry.
-    const REFLECTION_SIDECAR_SUFFIX: &str = ".reflection.json";
+    /// Environment override for the disk-cache size bound, in bytes.
+    const CACHE_BYTES_ENV: &str = "VICTORY_METAL_METALLIB_CACHE_BYTES";
+    /// Environment override for the disk-cache size bound, in MiB.
+    const CACHE_MIB_ENV: &str = "VICTORY_METAL_METALLIB_CACHE_MIB";
 
     static REFLECTION_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -2435,9 +2688,39 @@ mod cache_bridge {
     /// Cache key for one job.
     pub(super) struct Key(TranslationKey);
 
+    impl Key {
+        /// Digest used for the `.vce` file name and the in-process memo key.
+        pub(super) fn digest(&self) -> [u8; 32] {
+            self.0.digest()
+        }
+    }
+
+    /// Disk-cache bound from the host environment, defaulting to the cache
+    /// module's `DEFAULT_MAX_TOTAL_BYTES`.
+    ///
+    /// Cycle 48 proved the 256 MiB default too small for the measured working
+    /// set (a fixed ~2,200 entries re-translated every boot); the default is now
+    /// 1 GiB and a host can raise it without a rebuild.
+    fn max_total_bytes_from_env() -> u64 {
+        for (name, scale) in [(CACHE_BYTES_ENV, 1u64), (CACHE_MIB_ENV, 1024 * 1024)] {
+            let Some(raw) = std::env::var_os(name) else {
+                continue;
+            };
+            let Some(text) = raw.to_str() else {
+                continue;
+            };
+            if let Ok(value) = text.trim().parse::<u64>() {
+                if value > 0 {
+                    return value.saturating_mul(scale);
+                }
+            }
+        }
+        DEFAULT_MAX_TOTAL_BYTES
+    }
+
     impl Slot {
         pub(super) fn open(dir: &Path) -> Option<Self> {
-            match DiskCache::open(dir) {
+            match DiskCache::with_max_total_bytes(dir, max_total_bytes_from_env()) {
                 Ok(cache) => Some(Self(cache)),
                 Err(err) => {
                     tracing::warn!(
@@ -2471,14 +2754,34 @@ mod cache_bridge {
             self.0.get(&key.0).map(|cached| cached.metallib)
         }
 
-        /// Reads a warm entry that has both the metallib and its reflection.
+        /// Reads a warm entry that has both the metallib and its reflection and
+        /// names why it failed when it did not.
         ///
         /// The reflection sidecar is checksummed together with the metallib
-        /// digest. A missing, corrupt or mismatched sidecar is a cache miss.
-        pub(super) fn get_with_reflection(&self, key: &Key) -> Option<(Vec<u8>, Vec<u8>)> {
-            let cached = self.0.get(&key.0)?;
-            let reflection = self.get_reflection(key, &cached.metallib)?;
-            Some((cached.metallib, reflection))
+        /// digest. A missing, corrupt or mismatched sidecar is a cache miss and
+        /// is reported separately from an evicted entry.
+        pub(super) fn get_with_reflection_status(
+            &self,
+            key: &Key,
+        ) -> (Option<(Vec<u8>, Vec<u8>)>, CacheProbeStatus) {
+            let (cached, status) = self.0.probe(&key.0);
+            let Some(cached) = cached else {
+                let mapped = match status {
+                    ReadStatus::EntryMissing => CacheProbeStatus::EntryMissing,
+                    ReadStatus::EntryKeyMismatch => CacheProbeStatus::EntryKeyMismatch,
+                    ReadStatus::EntryInvalid | ReadStatus::Hit => CacheProbeStatus::EntryInvalid,
+                };
+                return (None, mapped);
+            };
+            let (reflection, reflection_status) =
+                self.get_reflection_status(key, &cached.metallib);
+            match reflection {
+                Some(reflection) => (
+                    Some((cached.metallib, reflection)),
+                    reflection_status,
+                ),
+                None => (None, reflection_status),
+            }
         }
 
         fn reflection_path(&self, key: &Key) -> PathBuf {
@@ -2489,17 +2792,32 @@ mod cache_bridge {
             ))
         }
 
-        fn get_reflection(&self, key: &Key, metallib: &[u8]) -> Option<Vec<u8>> {
+        fn get_reflection_status(
+            &self,
+            key: &Key,
+            metallib: &[u8],
+        ) -> (Option<Vec<u8>>, CacheProbeStatus) {
             use std::io::Read;
+            let Ok(file) = std::fs::File::open(self.reflection_path(key)) else {
+                return (None, CacheProbeStatus::ReflectionMissing);
+            };
             let mut bytes = Vec::new();
-            std::fs::File::open(self.reflection_path(key)).ok()?
+            if file
                 .take(super::MAX_REFLECTION_OUTPUT_BYTES as u64 + 33)
-                .read_to_end(&mut bytes).ok()?;
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return (None, CacheProbeStatus::ReflectionInvalid);
+            }
             if bytes.len() <= 32 || bytes.len() > super::MAX_REFLECTION_OUTPUT_BYTES + 32 {
-                return None;
+                return (None, CacheProbeStatus::ReflectionInvalid);
             }
             let (digest, json) = bytes.split_at(32);
-            (digest == Self::reflection_digest(metallib, json).as_bytes()).then(|| json.to_vec())
+            if digest == Self::reflection_digest(metallib, json).as_bytes() {
+                (Some(json.to_vec()), CacheProbeStatus::Hit)
+            } else {
+                (None, CacheProbeStatus::ReflectionInvalid)
+            }
         }
 
         fn reflection_digest(metallib: &[u8], reflection: &[u8]) -> blake3::Hash {
@@ -2559,13 +2877,20 @@ mod cache_bridge {
 mod cache_bridge {
     use std::path::Path;
 
-    use super::CompileJob;
+    use super::{CacheProbeStatus, CompileJob};
 
     /// Non-macOS builds have no DXIL disk cache; the pool stays worker-only.
     pub(super) struct Slot;
 
     /// Placeholder key for the disabled cache.
     pub(super) struct Key;
+
+    impl Key {
+        /// No disk digest on a target without the cache.
+        pub(super) fn digest(&self) -> [u8; 32] {
+            [0u8; 32]
+        }
+    }
 
     impl Slot {
         pub(super) fn open(_dir: &Path) -> Option<Self> {
@@ -2584,8 +2909,11 @@ mod cache_bridge {
             None
         }
 
-        pub(super) fn get_with_reflection(&self, _key: &Key) -> Option<(Vec<u8>, Vec<u8>)> {
-            None
+        pub(super) fn get_with_reflection_status(
+            &self,
+            _key: &Key,
+        ) -> (Option<(Vec<u8>, Vec<u8>)>, CacheProbeStatus) {
+            (None, CacheProbeStatus::EntryMissing)
         }
 
         pub(super) fn put_reflection(&self, _key: &Key, _metallib: &[u8], _reflection: &[u8]) {}
@@ -2608,6 +2936,31 @@ mod tests {
     #[test]
     fn workers_are_driven_in_persistent_stdio_mode() {
         assert!(pool_stdio_enabled());
+    }
+
+    #[test]
+    fn memo_evicts_the_least_recently_used_entry_to_its_bound() {
+        let memo = ShaderMemo::new(2, usize::MAX);
+        assert_eq!(memo.insert([1; 32], b"metallib-1", b"reflection-1"), 0);
+        assert_eq!(memo.insert([2; 32], b"metallib-2", b"reflection-2"), 0);
+        assert_eq!(memo.len(), 2);
+        // Use key 1 so key 2 becomes the least-recently-used entry.
+        assert!(memo.get(&[1; 32]).is_some());
+        assert_eq!(memo.insert([3; 32], b"metallib-3", b"reflection-3"), 1);
+        assert_eq!(memo.len(), 2);
+        assert!(memo.get(&[2; 32]).is_none(), "LRU entry must be evicted");
+        assert!(memo.get(&[1; 32]).is_some());
+        assert!(memo.get(&[3; 32]).is_some());
+    }
+
+    #[test]
+    fn memo_respects_its_byte_bound_but_keeps_one_entry() {
+        let memo = ShaderMemo::new(1024, 8);
+        assert_eq!(memo.insert([9; 32], b"0123456789", b""), 0);
+        assert!(
+            memo.get(&[9; 32]).is_some(),
+            "a single oversized entry must survive rather than empty the memo"
+        );
     }
 
     #[test]
@@ -3379,7 +3732,7 @@ cp "$input" "$out"
             assert_eq!(pool.stats().cache_misses, 1);
             drop(pool);
 
-            let warm = CompilerPool::new(cfg, None);
+            let warm = CompilerPool::new(cfg.clone(), None);
             let actual = warm.compile_with_reflection(&job).unwrap();
             assert_eq!(actual.metallib, expected.metallib);
             assert_eq!(actual.reflection, expected.reflection);
@@ -3392,8 +3745,110 @@ cp "$input" "$out"
             let mut bytes = std::fs::read(reflection).unwrap();
             *bytes.last_mut().unwrap() ^= 1;
             std::fs::write(reflection, bytes).unwrap();
-            assert!(warm.compile_with_reflection(&job).is_err());
-            assert_eq!(warm.stats().cache_misses, 1);
+
+            // A fresh process (empty in-process memo) must re-read disk and see
+            // the corrupt sidecar instead of trusting the previous read.
+            let cold = CompilerPool::new(cfg, None);
+            assert!(cold.compile_with_reflection(&job).is_err());
+            assert_eq!(cold.stats().cache_misses, 1);
+            assert_eq!(cold.stats().disk_reflection_invalid, 1);
+        }
+
+        #[test]
+        fn repeat_registration_is_served_from_the_in_process_memo() {
+            let dir = Scratch::new("memo");
+            let worker = legacy_worker(dir.path());
+            let mut cfg = config(dir.path());
+            cfg.cache_dir = Some(dir.path().join("cache"));
+            let pool = CompilerPool::new(cfg, Some(worker));
+            let job = job(1, "legacy", b"memo-fixture");
+            let first = pool
+                .compile_with_reflection(&job)
+                .expect("cold translation");
+            assert_eq!(pool.stats().cache_misses, 1);
+            assert_eq!(pool.stats().worker_jobs, 1);
+
+            // Remove every on-disk artifact: a repeat must be answered by the
+            // memo, not by a disk read, and must not dispatch a worker.
+            for entry in std::fs::read_dir(pool.cache_dir().unwrap()).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+
+            let iterations = 1000u32;
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                let second = pool
+                    .compile_with_reflection(&job)
+                    .expect("memo-served translation");
+                assert_eq!(second.metallib, first.metallib);
+                assert_eq!(second.reflection, first.reflection);
+                assert_eq!(second.translation, TranslationPath::Cache);
+            }
+            let elapsed = start.elapsed();
+            let per_hit = elapsed.as_secs_f64() * 1e6 / f64::from(iterations);
+            println!("memo hit latency: {iterations} hits in {elapsed:?} ({per_hit:.2} us/hit)");
+            assert!(
+                per_hit < 50.0,
+                "a memo hit must stay under 50 us, measured {per_hit:.2} us"
+            );
+
+            let stats = pool.stats();
+            assert_eq!(stats.worker_jobs, 1, "only the cold call ran a worker");
+            assert_eq!(stats.memo_hits, u64::from(iterations));
+            assert_eq!(stats.cache_hits, u64::from(iterations));
+            assert_eq!(stats.memo_misses, 1);
+        }
+
+        #[test]
+        fn cache_miss_diagnostics_name_the_missing_layer() {
+            let dir = Scratch::new("cache-diagnostics");
+            let worker = legacy_worker(dir.path());
+            let mut cfg = config(dir.path());
+            cfg.cache_dir = Some(dir.path().join("cache"));
+            let job = job(1, "legacy", b"diagnostics-fixture");
+
+            let cold = CompilerPool::new(cfg.clone(), Some(worker.clone()));
+            cold.compile_with_reflection(&job).expect("cold translation");
+            drop(cold);
+
+            let cache_dir = cfg.cache_dir.clone().expect("cache dir");
+            let files: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+                .expect("read cache dir")
+                .map(|entry| entry.expect("entry").path())
+                .collect();
+            let sidecar = files
+                .iter()
+                .find(|path| path.to_string_lossy().ends_with(".reflection.json"))
+                .expect("reflection sidecar")
+                .clone();
+            std::fs::remove_file(&sidecar).expect("remove sidecar");
+
+            // A valid entry with no sidecar is a reflection miss, and the worker
+            // refills the sidecar.
+            let refill = CompilerPool::new(cfg.clone(), Some(worker.clone()));
+            refill
+                .compile_with_reflection(&job)
+                .expect("worker refills the sidecar");
+            let stats = refill.stats();
+            assert_eq!(stats.disk_reflection_missing, 1);
+            assert_eq!(stats.cache_misses, 1);
+            drop(refill);
+
+            // Remove the entry itself: the next fresh process sees a missing
+            // entry, not a reflection problem.
+            for entry in std::fs::read_dir(&cache_dir).expect("read cache dir") {
+                let path = entry.expect("entry").path();
+                if path.to_string_lossy().ends_with(".vce") {
+                    std::fs::remove_file(&path).expect("remove entry");
+                }
+            }
+            let fresh = CompilerPool::new(cfg, Some(worker));
+            fresh
+                .compile_with_reflection(&job)
+                .expect("worker refills the entry");
+            let stats = fresh.stats();
+            assert_eq!(stats.disk_entry_missing, 1);
+            assert_eq!(stats.cache_misses, 1);
         }
 
         #[test]
