@@ -4735,3 +4735,71 @@ Cycle 42's first rendering task.
 `PARTIAL` skips, including the new recast/view-relabel proof (twice, once under Metal API
 Validation), the mesh threadgroup proof (twice), the helper roundtrip, the sequence-integrity
 protocol test and the root-view range proof, plus both pre-boot gate runs.
+
+## Cycle 42 — The helper class named and closed, a fail-safe object that was not the fault, and ten host refusals down to three
+
+Cycle 42 attacked the two things Cycle 41 left open: the unnamed 3,434-refusal converter class, and
+the belief that the `+0x23cf683` write-to-0 was the title dereferencing a refused (null) pipeline
+object.
+
+**The fault was not a null object.** All four creation slots (`CreateGraphicsPipelineState`,
+`CreateComputePipelineState`, its console variant and the stream form) already built a `Pipeline` on
+every path, so `S_OK` with a null object was impossible; Boot #101 logged zero unknown-interface and
+zero missing-method calls. The fail-safe state is added anyway: a refused PSO carries
+`Refused { reason, class }`, `SetPipelineState` refuses it by name without naming an unregistered
+host id, and `Dispatch`/`Draw` on it increment `compute_dispatch_refused`/`draws_refused`. Refusal
+accounting was corrected where it doubled and where a root-layout-witness failure went uncounted.
+Live this changed nothing at the fault: Boots #102b and #103b still fault at `+0x23cf683` at about
+frame 2,330 with the object non-null throughout. The remaining leads are title-side — a ready flag
+written through the title's own per-PSO slot for a PSO whose registration was refused (H1), or the
+zero 32-byte inline packet at `PSO+0x10` executed instead of copied (H2).
+
+**The class, finally named.** Cycle 41's conclusion that the helper class "was not ours" rested on a
+literal `xbox.` scan of the source and a census of *emitted* modules; both were blind to the module
+actually being converted. Unmasking the retained converter payload — paths stripped before the
+200-character bound, the whole 4 KiB text behind `VICTORY_CONVERTER_REASON_FULL` — named it on the
+first boot: `IRCompilerAllocCompileAndLink failed (IRError code 13): Error linking metallib:
+Undefined symbol(s) for architecture 'air64': 'xbox.BFI', referenced from: main`. The DXIL handed to
+the converter declares and calls console driver-library helpers; the console driver defines them and
+Apple's converter has none. 32 distinct names across the 26 captured modules, led by `BFI`,
+`global_load_dword_with_cache`, `LaneSwizzle.i32`, `V_PK_MAX_F16`, `Med3_U32`, `Med3_F32`,
+`s_load_dword_with_cache`, `global_store_dwordx3_with_cache`, `global_atomic_add`,
+`TypedLoad.i32`, `Min3_F32` and `Ballot64`.
+
+**The fix is a selection, not a rewriter.** Every captured container also carries the console GFX10
+program (`XDAT`), and the emitter already lowers that program to standard DXIL that names no helper.
+`select_stage_program` now prefers the emitter's translation for exactly this class
+(`xbox_helpers::needs_console_isa`, which excludes the `xbox.compiler.options` metadata key), and
+only when a usable translation exists: every other real-DXIL module keeps byte-parity pass-through,
+and a helper module with no translation still reaches the converter, which names the symbol.
+Measured with the real converter: raw modules **0/26** converted; the same containers through the
+ISA path **26/26** converted with non-empty metallibs.
+
+**The host refusals.** Boot #101 answered 10 (`missing-pipeline` 4, `registration` 4,
+`invalid-argument` 1, `unknown-handle` 1). The four `registration` refusals were translated heap
+slices arriving before the pipeline that declares them; they are deferred until the pipeline
+selection and applied then. The copy and unknown-handle classes are validated before encoding (an
+unregistered handle, a box past the source), and the colour class is served by opening a linear
+attachment as the pipeline's sRGB/linear twin when the wire carries no view format — a genuinely
+unservable shape (a non-twin format) still refuses by name. Boot #103b answered **3**
+(`invalid-argument` 1, `missing-pipeline` 2).
+
+**Two lifetime defects the boots exposed.** The first Boot #102 segfaulted at teardown: `prepare_v3`
+owned the twin-view map and dropped it before the caller encoded prepared segments that hold raw
+`MTLTexture` pointers. The map is returned and held across encoding (ADR-168); Boot #102b then
+exited 0 and wrote telemetry. A second, intermittent crash remains open: one run in four died in
+`sync_residency → add_texture_raw → objc_msgSend` with an invalid isa, a Metal object lifetime bug
+no test reproduces yet. It is recorded as an open risk, not claimed fixed.
+
+**Boots.** #102b: 2,329 frames, `0.006/6.351/6.966 ms`, 5 host refusals. #102c/#102d: the class
+named, then 26 refused modules captured with their symbol lists through an opt-in dump outside the
+repository (bounded, deduplicated, never committed). #103b: **2,330** frames,
+`0.006/6.35/7.006 ms`, **681** host translations, **347** compute pipelines, 74 refused dispatches,
+**3** host refusals, **zero** `Undefined symbol` lines and **zero** `compute stage translation
+failed` lines (3,460 in Boot #101), zero D3DMetal, and a full-frame probe at frame 1800 with 4,433
+unique RGBA values spread across the whole frame.
+
+**Verification.** Regression at the integrated head: 135 steps, **0 failures**, 0 `PARTIAL` skips,
+including the new fail-safe PSO unit suite, the nine-case host-refusal hardware suite under Metal
+API Validation, the unmasked-converter roundtrip, the helper-class conversion harness, both boot
+runners' hygiene checks, and both pre-boot gate runs (`--runs 2`, PASS).
