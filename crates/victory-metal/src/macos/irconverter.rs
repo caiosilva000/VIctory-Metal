@@ -244,35 +244,43 @@ struct Api {
 /// A bounded, single-line view of an `IRError` payload.
 ///
 /// The payload names the converter's refusal class; control characters and
-/// runs of spaces would break a `key=value` log line, so they collapse. At
-/// most 512 characters are kept so one error stays finite.
+/// runs of spaces would break a `key=value` log line, so they collapse.
+///
+/// **Order matters**: absolute paths are scrubbed *before* the bound. The
+/// payload frequently starts with the converter's temp `.dxil` path, so a
+/// 512-character cut applied first would spend the whole budget on that path
+/// (and the pool would then redact it to `<path>`, leaving nothing) and the
+/// class behind it — `UnsupportedInstruction: …`, `Wave size is not
+/// supported. Must be 32.` — would be lost. Scrubbing first makes the path six
+/// characters, so the class survives. The bound itself lands on a word
+/// boundary so a class word is never cut in half.
 fn escape_error_payload(payload: &str) -> String {
     const MAX_CHARS: usize = 512;
-    let mut out = String::with_capacity(payload.len().min(MAX_CHARS));
+    let mut collapsed = String::with_capacity(payload.len().min(MAX_CHARS));
     let mut last_space = false;
-    let mut truncated = false;
-    for (n, ch) in payload.chars().enumerate() {
-        if n == MAX_CHARS {
-            truncated = true;
-            break;
-        }
+    for ch in payload.chars() {
         let mapped = if ch.is_control() { ' ' } else { ch };
         if mapped == ' ' {
-            if !last_space && !out.is_empty() {
-                out.push(' ');
+            if !last_space && !collapsed.is_empty() {
+                collapsed.push(' ');
             }
             last_space = true;
         } else {
-            out.push(mapped);
+            collapsed.push(mapped);
             last_space = false;
         }
     }
-    let out = out.trim_end();
-    if truncated {
-        format!("{out}…")
-    } else {
-        out.to_string()
+    // Path scrubbing first: the class after a long path must survive the cut.
+    let scrubbed = crate::compiler_pool::redact_absolute_paths(collapsed.trim_end());
+    if scrubbed.chars().count() <= MAX_CHARS {
+        return scrubbed;
     }
+    let mut out: String = scrubbed.chars().take(MAX_CHARS).collect();
+    if let Some(space) = out.rfind(' ') {
+        out.truncate(space);
+    }
+    out.push('…');
+    out
 }
 
 unsafe fn load_sym_opt<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
@@ -1353,6 +1361,64 @@ mod tests {
         let bounded = escape_error_payload(&long);
         assert!(bounded.chars().count() <= 513, "{}", bounded.chars().count());
         assert!(bounded.ends_with('…'));
+    }
+
+    /// A payload that begins with the converter's temp path must lose the path,
+    /// never the class after it.
+    ///
+    /// Apple's `IRError` payload names the `.dxil` file it failed on:
+    /// `<path> compilation failed: <class>`. Bounding *before* scrubbing spent
+    /// all 512 characters on the path and the class was cut; the pool then
+    /// redacted the path to `<path>`, so the boot saw nothing but a path.
+    #[test]
+    fn a_payload_class_survives_a_leading_absolute_path() {
+        let path = format!("/var/folders/{}", "c".repeat(700));
+        let payload = format!(
+            "{path}/entry.dxil compilation failed: IRCompilerAllocCompileAndLink \
+             failed (IRError code 6): Wave size is not supported. Must be 32."
+        );
+        let escaped = escape_error_payload(&payload);
+        assert!(
+            escaped.starts_with("<path>"),
+            "the path must be scrubbed, not kept: {escaped}"
+        );
+        assert!(
+            !escaped.contains("/var/folders"),
+            "the absolute path must not survive: {escaped}"
+        );
+        assert!(
+            escaped.contains("IRError code 6"),
+            "the numeric class must survive the bound: {escaped}"
+        );
+        assert!(
+            escaped.contains("Wave size is not supported. Must be 32."),
+            "the class must survive the bound: {escaped}"
+        );
+        assert!(
+            escaped.chars().count() <= 513,
+            "{} characters exceeds the payload bound: {escaped}",
+            escaped.chars().count()
+        );
+    }
+
+    /// The bound never splits a word: an over-long payload is cut at a space.
+    #[test]
+    fn an_over_long_payload_is_cut_on_a_word_boundary() {
+        let payload = std::iter::repeat_n("word", 300)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let escaped = escape_error_payload(&payload);
+        assert!(escaped.ends_with('…'), "{escaped}");
+        let body = escaped.trim_end_matches('…');
+        assert!(
+            body.ends_with("word") && body.split(' ').all(|word| word == "word"),
+            "the cut must not leave a partial word: {body:?}"
+        );
+        assert!(
+            escaped.chars().count() <= 512,
+            "{}",
+            escaped.chars().count()
+        );
     }
 
     #[test]

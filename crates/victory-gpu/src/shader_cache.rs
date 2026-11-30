@@ -1338,4 +1338,71 @@ mod tests {
         );
         assert_eq!(options.host_wave32, host_wave32());
     }
+
+    /// Cycle 40: a pre-Cycle-37 entry can never be served.
+    ///
+    /// Cycle 37 changed what a wave64 compute program emits (32-lane halves
+    /// first, `WaveSize(64)` only where a cross-half read needs it). The
+    /// emitted DXIL is part of the cached [`TranslatedShader`], so an entry
+    /// written before that change would hand the host DXIL the converter no
+    /// longer produces. Three independent key parts already prevent it, and
+    /// this test pins all three:
+    ///
+    /// * `victory_shader::SOURCE_HASH` covers every file under
+    ///   `crates/victory-shader/src` (including `emit/halves.rs`), so the
+    ///   translator identity — and with it the folder [`use_shader_cache`]
+    ///   reads — changes when the emitter changes;
+    /// * [`ENCODING`] is this file, and
+    /// * the host wave width is a key bit.
+    ///
+    /// No key-version bump is therefore needed for the Cycle 37 lowering; the
+    /// `version()` bump (4) belongs to the C37 *payload* shape.
+    #[test]
+    fn a_pre_cycle_37_entry_cannot_be_served() {
+        // The folder is `blake3(key)[..16]`; a different translator identity
+        // is a different folder, so an old entry is never even opened.
+        let folder = |translator: &str| {
+            blake3::Hash::from(key(
+                translator,
+                ENCODING,
+                victory_shader::emit::loop_limit(),
+                host_wave32(),
+            ))
+            .to_hex()
+            .to_string()[..16]
+                .to_string()
+        };
+        assert_ne!(
+            folder(victory_shader::SOURCE_HASH),
+            folder("pre-cycle-37-emitter"),
+            "a translator-source change must move the cache folder"
+        );
+        assert_eq!(
+            folder(victory_shader::SOURCE_HASH),
+            blake3::Hash::from(*build()).to_hex().to_string()[..16],
+            "use_shader_cache reads the folder build() names"
+        );
+        // The build script hashes every file under the emitter's source tree,
+        // so `emit/halves.rs` is part of SOURCE_HASH.
+        let build_rs = include_str!("../../victory-shader/build.rs");
+        assert!(
+            build_rs.contains(r#"sources(&dir.join("src"), &mut files)"#),
+            "SOURCE_HASH must walk the translator's sources recursively"
+        );
+        assert!(
+            build_rs.contains(r#"rerun-if-changed=src"#),
+            "a source edit must rerun the hash"
+        );
+        // The payload version is the C37 record shape, not the lowering.
+        assert_eq!(
+            Translate {
+                translate: |_: &[u8]| Err("unused".to_string()),
+                ran: AtomicBool::new(false),
+                made: Mutex::new(None),
+            }
+            .version(),
+            4,
+            "payload version 4 is the C37 record; a shape change bumps it"
+        );
+    }
 }

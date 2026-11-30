@@ -1555,7 +1555,12 @@ fn escape_worker_stderr(raw: &[u8], truncated: bool) -> String {
 }
 
 /// Replaces every absolute path token with [`REDACTED_PATH`].
-fn redact_absolute_paths(text: &str) -> String {
+///
+/// Shared with the converter payload scrubber (`macos::irconverter`) so the
+/// payload is path-scrubbed *before* it is bounded: a payload that begins with
+/// a long converter temp path must never spend its character budget on that
+/// path and lose the class that follows it.
+pub(crate) fn redact_absolute_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (index, token) in text.split(' ').enumerate() {
         if index > 0 {
@@ -1669,31 +1674,89 @@ fn full_reason_requested() -> bool {
 
 /// The full, path-scrubbed legacy reason for live diagnosis, when opted in.
 ///
-/// `None` unless the flag is enabled, so the default telemetry line is
-/// unchanged. The returned text is the legacy failure without the 70-character
-/// summary cut, still escaped and bounded by [`MAX_WORKER_STDERR_BYTES`] (the
-/// same bound the pool applies to worker stderr), and marked `[truncated]`
-/// only if that bound actually cut it.
+/// `None` unless the flag is enabled. The returned text is the legacy failure
+/// without the [`combined_fallback_reason`] head/tail elision, still escaped
+/// and bounded by [`MAX_WORKER_STDERR_BYTES`] (the same bound the pool applies
+/// to worker stderr), and marked `[truncated]` only if that bound cut it.
 fn full_legacy_reason(enabled: bool, legacy: &str) -> Option<String> {
     enabled.then(|| escape_worker_stderr(legacy.as_bytes(), false))
 }
 
+/// Characters the legacy half of [`combined_fallback_reason`] keeps verbatim
+/// before eliding to its tail.
+///
+/// The head names the category (`status 1: conversion failed:`, `worker
+/// exited:`) and the stage; the tail carries the translator's class, which is
+/// appended at the *end* of the reason (`IRError code 6`, `Wave size is not
+/// supported. Must be 32.`). A head-only cut kept the category and dropped the
+/// class: Cycle 37's largest compute refusal class reached the boot as the bare
+/// word `IRCom…`.
+const LEGACY_HEAD_CHARS: usize = 44;
+
+/// Characters the `msc:` half keeps before eliding.
+const MSC_HEAD_CHARS: usize = 72;
+
 /// Combines both path outcomes into one short telemetry line.
 ///
-/// Each side is tail-truncated before joining so the result stays under the
-/// pool's telemetry bound and the host's `host_translation_reason` can name
-/// both the legacy failure and the fallback outcome instead of only one.
+/// The result is bounded by [`MAX_WORKER_STDERR_TELEMETRY_CHARS`] characters,
+/// which is what keeps it inside `host_translation_reason` and one log line:
+/// [`CompilerPool::worker_stderr_for_telemetry`] drops anything longer, so an
+/// over-long "more detailed" line would lose the reason entirely.
+///
+/// The legacy half is *not* head-truncated: its category is at the front and
+/// its class at the back, so both ends are kept and only the middle is
+/// elided. Each side is already escaped and path-scrubbed by its producer; the
+/// join is escaped again so the whole line keeps the one-line, `<path>`
+/// contract.
 fn combined_fallback_reason(legacy: &str, msc: &str) -> String {
-    let legacy = truncate_chars_head(legacy, 70);
-    let msc = truncate_chars_head(msc, 90);
+    let msc = escape_worker_stderr(msc.as_bytes(), false);
+    let msc = truncate_chars_head(&msc, MSC_HEAD_CHARS);
+    let overhead = "legacy: ".len() + "; msc: ".len() + msc.chars().count();
+    let budget = MAX_WORKER_STDERR_TELEMETRY_CHARS.saturating_sub(overhead);
+    let head = LEGACY_HEAD_CHARS.min(budget.saturating_sub(2) / 2);
+    let legacy = elide_reason_middle(legacy, head, budget);
     escape_worker_stderr(format!("legacy: {legacy}; msc: {msc}").as_bytes(), false)
+}
+
+/// Bounds `text` to at most `max` characters, keeping its head and its tail.
+///
+/// The head is the categorical part (`status 1: conversion failed:`) and the
+/// tail is the class the converter appended, so neither end may be dropped.
+/// The middle is replaced by a single `…`; the cut lands on character
+/// boundaries, never inside a code point.
+fn elide_reason_middle(text: &str, head: usize, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let head = head.min(max.saturating_sub(2));
+    let tail_len = max.saturating_sub(head + 1);
+    let tail_start = chars.len() - tail_len;
+    // Do not begin the tail in the middle of a word when the next space is
+    // close: a class word must be readable, not `IRCom…`-style debris.
+    let mut tail_start = tail_start;
+    if tail_start > 0
+        && tail_start < chars.len()
+        && chars[tail_start - 1] != ' '
+        && chars[tail_start] != ' '
+    {
+        if let Some(space) = chars[tail_start..]
+            .iter()
+            .take(16)
+            .position(|&ch| ch == ' ')
+        {
+            tail_start += space + 1;
+        }
+    }
+    let head: String = chars[..head].iter().collect();
+    let tail: String = chars[tail_start..].iter().collect();
+    format!("{}…{}", head.trim_end(), tail)
 }
 
 /// Keeps the first `max` bytes of `text` without splitting a character.
 ///
-/// A combined reason is a summary, not a crash tail: the legacy category
-/// ("conversion failed", "signal 11") is at the front, so it must survive the
-/// bound even when the converter appended a long path-bearing detail.
+/// The `msc:` half is head-truncated: its category ("MSC unavailable", "the
+/// tool answered no metallib") is at the front and it has no appended class.
 fn truncate_chars_head(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -2693,7 +2756,10 @@ mod tests {
             "the full diagnostic must survive: {full}"
         );
         assert!(full.contains("the tail the 70-character summary would drop"));
-        assert!(!full.contains("/var/folders"), "paths must be scrubbed: {full}");
+        assert!(
+            !full.contains("/var/folders"),
+            "paths must be scrubbed: {full}"
+        );
         assert!(
             !full.ends_with('…'),
             "the flag must not apply the 70-character cut: {full}"
@@ -2716,7 +2782,7 @@ mod tests {
         );
     }
 
-    /// The default combined line still applies its 70-character cut.
+    /// The default combined line still applies its head cut.
     #[test]
     fn the_default_combined_line_still_shortens_the_legacy_side() {
         let legacy = format!("status 1: conversion failed: {}", "y".repeat(200));
@@ -2729,6 +2795,106 @@ mod tests {
         assert!(
             combined.chars().count() <= MAX_WORKER_STDERR_TELEMETRY_CHARS,
             "the summary line must stay one telemetry line: {combined}"
+        );
+    }
+
+    /// Cycle 40: the default line names the converter's refusal class.
+    ///
+    /// The legacy reason is `status N: conversion failed: <detail>` where the
+    /// detail is the worker's `IRError` message; the class sits at the *end*
+    /// (`IRError code 6`, then Apple's prose). A 70-character head cut kept
+    /// the category and dropped the class, which is why Boot #94's 3,438
+    /// compute refusals all read `IRCom…`. This test fails against that cut.
+    #[test]
+    fn the_default_combined_line_keeps_the_converter_class() {
+        let legacy = "status 1: conversion failed: <path> compilation failed: \
+                      IRCompilerAllocCompileAndLink failed (IRError code 6): \
+                      Wave size is not supported. Must be 32.";
+        let combined = combined_fallback_reason(
+            legacy,
+            "MSC unavailable: no metal-shaderconverter next to libmet",
+        );
+        assert!(
+            combined.starts_with("legacy: status 1: conversion failed:"),
+            "the category must stay at the front: {combined}"
+        );
+        assert!(
+            combined.contains("IRError code 6"),
+            "the numeric class must reach the line: {combined}"
+        );
+        assert!(
+            combined.contains("Wave size is not supported. Must be 32."),
+            "the converter's own class must reach the line: {combined}"
+        );
+        assert!(
+            !combined.contains("IRCom…"),
+            "the class word must not be cut to `IRCom…`: {combined}"
+        );
+        assert!(
+            combined.contains("msc: MSC unavailable"),
+            "the fallback outcome must stay named: {combined}"
+        );
+        assert!(
+            combined.chars().count() <= MAX_WORKER_STDERR_TELEMETRY_CHARS,
+            "{} characters exceeds the telemetry bound: {combined}",
+            combined.chars().count()
+        );
+    }
+
+    /// The bounded line also stays one path-scrubbed line for a long path,
+    /// and it is short enough for `worker_stderr_for_telemetry`.
+    #[test]
+    fn the_default_combined_line_stays_bounded_and_path_scrubbed() {
+        let path = format!("/var/folders/{}", "a".repeat(600));
+        let legacy = format!(
+            "status 1: conversion failed: {path} compilation failed: \
+             IRCompilerAllocCompileAndLink failed (IRError code 3): \
+             UnsupportedInstruction: unsupported construct\n\tat line 42"
+        );
+        let combined = combined_fallback_reason(&legacy, "MSC unavailable: no tool");
+        assert!(
+            combined.contains("UnsupportedInstruction: unsupported construct"),
+            "the class must survive a long leading path: {combined}"
+        );
+        assert!(
+            !combined.contains("/var/folders"),
+            "the absolute path must be scrubbed: {combined}"
+        );
+        assert!(!combined.contains('\n') && !combined.contains('\t'));
+        assert!(
+            combined.chars().count() <= MAX_WORKER_STDERR_TELEMETRY_CHARS,
+            "{} characters exceeds the telemetry bound: {combined}",
+            combined.chars().count()
+        );
+        assert_eq!(
+            telemetry_stderr(Some(&combined)),
+            Some(combined.clone()),
+            "the bounded line must be the one telemetry receives"
+        );
+    }
+
+    /// The opt-in flag keeps the class untruncated even with a long path.
+    #[test]
+    fn the_full_reason_flag_keeps_the_class_past_a_long_path() {
+        let path = format!("/var/folders/{}", "b".repeat(600));
+        let legacy = format!(
+            "status 1: conversion failed: {path} compilation failed: \
+             IRCompilerAllocCompileAndLink failed (IRError code 6): \
+             Wave size is not supported. Must be 32."
+        );
+        let full = full_legacy_reason(true, &legacy).expect("the flag keeps the reason");
+        assert!(
+            full.contains("Wave size is not supported. Must be 32."),
+            "the class must survive the flag's bound: {full}"
+        );
+        assert!(
+            !full.contains("/var/folders"),
+            "paths must be scrubbed: {full}"
+        );
+        assert!(
+            full.len() <= MAX_WORKER_STDERR_BYTES,
+            "{} bytes",
+            full.len()
         );
     }
 
