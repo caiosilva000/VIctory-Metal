@@ -4642,3 +4642,96 @@ cache-identity proofs, the extended converter roundtrip (31 construct cases
 through both the converter and the host's pipeline-state stage), the
 scrub-before-bound reason tests, and both 120-frame pre-boot runs with an
 unchanged model checksum.
+
+## Cycle 41 — The helper class is not ours, legal copies land, the mesh maximum, and a range that was an end
+
+Cycle 41 attacked the three deep-path blockers Boot #99 named and found that one of them
+was not the class the evidence had been pointing at.
+
+**Copies.** The three host refusals in Boots #98/#99 were legal console copies, not
+mistakes: `R32G32_UINT` (8 B/texel) to `BC1_UNORM` (8 B/block), `R32G32B32A32_UINT` (16 B)
+to `BC3_UNORM_SRGB` and to `BC7_UNORM_SRGB`. The guest type-puns a compressed surface as an
+uncompressed UINT surface, so one source texel *is* one destination block and the byte
+counts agree — `uncompressed_width == ceil(compressed_width / 4)` in each axis. The copy
+path now classifies every pair into four relations instead of demanding equal
+`MTLPixelFormat`s: **identical** (the old fast path), **view relabel** for a linear/sRGB
+family pair, copied through a `newTextureViewWithPixelFormat:` view of the source (the
+registry texture is never relabelled), **texel recast** for the UINT/BCn pair, copied on the
+same `MTLBlitCommandEncoder` through a transient buffer with a 256-byte row pitch, and a
+named refusal for everything else. No CPU staging, no readback, no `waitUntilCompleted` on
+the live path. On M4 Max under `MTL_DEBUG_LAYER=1` with zero validation errors: 2048/2048
+bytes for `R32G32_UINT` to `BC1`, 4096/4096 for both 16-byte pairs in both directions, and
+the linear/sRGB pairs for `RGBA8`, `BGRA8` and `BC1`; `BC1 -> BC7` and a source that is not
+one texel per block still refuse by name. The three live refusals did **not** recur in
+Boots #100/#101, but the recast relation was not exercised by the deep path either
+(`texel_recast=0` observed live), so the live claim is "the refusals are gone", not "the
+recast path ran in the title".
+
+**Mesh threadgroup maximum.** The refusal was
+`Kernel specified max total threads per threadgroup (128) must match compute pipeline
+specified max total threads per threadgroup (32)`. The descriptor was being written with the
+D3D `DispatchMesh` threadgroup size instead of letting Metal resolve the kernel's own
+`[[max_total_threads_per_threadgroup]]`; both builders now leave the descriptor maximum at
+its default, read the resolved maximum back from the `MTLMeshRenderPipelineState`, and
+refuse a draw above it by name (`mesh draw threadgroup size 128 exceeds the shader's
+declared max total threads per mesh threadgroup (32)`). Proven at base and with the fix on
+hardware in both the content-hashed and legacy registration paths. Live, this removed the
+retry storm completely: `mesh PSO could not be registered` went from **2,819** (Boot #98c)
+to **0** before the session ends, and mesh pipelines now register and draw by name.
+
+**The `xbox.*` helper class is not ours, and it is not what the converter is complaining
+about any more.** The measured work this cycle: `xbox.` occurs nowhere in `crates/**/*.rs`;
+a new sweep translates every opcode of every ISA table (546 emitted modules) and finds
+`helpers=0`; the converter dylib itself contains no `xbox.` in ASCII or in its embedded
+bitcode, so the name can only travel inside the module handed to it. Both named classes
+(`V_ALIGNBYTE_B32`, `global_load_dwordx3_with_cache`) lower inline to standard DXIL and now
+convert with status 0 through library, kernel and compute pipeline state. What the converter
+*says* changed between boots: Boot #94's `'xbox.V_ALIGNBYTE_B32', referenced from: main`
+does not appear in Boot #101 at all — `referenced from:` occurs **0** times in 54,766 lines.
+Instead the refusals retain a path-only payload (`legacy: status 1: conversion failed:
+<path>`) with `msc: MSC unavailable`, plus the 26-hit forward-progress class
+(`Undefined: Shader might rely on forward progress / thread`). The regression is named, not
+hidden: the retained payload of the in-process converter is now a single redacted token, and
+naming that class needs a bounded capture of the in-process error, which is Cycle 42's first
+diagnostic job. A count-only census at the conversion choke point (both the in-process and
+the pool-worker paths) prints `xbox_helpers=…` whenever a refused module carries one, so the
+class cannot go unmeasured again.
+
+**A range that was an end.** Boot #100's first new failure was
+`root view bound … offset=5368512512 length=65536` becoming a **5,368,578,048-byte** range:
+exactly `offset + length`, an end offset used as a length, past the wire's 4 GiB limit. The
+producer now emits the view's own aligned start plus its byte length (the 0–3 byte rounding
+residual rides in `ROOT_VIEW_OFFSET`), and a range the wire cannot carry is refused by name
+and counted. The 5.37 GB offset turned out to be a legitimate 64 KiB share-file page offset
+(81,916 × 65,536), not an unrebased small address.
+
+**One refused submission must not kill a session.** That encode refusal consumed wire
+sequence 11,194, so the next frame looked like a gap and the host closed the session
+(`expected 11194, got 11195`). Sequences are now committed only after a whole batch is proven
+encodable, and the host answers a zero-command skip as a defined local refusal that advances
+`local_refusals` without moving `refused_submissions`. Boot #101 measured **0** transport
+failures and **0** sequence mismatches across 11,617 host frames, so the session now survives
+what used to end it.
+
+**Boots.** Both crossed consent on attempt 1. Boot #100 (`28da6cae`): 2,264 frames,
+`p50/p95/p99 = 0.007/6.094/6.66 ms`, zero pre-death pipeline refusals, zero copy
+`invalid-argument`, then the range refusal and the session close. Boot #101 (`761839b6`):
+2,333 frames, `0.007/6.582/7.132 ms`, **669** host translations (404 in Cycle 40), **334**
+compute pipelines registered (267 in Cycle 40), 55 refusals, 10 host refusals
+(`invalid-argument` 1, `missing-pipeline` 4, `registration` 4, `unknown-handle` 1), zero
+D3DMetal. The title still exits 5.
+
+**The fault, now with a sharper correlation.** The write to address 0 at
+`victory-image+0x23cf683` is unchanged and is **not** a consequence of the host leaving:
+Boot #101 kept its session to the end and still faulted there at frame 2,334, immediately
+after a batch of compute pipeline registrations (ids 664–666) and shader translations, with
+no stall and no transport error. The `dbghelp.dll` read fault is secondary (Wine's crash
+report recursing through its own stack). The leading hypothesis is now narrow and testable:
+the title dereferences a compute pipeline object that Victory refused to create. A refused
+compute PSO should hand the title a valid, fail-safe object rather than a null one; that is
+Cycle 42's first rendering task.
+
+**Verification.** Regression at the integrated head: every step green, zero failures, zero
+`PARTIAL` skips, including the new recast/view-relabel proof (twice, once under Metal API
+Validation), the mesh threadgroup proof (twice), the helper roundtrip, the sequence-integrity
+protocol test and the root-view range proof, plus both pre-boot gate runs.
