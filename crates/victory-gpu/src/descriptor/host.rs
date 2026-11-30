@@ -1088,6 +1088,47 @@ impl HostHeap {
         Some(text)
     }
 
+    /// Cycle 39 bindless audit: slot `index` of the view-addresses buffer the
+    /// translated shader reads as root SRV `t1` of its memory space. Returns
+    /// the four dwords, whether the table covers the slot, whether the title
+    /// slot was made from a view, and the title/dynamic slot counts. `None`
+    /// when the buffer has not been made (no shader has read a view's
+    /// address yet).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn audit_address(&self, index: u32) -> Option<([u32; 4], bool, bool, u32, u32)> {
+        let made = self.addresses.get()?;
+        let (_, data, _) = made.as_ref()?;
+        let covered = index < self.address_slots();
+        let title_made = index < self.count && self.made_is_nonzero(index);
+        if !covered {
+            return Some(([0; 4], false, title_made, self.count, self.dynamic));
+        }
+        // SAFETY: the mapped view addresses hold 16 bytes per slot below
+        // `address_slots` (checked).
+        let words = unsafe {
+            ((*data + 16 * index as usize) as *const [u32; 4]).read_unaligned()
+        };
+        Some((words, true, title_made, self.count, self.dynamic))
+    }
+
+    /// Cycle 39 bindless audit: the title range and element stride of the view
+    /// host slot `index` holds, as [`buffer_range`] and [`view_stride`] see
+    /// it. `None` for a slot never made, or a view that is not a buffer.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn audit_view(&self, index: u32) -> Option<(u64, u64, u32)> {
+        let key = *self
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index as usize)?;
+        if key == 0 {
+            return None;
+        }
+        let view = view_at(key as u32, (key >> 32) as u32)?;
+        let (address, len) = buffer_range(&view)?;
+        Some((address, len, view_stride(&view)))
+    }
+
     /// Title slots viewing one of the host textures `textures` (raw pointers),
     /// which are given up: each gets a null view of its kind and holds the
     /// texture no more (retired until the running submission has run), its
@@ -1487,10 +1528,12 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let (offset, len) = super::element_span(
+        u64::from(buffer.FirstElement),
+        u64::from(buffer.NumElements),
+        element,
+    )?;
+    Some((base.checked_add(offset)?, len))
 }
 
 /// The host copy a buffer view's bytes are in (the one its host view
@@ -1508,10 +1551,12 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let buffer = unsafe { desc.Anonymous.Buffer };
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     let element = buffer_element(buffer.StructureByteStride, raw, desc.Format.0)?;
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let (offset, len) = super::element_span(
+        u64::from(buffer.FirstElement),
+        u64::from(buffer.NumElements),
+        element,
+    )?;
+    Some((base.checked_add(offset)?, len))
 }
 
 /// The host resource a slot made by [`make`] views, and the view's own copy

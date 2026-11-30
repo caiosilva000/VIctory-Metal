@@ -986,6 +986,8 @@ impl State {
             // Root views a shader reads as title memory: the copies holding
             // their addresses go into the page table.
             let mut roots = Vec::new();
+            #[cfg(feature = "diagnostics")]
+            let mut stage_constants: Option<Vec<u32>> = None;
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = vec![0u32; dwords as usize];
                 for u in &t.host.user_data {
@@ -1048,6 +1050,10 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                {
+                    stage_constants = Some(values);
+                }
             }
             for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
                 for &(slot, param) in views {
@@ -1097,10 +1103,10 @@ impl State {
                 }
             }
             if let Some(param) = stage.view_addresses {
-                let gpu = (self.heaps[0] != 0)
+                let heap_host = (self.heaps[0] != 0)
                     .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
-                    .flatten()
-                    .and_then(|h| h.view_addresses());
+                    .flatten();
+                let gpu = heap_host.and_then(|h| h.view_addresses());
                 let Some(gpu) = gpu else {
                     once!("a shader reading a view's address dropped: no view heap");
                     not_run("view addresses without a view heap");
@@ -1113,6 +1119,19 @@ impl State {
                     } else {
                         l.SetGraphicsRootShaderResourceView(param, gpu);
                     }
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(host) = heap_host
+                    && let Some(slot) = bindless_audit()
+                    && stage_constants
+                        .as_deref()
+                        .is_some_and(|words| words.len() >= 12 && words.contains(&0x400))
+                {
+                    audit_bindless_slot(
+                        host,
+                        slot,
+                        stage_constants.as_deref().unwrap_or(&[]),
+                    );
                 }
             }
             if let Some(param) = stage.memory {
@@ -2360,6 +2379,101 @@ fn is_root_view_offset(u: &victory_shader::emit::UserData) -> bool {
 /// Whether a shader reads root views through views the host makes.
 fn has_root_views(t: &victory_shader::emit::HostShader) -> bool {
     t.user_data.iter().any(is_root_view)
+}
+
+/// Cycle 39 bindless audit gate: `VICTORY_METAL_HEAP_AUDIT` names the heap
+/// slot to resolve; unset means off. `VICTORY_METAL_FRAME_AUDIT` is read by
+/// the host audit only. The guest audits the first matching draws (bounded
+/// by [`audit_bindless_slot`]) and prints the title frame each came from.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn bindless_audit() -> Option<u32> {
+    use std::sync::OnceLock;
+    static CONFIG: OnceLock<Option<u32>> = OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        std::env::var("VICTORY_METAL_HEAP_AUDIT")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
+/// Cycle 39 bindless audit: one bounded line per draw describing slot `slot`
+/// of the translated shader's view-addresses table (the console descriptor's
+/// four dwords), the title buffer it names, and the first four 64-byte
+/// records of that buffer. At most 32 lines and 8 KiB each, on one frame.
+/// This is the input the audit in `victory-metal` cannot see: the host heap
+/// behind the root SRV.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn audit_bindless_slot(host: &crate::descriptor::host::HostHeap, slot: u32, constants: &[u32]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    let Some((words, covered, title_made, count, dynamic)) = host.audit_address(slot) else {
+        eprintln!("c39b1024 audit slot={slot} table=absent");
+        return;
+    };
+    // A buffer descriptor's address: low dword, then the high dword's 16 low
+    // bits (the layout the emitted shader reads).
+    let address = u64::from(words[0]) | (u64::from(words[1] & 0xFFFF) << 32);
+    let mut line = format!(
+        "c39b1024 audit frame={} slot={slot} covered={covered} title_made={title_made} \
+         count={count} dynamic={dynamic} words=[{:#010x},{:#010x},{:#010x},{:#010x}] \
+         title={address:#x}",
+        crate::frame::current(),
+        words[0],
+        words[1],
+        words[2],
+        words[3],
+    );
+    match host.audit_view(slot) {
+        Some((view_address, len, stride)) => {
+            line.push_str(&format!(" view={view_address:#x}+{len:#x} stride={stride}"));
+            match crate::shadow::find(view_address, len.max(1)) {
+                Some(shadow) => {
+                    for selector in 0..4u64 {
+                        let at = view_address.saturating_add(selector.saturating_mul(64));
+                        match shadow.read_diagnostic(at, 64) {
+                            Some(bytes) => {
+                                let dwords: Vec<String> = bytes
+                                    .chunks_exact(4)
+                                    .take(4)
+                                    .map(|w| {
+                                        format!(
+                                            "{:#010x}",
+                                            u32::from_le_bytes([w[0], w[1], w[2], w[3]])
+                                        )
+                                    })
+                                    .collect();
+                                line.push_str(&format!(
+                                    " rec{selector}=[{}]",
+                                    dwords.join(",")
+                                ));
+                            }
+                            None => line.push_str(&format!(" rec{selector}=unavailable")),
+                        }
+                    }
+                }
+                None => line.push_str(" shadow=absent"),
+            }
+        }
+        None => line.push_str(" view=not-a-buffer"),
+    }
+    if !constants.is_empty() {
+        let shown: Vec<String> = constants
+            .iter()
+            .take(12)
+            .map(|v| format!("{v:#x}"))
+            .collect();
+        line.push_str(&format!(" const=[{}]", shown.join(",")));
+    }
+    if line.len() > 8192 {
+        line.truncate(8192);
+        line.push_str("...");
+    }
+    eprintln!("{line}");
 }
 
 /// The console's own primitive topologies.

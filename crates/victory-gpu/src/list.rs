@@ -2017,6 +2017,8 @@ fn enumerate_table_run(
             if first {
                 first = false;
                 table_slot_census::note(stage, resolved.source, resolved.slot);
+                #[cfg(all(windows, feature = "diagnostics"))]
+                audit_table_first_slot(handle, &resolved.slot);
             }
             resolved.slot
         });
@@ -2035,10 +2037,85 @@ fn enumerate_table_run(
             if first {
                 first = false;
                 table_slot_census::note(stage, resolved.source, resolved.slot);
+                #[cfg(all(windows, feature = "diagnostics"))]
+                audit_table_first_slot(handle, &resolved.slot);
             }
             resolved.slot
         },
     )
+}
+
+/// Cycle 39 audit: the first descriptor of each distinct table run the title
+/// binds (by kind and record contents, so per-frame handle moves do not
+/// repeat), its resolved guest range and the first 64-byte records of that
+/// range. Off by default, bounded to 32 distinct tables.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn audit_table_first_slot(
+    handle: u64,
+    slot: &crate::native_metal::bindings::DescriptorSlot,
+) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_none() {
+        return;
+    }
+    use crate::native_metal::bindings::DescriptorSlot;
+    let (mut line, token) = match slot {
+        DescriptorSlot::Live(kind, view) => {
+            let mut line = format!(
+                "c39b1024 table handle={handle:#x} kind={kind:?} address={:#x} len={:#x}",
+                view.address, view.len
+            );
+            let mut token = format!("live:{kind:?}:{:#x}:", view.len);
+            let readable = usize::try_from(view.len.min(4 * 64)).unwrap_or(0);
+            if readable > 0 && view.address != 0 {
+                // SAFETY: the guest's own title memory, bounded to the view.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(view.address as *const u8, readable)
+                };
+                for record in 0..4u64 {
+                    let off = (record * 64) as usize;
+                    if off + 64 > readable {
+                        break;
+                    }
+                    let dwords: Vec<u32> = bytes[off..off + 64]
+                        .chunks_exact(4)
+                        .take(4)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
+                    let text: Vec<String> =
+                        dwords.iter().map(|w| format!("{w:#010x}")).collect();
+                    line.push_str(&format!(" rec{record}=[{}]", text.join(",")));
+                    token.push_str(&format!("|{}", text.join(",")));
+                }
+            }
+            (line, token)
+        }
+        DescriptorSlot::Texture(kind, address) => (
+            format!("c39b1024 table handle={handle:#x} kind={kind:?} texture={address:#x}"),
+            "texture".to_string(),
+        ),
+        DescriptorSlot::Sampler(sampler) => (
+            format!("c39b1024 table handle={handle:#x} sampler={sampler:#x}"),
+            "sampler".to_string(),
+        ),
+        DescriptorSlot::Empty => (
+            format!("c39b1024 table handle={handle:#x} empty"),
+            "empty".to_string(),
+        ),
+        DescriptorSlot::Unresolvable(why) => (
+            format!("c39b1024 table handle={handle:#x} unresolvable:{why}"),
+            format!("unresolvable:{why}"),
+        ),
+    };
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 32 || seen.iter().any(|known| *known == token) {
+            return;
+        }
+        seen.push(token);
+    }
+    eprintln!("{line}");
 }
 
 /// Records the title's `SetDescriptorHeaps` on the native producer (ADR-064).
@@ -2162,20 +2239,57 @@ fn descriptor_slot(handle: u64) -> crate::native_metal::bindings::DescriptorSlot
                 },
             )
         }
-        View::Shader(resource, _) => match buffer_entry(*resource, DescriptorKind::Srv) {
-            Ok((kind, binding)) => DescriptorSlot::Live(kind, binding),
-            Err(_) => match texture_entry(*resource, 0) {
-                Ok(handle) => DescriptorSlot::Texture(DescriptorKind::Srv, handle),
-                Err(why) => DescriptorSlot::Unresolvable(why),
-            },
-        },
-        View::Unordered(resource, _, _) => match buffer_entry(*resource, DescriptorKind::Uav) {
-            Ok((kind, binding)) => DescriptorSlot::Live(kind, binding),
-            Err(_) => match texture_entry(*resource, 3) {
-                Ok(handle) => DescriptorSlot::Texture(DescriptorKind::Uav, handle),
-                Err(why) => DescriptorSlot::Unresolvable(why),
-            },
-        },
+        View::Shader(resource, _) => {
+            // The view's own range (its first element and element count), not
+            // the resource's base and full length: a translated heap read
+            // indexes records from the view's first element.
+            if let Some((address, len)) = crate::descriptor::host::buffer_range(&*view)
+                && address != 0
+                && len != 0
+            {
+                let native = Some((address, len));
+                #[cfg(all(windows, feature = "diagnostics"))]
+                audit_native_view(&view, native);
+                return DescriptorSlot::Live(
+                    DescriptorKind::Srv,
+                    GuestBinding { address, len },
+                );
+            }
+            let native = buffer_entry(*resource, DescriptorKind::Srv);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            audit_native_view(&view, native.as_ref().ok().map(|(_, b)| (b.address, b.len)));
+            match native {
+                Ok((kind, binding)) => DescriptorSlot::Live(kind, binding),
+                Err(_) => match texture_entry(*resource, 0) {
+                    Ok(handle) => DescriptorSlot::Texture(DescriptorKind::Srv, handle),
+                    Err(why) => DescriptorSlot::Unresolvable(why),
+                },
+            }
+        }
+        View::Unordered(resource, _, _) => {
+            if let Some((address, len)) = crate::descriptor::host::buffer_range(&*view)
+                && address != 0
+                && len != 0
+            {
+                let native = Some((address, len));
+                #[cfg(all(windows, feature = "diagnostics"))]
+                audit_native_view(&view, native);
+                return DescriptorSlot::Live(
+                    DescriptorKind::Uav,
+                    GuestBinding { address, len },
+                );
+            }
+            let native = buffer_entry(*resource, DescriptorKind::Uav);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            audit_native_view(&view, native.as_ref().ok().map(|(_, b)| (b.address, b.len)));
+            match native {
+                Ok((kind, binding)) => DescriptorSlot::Live(kind, binding),
+                Err(_) => match texture_entry(*resource, 3) {
+                    Ok(handle) => DescriptorSlot::Texture(DescriptorKind::Uav, handle),
+                    Err(why) => DescriptorSlot::Unresolvable(why),
+                },
+            }
+        }
         View::Sampler(words) => match sampler_entry(words) {
             Ok(handle) => DescriptorSlot::Sampler(handle),
             Err(why) => DescriptorSlot::Unresolvable(why),
@@ -2187,6 +2301,41 @@ fn descriptor_slot(handle: u64) -> crate::native_metal::bindings::DescriptorSlot
             placed_slot(*unordered, resource, desc, register_texture_handle)
         }
     }
+}
+
+/// Cycle 39 audit: compare the guest buffer range the native path carries for
+/// a view (`buffer_entry`, the resource base and full length) with the range
+/// the view itself names (`buffer_range`, `FirstElement` and element count
+/// applied). A difference means the translated table entry is offset by the
+/// view's first element. Off by default, bounded.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn audit_native_view(
+    view: &crate::descriptor::View,
+    native: Option<(u64, u64)>,
+) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_none() {
+        return;
+    }
+    let range = crate::descriptor::host::buffer_range(&*view);
+    let differs = match (native, range) {
+        (Some((address, len)), Some((range_address, range_len))) => {
+            address != range_address || len != range_len
+        }
+        _ => false,
+    };
+    let ordinal = LINES.fetch_add(1, Ordering::Relaxed);
+    let interesting = native.is_some() || range.is_some();
+    if ordinal >= 32 {
+        return;
+    }
+    if !interesting && ordinal >= 8 {
+        return;
+    }
+    eprintln!(
+        "c39b1024 view native={native:?} range={range:?} differs={differs}"
+    );
 }
 
 /// ADR-040's placed-view census: two fixed resolution counters, never one per
@@ -2664,6 +2813,84 @@ fn publish_translated_table_entries(
         } else {
             DescriptorSlot::Empty
         };
+        // Cycle 39 heap audit: the descriptor a translated table read resolves
+        // to, its title range and the first 64-byte records of that buffer.
+        // Off by default, bounded, no payload beyond the records.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
+            use std::sync::Mutex;
+            static SEEN: Mutex<Vec<(u16, u16, String)>> = Mutex::new(Vec::new());
+            let token = match &slot {
+                DescriptorSlot::Live(kind, view) => {
+                    format!("live:{kind:?}:{:#x}:{:#x}", view.address, view.len)
+                }
+                DescriptorSlot::Texture(kind, _) => format!("texture:{kind:?}"),
+                DescriptorSlot::Sampler(_) => "sampler".to_string(),
+                DescriptorSlot::Empty => "empty".to_string(),
+                DescriptorSlot::Unresolvable(why) => format!("unresolvable:{why}"),
+            };
+            let fresh = {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() >= 32
+                    || seen.iter().any(|(r, i, _)| *r == root && *i == index)
+                {
+                    false
+                } else {
+                    seen.push((root, index, token.clone()));
+                    true
+                }
+            };
+            if fresh {
+                let mut line = format!(
+                    "c39b1024 resolve root={root} index={index} handle={handle:#x} slot={token}"
+                );
+                if let DescriptorSlot::Live(_, view) = &slot {
+                    // The view's own range, as the reference path's
+                    // `buffer_range` sees it (FirstElement applied). Compared
+                    // with the entry the native path built, this names a
+                    // dropped element offset.
+                    let mut read_address = view.address;
+                    if let Some(pinned) = crate::descriptor::view(handle)
+                        && let Some((range_address, range_len)) =
+                            crate::descriptor::host::buffer_range(&pinned)
+                    {
+                        line.push_str(&format!(
+                            " range={range_address:#x}+{range_len:#x}"
+                        ));
+                        read_address = range_address;
+                    }
+                    // The title's buffer is CPU-addressable here (unified
+                    // memory); read at most the four records the audit shows.
+                    let readable = usize::try_from(view.len.min(4 * 64)).unwrap_or(0);
+                    if readable > 0 && read_address != 0 {
+                        // SAFETY: `address`/`len` name a live title buffer
+                        // (the guest's own memory), and the read is bounded to
+                        // the lesser of 256 bytes and the view's length.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(read_address as *const u8, readable)
+                        };
+                        for record in 0..4u64 {
+                            let off = (record * 64) as usize;
+                            if off + 64 > readable {
+                                break;
+                            }
+                            let dwords: Vec<String> = bytes[off..off + 64]
+                                .chunks_exact(4)
+                                .take(4)
+                                .map(|w| {
+                                    format!(
+                                        "{:#010x}",
+                                        u32::from_le_bytes([w[0], w[1], w[2], w[3]])
+                                    )
+                                })
+                                .collect();
+                            line.push_str(&format!(" rec{record}=[{}]", dwords.join(",")));
+                        }
+                    }
+                }
+                eprintln!("{line}");
+            }
+        }
         let (kind, entry) = match slot {
             DescriptorSlot::Live(kind, view) => (kind, DescriptorEntry::Buffer(view)),
             DescriptorSlot::Texture(kind, texture) => (kind, DescriptorEntry::Texture(texture)),

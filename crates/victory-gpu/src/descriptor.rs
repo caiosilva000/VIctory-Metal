@@ -1571,6 +1571,24 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// The byte offset of a buffer view's first element inside its resource, and
+/// the byte length it covers: `FirstElement * element` and
+/// `NumElements * element`, both checked.
+///
+/// A translated shader indexes the *view's* records from its first element, so
+/// a host binding that carries the resource's base and full length instead
+/// makes every record read land `FirstElement` elements early. `buffer_range`
+/// (reference path) and the native table conversion both use this rule.
+pub(crate) fn element_span(
+    first_element: u64,
+    num_elements: u64,
+    element: u64,
+) -> Option<(u64, u64)> {
+    let offset = first_element.checked_mul(element)?;
+    let len = num_elements.checked_mul(element)?;
+    Some((offset, len))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     /// Work to run while `make_read` makes the textures of a read slot (the
@@ -1594,6 +1612,23 @@ pub(crate) mod tests {
     use crate::object::{S_OK, slot};
     use std::alloc::Layout;
     use std::ffi::c_void;
+
+    /// A buffer view's own range starts at its first element: a descriptor
+    /// with `FirstElement = 1` on a 64-byte record buffer names bytes
+    /// `64..128`, not the resource's `0..64`. The native table path must carry
+    /// this offset (the live text path's glyph-record view does), so the rule
+    /// is pinned here independently of any host object.
+    #[test]
+    fn a_buffer_view_starts_at_its_first_element() {
+        assert_eq!(super::element_span(0, 1, 64), Some((0, 64)));
+        assert_eq!(super::element_span(1, 1, 64), Some((64, 64)));
+        assert_eq!(super::element_span(3, 5, 16), Some((48, 80)));
+        // A span that overflows is refused, never wrapped.
+        assert_eq!(
+            super::element_span(u64::MAX, 2, 64),
+            None
+        );
+    }
 
     /// The view record a slot holds, *without* [`view`]'s null-descriptor
     /// filter: what the host view heap reads through [`view_at`].
