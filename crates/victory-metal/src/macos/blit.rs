@@ -89,12 +89,130 @@ struct CopyTrace {
     events_total: u64,
     /// Copies dropped from the bounded event ring.
     dropped_events: u64,
+    /// How many copies ran through each encoder shape, and why any refused.
+    paths: CopyPathTotals,
 }
 
 static COPY_TRACE: OnceLock<Mutex<CopyTrace>> = OnceLock::new();
 
 fn copy_trace() -> &'static Mutex<CopyTrace> {
     COPY_TRACE.get_or_init(|| Mutex::new(CopyTrace::default()))
+}
+
+/// Host copy shapes since the process started, counted by encoder shape.
+///
+/// A boot must be able to say exactly how many copies were plain, how many went
+/// through an sRGB/linear view, how many recast one texel to one block, and why
+/// any pair was refused - never a bare "copies" count. Both accepted classes are
+/// bounded counters and the refusal classes are a small fixed set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyPathTotals {
+    /// Copies with one `MTLPixelFormat` on both ends.
+    pub identical: u64,
+    /// Copies through a pixel-format view (an sRGB/linear pair).
+    pub view_relabel: u64,
+    /// Copies through a transient buffer (one texel per 4x4 block).
+    pub texel_recast: u64,
+    /// Refused copy format pairs, every one with a named class.
+    pub refused: u64,
+    /// Refusals by named class, bounded to [`COPY_REFUSAL_MAX_CLASSES`].
+    pub refusal_classes: Vec<(&'static str, u64)>,
+}
+
+/// Largest number of distinct copy-refusal classes the census remembers.
+///
+/// The classifier declares four classes, so this bound can never drop one; it
+/// exists so the census stays fixed-size if a class is ever added.
+pub(crate) const COPY_REFUSAL_MAX_CLASSES: usize = 8;
+
+impl CopyPathTotals {
+    /// The counters as one greppable `key=value` line.
+    pub fn summary(&self) -> String {
+        let classes = self
+            .refusal_classes
+            .iter()
+            .map(|(class, count)| format!("{class}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "identical={} view_relabel={} texel_recast={} refused={} classes={{{classes}}}",
+            self.identical, self.view_relabel, self.texel_recast, self.refused
+        )
+    }
+
+    /// Records one accepted copy shape, or one named refusal.
+    ///
+    /// Returns `true` when this is the first copy of that shape since the
+    /// process started, so the caller can name it once without printing a line
+    /// per copy.
+    fn observe(&mut self, relation: CopyRelation) -> bool {
+        match relation {
+            CopyRelation::Identical => {
+                let first = self.identical == 0;
+                self.identical = self.identical.saturating_add(1);
+                first
+            }
+            CopyRelation::ViewRelabel => {
+                let first = self.view_relabel == 0;
+                self.view_relabel = self.view_relabel.saturating_add(1);
+                first
+            }
+            CopyRelation::TexelRecast(_) => {
+                let first = self.texel_recast == 0;
+                self.texel_recast = self.texel_recast.saturating_add(1);
+                first
+            }
+            CopyRelation::Refuse(reason) => {
+                self.refused = self.refused.saturating_add(1);
+                let name = reason.name();
+                match self
+                    .refusal_classes
+                    .iter_mut()
+                    .find(|(class, _)| *class == name)
+                {
+                    Some((_, count)) => {
+                        *count = count.saturating_add(1);
+                        false
+                    }
+                    None => {
+                        if self.refusal_classes.len() < COPY_REFUSAL_MAX_CLASSES {
+                            self.refusal_classes.push((name, 1));
+                        }
+                        true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Counts one copy shape (accepted or refused) into the bounded census.
+///
+/// The first copy of each shape is named once on the host diagnostics stream,
+/// so a live boot says which new relation it performed without printing a line
+/// per copy. The census itself is always the exact count.
+pub(crate) fn note_copy_path(relation: CopyRelation) {
+    let first = {
+        let Ok(mut trace) = copy_trace().lock() else {
+            return;
+        };
+        trace.paths.observe(relation)
+    };
+    if first {
+        eprintln!(
+            "victory-metal-host: host copy path first-seen relation={} {}",
+            relation.name(),
+            copy_path_totals().summary()
+        );
+    }
+}
+
+/// The copy-shape census since the process started.
+#[doc(hidden)]
+pub fn copy_path_totals() -> CopyPathTotals {
+    copy_trace()
+        .lock()
+        .map_or_else(|_| CopyPathTotals::default(), |trace| trace.paths.clone())
 }
 
 /// Records one host copy into `texture`.
@@ -232,9 +350,7 @@ pub(crate) fn copy_trace_totals() -> (u64, u64, u64) {
     (region, resolve, trace.dropped_keys)
 }
 
-/// Clears the bounded copy trace (tests and a fresh session).
-#[cfg(test)]
-/// Clears the copy trace for an integration test's identity gate.
+/// Clears the copy trace for an integration test's identity and copy census.
 ///
 /// Public and hidden so a hardware case starts with no earlier copy; the host
 /// never calls it.
@@ -257,12 +373,258 @@ const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: usize = 3;
 const MTL_TEXTURE_TYPE_2D_MULTISAMPLE: usize = 4;
 /// `MTLStorageModePrivate`.
 const MTL_STORAGE_MODE_PRIVATE: usize = 2;
+/// `MTLResourceStorageModeShared` for a transient blit buffer.
+const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
 /// `MTLTextureUsageShaderRead`.
 const MTL_TEXTURE_USAGE_SHADER_READ: usize = 1;
 /// `MTLTextureUsageRenderTarget`.
 const MTL_TEXTURE_USAGE_RENDER_TARGET: usize = 4;
 /// Largest supported level-0 texture edge.
 const MAX_TEXTURE_DIMENSION: u32 = 16_384;
+
+/// How one host copy relates its two ends, and whether Metal can run it.
+///
+/// Metal's blit compares the two textures' raw `MTLPixelFormat` and refuses a
+/// copy between different ones. Two legal D3D12 families still differ there:
+///
+/// * an sRGB/linear pair keeps byte-identical storage and only changes the
+///   sampling interpretation, so the copy runs through a pixel-format view of
+///   the source ([`CopyRelation::ViewRelabel`]);
+/// * a guest that type-puns a compressed surface as an uncompressed UINT
+///   surface makes one source texel byte-identical to one destination 4x4
+///   block, so the copy runs through a transient buffer
+///   ([`CopyRelation::TexelRecast`]).
+///
+/// Every other pair is [`CopyRelation::Refuse`] with a named, counted reason:
+/// no single encoder shape moves those bytes, and a silent no-op would be a
+/// wrong frame rather than a diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyRelation {
+    /// One pixel format on both ends: the plain `copyFromTexture`.
+    Identical,
+    /// Same storage bytes, different sampling format: copy through a
+    /// pixel-format view that reports the destination's format.
+    ViewRelabel,
+    /// One texel of the uncompressed end is one block of the compressed end.
+    TexelRecast(RecastDirection),
+    /// A pair no single blit shape can move, refused by this name.
+    Refuse(CopyRefusal),
+}
+
+impl CopyRelation {
+    /// Stable diagnostic word for this relation.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Identical => "identical",
+            Self::ViewRelabel => "view-relabel",
+            Self::TexelRecast(direction) => direction.name(),
+            Self::Refuse(reason) => reason.name(),
+        }
+    }
+}
+
+/// Which way a texel-per-block recast runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecastDirection {
+    /// Uncompressed source into a block-compressed destination.
+    TexelToBlock,
+    /// Block-compressed source into an uncompressed destination.
+    BlockToTexel,
+}
+
+impl RecastDirection {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::TexelToBlock => "texel-recast-texel-to-block",
+            Self::BlockToTexel => "texel-recast-block-to-texel",
+        }
+    }
+}
+
+/// The named reason a copy pair is refused.
+///
+/// The name is a static word so a boot's refusal census can carry it, and the
+/// pair is never turned into a silent no-op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyRefusal {
+    /// The two formats are in different byte families: neither an sRGB twin
+    /// nor a one-texel-per-block recast.
+    FormatFamily,
+    /// One side is block-compressed and the other is not, but a source texel
+    /// is not byte-identical to a destination block.
+    RecastTexelSize,
+    /// The two boxes are not exactly one texel per block, or the block box
+    /// leaves the destination level.
+    RecastExtent,
+    /// A depth or stencil plane has no byte-identical colour twin to view.
+    DepthFormat,
+}
+
+impl CopyRefusal {
+    /// Stable diagnostic word for this refusal.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::FormatFamily => "copy-format-family",
+            Self::RecastTexelSize => "recast-texel-size",
+            Self::RecastExtent => "recast-extent",
+            Self::DepthFormat => "copy-depth-format",
+        }
+    }
+}
+
+/// One classified copy: the relation plus the exact box each side receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CopyPlan {
+    /// How the two ends relate.
+    pub(crate) relation: CopyRelation,
+    /// Source box in source texels.
+    pub(crate) source_box: [usize; 3],
+    /// Destination box in destination texels.
+    pub(crate) destination_box: [usize; 3],
+}
+
+/// Storage width of one texel or one 4x4 block, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageBytes {
+    /// Bytes in one uncompressed texel.
+    Texel(usize),
+    /// Bytes in one 4x4 block.
+    Block(usize),
+}
+
+/// The storage width the registry's one format table reports for `mtl`.
+///
+/// A format outside the table has no byte layout this host can compare, so a
+/// pair involving it stays [`CopyRefusal::FormatFamily`].
+fn storage_bytes(mtl: usize) -> Option<StorageBytes> {
+    let format = TextureFormat::from_mtl_pixel_format(mtl)?;
+    if let Some(bytes) = format.bytes_per_pixel() {
+        return Some(StorageBytes::Texel(bytes as usize));
+    }
+    format
+        .block_bytes()
+        .map(|bytes| StorageBytes::Block(bytes as usize))
+}
+
+/// Classifies one copy from the two raw pixel formats and the two boxes.
+///
+/// `size` is the box the guest addressed, in the *uncompressed* side's texel
+/// units: a guest that type-puns a compressed surface as an uncompressed one
+/// addresses its blocks as texels, so the compressed box is four times the
+/// addressed one in each axis. `source_level` and `destination_level` are the
+/// copied mip levels' extents, used to refuse a recast whose block box would
+/// leave the destination rather than letting a later box check guess why.
+///
+/// The rules are enforced, never assumed:
+///
+/// * an sRGB/linear twin must be the *other* pixel format exactly, so the view
+///   changes interpretation and not one stored byte;
+/// * a recast needs `bytes_per_texel(uncompressed) == bytes_per_block(compressed)`;
+/// * a recast's compressed box must be exactly four times the uncompressed box
+///   in X and Y, fit the compressed level, and start block-aligned.
+pub(crate) fn classify_copy(
+    src_mtl: usize,
+    dst_mtl: usize,
+    size: [usize; 3],
+    source_level: [usize; 3],
+    destination_level: [usize; 3],
+) -> CopyPlan {
+    let refuse = |reason| CopyPlan {
+        relation: CopyRelation::Refuse(reason),
+        source_box: size,
+        destination_box: size,
+    };
+    let even = |relation| CopyPlan {
+        relation,
+        source_box: size,
+        destination_box: size,
+    };
+    if src_mtl == dst_mtl {
+        return even(CopyRelation::Identical);
+    }
+    // A depth or stencil plane has no colour twin: its bytes are not a pixel
+    // buffer and no view may reinterpret them. Checked before the storage
+    // widths, which a depth row does not report.
+    if is_depth_stencil_mtl(src_mtl) || is_depth_stencil_mtl(dst_mtl) {
+        return refuse(CopyRefusal::DepthFormat);
+    }
+    let (Some(src), Some(dst)) = (storage_bytes(src_mtl), storage_bytes(dst_mtl)) else {
+        return refuse(CopyRefusal::FormatFamily);
+    };
+    if is_srgb_twin(src_mtl, dst_mtl) {
+        return even(CopyRelation::ViewRelabel);
+    }
+    let (direction, uncompressed_bytes, block_bytes) = match (src, dst) {
+        (StorageBytes::Texel(bytes), StorageBytes::Block(block)) => {
+            (RecastDirection::TexelToBlock, bytes, block)
+        }
+        (StorageBytes::Block(block), StorageBytes::Texel(bytes)) => {
+            (RecastDirection::BlockToTexel, bytes, block)
+        }
+        _ => return refuse(CopyRefusal::FormatFamily),
+    };
+    if uncompressed_bytes != block_bytes {
+        return refuse(CopyRefusal::RecastTexelSize);
+    }
+    if size.contains(&0) {
+        return refuse(CopyRefusal::RecastExtent);
+    }
+    // One texel is one block: the compressed box is four times the addressed
+    // box in each axis and is therefore always whole 4x4 blocks.
+    let block_box = [
+        size[0].saturating_mul(4),
+        size[1].saturating_mul(4),
+        size[2],
+    ];
+    let (source_box, destination_box) = match direction {
+        RecastDirection::TexelToBlock => (size, block_box),
+        RecastDirection::BlockToTexel => (block_box, size),
+    };
+    if box_leaves_level(source_box, source_level)
+        || box_leaves_level(destination_box, destination_level)
+    {
+        return refuse(CopyRefusal::RecastExtent);
+    }
+    CopyPlan {
+        relation: CopyRelation::TexelRecast(direction),
+        source_box,
+        destination_box,
+    }
+}
+
+/// Whether a box is outside a level on any axis.
+fn box_leaves_level(box_size: [usize; 3], level: [usize; 3]) -> bool {
+    (0..3).any(|axis| box_size[axis] > level[axis])
+}
+
+/// Whether a raw pixel format is a depth or stencil plane.
+fn is_depth_stencil_mtl(mtl: usize) -> bool {
+    TextureFormat::from_mtl_pixel_format(mtl).is_some_and(TextureFormat::is_depth_stencil)
+}
+
+/// Whether the two raw pixel formats are one sRGB/linear pair with the same
+/// storage bytes.
+///
+/// The registry's table owns the pair relation ([`TextureFormat::srgb_pair`]),
+/// so a pair the table does not declare stays a refusal rather than becoming a
+/// guess. Both directions are checked because the table's `srgb_pair` maps a
+/// linear row to its sRGB twin and back.
+fn is_srgb_twin(src_mtl: usize, dst_mtl: usize) -> bool {
+    let Some(src) = TextureFormat::from_mtl_pixel_format(src_mtl) else {
+        return false;
+    };
+    let Some(dst) = TextureFormat::from_mtl_pixel_format(dst_mtl) else {
+        return false;
+    };
+    if src.is_block_compressed() != dst.is_block_compressed() {
+        return false;
+    }
+    src.srgb_pair()
+        .is_some_and(|pair| pair.mtl_pixel_format() == dst_mtl)
+        || dst
+            .srgb_pair()
+            .is_some_and(|pair| pair.mtl_pixel_format() == src_mtl)
+}
 
 /// Apple `MTLOrigin` (`NSUInteger x, y, z`).
 #[repr(C)]
@@ -426,10 +788,29 @@ fn validate_box(
 
 /// Copies one explicit texel box between two textures on a live blit encoder.
 pub(crate) fn copy_texture_region(enc: objc::Id, region: &TextureRegion) -> Result<(), MetalError> {
+    copy_texture_region_from(enc, region, region.source.texture, CopyRelation::Identical)
+}
+
+/// Copies one explicit texel box, reading from `source_texture`.
+///
+/// `source_texture` is the object the box is read from: the registered source
+/// for a plain copy, or a pixel-format view of it for an sRGB/linear relabel.
+/// The registry's own texture is never relabelled, and the view is a temporary
+/// object that lives exactly as long as the encoded copy.
+pub(crate) fn copy_texture_region_from(
+    enc: objc::Id,
+    region: &TextureRegion,
+    source_texture: objc::Id,
+    relation: CopyRelation,
+) -> Result<(), MetalError> {
     if enc.is_null() {
         return Err(MetalError::InternalError("blit encoder is nil".to_string()));
     }
+    if source_texture.is_null() {
+        return Err(MetalError::InvalidArg("texture copy source is nil"));
+    }
     region.validate()?;
+    note_copy_path(relation);
     note_copy_event(
         BlitCopyKind::CopyTextureRegion,
         region.source.texture,
@@ -469,7 +850,7 @@ pub(crate) fn copy_texture_region(enc: objc::Id, region: &TextureRegion) -> Resu
         send(
             enc,
             objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
-            region.source.texture,
+            source_texture,
             region.source.slice,
             region.source.level,
             origin(region.source_origin),
@@ -800,6 +1181,340 @@ pub(crate) fn upload_texture_bytes(
             size,
         },
     )
+}
+
+/// Aligned row pitch a texture<->buffer blit hop uses, in bytes.
+///
+/// Metal's blit encoder is strictest about a buffer-side row pitch on macOS, so
+/// the recast uses one 256-byte-aligned pitch on both hops. The registry's own
+/// texture readback already copies BCn rows at the same 256-byte alignment, so
+/// this is the pitch the existing hardware proofs validate, not a guess. A row
+/// is `k * 8` or `k * 16` bytes for the formats this path accepts, so 256 never
+/// splits a texel or a block.
+const RECAST_ROW_ALIGNMENT: usize = 256;
+
+/// Largest number of transient recast buffers the process keeps.
+///
+/// One buffer per size class, reused across copies and submissions, so a live
+/// path never allocates per texel or per row. The bound keeps the retained GPU
+/// memory fixed; a ninth size class evicts the least recently used one.
+const RECAST_BUFFER_MAX: usize = 8;
+
+/// Largest recast buffer the process keeps cached, in bytes.
+///
+/// A bigger recast allocates its buffer for that copy and drops it with the
+/// submission, so one huge copy cannot pin its whole staging size for the
+/// process lifetime.
+const RECAST_BUFFER_CACHE_MAX_BYTES: usize = 4 << 20;
+
+/// One cached transient buffer, keyed by device and length.
+struct RecastBuffer {
+    device: usize,
+    len: usize,
+    buffer: ObjcObject,
+}
+
+static RECAST_BUFFERS: OnceLock<Mutex<Vec<RecastBuffer>>> = OnceLock::new();
+
+/// Returns a retained transient buffer of at least `len` bytes on `device`.
+///
+/// The cache holds one buffer per `(device, len)` size class so repeated
+/// recasts of the same shape reuse the same allocation. The returned reference
+/// keeps the buffer alive until the encoded copy has completed.
+fn recast_buffer(device: objc::Id, len: usize) -> Result<ObjcObject, MetalError> {
+    if device.is_null() {
+        return Err(MetalError::InternalError(
+            "texture has no MTLDevice".to_string(),
+        ));
+    }
+    let device_key = device as usize;
+    let retained = |buffer: &ObjcObject| {
+        // SAFETY: `buffer` is a live `MTLBuffer`; `retain` returns the same
+        // object with one more reference.
+        ObjcObject::from_retained(unsafe {
+            objc::msg_send_id_0(buffer.as_raw(), objc::sel(c"retain"))
+        })
+    };
+    if len <= RECAST_BUFFER_CACHE_MAX_BYTES
+        && let Ok(mut cache) = RECAST_BUFFERS.get_or_init(|| Mutex::new(Vec::new())).lock()
+        && let Some(position) = cache
+            .iter()
+            .position(|entry| entry.device == device_key && entry.len >= len)
+    {
+        let entry = cache.remove(position);
+        let held = retained(&entry.buffer).ok_or_else(|| {
+            MetalError::InternalError("recast buffer retain returned null".to_string())
+        })?;
+        cache.insert(0, entry);
+        return Ok(held);
+    }
+    // SAFETY: `device` is a live `MTLDevice`, `len` is nonzero, and storage
+    // mode `0` is `MTLResourceStorageModeShared`; the result is retained (+1).
+    let buffer = ObjcObject::from_retained(unsafe {
+        objc::msg_send_new_buffer(device, len, MTL_RESOURCE_STORAGE_MODE_SHARED)
+    })
+    .ok_or_else(|| {
+        MetalError::InternalError(format!(
+            "recast staging MTLBuffer allocation of {len} bytes returned null"
+        ))
+    })?;
+    let held = retained(&buffer).ok_or_else(|| {
+        MetalError::InternalError("recast buffer retain returned null".to_string())
+    })?;
+    if len > RECAST_BUFFER_CACHE_MAX_BYTES {
+        return Ok(held);
+    }
+    if let Ok(mut cache) = RECAST_BUFFERS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        cache.insert(
+            0,
+            RecastBuffer {
+                device: device_key,
+                len,
+                buffer,
+            },
+        );
+        cache.truncate(RECAST_BUFFER_MAX);
+    }
+    Ok(held)
+}
+
+/// Exact bytes in one row of `width` texels at raw pixel format `mtl`.
+fn exact_row_bytes(mtl: usize, width: usize) -> Option<usize> {
+    match storage_bytes(mtl)? {
+        StorageBytes::Texel(bytes) => width.checked_mul(bytes),
+        StorageBytes::Block(bytes) => {
+            if !width.is_multiple_of(4) {
+                return None;
+            }
+            (width / 4).checked_mul(bytes)
+        }
+    }
+}
+
+/// Texel rows one blit hop of `height` texels covers on a texture of `mtl`.
+///
+/// A block-compressed texture has one buffer row per 4x4 block row, so an
+/// 8-texel-tall BC box is two rows.
+fn buffer_rows(mtl: usize, height: usize) -> usize {
+    match storage_bytes(mtl) {
+        Some(StorageBytes::Block(_)) => height / 4,
+        _ => height,
+    }
+}
+
+/// One legal texel-per-block recast copy.
+///
+/// A guest may type-pun a block-compressed surface as an uncompressed UINT
+/// surface, so one source texel is byte-identical to one destination 4x4 block
+/// and the byte counts agree. Metal has no texture-to-texture blit for that
+/// pair, so the copy runs through one transient `MTLBuffer` on the caller's
+/// blit encoder: `copyFromTexture:...toBuffer:...` followed by
+/// `copyFromBuffer:...toTexture:...`, in submission order. No CPU staging of
+/// pixel data, no `getBytes:`/`replaceRegion:`, no wait.
+pub(crate) struct TextureRecast {
+    /// Source subresource.
+    source: TextureSubresourceRef,
+    /// Source box origin, in source texels.
+    source_origin: [usize; 3],
+    /// Source box size, in source texels.
+    source_size: [usize; 3],
+    /// Destination subresource.
+    destination: TextureSubresourceRef,
+    /// Destination box origin, in destination texels.
+    destination_origin: [usize; 3],
+    /// Destination box size, in destination texels.
+    destination_size: [usize; 3],
+    /// Which way the recast runs.
+    direction: RecastDirection,
+    /// Transient buffer both hops share, owned until the copy has completed.
+    buffer: ObjcObject,
+    /// Aligned row pitch used on both hops, in bytes.
+    bytes_per_row: usize,
+}
+
+impl TextureRecast {
+    /// Validates both boxes and acquires the transient buffer.
+    ///
+    /// Both hops use one pitch and one row count: a source box and a
+    /// destination box of one texel per block have the same exact row bytes and
+    /// the same number of buffer rows, so the bytes the first hop writes are
+    /// exactly the bytes the second hop reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        source: TextureSubresourceRef,
+        source_origin: [usize; 3],
+        source_size: [usize; 3],
+        destination: TextureSubresourceRef,
+        destination_origin: [usize; 3],
+        destination_size: [usize; 3],
+    ) -> Result<Self, MetalError> {
+        let source_geometry = validate_subresource("source", source)?;
+        let destination_geometry = validate_subresource("destination", destination)?;
+        validate_box("source", source, source_origin, source_size)?;
+        validate_box(
+            "destination",
+            destination,
+            destination_origin,
+            destination_size,
+        )?;
+        let source_row = exact_row_bytes(source_geometry.pixel_format, source_size[0]).ok_or(
+            MetalError::InvalidArg("recast source row is not one whole texel or block"),
+        )?;
+        let destination_row =
+            exact_row_bytes(destination_geometry.pixel_format, destination_size[0]).ok_or(
+                MetalError::InvalidArg("recast destination row is not one whole texel or block"),
+            )?;
+        if source_row != destination_row {
+            return Err(MetalError::InvalidArg(
+                "recast source and destination rows are not byte-identical",
+            ));
+        }
+        let rows = buffer_rows(source_geometry.pixel_format, source_size[1]);
+        if rows != buffer_rows(destination_geometry.pixel_format, destination_size[1]) {
+            return Err(MetalError::InvalidArg(
+                "recast source and destination rows do not agree",
+            ));
+        }
+        let direction = match (
+            storage_bytes(source_geometry.pixel_format),
+            storage_bytes(destination_geometry.pixel_format),
+        ) {
+            (Some(StorageBytes::Texel(_)), Some(StorageBytes::Block(_))) => {
+                RecastDirection::TexelToBlock
+            }
+            _ => RecastDirection::BlockToTexel,
+        };
+        let bytes_per_row = source_row.next_multiple_of(RECAST_ROW_ALIGNMENT);
+        if bytes_per_row == 0 || rows == 0 {
+            return Err(MetalError::InvalidArg("recast copy box is empty"));
+        }
+        let len = bytes_per_row
+            .checked_mul(rows)
+            .ok_or(MetalError::InvalidArg(
+                "recast staging size overflows usize",
+            ))?;
+        // SAFETY: `source.texture` is a live `MTLTexture` and `device` is its
+        // immutable `MTLDevice` property.
+        let device = unsafe { objc::msg_send_id_0(source.texture, objc::sel(c"device")) };
+        Ok(Self {
+            source,
+            source_origin,
+            source_size,
+            destination,
+            destination_origin,
+            destination_size,
+            direction,
+            buffer: recast_buffer(device, len)?,
+            bytes_per_row,
+        })
+    }
+}
+
+/// Encodes one texel-per-block recast as texture -> buffer -> texture.
+///
+/// Both hops are recorded on the same `MTLBlitCommandEncoder` in submission
+/// order, so Metal's own encoder ordering is the only synchronisation needed:
+/// no fence, no commit, no wait, and no host read.
+pub(crate) fn copy_texture_recast(enc: objc::Id, recast: &TextureRecast) -> Result<(), MetalError> {
+    if enc.is_null() {
+        return Err(MetalError::InternalError("blit encoder is nil".to_string()));
+    }
+    note_copy_path(CopyRelation::TexelRecast(recast.direction));
+    note_copy_event(
+        BlitCopyKind::CopyTextureRegion,
+        recast.source.texture,
+        recast.destination.texture,
+    );
+    crate::macos::present::note_copy_destination_object(recast.destination.texture);
+    let origin = |values: [usize; 3]| MTLOrigin {
+        x: values[0],
+        y: values[1],
+        z: values[2],
+    };
+    // SAFETY: `enc` is a live blit encoder, both textures and the buffer are
+    // held for this submission, and both boxes were checked against live
+    // geometry with a pitch that never splits a texel or a block.
+    unsafe {
+        copy_texture_to_buffer(
+            enc,
+            recast.source.texture,
+            recast.source.slice,
+            recast.source.level,
+            origin(recast.source_origin),
+            MTLSize {
+                width: recast.source_size[0],
+                height: recast.source_size[1],
+                depth: recast.source_size[2],
+            },
+            recast.buffer.as_raw(),
+            0,
+            recast.bytes_per_row,
+        );
+    }
+    copy_buffer_to_texture(
+        enc,
+        &BufferTextureCopy {
+            buffer: recast.buffer.as_raw(),
+            source_offset: 0,
+            bytes_per_row: recast.bytes_per_row,
+            bytes_per_image: 0,
+            destination: recast.destination,
+            destination_origin: recast.destination_origin,
+            size: recast.destination_size,
+        },
+    )
+}
+
+/// Encodes `copyFromTexture:...toBuffer:...` for one 2D image.
+///
+/// # Safety
+///
+/// `enc` must be a live blit encoder, `texture` and `buffer` must be live
+/// resources held for the submission, and the box, offset and row pitch must
+/// stay inside both.
+unsafe fn copy_texture_to_buffer(
+    enc: objc::Id,
+    texture: objc::Id,
+    slice: usize,
+    level: usize,
+    origin: MTLOrigin,
+    size: MTLSize,
+    buffer: objc::Id,
+    offset: usize,
+    bytes_per_row: usize,
+) {
+    type Fn = unsafe extern "C" fn(
+        objc::Id,
+        objc::Sel,
+        objc::Id,
+        usize,
+        usize,
+        MTLOrigin,
+        MTLSize,
+        objc::Id,
+        usize,
+        usize,
+        usize,
+    );
+    // SAFETY: caller supplies a live blit encoder and live Metal objects; the
+    // per-image stride is `0` because one call copies one depth image.
+    let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
+    // SAFETY: argument layout matches the selector declaration.
+    unsafe {
+        send(
+            enc,
+            objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+            texture,
+            slice,
+            level,
+            origin,
+            size,
+            buffer,
+            offset,
+            bytes_per_row,
+            0,
+        );
+    }
 }
 
 /// Validates a multisample resolve against both live textures.
@@ -1139,6 +1854,103 @@ mod tests {
             ),
             Err(MetalError::InvalidArg("texture is nil"))
         ));
+    }
+
+    #[test]
+    fn copies_classify_into_identical_view_and_recast() {
+        let level = [64, 64, 1];
+        // One raw pixel format on both ends.
+        assert_eq!(
+            classify_copy(70, 70, [64, 64, 1], level, level).relation,
+            CopyRelation::Identical
+        );
+        // Every sRGB/linear pair is a view relabel, both directions.
+        for (linear, srgb) in [(70usize, 71usize), (80, 81), (130, 131), (135, 134)] {
+            assert_eq!(
+                classify_copy(linear, srgb, [64, 64, 1], level, level).relation,
+                CopyRelation::ViewRelabel,
+                "{linear} -> {srgb}"
+            );
+            assert_eq!(
+                classify_copy(srgb, linear, [64, 64, 1], level, level).relation,
+                CopyRelation::ViewRelabel,
+                "{srgb} -> {linear}"
+            );
+        }
+        // One texel per block, in both directions, expands the block box.
+        let plan = classify_copy(103, 130, [16, 16, 1], [16, 16, 1], level);
+        assert_eq!(
+            plan.relation,
+            CopyRelation::TexelRecast(RecastDirection::TexelToBlock)
+        );
+        assert_eq!(plan.source_box, [16, 16, 1]);
+        assert_eq!(plan.destination_box, [64, 64, 1]);
+        let plan = classify_copy(130, 103, [16, 16, 1], level, [16, 16, 1]);
+        assert_eq!(
+            plan.relation,
+            CopyRelation::TexelRecast(RecastDirection::BlockToTexel)
+        );
+        assert_eq!(plan.source_box, [64, 64, 1]);
+        assert_eq!(plan.destination_box, [16, 16, 1]);
+        // A 16-byte texel against an 8-byte block is not one texel per block.
+        assert_eq!(
+            classify_copy(123, 130, [64, 64, 1], level, level).relation,
+            CopyRelation::Refuse(CopyRefusal::RecastTexelSize)
+        );
+        // A source box of 32 texels cannot be one block of a 64-texel level.
+        assert_eq!(
+            classify_copy(103, 130, [32, 32, 1], [32, 32, 1], level).relation,
+            CopyRelation::Refuse(CopyRefusal::RecastExtent)
+        );
+        // Two compressed formats with different block sizes are neither.
+        assert_eq!(
+            classify_copy(130, 152, [64, 64, 1], level, level).relation,
+            CopyRelation::Refuse(CopyRefusal::FormatFamily)
+        );
+        assert_eq!(
+            classify_copy(130, 70, [64, 64, 1], level, level).relation,
+            CopyRelation::Refuse(CopyRefusal::RecastTexelSize)
+        );
+        // A depth plane has no byte-identical colour twin.
+        assert_eq!(
+            classify_copy(252, 253, [64, 64, 1], level, level).relation,
+            CopyRelation::Refuse(CopyRefusal::DepthFormat)
+        );
+        // The names are the diagnostic words a boot counts.
+        assert_eq!(CopyRelation::Identical.name(), "identical");
+        assert_eq!(CopyRelation::ViewRelabel.name(), "view-relabel");
+        assert_eq!(
+            CopyRelation::TexelRecast(RecastDirection::TexelToBlock).name(),
+            "texel-recast-texel-to-block"
+        );
+        assert_eq!(CopyRefusal::RecastExtent.name(), "recast-extent");
+    }
+
+    #[test]
+    fn the_copy_path_census_counts_every_class_and_names_refusals() {
+        reset_copy_trace();
+        note_copy_path(CopyRelation::Identical);
+        note_copy_path(CopyRelation::ViewRelabel);
+        note_copy_path(CopyRelation::TexelRecast(RecastDirection::TexelToBlock));
+        note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
+        note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
+        note_copy_path(CopyRelation::Refuse(CopyRefusal::RecastExtent));
+        let totals = copy_path_totals();
+        assert_eq!(totals.identical, 1);
+        assert_eq!(totals.view_relabel, 1);
+        assert_eq!(totals.texel_recast, 1);
+        assert_eq!(totals.refused, 3);
+        assert_eq!(
+            totals.refusal_classes,
+            vec![("copy-format-family", 2), ("recast-extent", 1)]
+        );
+        assert_eq!(
+            totals.summary(),
+            "identical=1 view_relabel=1 texel_recast=1 refused=3 \
+             classes={copy-format-family:2,recast-extent:1}"
+        );
+        reset_copy_trace();
+        assert_eq!(copy_path_totals(), CopyPathTotals::default());
     }
 
     #[test]
