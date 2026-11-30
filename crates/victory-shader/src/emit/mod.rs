@@ -303,7 +303,7 @@ mod wave;
 mod wave_audit;
 
 use crate::dxbc::{Container, FourCC};
-use crate::native::{HwStage, NativeProgram, RootType};
+use crate::native::{HwStage, NativeProgram, RootType, StageIo};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use lower::{
@@ -1129,30 +1129,9 @@ fn emit_pruned_shader_with(
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as DXC declares it by default; pixel inputs that are
-    // read get the mode their barycentrics say.
-    let interpolated = if pixel { &mut inputs } else { &mut outputs };
-    for e in interpolated {
-        e.interp = match (e.kind, e.comp) {
-            (3, _) => 4,
-            // Direct console reads below select the exact sample/centroid
-            // mode. DXIL defaults index 0 to perspective and index 1 to affine.
-            (28, 9) if e.index == 1 => 4,
-            (28, 9) => 2,
-            // Constant, as DXC declares it (the AMD compiler crashed on a
-            // front face without a mode).
-            (13, _) => 1,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
-    }
-    // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
-    // wants the position centroid (or per sample), as DXC declares it then.
-    if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
-        for e in inputs.iter_mut().filter(|e| e.kind == 3) {
-            e.interp = 5;
-        }
-    }
+    // read get the mode their barycentrics say. The console's own flat flag
+    // outranks that default.
+    assign_interpolation(pixel, &native.io, &mut inputs, &mut outputs);
     // Per-primitive outputs are constant. The console never exports a
     // primitive id or cull flag a mesh shader writes (it culls with the
     // primitive export), so those rows are left out.
@@ -1280,6 +1259,70 @@ pub fn position_sources(
         None,
     )?;
     Ok(translated.position_row.map(|row| row.sources))
+}
+
+/// Declares each emitted signature element's interpolation mode.
+///
+/// The type-based default is DXC's. A console pixel input's own `flat` flag
+/// ([`crate::native::PsInput::flat`], the stage data's `v_interp_mov_f32`) is authoritative
+/// and outranks it: a title also carries integer bit patterns through a float
+/// row (a glyph or record index), and interpolating those bits changes the
+/// value every fragment. The trailing fragments then read a different record
+/// while the console keeps one value for the whole primitive.
+///
+/// With a conservative depth output (`SV_DepthLessEqual`, `GreaterEqual`)
+/// DXIL wants the position centroid (or per sample), as DXC declares it then.
+fn assign_interpolation(
+    pixel: bool,
+    io: &StageIo,
+    inputs: &mut [container::SigElement],
+    outputs: &mut [container::SigElement],
+) {
+    {
+        let interpolated: &mut [container::SigElement] = if pixel {
+            &mut *inputs
+        } else {
+            &mut *outputs
+        };
+        for e in interpolated.iter_mut() {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                // Direct console reads below select the exact sample/centroid
+                // mode. DXIL defaults index 0 to perspective and index 1 to affine.
+                (28, 9) if e.index == 1 => 4,
+                (28, 9) => 2,
+                // Constant, as DXC declares it (the AMD compiler crashed on a
+                // front face without a mode).
+                (13, _) => 1,
+                (0 | 6 | 7, 9) => 2,
+                (0, _) => 1,
+                _ => 0,
+            };
+        }
+    }
+    if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
+        for e in inputs.iter_mut().filter(|e| e.kind == 3) {
+            e.interp = 5;
+        }
+    }
+    // A console pixel input's flat flag outranks the type-based default: the
+    // default marks a float row linear even when the row carries an integer
+    // payload that must reach every fragment unchanged.
+    if pixel
+        && let StageIo::Ps {
+            inputs: console, ..
+        } = io
+    {
+        for e in inputs.iter_mut() {
+            let Some(row) = e.row else { continue };
+            if console
+                .iter()
+                .any(|input| u32::from(input.row) == row && input.flat)
+            {
+                e.interp = 1;
+            }
+        }
+    }
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -4276,5 +4319,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A console input the stage data marks flat (`v_interp_mov_f32`) is
+    /// declared with DXIL's constant mode, whatever its register type. The
+    /// type-based default would mark a float row linear and interpolate the
+    /// integer bit pattern a title carries through it.
+    #[test]
+    fn a_flat_console_input_is_declared_constant() {
+        use crate::native::{PsInput, Usage};
+        let element = |row: u32| container::SigElement {
+            name: format!("row{row}"),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let input = |row: u8, flat: bool| PsInput {
+            usage: Usage::Other(row),
+            row,
+            mask: 0xF,
+            attr: row,
+            flat,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        };
+        let mut inputs = vec![element(0), element(1)];
+        let mut outputs = Vec::new();
+        let io = StageIo::Ps {
+            inputs: vec![input(0, true), input(1, false)],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        };
+        assign_interpolation(true, &io, &mut inputs, &mut outputs);
+        assert_eq!(
+            inputs[0].interp, 1,
+            "the flat console row is declared constant"
+        );
+        assert_eq!(
+            inputs[1].interp, 2,
+            "the non-flat float row keeps DXC's linear default"
+        );
     }
 }

@@ -4979,6 +4979,12 @@ struct ProbeVertexBuffer {
     slot: usize,
     /// Wire stride in bytes.
     stride: u32,
+    /// Wire `SizeInBytes`: the byte length the guest declared for the view.
+    ///
+    /// The audit compares the records a draw reaches with this length; the
+    /// fetch itself is never clipped to it (Metal has no per-view bound), so
+    /// a draw that reaches past it reads the next bytes of the allocation.
+    length: u64,
 }
 
 /// Copies a bounded byte window out of a CPU-readable `MTLBuffer`.
@@ -5831,6 +5837,60 @@ fn note_indexed_draw_probe(
                 indices.first(), indices.last(), indices.len(), indices.len() - vertices.len(),
             );
             if let Some(layout) = layout {
+                // Cycle 38: whether the vertices the draw reaches fit the view
+                // length the guest declared. Metal has no per-view bound, so a
+                // draw that reaches past `SizeInBytes` reads the next bytes of
+                // the allocation; the console's view bound is the number this
+                // row compares against.
+                if let Some(&max_index) = indices.last() {
+                    let max_vertex = i64::from(max_index)
+                        .saturating_add(base_vertex as i64);
+                    let mut slots: Vec<u8> = layout
+                        .attributes()
+                        .iter()
+                        .map(|attribute| attribute.buffer_index)
+                        .collect();
+                    slots.sort_unstable();
+                    slots.dedup();
+                    for slot in slots {
+                        let dynamic = layout.is_dynamic_slot(slot);
+                        let declared = layout
+                            .slots()
+                            .iter()
+                            .find(|layout_slot| layout_slot.buffer_index == slot)
+                            .map_or(0, |layout_slot| layout_slot.stride);
+                        let bound = vertex_buffers
+                            .iter()
+                            .find(|bound| bound.slot == usize::from(slot));
+                        let stride = if dynamic {
+                            bound.map_or(0, |bound| bound.stride)
+                        } else {
+                            declared
+                        };
+                        let length = bound.map_or(0, |bound| bound.length);
+                        let capacity_vertices = if stride == 0 {
+                            0
+                        } else {
+                            length / u64::from(stride)
+                        };
+                        let needed_vertices = if max_vertex < 0 {
+                            0
+                        } else {
+                            (max_vertex as u64).saturating_add(1)
+                        };
+                        let needed_bytes = needed_vertices.saturating_mul(u64::from(stride));
+                        eprintln!(
+                            "frame_audit_vertex_range {point} pipeline={pipeline_id} slot={slot} \
+                             stride={stride} base_vertex={base_vertex} max_index={max_index} \
+                             needed_bytes={needed_bytes} view_length={length} \
+                             capacity_vertices={capacity_vertices} \
+                             overrun={}",
+                            needed_bytes > length,
+                        );
+                    }
+                }
+            }
+            if let Some(layout) = layout {
                 for attribute in layout.attributes() {
                     let slot = attribute.buffer_index;
                     let dynamic = layout.is_dynamic_slot(slot);
@@ -5981,6 +6041,109 @@ fn note_bound_root_views(pending: &AbiPending, pipeline_id: u64, abi: Option<&Pi
     draw_probe::note_root_views(pipeline_id, bound_views, nonzero_views);
 }
 
+/// Cycle 38: measures one audited draw's per-instance streams.
+///
+/// The live 2D text pipeline's console input layout is per-vertex and its draw
+/// is single-instance, so this row's decisive value is usually
+/// `per_instance_slots=0`. When a slot *is* per-instance, the row states the
+/// declared instance count, the records the draw reaches, the byte length the
+/// guest's `IASetVertexBuffers` declared, how many records that length can
+/// hold, and the decoded first/last `N` records' component extents. A record
+/// count past the capacity is the overrun the leading hypothesis named; a
+/// count inside it excludes that hypothesis with a number.
+///
+/// Only an opted-in, one-frame audit reaches this function and it never
+/// allocates more than two bounded windows per slot.
+#[allow(clippy::too_many_arguments)]
+fn note_instance_probe(
+    pipeline_id: u64,
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    vertex_buffers: &[ProbeVertexBuffer],
+    instance_count: u32,
+    start_instance: u32,
+    base_vertex: i32,
+) {
+    let Some(point) = trace::audit_point() else {
+        return;
+    };
+    if pipeline_id == 0 {
+        return;
+    }
+    let Some(layout) = layout else {
+        eprintln!(
+            "frame_audit_instance {point} pipeline={pipeline_id} declared={instance_count} \
+             start_instance={start_instance} base_vertex={base_vertex} layout=none"
+        );
+        return;
+    };
+    use crate::macos::vertex_layout::VertexStepFunction;
+    let per_instance: Vec<_> = layout
+        .slots()
+        .iter()
+        .filter(|slot| slot.step_function == VertexStepFunction::PerInstance)
+        .collect();
+    if per_instance.is_empty() {
+        eprintln!(
+            "frame_audit_instance {point} pipeline={pipeline_id} declared={instance_count} \
+             start_instance={start_instance} base_vertex={base_vertex} per_instance_slots=0 \
+             slots={}",
+            layout.slots().len()
+        );
+        return;
+    }
+    /// Instances decoded at each end of the declared range.
+    const INSTANCE_SAMPLES: u32 = 8;
+    for slot in per_instance {
+        let bound = vertex_buffers
+            .iter()
+            .find(|bound| bound.slot == usize::from(slot.buffer_index));
+        let stride = bound.map_or(0, |bound| bound.stride);
+        let length = bound.map_or(0, |bound| bound.length);
+        let rate = u64::from(slot.step_rate.max(1));
+        let capacity = if stride == 0 {
+            0
+        } else {
+            length / u64::from(stride)
+        };
+        let needed_records = if instance_count == 0 {
+            0
+        } else {
+            (u64::from(start_instance) + u64::from(instance_count) - 1) / rate + 1
+        };
+        // The record Metal fetches for instance `i` is `(base + i) / stepRate`.
+        let record = |i: u32| ((u64::from(start_instance) + u64::from(i)) / rate) as usize;
+        let head = instance_count.min(INSTANCE_SAMPLES);
+        let tail = instance_count.saturating_sub(INSTANCE_SAMPLES);
+        let mut records: Vec<usize> = (0..head).chain(tail..instance_count).map(record).collect();
+        records.sort_unstable();
+        records.dedup();
+        let mut extents = String::new();
+        if let Some(bound) = bound {
+            for attribute in layout
+                .attributes()
+                .iter()
+                .filter(|attribute| attribute.buffer_index == slot.buffer_index)
+            {
+                let extent = decode_attribute_extent(*attribute, 0, Some(bound), &records);
+                extents.push_str(&format!(
+                    " attr{}={:?}..{:?}({})",
+                    attribute.index, extent.min, extent.max, extent.reason
+                ));
+            }
+        }
+        eprintln!(
+            "frame_audit_instance {point} pipeline={pipeline_id} slot={} stride={stride} \
+             step=per_instance step_rate={} bound_offset={:?} range_bytes={length} \
+             capacity={capacity} declared={instance_count} start_instance={start_instance} \
+             needed_records={needed_records} overrun={}{extents}",
+            slot.buffer_index,
+            slot.step_rate,
+            bound.map(|bound| bound.offset),
+            needed_records > capacity,
+        );
+    }
+}
+
 /// Cycle 30: publishes the exact arguments and raster state one draw was
 /// encoded with, plus the pipeline's cull-mode draw count.
 ///
@@ -6014,7 +6177,7 @@ fn note_draw_arguments(
     }
     if let Some(point) = trace::audit_point() {
         eprintln!(
-            "frame_audit_draw_state {point} pipeline={pipeline_id} topology={topology_word} first={first_vertex} viewport={viewport:?} scissor={scissor:?}"
+            "frame_audit_draw_state {point} pipeline={pipeline_id} topology={topology_word} first={first_vertex} instance_count={instance_count} start_instance={base_instance} viewport={viewport:?} scissor={scissor:?}"
         );
     }
     draw_probe::note_draw_args(
@@ -14142,11 +14305,13 @@ fn build_render_ops(
                 }
                 probe_vertex_buffers = bindings
                     .iter()
-                    .map(|binding| ProbeVertexBuffer {
+                    .zip(&set.buffers)
+                    .map(|(binding, wire)| ProbeVertexBuffer {
                         buffer: binding.buffer,
                         offset: binding.offset,
                         slot: binding.slot,
                         stride: binding.stride,
+                        length: wire.length,
                     })
                     .collect();
                 ops.push(PreparedRenderOp::VertexBuffers(bindings));
@@ -14574,6 +14739,14 @@ fn build_render_ops(
                     probe_viewport,
                     scissor_rect,
                 );
+                note_instance_probe(
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    draw.instance_count,
+                    draw.start_instance,
+                    0,
+                );
                 // Cycle 31B: the non-indexed path records the same state row the
                 // indexed path does, including the rect-list expansion.
                 note_draw_state_row(
@@ -14674,6 +14847,14 @@ fn build_render_ops(
                     probe_rasterizer,
                     probe_viewport,
                     scissor_rect,
+                );
+                note_instance_probe(
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    draw.instance_count,
+                    draw.start_instance,
+                    0,
                 );
                 note_draw_state_row(
                     current_pipeline_id,
@@ -14786,6 +14967,14 @@ fn build_render_ops(
                     probe_viewport,
                     scissor_rect,
                 );
+                note_instance_probe(
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    draw.instance_count,
+                    draw.start_instance,
+                    draw.base_vertex,
+                );
                 note_draw_state_row(
                     current_pipeline_id,
                     "draw_indexed",
@@ -14895,6 +15084,14 @@ fn build_render_ops(
                     probe_rasterizer,
                     probe_viewport,
                     scissor_rect,
+                );
+                note_instance_probe(
+                    current_pipeline_id,
+                    probe_layout.as_ref(),
+                    &probe_vertex_buffers,
+                    draw.instance_count,
+                    draw.start_instance,
+                    draw.base_vertex,
                 );
                 note_draw_state_row(
                     current_pipeline_id,
@@ -23820,6 +24017,7 @@ mod vertex_decode_tests {
             offset: 0,
             slot: 0,
             stride,
+            length: 64,
         };
         // A stream that holds the `float2` at 8 through 16 passes, both widths
         // the guest may bind; a narrower one is refused by the fixed word.
@@ -24028,6 +24226,7 @@ mod fragment_vertex_probe_tests {
             offset: 0,
             slot: 0,
             stride: 24,
+            length: 64,
         };
         note_fragment_vertex_probe(2, Some(&layout), &[binding], 0);
         assert_eq!(

@@ -9473,6 +9473,20 @@ impl<'a> Lower<'a> {
             } => return self.vertex_delta(inst, *attribute, *vertex),
             Interp::Vertex { .. } => return Err("an interpolation parameter"),
         };
+        // A console input the stage data declares flat (`PsInput::flat`) stays
+        // constant even when its program form is a perspective interpolation:
+        // the declaration is the console's contract for the row, and
+        // interpolating an integer payload carried through a float row changes
+        // it every fragment, so the trailing part of a text run reads a
+        // different record than the console does for the same primitive.
+        let declared_flat = matches!(
+            &self.x.native.io,
+            StageIo::Ps { inputs, .. }
+                if inputs
+                    .iter()
+                    .any(|input| input.row == attribute.row && input.flat)
+        );
+        let mode = if declared_flat { 1 } else { mode };
         let dst = match &inst.fields {
             Fields::Vintrp { dst, .. } => *dst,
             Fields::Valu(v) => v.dst.ok_or("an interpolation")?,
