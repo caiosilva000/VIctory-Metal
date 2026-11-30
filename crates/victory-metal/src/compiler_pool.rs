@@ -1120,9 +1120,20 @@ impl CompilerPool {
         let cache_key = self
             .cache
             .as_ref()
-            .map(|_| cache_bridge::Slot::key(job, &self.config.converter_version));
+            .map(|_| {
+                let _key = crate::pipeline_timing::Scope::new(
+                    crate::pipeline_timing::Bucket::TranslateKey,
+                );
+                cache_bridge::Slot::key(job, &self.config.converter_version)
+            });
         if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
-            if let Some((metallib, reflection)) = cache.get_with_reflection(key) {
+            let hit = {
+                let _cache = crate::pipeline_timing::Scope::new(
+                    crate::pipeline_timing::Bucket::TranslateCache,
+                );
+                cache.get_with_reflection(key)
+            };
+            if let Some((metallib, reflection)) = hit {
                 self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.completed.fetch_add(1, Ordering::Relaxed);
                 return Ok(CompiledShader {
@@ -1136,7 +1147,12 @@ impl CompilerPool {
             self.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
         }
 
-        let (reply, translation) = match self.dispatch_translation(job) {
+        let (reply, translation) = match {
+            let _worker = crate::pipeline_timing::Scope::new(
+                crate::pipeline_timing::Bucket::TranslateWorker,
+            );
+            self.dispatch_translation(job)
+        } {
             Ok(answer) => answer,
             Err(err) => {
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);

@@ -26,6 +26,12 @@ pub enum Bucket {
     Read,
     /// Host-side DXIL translation through the persistent converter pool.
     Translate,
+    /// Building the content key for a translation job (DXIL + stage + entry).
+    TranslateKey,
+    /// Reading a translation from the in-process disk cache (metallib + sidecar).
+    TranslateCache,
+    /// Sending one job to a converter worker and reading its reply.
+    TranslateWorker,
     /// `-[MTLDevice newLibraryWithData:error:]` for one stage.
     Library,
     /// `-[MTLLibrary newFunctionWithName:]` plus its type check.
@@ -46,12 +52,15 @@ pub enum Bucket {
     Reply,
 }
 
-const BUCKETS: usize = 12;
+const BUCKETS: usize = 15;
 
 const NAMES: [&str; BUCKETS] = [
     "request",
     "read",
     "translate",
+    "translate_key",
+    "translate_cache",
+    "translate_worker",
     "library",
     "function",
     "archive_check",
