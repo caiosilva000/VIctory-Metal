@@ -16,6 +16,7 @@ pub mod native;
 pub mod range;
 pub mod resource;
 pub mod structure;
+pub mod xbox_helpers;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
