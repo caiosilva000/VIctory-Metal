@@ -5272,3 +5272,107 @@ identical would be served the old binding. No boot has shown that shape, and
 the fix is cheap and known — fold the resolver's view epoch into the key —
 but it belongs in the cycle that measures how often views change, not in one
 that assumed they do not.
+
+## Cycle 48 — what the host actually spends on a pipeline registration
+
+Cycle 47 left one sentence as the next lead: the fault frame is 337 lazy
+pipeline registrations at 54–207 ms each, i.e. "the host round trip". This cycle
+measured the round trip instead of assuming it. Two diagnostic boots carried 15
+monotonic buckets: the whole kind 4 request, the share-directory read, the
+converter pool call (split again into key, disk-cache hit and worker dispatch),
+`newLibraryWithData`, `newFunctionWithName`, the archive check and record, the
+per-key compile-shard wait, the device state lock, `MTLCreatePipelineState*`,
+the serialized-compiler wait and the reply write. The guest gained prewarm
+counters (queued, started, completed, paused events/total/max) and a lazy/waiting
+split on every first bind, so "prewarm starvation" is a number rather than an
+inference.
+
+| Boot #130b, host, 9,412 requests | Total | Count | Per call |
+| --- | ---: | ---: | ---: |
+| whole request | 171,854 ms | 9,412 | 18.3 ms |
+| **converter pool** | **170,952 ms** | 9,412 | 18.2 ms |
+| — content key | 106 ms | 18,192 | 0.006 ms |
+| — disk-cache hit (metallib + sidecar) | 1,309 ms | 18,192 | 0.07 ms |
+| — worker dispatch (uncached) | 85,445 ms | 2,232 | 38.3 ms |
+| `newLibraryWithData` | 116 ms | 14,711 | 0.008 ms |
+| `newFunctionWithName` | 25 ms | 14,711 | 0.002 ms |
+| `MTLCreatePipelineState*` | 1,001 ms | 7,875 | 0.13 ms |
+| device state lock | 4,269 ms | 7,762 | 0.55 ms |
+| archive check | 3 ms | 7,851 | — |
+
+99.5 % of the host time was the converter pool, and *not* the parts the cycle
+had planned to cache: a library load is 8 µs and a pipeline creation 130 µs.
+The pool's own counters made the second half plain: 15,960 cache hits and 2,232
+worker dispatches, and the miss count was ~2,200 on **every identical boot** even
+though each boot stores what it translated.
+
+**The cache was capacity-starved, not broken.** The entry cache held 6,035
+`.vce` files totalling 268,410,076 B against a 256 MiB bound, i.e. it filled to
+the bound and evicted on every put; the working set it was asked for is about
+8,267 distinct keys. The reflection sidecars next to the entries (22,254 of them,
+16,219 orphaned by evictions) were outside the budget entirely, so they only
+grew. `probe` now names why a read missed (`entry missing`, `entry invalid`, key
+mismatch), and the counters closed the question in one boot: 0 invalid, 0
+mismatched, everything missing.
+
+| Consecutive boots, identical binary | Cache misses | Pool dispatches | Pool translation time |
+| --- | ---: | ---: | ---: |
+| #130b, before the fix | 2,232 | 2,232 | 85,445 ms (2,232 calls) |
+| #132 | 1,283 | 1,283 | 101,457 ms |
+| #133 | 299 | 299 | 37,862 ms |
+| #134 | 206 | 206 | 24,970 ms |
+
+The first boot after any host rebuild still pays full translation: the cache key
+mixes the converter identity, so a rebuilt translator may not serve an old
+metallib. That is the right safety property and it has a cost the next cycle has
+to plan for — the warm-boot behaviour only exists between rebuilds.
+
+**Prewarm was starved, but starvation was not the wall.** One boot queued
+16,467 registrations, started 8,555, completed 8,553, and paused the workers
+8,147 times for 1,911 ms in total (longest 256 ms). The watchdog frame itself was
+almost entirely bind-path work (bursts of 15/9, 21/21, 16/13 lazy/total), because
+the title creates a pipeline and binds it in the same frame; prewarming can only
+move work that already exists earlier. The hard pause is now a bounded allowance
+(two registrations may proceed beside active binds; the bind path keeps its
+reserved socket slots and never waits on the gate).
+
+**What is still 30 s.** With translation off the critical path the frame did not
+move: #134 crash frame spans 30.2 s with 64-88 slow binds per thread. The
+remaining cost is Metal's own pipeline compilation, and it is a long tail:
+165 creations of 50 ms or more in one boot summed to 43.7 s of compile-lock time
+(Render 49 calls / 13.5 s, Compute 17 / 7.1 s, Mesh 99 / 23.1 s, longest 1.41 s).
+A loading frame that needs ~100 of those creations cannot fit a 30 s watchdog
+while they run one at a time. `MTLBinaryArchive` is the mechanism that skips
+them; this cycle proved its first half and measured why its second half is not
+safe yet.
+
+**The archive, measured.** With a fresh archive path, recording added 8,192
+descriptors and saved cleanly (`add_failures=0`, `skipped_no_fragment=228`,
+175 MB, 4.7 s at shutdown); a descriptor Metal refuses at add time is now named
+with its class and skipped instead of failing the whole save. Loading that
+archive on the next identical boot is the problem: 14,984 requests, a 38 s bind
+frame and a host abort inside Metal's own descriptor validation — "Blending is
+enabled for render target 2; however, the pixelformat MTLPixelFormatR8Uint for
+this render target is not blendable" — in a mesh pipeline. Recording therefore
+stays opt-in (`VICTORY_METAL_BINARY_ARCHIVE_RECORD=1`) until the blend-on-integer
+descriptor class is refused at registration and the archive is bounded.
+
+**ADR-192.** Bound the translation cache by the bytes it actually retains —
+entries *and* their reflection sidecars — refresh an entry's order on a validated
+read, and restore headroom in one scan when the approximation crosses the bound.
+An in-process memo keyed by the same digest (4,096 entries / 192 MiB, 2.26 µs a
+hit) keeps a repeat registration inside one boot off the disk.
+
+**ADR-193.** A prewarm worker waits for a *place*, not for the absence of binds:
+a bounded number proceed while binds are active and the bind path never waits on
+the gate. A queue that only drains when the guest is idle is not a prewarm.
+
+**ADR-194.** Archive recording is a measurement-gated feature: a save that
+succeeds is not a hit, a hit is not a correctness proof, and an archive Metal
+cannot validate on load is worse than no archive. Record only behind an explicit
+switch until a populated archive has produced a faster identical boot.
+
+The honest summary is that this cycle removed a measured 99.5 % host
+misattribution and roughly halved translation, and did **not** break the
+watchdog: the frame is now Metal's compile tail, one lock and ~100 expensive
+compilations deep. That is the next lead, and it is named with numbers.

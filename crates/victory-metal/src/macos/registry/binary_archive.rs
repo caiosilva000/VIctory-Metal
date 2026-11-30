@@ -892,10 +892,14 @@ mod tests {
     }
 
     #[test]
-    fn binary_archive_recording_is_on_by_default_with_explicit_opt_outs() {
-        assert!(record_enabled(None));
-        assert!(record_enabled(Some(std::ffi::OsStr::new("1"))));
+    fn binary_archive_recording_is_opt_in() {
+        // Cycle 48 measured a loaded archive regressing the next identical boot
+        // (14,984 requests, a 38 s bind frame) and aborting the host in Metal's
+        // own descriptor validation, so only an explicit switch records.
+        assert!(!record_enabled(None));
         assert!(!record_enabled(Some(std::ffi::OsStr::new("0"))));
         assert!(!record_enabled(Some(std::ffi::OsStr::new("false"))));
+        assert!(!record_enabled(Some(std::ffi::OsStr::new("true"))));
+        assert!(record_enabled(Some(std::ffi::OsStr::new("1"))));
     }
 }
