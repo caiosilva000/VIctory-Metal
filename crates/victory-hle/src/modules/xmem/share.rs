@@ -1379,6 +1379,102 @@ fn not_contiguous(cause: NotContiguous) -> ResolveError {
     ResolveError::NotContiguous(cause)
 }
 
+/// Why a range resolved into committed guest memory with no share file.
+///
+/// [`ResolveError::TitleCommitted`] is genuinely fatal for a compute root view
+/// only when the host would have to read bytes the guest owns and may write at
+/// any time. The cause says whether the provider could ever have backed the
+/// page; the four shapes are counted by [`title_committed_refusals`] so a boot
+/// can name the class instead of counting one undifferentiated refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitleCommittedCause {
+    /// No share directory was configured: no file could have been created.
+    ProviderOff,
+    /// A commit inside a larger host reservation, not the base of its own
+    /// allocation. Releasing it to map a share view would release memory the
+    /// title still owns, so the fresh-commit backing deliberately declines it.
+    SubCommit,
+    /// The base of its own committed allocation, so the region never passed
+    /// through an `XMem` entry point (the title's own `VirtualAlloc`): no share
+    /// file exists, and remapping it now would discard bytes the guest may
+    /// already have written.
+    OutsideXmem,
+    /// The host query did not describe the page.
+    Unclassified,
+}
+
+impl TitleCommittedCause {
+    /// The fixed census name, in [`title_committed_refusals`] order.
+    const NAMES: [&'static str; 4] = [
+        "provider-off",
+        "sub-commit",
+        "outside-xmem",
+        "unclassified",
+    ];
+}
+
+/// Counts of [`TitleCommittedCause`], in [`TitleCommittedCause::NAMES`] order.
+static TITLE_COMMITTED: [AtomicU64; TitleCommittedCause::NAMES.len()] =
+    [const { AtomicU64::new(0) }; TitleCommittedCause::NAMES.len()];
+
+/// The committed-title-memory refusal counts, by cause.
+///
+/// Bounded and monotonic for the process: four atomics, no per-range state, so
+/// a title that binds the same unbacked page every frame costs four counters.
+pub(crate) fn title_committed_refusals() -> [u64; TitleCommittedCause::NAMES.len()] {
+    std::array::from_fn(|index| {
+        TITLE_COMMITTED
+            .get(index)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    })
+}
+
+/// Classifies and counts one `TitleCommitted` refusal at the first unshown
+/// page, then returns it unchanged.
+///
+/// This never creates a share file and never remaps the page: it only names
+/// why the page has no backing, which is what tells "the title's own
+/// `VirtualAlloc`" from "a commit inside a reservation the backing declines".
+fn title_committed(at: usize) -> ResolveError {
+    let cause = if directory().is_none() {
+        TitleCommittedCause::ProviderOff
+    } else {
+        match query(at) {
+            Some(info)
+                if info.BaseAddress as usize == at && info.AllocationBase as usize == at =>
+            {
+                TitleCommittedCause::OutsideXmem
+            }
+            Some(_) => TitleCommittedCause::SubCommit,
+            None => TitleCommittedCause::Unclassified,
+        }
+    };
+    let index = match cause {
+        TitleCommittedCause::ProviderOff => 0,
+        TitleCommittedCause::SubCommit => 1,
+        TitleCommittedCause::OutsideXmem => 2,
+        TitleCommittedCause::Unclassified => 3,
+    };
+    let Some(counter) = TITLE_COMMITTED.get(index) else {
+        return ResolveError::TitleCommitted;
+    };
+    let count = counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            count.checked_add(1)
+        })
+        .map(|previous| previous + 1)
+        .unwrap_or(u64::MAX);
+    if count.is_power_of_two() {
+        tracing::warn!(
+            counter = "xmem_title_committed_refusals",
+            count,
+            cause = TitleCommittedCause::NAMES[index],
+            "xmem share resolver: committed title memory has no share file"
+        );
+    }
+    ResolveError::TitleCommitted
+}
+
 /// Resolves the guest byte range `[at, at + len)` to a share file, offset and
 /// length.
 ///
@@ -1430,7 +1526,7 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
             // title's own allocator): name that precisely instead of reading
             // like an `xmem` miss. Still a refusal, never a fabricated range.
             return Err(if committed_readable(page, stop) {
-                ResolveError::TitleCommitted
+                title_committed(page)
             } else {
                 ResolveError::NotMapped
             });
@@ -1700,9 +1796,13 @@ fn seam_resolve_error(error: ResolveError, address: u64, len: u64) -> SeamError 
         // The fixed reason word Boot #49 measured stays for the page-index
         // gap; the unshared-section cause adds which page has no share file,
         // and both keep "contiguous" so the census still sees the same class.
-        ResolveError::NotContiguous(NotContiguous::PageGap) => {
-            SeamError::Invalid("the range is not one contiguous shared allocation")
-        }
+        // The gap's spelling now carries its own condition too, so the two
+        // causes stay distinguishable past the seam: the fixed prefix is what
+        // the census greps, and the suffix is what says which fix applies.
+        ResolveError::NotContiguous(NotContiguous::PageGap) => SeamError::Invalid(
+            "the range is not one contiguous shared allocation: its pages are not \
+             consecutive in the section",
+        ),
         ResolveError::NotContiguous(NotContiguous::UnsharedSection) => SeamError::Unsupported(
             "the range is not one contiguous shared allocation: a page belongs to a section \
              with no share file",
@@ -2049,6 +2149,7 @@ mod tests {
             .expect("the share directory")
             .count();
 
+        let before = title_committed_refusals();
         for _ in 0..8 {
             let error = resolve_guest_range(at, size).unwrap_err();
             assert_eq!(error, ResolveError::TitleCommitted);
@@ -2057,6 +2158,17 @@ mod tests {
                 "the refusal names its owner: {error}"
             );
         }
+        let after = title_committed_refusals();
+        // The provider is on and the page is the base of its own allocation,
+        // so this is the class the title's own `VirtualAlloc` creates: the
+        // region never passed through an XMem entry point and has no file.
+        assert_eq!(
+            after[2],
+            before[2] + 8,
+            "the outside-xmem class is counted: {after:?}"
+        );
+        assert_eq!(after[1], before[1], "not a sub-commit");
+        assert_eq!(after[0], before[0], "the provider is configured");
         assert_eq!(
             std::fs::read_dir(directory.path())
                 .expect("the share directory")
@@ -3555,6 +3667,161 @@ mod tests {
         drop(lease);
     }
 
+    /// The two not-contiguous causes cross the seam with distinguishable
+    /// spellings while both keep the fixed "not one contiguous shared
+    /// allocation" word the census greps, and each moves only its own counter.
+    #[test]
+    fn page_gap_and_unshared_section_cross_the_seam_distinguishably() {
+        const WORD: &str = "not one contiguous shared allocation";
+        let gap = seam_resolve_error(
+            ResolveError::NotContiguous(NotContiguous::PageGap),
+            0,
+            1,
+        )
+        .to_string();
+        let unshared = seam_resolve_error(
+            ResolveError::NotContiguous(NotContiguous::UnsharedSection),
+            0,
+            1,
+        )
+        .to_string();
+        assert!(gap.contains(WORD), "the census word survives: {gap}");
+        assert!(unshared.contains(WORD), "the census word survives: {unshared}");
+        assert_ne!(gap, unshared, "the two causes are distinguishable past the seam");
+        assert!(
+            gap.contains("not consecutive in the section"),
+            "a same-file page-index gap names its condition: {gap}"
+        );
+        assert!(
+            unshared.contains("no share file"),
+            "an unshared page names its condition: {unshared}"
+        );
+        assert!(
+            !gap.contains("no share file"),
+            "a page-index gap is not an unshared page: {gap}"
+        );
+
+        // A same-file gap inside one section still resolves a subrange that
+        // does not cross it, and only the whole span moves the page-gap
+        // counter.
+        let share = SyntheticShare::new(2);
+        let _first = FakeView::install(
+            FAKE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        );
+        let _second = FakeView::install(
+            FAKE + PAGE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 2,
+            },
+        );
+        let before = not_contiguous_refusals();
+        assert_eq!(
+            resolve_guest_range(FAKE, 2 * PAGE).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::PageGap)
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "the page-gap counter moves, not the unshared one"
+        );
+        drop((_first, _second));
+
+        // A pagefile page next to a shared one is the other cause and moves
+        // the other counter.
+        let file = tempfile::tempfile().expect("a temporary file");
+        file.set_len(PAGE as u64).expect("one page");
+        let pagefile = super::super::file_section(&file, PAGE, None).expect("a pagefile section");
+        let mixed = FAKE + 32 * PAGE;
+        let _mixed_share = FakeView::install(
+            mixed,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        );
+        let _mixed_pagefile = FakeView::install(
+            mixed + PAGE,
+            PAGE,
+            super::super::Slice {
+                section: pagefile,
+                index: 0,
+            },
+        );
+        let before = not_contiguous_refusals();
+        assert_eq!(
+            resolve_guest_range(mixed, 2 * PAGE).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::UnsharedSection)
+        );
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0, before.1 + 1),
+            "the unshared-section counter moves, not the page-gap one"
+        );
+    }
+
+    /// A page-index gap elsewhere in a mapping does not refuse the subrange an
+    /// operation touches: it resolves with its exact offset and pins and
+    /// retires cleanly, while the whole span still refuses.
+    #[test]
+    fn a_touched_subrange_of_a_gapped_mapping_pins_and_retires() {
+        let share = SyntheticShare::new(4);
+        let _first = FakeView::install(
+            FAKE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 0,
+            },
+        );
+        let _second = FakeView::install(
+            FAKE + PAGE,
+            PAGE,
+            super::super::Slice {
+                section: share.section.clone(),
+                index: 2,
+            },
+        );
+        let before = not_contiguous_refusals();
+        assert_eq!(
+            resolve_guest_range(FAKE, 2 * PAGE).unwrap_err(),
+            ResolveError::NotContiguous(NotContiguous::PageGap),
+            "the whole span has a gap"
+        );
+
+        // The operation touches only the second chunk: resolve exactly it, not
+        // the spanning resource.
+        let lease = resolve_guest_range(FAKE + PAGE + 0x20, 0x40)
+            .expect("the touched subrange of the gapped mapping resolves");
+        let (id, generation) = (lease.range.id, lease.range.generation);
+        assert_eq!(
+            (lease.range.offset, lease.range.length),
+            ((2 * PAGE) as u64, PAGE as u64),
+            "the exact in-file window and page-rounded length"
+        );
+        let submission = fresh_submission();
+        let key = lease.retain(submission).expect("the touched subrange pins");
+        assert!(is_retained(key));
+        assert!(
+            retained(submission, id, generation, (2 * PAGE) as u64, PAGE as u64).is_ok(),
+            "the retained subrange names the exact offset and length"
+        );
+        assert_eq!(retire(submission).expect("the submission retires"), 1);
+        assert!(!is_retained(key), "retirement drops the pin; none is leaked");
+        assert_eq!(
+            not_contiguous_refusals(),
+            (before.0 + 1, before.1),
+            "only the whole span was refused"
+        );
+    }
+
     /// A commit inside a larger reservation is not ours to release, so it keeps
     /// no share record and still refuses as committed title memory. The outcome
     /// counter now names *why* the commit-time backing declined it (Boot #49's
@@ -3601,8 +3868,16 @@ mod tests {
         assert_eq!(after[0], before[0], "nothing was shared");
 
         let at = inside as usize;
+        let before = title_committed_refusals();
         let error = resolve_guest_range(at, size).unwrap_err();
         assert_eq!(error, ResolveError::TitleCommitted);
+        let after = title_committed_refusals();
+        assert_eq!(
+            after[1],
+            before[1] + 1,
+            "the sub-commit class is counted: {after:?}"
+        );
+        assert_eq!(after[2], before[2], "this page is not its own allocation");
         assert_eq!(
             ShareResolver.resolve(at as u64, size as u64).unwrap_err().to_string(),
             "unsupported guest binding: the range is committed title memory with no host-visible share backing",

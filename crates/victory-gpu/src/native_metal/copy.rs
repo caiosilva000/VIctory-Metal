@@ -147,8 +147,11 @@ fn invalid_range_reason(why: &'static str) -> crate::list::census::UploadRefusal
 ///
 /// A missing share file is `no-xmem-backing`; a share table that knows the
 /// range but refuses it is split into the two measured share-table reasons:
-/// `fragmented-xmem` (not one contiguous allocation) and `backend-committed`
-/// (memory this backend committed with no host-visible backing).
+/// `fragmented-xmem` (a page-index jump inside one allocation) and
+/// `fragmented-foreign-page` (a page with no share file), plus
+/// `backend-committed` (memory this backend committed with no host-visible
+/// backing). The longer spelling is matched first because both carry the
+/// fixed "contiguous" word.
 fn registration_reason(
     error: &BufferRegistrationError,
 ) -> crate::list::census::UploadRefusal {
@@ -160,8 +163,14 @@ fn registration_reason(
         BufferRegistrationError::Unresolved { reason, .. } => match reason {
             ResolveError::Unmapped { .. } => Reason::NoXmemBacking,
             // The share provider reports a fragmented allocation as
-            // `Invalid("... not one contiguous shared allocation")` and
+            // `Invalid("... not one contiguous shared allocation ...")` and
             // committed title memory as `Unsupported("... host-visible ...")`.
+            // A page with no share file is the longer fragmented spelling.
+            ResolveError::Unsupported(why) | ResolveError::Invalid(why)
+                if why.contains("no share file") =>
+            {
+                Reason::FragmentedForeignPage
+            }
             ResolveError::Unsupported(why) | ResolveError::Invalid(why)
                 if why.contains("contiguous") =>
             {
@@ -532,10 +541,23 @@ mod tests {
             address: 0x1000,
             len: 4096,
             reason: ResolveError::Invalid(
-                "the range is not one contiguous shared allocation",
+                "the range is not one contiguous shared allocation: its pages are not \
+                 consecutive in the section",
             ),
         });
         assert_eq!(fragmented.refusal(), Reason::FragmentedXmem);
+
+        // The fixed "contiguous" word is shared, but a page with no share file
+        // is a different fix and keeps its own class.
+        let foreign_page = GuestTextureUploadError::Registration(Registration::Unresolved {
+            address: 0x1000,
+            len: 4096,
+            reason: ResolveError::Unsupported(
+                "the range is not one contiguous shared allocation: a page belongs to a \
+                 section with no share file",
+            ),
+        });
+        assert_eq!(foreign_page.refusal(), Reason::FragmentedForeignPage);
 
         let committed = GuestTextureUploadError::Registration(Registration::Unresolved {
             address: 0x1000,

@@ -1462,33 +1462,151 @@ pub fn register_copy_buffers(
     Ok((source, destination))
 }
 
-/// Registers every share allocation the guest buffers in `ranges` name.
+/// One guest buffer window an operation reads or writes: the share range the
+/// resolver returned, the exact in-allocation byte offset of the operation's
+/// first byte, and the operation's own byte length.
+///
+/// A command names the `(allocation_id, generation, offset, length)` a
+/// subrange operation touches, never the whole resource it sits in: a
+/// multi-chunk allocation whose page table has a gap outside the touched bytes
+/// still resolves, while the touched window keeps its exact offset.
+#[cfg(any(windows, test, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestWindow {
+    /// The resolved share range (the page-rounded window the resolver named).
+    pub range: GuestRange,
+    /// In-allocation byte offset of the first touched byte: the window's page
+    /// offset plus the guest address's in-page byte.
+    pub offset: u64,
+    /// The operation's exact byte length.
+    pub length: u64,
+}
+
+/// The exact in-allocation byte offset of `address` inside `range`.
+///
+/// The resolver returns a page-aligned window, so the guest address's in-page
+/// byte is added back. `None` only if the sum overflows `u64`, which a range
+/// the resolver returned from a `usize` address cannot: never a clamped value.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn window_offset(range: &GuestRange, address: u64) -> Option<u64> {
+    range
+        .byte_offset
+        .checked_add(address & (crate::native_metal::bindings::PAGE - 1))
+}
+
+/// The exact guest subrange one `ExecuteIndirect` argument read touches:
+/// `max * stride` bytes at `offset` inside the argument buffer.
+///
+/// `None` when the records leave the buffer or any step overflows. It is the
+/// records the command reads, never the whole multi-chunk resource the guest
+/// bound, so a gap outside them cannot refuse the command.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn indirect_argument_region(
+    address: u64,
+    size: u64,
+    offset: u64,
+    max: u32,
+    stride: u32,
+) -> Option<(u64, u64)> {
+    let len = u64::from(max).checked_mul(u64::from(stride))?;
+    let end = offset.checked_add(len)?;
+    if end > size {
+        return None;
+    }
+    Some((address.checked_add(offset)?, len))
+}
+
+/// The exact 4-byte guest subrange one `ExecuteIndirect` count read touches.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn indirect_count_region(counter: u64, size: u64, offset: u64) -> Option<(u64, u64)> {
+    let end = offset.checked_add(4)?;
+    if end > size {
+        return None;
+    }
+    Some((counter.checked_add(offset)?, 4))
+}
+
+/// The exact guest subrange one `CopyBufferRegion` side touches: `len` bytes at
+/// `offset` inside a buffer of `size`.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn buffer_region(address: u64, size: u64, offset: u64, len: u64) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let end = offset.checked_add(len)?;
+    if end > size {
+        return None;
+    }
+    Some((address.checked_add(offset)?, len))
+}
+
+/// Resolves the exact subrange `[address, address + len)` an operation touches
+/// and computes its in-allocation offset.
+///
+/// Nothing is registered and nothing is pinned: this is the shape a call site
+/// needs before it can build its wire binding. The whole range is resolved, not
+/// a prefix: `len` is the operation's own length.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn resolve_guest_window(
+    resolver: &dyn GuestRangeResolver,
+    address: u64,
+    len: u64,
+) -> Result<GuestWindow, BufferRegistrationError> {
+    let range = resolve_guest_buffer(resolver, address, len)?;
+    let offset = window_offset(&range, address).ok_or(BufferRegistrationError::InvalidBinding {
+        address,
+        len,
+        reason: "the guest window offset overflows",
+    })?;
+    Ok(GuestWindow {
+        range,
+        offset,
+        length: len,
+    })
+}
+
+/// Registers every share allocation the guest windows in `ranges` name.
 ///
 /// Each `(address, len)` is resolved exactly once through the installed
 /// [`GuestRangeResolver`] (`NoResolver` when none is installed), then the
 /// distinct allocations are registered ascending by id because the host accepts
-/// only increasing kind 2 ids. The returned ranges keep the caller's order, and
-/// a second call for an already registered set issues no frame.
+/// only increasing kind 2 ids. The returned windows keep the caller's order and
+/// carry the exact in-allocation offset of the first touched byte. A second
+/// call for an already registered set issues no frame.
 #[cfg(any(windows, test, target_os = "macos"))]
-pub fn register_guest_buffers(
+pub fn register_guest_windows(
     ranges: &[(u64, u64)],
-) -> Result<Vec<GuestRange>, BufferRegistrationError> {
+) -> Result<Vec<GuestWindow>, BufferRegistrationError> {
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
     let resolver = bindings::resolver().ok_or(BufferRegistrationError::NoResolver)?;
-    let mut resolved = Vec::with_capacity(ranges.len());
+    let mut windows = Vec::with_capacity(ranges.len());
     for &(address, len) in ranges {
-        resolved.push(resolve_guest_buffer(&*resolver, address, len)?);
+        windows.push(resolve_guest_window(&*resolver, address, len)?);
     }
     // Register in ascending allocation order even when the caller named the
     // source and destination the other way round.
-    let mut order: Vec<usize> = (0..resolved.len()).collect();
-    order.sort_by_key(|&index| resolved[index].allocation_id);
+    let mut order: Vec<usize> = (0..windows.len()).collect();
+    order.sort_by_key(|&index| windows[index].range.allocation_id);
     for index in order {
-        register_resolved_range(&resolved[index])?;
+        register_resolved_range(&windows[index].range)?;
     }
-    Ok(resolved)
+    Ok(windows)
+}
+
+/// Registers every share allocation the guest buffers in `ranges` name.
+///
+/// This is [`register_guest_windows`] without the in-allocation offset; the
+/// returned ranges keep the caller's order.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn register_guest_buffers(
+    ranges: &[(u64, u64)],
+) -> Result<Vec<GuestRange>, BufferRegistrationError> {
+    Ok(register_guest_windows(ranges)?
+        .into_iter()
+        .map(|window| window.range)
+        .collect())
 }
 
 /// Registers the share allocation a range another helper already resolved
@@ -5168,6 +5286,291 @@ mod tests {
         }
     }
 
+    // -------------------------------------- touched subranges of a resource
+
+    /// One chunk of a synthetic multi-chunk allocation:
+    /// `(guest base, byte length, allocation id, file offset)`.
+    #[derive(Clone, Copy)]
+    struct Chunk {
+        base: u64,
+        len: u64,
+        allocation_id: u64,
+        file_offset: u64,
+    }
+
+    /// A resolver over a synthetic multi-chunk allocation.
+    ///
+    /// A range resolves only when every one of its pages lies in one chunk;
+    /// the window is that chunk's page-rounded slice with its exact file
+    /// offset. A range that spans two chunks is refused as the two-file span a
+    /// real multi-chunk allocation produces, so asking for the whole resource
+    /// and asking for the touched subrange see different outcomes, exactly as
+    /// on the live page table.
+    struct ChunkedResolver {
+        chunks: Vec<Chunk>,
+        requests: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl ChunkedResolver {
+        fn new(chunks: &[Chunk]) -> Self {
+            Self {
+                chunks: chunks.to_vec(),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<(u64, u64)> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    impl GuestRangeResolver for ChunkedResolver {
+        fn resolve(&self, address: u64, len: u64) -> Result<GuestRange, ResolveError> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((address, len));
+            let page = crate::native_metal::bindings::PAGE;
+            if len == 0 {
+                return Err(ResolveError::Invalid("the guest range is empty"));
+            }
+            let end = address
+                .checked_add(len)
+                .ok_or(ResolveError::Unmapped { address, len })?;
+            for chunk in &self.chunks {
+                let chunk_end = chunk.base + chunk.len;
+                if address >= chunk.base && end <= chunk_end {
+                    let start = (address - chunk.base) & !(page - 1);
+                    let stop = (end - chunk.base)
+                        .checked_add(page - 1)
+                        .ok_or(ResolveError::Unmapped { address, len })?
+                        & !(page - 1);
+                    return Ok(GuestRange {
+                        allocation_id: chunk.allocation_id,
+                        generation: victory_metal::guest_ipc::REGISTRATION_GENERATION,
+                        byte_offset: chunk.file_offset + start,
+                        size: stop - start,
+                    });
+                }
+            }
+            Err(ResolveError::Unsupported(
+                "the range spans two share files; one allocation id names one file",
+            ))
+        }
+
+        fn retain(&self, _range: &GuestRange) -> Result<u64, ResolveError> {
+            Ok(1)
+        }
+
+        fn retire(&self, _token: u64) -> Result<(), ResolveError> {
+            Ok(())
+        }
+    }
+
+    /// The live startup shape: a 174 MiB allocation whose page table is split
+    /// into chunks with gaps between them. The whole resource still refuses,
+    /// but every small subrange an operation actually touches resolves with
+    /// its exact in-allocation offset — a chunk boundary inside the touched
+    /// bytes is still refused, and a subrange that ends exactly on a boundary
+    /// resolves.
+    #[test]
+    fn a_multi_chunk_allocation_resolves_only_its_touched_subrange() {
+        let _serial = serialized();
+        let _ = bindings::clear_resolver();
+        let base = 0x6_0000_0000;
+        let page = crate::native_metal::bindings::PAGE;
+        let chunk = BIG_ALLOCATION / 4;
+        assert!(chunk.is_multiple_of(page), "each chunk is whole pages");
+        let chunks: Vec<Chunk> = (0..4)
+            .map(|index| Chunk {
+                base: base + index * chunk,
+                len: chunk,
+                allocation_id: index + 1,
+                file_offset: 0,
+            })
+            .collect();
+        let files: Vec<(u64, u64)> = (1..=4).map(|id| (id, chunk)).collect();
+        let _share = ShareDir::install(&files);
+        let host = live_registration_host();
+        let resolver: Arc<ChunkedResolver> = Arc::new(ChunkedResolver::new(&chunks));
+        bindings::set_resolver_arc(resolver.clone());
+
+        // The whole resource spans four share files: still refused, precisely.
+        let whole = resolve_guest_window(&*resolver, base, BIG_ALLOCATION)
+            .expect_err("the whole multi-chunk resource cannot be one window");
+        assert!(
+            matches!(
+                &whole,
+                BufferRegistrationError::Unresolved {
+                    reason: ResolveError::Unsupported(why),
+                    ..
+                } if why.contains("spans two share files")
+            ),
+            "unexpected whole-resource refusal: {whole:?}"
+        );
+
+        // (i) A small subrange inside chunk 1, exactly the indirect argument
+        // records: the wire offset is the in-allocation offset of the first
+        // record, and the length is max * stride.
+        let (argument_address, argument_len) =
+            indirect_argument_region(base + 0x40, BIG_ALLOCATION, 0x1000, 16, 16)
+                .expect("the argument records are inside the buffer");
+        let windows = register_guest_windows(&[(argument_address, argument_len)])
+            .expect("the touched argument subrange resolves");
+        assert_eq!(windows[0].range.allocation_id, 1);
+        assert_eq!(
+            (windows[0].offset, windows[0].length),
+            (0x1040, 256),
+            "exact in-allocation offset and operation length"
+        );
+        assert_eq!(host.next(), (1, chunk), "the allocation registers once");
+
+        // (ii) A subrange inside chunk 2 resolves to its own allocation, with
+        // the exact offset of the first copied byte.
+        let second = base + chunk;
+        let (copy_address, copy_len) =
+            buffer_region(second + 0x20000, chunk, 0x300, 0x40).expect("inside chunk 2");
+        let windows = register_guest_windows(&[(copy_address, copy_len)])
+            .expect("the touched copy subrange resolves");
+        assert_eq!(windows[0].range.allocation_id, 2);
+        assert_eq!(
+            (windows[0].offset, windows[0].length),
+            (0x20300, 0x40),
+            "the second chunk's exact offset"
+        );
+        assert_eq!(host.next(), (2, chunk), "the next allocation registers");
+
+        // (iii) A subrange that genuinely crosses two chunks is still refused,
+        // by the precise two-file reason, and registers nothing.
+        let cross_address = second - 0x100;
+        let cross_len = 0x200;
+        let error = register_guest_windows(&[(cross_address, cross_len)])
+            .expect_err("a two-chunk span cannot be one window");
+        assert!(
+            matches!(
+                &error,
+                BufferRegistrationError::Unresolved {
+                    reason: ResolveError::Unsupported(why),
+                    ..
+                } if why.contains("spans two share files")
+            ),
+            "unexpected cross-chunk refusal: {error:?}"
+        );
+        host.assert_quiet();
+
+        // (iv) A subrange that ends exactly on the chunk boundary resolves.
+        let edge_address = second - 0x100;
+        let edge_len = 0x100;
+        let windows = register_guest_windows(&[(edge_address, edge_len)])
+            .expect("a boundary end resolves");
+        assert_eq!(windows[0].range.allocation_id, 1);
+        assert_eq!(
+            (windows[0].offset, windows[0].length),
+            (chunk - 0x100, 0x100)
+        );
+        host.assert_quiet();
+
+        // The resolver was asked for each subrange, never for the whole
+        // resource a second time.
+        assert_eq!(
+            resolver.requests(),
+            vec![
+                (base, BIG_ALLOCATION),
+                (argument_address, argument_len),
+                (copy_address, copy_len),
+                (cross_address, cross_len),
+                (edge_address, edge_len),
+            ]
+        );
+
+        let _ = bindings::clear_resolver();
+        native_queue_reset();
+    }
+
+    /// Both call sites resolve the subrange they touch, not the resource: the
+    /// indirect argument records (and the optional 4-byte count) and both
+    /// sides of a buffer copy. Registration stays ascending by allocation id,
+    /// the windows stay in call order, and the wire offsets are exact.
+    #[test]
+    fn indirect_and_copy_resolve_their_touched_subranges() {
+        let _serial = serialized();
+        let _ = bindings::clear_resolver();
+        let base = 0x7_0000_0000;
+        let chunk = BIG_ALLOCATION / 4;
+        let chunks: Vec<Chunk> = (0..4)
+            .map(|index| Chunk {
+                base: base + index * chunk,
+                len: chunk,
+                allocation_id: index + 1,
+                file_offset: 0,
+            })
+            .collect();
+        let files: Vec<(u64, u64)> = (1..=4).map(|id| (id, chunk)).collect();
+        let _share = ShareDir::install(&files);
+        let host = live_registration_host();
+        let resolver: Arc<ChunkedResolver> = Arc::new(ChunkedResolver::new(&chunks));
+        bindings::set_resolver_arc(resolver.clone());
+
+        // ExecuteIndirect: arguments in chunk 2, count in chunk 3, as a
+        // multi-chunk resource with a gap elsewhere would place them.
+        let (argument_region, count_region) = (
+            indirect_argument_region(
+                base + chunk + 0x40,
+                BIG_ALLOCATION,
+                0x80,
+                4,
+                20,
+            )
+            .expect("the argument records are inside the buffer"),
+            indirect_count_region(base + 2 * chunk, chunk, 0x10)
+                .expect("the count is inside its buffer"),
+        );
+        let windows = register_guest_windows(&[argument_region, count_region])
+            .expect("both indirect subranges resolve");
+        assert_eq!(
+            windows
+                .iter()
+                .map(|window| (window.range.allocation_id, window.offset, window.length))
+                .collect::<Vec<_>>(),
+            vec![(2, 0xc0, 80), (3, 0x10, 4)],
+            "call order is preserved and each offset is in-allocation"
+        );
+        // The kind 2 ledger registers every pending id up to the highest one,
+        // ascending: chunk 1 is named even though this call touched 2 and 3.
+        assert_eq!(host.next(), (1, chunk), "ascending: the pending lower id");
+        assert_eq!(host.next(), (2, chunk), "ascending: argument allocation");
+        assert_eq!(host.next(), (3, chunk), "ascending: count allocation");
+        host.assert_quiet();
+
+        // CopyBufferRegion: source in chunk 4, destination in chunk 1. The
+        // windows keep the caller's (source, destination) order, while the
+        // registration still ascends.
+        let source = base + 3 * chunk + 0x400;
+        let destination = base;
+        let regions = (
+            buffer_region(source, chunk, 0x20, 0x100).expect("the source subrange"),
+            buffer_region(destination, chunk, 0x40, 0x100).expect("the destination subrange"),
+        );
+        let windows = register_guest_windows(&[regions.0, regions.1])
+            .expect("both copy subranges resolve");
+        assert_eq!(
+            windows
+                .iter()
+                .map(|window| (window.range.allocation_id, window.offset, window.length))
+                .collect::<Vec<_>>(),
+            vec![(4, 0x420, 0x100), (1, 0x40, 0x100)],
+            "source/destination order is preserved"
+        );
+        assert_eq!(host.next(), (4, chunk), "only the higher id is still pending");
+        host.assert_quiet();
+
+        let _ = bindings::clear_resolver();
+        native_queue_reset();
+    }
+
     // -------------------------------------- named range refusals (heap table)
 
     /// The Boot #15b range shape: a ~1 MiB vertex buffer at a non-zero offset
@@ -5287,11 +5690,13 @@ mod tests {
         created_range_refusals::reset();
         crate::resource::clear_created_ranges_for_test();
 
-        // The share provider's own spellings: a fragmented allocation is
-        // `Invalid`, committed title memory is `Unsupported`.
+        // The share provider's own spellings: a page-index gap inside one
+        // file is `Invalid`, committed title memory is `Unsupported`, and a
+        // page with no share file is the longer fragmented spelling.
         let fragmented = CreatedRangeResolver {
             inner: Arc::new(Refusing(ResolveError::Invalid(
-                "the range is not one contiguous shared allocation",
+                "the range is not one contiguous shared allocation: its pages are not \
+                 consecutive in the section",
             ))),
         };
         for _ in 0..2 {
@@ -5299,6 +5704,15 @@ mod tests {
                 .resolve(0x10_0000, 4096)
                 .expect_err("the fragmented range is refused");
         }
+        let foreign_page = CreatedRangeResolver {
+            inner: Arc::new(Refusing(ResolveError::Unsupported(
+                "the range is not one contiguous shared allocation: a page belongs to a \
+                 section with no share file",
+            ))),
+        };
+        foreign_page
+            .resolve(0x18_0000, 4096)
+            .expect_err("the unshared page is refused");
         let committed = CreatedRangeResolver {
             inner: Arc::new(Refusing(ResolveError::Unsupported(
                 "the range is committed title memory with no host-visible share backing",
@@ -5335,6 +5749,10 @@ mod tests {
         assert!(
             pairs.contains(&("fragmented-xmem", 2)),
             "fragmented: {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("fragmented-foreign-page", 1)),
+            "unshared page: {pairs:?}"
         );
         assert!(
             pairs.contains(&("backend-committed", 1)),
