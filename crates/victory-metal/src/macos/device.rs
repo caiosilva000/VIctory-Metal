@@ -4814,6 +4814,21 @@ enum PreparedRenderOp {
         /// The guest's own topology word (`rect_list`).
         guest_topology: &'static str,
     },
+    /// An Xbox rect-list draw with no bound position stream. The guest submits
+    /// three vertices per rectangle and the vertex function derives its
+    /// position from `[[vertex_id]]`; the host synthesizes the fourth id as an
+    /// index buffer. `instance_count`/`base_instance` are forwarded unchanged.
+    DrawRectListVertexless {
+        vertex_start: usize,
+        vertex_count: usize,
+        instance_count: usize,
+        base_instance: usize,
+        /// Wire pipeline handle selected when this draw was prepared, for the
+        /// opt-in visibility probe's per-pipeline attribution.
+        pipeline_id: u64,
+        /// The guest's own topology word (`rect_list`).
+        guest_topology: &'static str,
+    },
     DrawIndexed {
         primitive: PrimitiveType,
         index_count: usize,
@@ -4880,7 +4895,10 @@ impl PreparedRenderOp {
     fn arms_visibility(&self) -> bool {
         matches!(
             self,
-            Self::Draw { .. } | Self::DrawRectList { .. } | Self::DrawIndexed { .. }
+            Self::Draw { .. }
+                | Self::DrawRectList { .. }
+                | Self::DrawRectListVertexless { .. }
+                | Self::DrawIndexed { .. }
         )
     }
 }
@@ -4977,6 +4995,7 @@ fn draw_op_count(ops: &[PreparedRenderOp]) -> u32 {
                 op,
                 PreparedRenderOp::Draw { .. }
                     | PreparedRenderOp::DrawRectList { .. }
+                    | PreparedRenderOp::DrawRectListVertexless { .. }
                     | PreparedRenderOp::DrawIndexed { .. }
                     | PreparedRenderOp::DispatchMesh { .. }
                     | PreparedRenderOp::DrawIndirect { .. }
@@ -6519,22 +6538,25 @@ mod rect_list_census {
     pub(super) const INDEXED: usize = 2;
     /// The draw was GPU-driven (`ExecuteIndirect*`).
     pub(super) const INDIRECT: usize = 3;
+    /// A vertexless rect list named a `start_vertex` off a rectangle boundary.
+    pub(super) const START_VERTEX: usize = 4;
 
     /// Named refusal: a rect list with a bound position stream that is neither
     /// one instance at base instance 0.
     pub(super) const REFUSAL_INSTANCED: &str =
         "rect-list topology is not honoured for an instanced draw";
-    /// Named refusal: a rect list with no position stream bound at its slot.
-    pub(super) const REFUSAL_UNBOUND_POSITION: &str =
-        "rect-list topology is not honoured without a bound position stream";
     /// Named refusal: a rect list submitted as an indexed draw.
     pub(super) const REFUSAL_INDEXED: &str =
         "rect-list topology is not honoured for an indexed draw";
     /// Named refusal: a rect list submitted as a GPU-driven draw.
     pub(super) const REFUSAL_INDIRECT: &str =
         "rect-list topology is not honoured for an indirect draw";
+    /// Named refusal: a vertexless rect list whose `start_vertex` is not on a
+    /// three-vertex rectangle boundary.
+    pub(super) const REFUSAL_START_VERTEX: &str =
+        "rect-list start vertex is not on a rectangle boundary";
 
-    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
     pub(super) fn note(outcome: usize) {
         let count = COUNTS[outcome].fetch_add(1, Relaxed) + 1;
@@ -6544,6 +6566,7 @@ mod rect_list_census {
                 rect_list_instanced = COUNTS[INSTANCED].load(Relaxed),
                 rect_list_indexed = COUNTS[INDEXED].load(Relaxed),
                 rect_list_indirect = COUNTS[INDIRECT].load(Relaxed),
+                rect_list_start_vertex = COUNTS[START_VERTEX].load(Relaxed),
                 "rect-list draws the host could not expand"
             );
         }
@@ -6693,11 +6716,31 @@ fn push_draw_ops(
             Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INSTANCED))
         }
         None => {
-            rect_list_census::note(rect_list_census::UNBOUND_POSITION);
-            pipeline_pass_census::note_rect_list(pipeline_id, false, false);
-            Err(MetalError::InvalidArg(
-                rect_list_census::REFUSAL_UNBOUND_POSITION,
-            ))
+            // No position stream: the guest's rect-list shape is vertexless, so
+            // the shader reads `[[vertex_id]]` and the host synthesizes the
+            // fourth id as an index buffer. A `start_vertex` that is not on a
+            // three-vertex rectangle boundary cannot be mapped to rectangle
+            // ids and is refused by name.
+            if !vertex_start.is_multiple_of(3) {
+                rect_list_census::note(rect_list_census::START_VERTEX);
+                pipeline_pass_census::note_rect_list(pipeline_id, false, false);
+                return Err(MetalError::InvalidArg(
+                    rect_list_census::REFUSAL_START_VERTEX,
+                ));
+            }
+            ops.push(PreparedRenderOp::DrawRectListVertexless {
+                vertex_start,
+                vertex_count,
+                instance_count,
+                base_instance,
+                pipeline_id,
+                guest_topology,
+            });
+            // `pipeline_pass_census::note_rect_list` is published by the
+            // executor only when the index encode really happened, so a
+            // vertexless op that the encoder refuses is never counted as
+            // expanded.
+            Ok(())
         }
     }
 }
@@ -18045,7 +18088,14 @@ impl DirectMetalTransport {
                         }
                         if indirect_pass {
                             encode_indirect_render_segment(
-                                cb, descriptor, width, height, &ops, stats, residency,
+                                self.device_raw(),
+                                cb,
+                                descriptor,
+                                width,
+                                height,
+                                &ops,
+                                stats,
+                                residency,
                             )?;
                             for op in ops {
                                 if let PreparedRenderOp::ArgumentBuffer(argument_buffer) = op {
@@ -18362,6 +18412,75 @@ impl DirectMetalTransport {
                                         u32::try_from(*vertex_start).unwrap_or(u32::MAX),
                                         1,
                                         u32::try_from(*slot).unwrap_or(u32::MAX),
+                                        refusal,
+                                        encoded,
+                                        &layout_slots,
+                                        fragment_textures,
+                                        fragment_samplers,
+                                    );
+                                }
+                                PreparedRenderOp::DrawRectListVertexless {
+                                    vertex_start,
+                                    vertex_count,
+                                    instance_count,
+                                    base_instance,
+                                    pipeline_id,
+                                    guest_topology,
+                                } => {
+                                    let armed =
+                                        arm_draw(&mut visibility, visibility_wanted, *pipeline_id);
+                                    if let Some(armed) = armed {
+                                        encoder.set_visibility_result_mode(
+                                            MTL_VISIBILITY_RESULT_MODE_COUNTING,
+                                            armed * 8,
+                                        );
+                                    }
+                                    let outcome = encoder.draw_rect_list_vertexless(
+                                        *vertex_start,
+                                        *vertex_count,
+                                        *instance_count,
+                                        *base_instance,
+                                    )?;
+                                    let (refusal, encoded) = match outcome {
+                                        crate::macos::render::RectListOutcome::Drawn { .. } => {
+                                            ("none", true)
+                                        }
+                                        crate::macos::render::RectListOutcome::Refused {
+                                            reason,
+                                        } => (reason.name(), false),
+                                    };
+                                    if !encoded
+                                        && let (Some(armed), Some(probe)) = (armed, visibility.as_mut())
+                                    {
+                                        probe.disarm(armed);
+                                    }
+                                    if let Some(armed) = armed {
+                                        encoder.set_visibility_result_mode(
+                                            MTL_VISIBILITY_RESULT_MODE_DISABLED,
+                                            armed * 8,
+                                        );
+                                    }
+                                    // Only a real encode counts as expanded.
+                                    pipeline_pass_census::note_rect_list(
+                                        *pipeline_id,
+                                        encoded,
+                                        false,
+                                    );
+                                    note_dynamic_slot_draw(
+                                        visibility_wanted,
+                                        &encoder,
+                                        *pipeline_id,
+                                        "rect_list_vertexless",
+                                        guest_topology,
+                                        primitive_word(PrimitiveType::Triangle),
+                                        u32::try_from(*vertex_count).unwrap_or(u32::MAX),
+                                        u32::try_from((*vertex_count / 3).saturating_mul(6))
+                                            .unwrap_or(u32::MAX),
+                                        0,
+                                        0,
+                                        u32::try_from(*vertex_start).unwrap_or(u32::MAX),
+                                        u32::try_from(*instance_count).unwrap_or(u32::MAX),
+                                        u32::MAX,
                                         refusal,
                                         encoded,
                                         &layout_slots,
@@ -19555,7 +19674,9 @@ struct HostScissorRect {
 /// `MTLRenderPassDescriptor` on the shared command buffer directly and replays
 /// the already-validated [`PreparedRenderOp`] stream. Segments without an
 /// indirect command stay on [`RenderEncoder`].
+#[allow(clippy::too_many_arguments)]
 fn encode_indirect_render_segment(
+    device: objc::Id,
     cb: objc::Id,
     descriptor: objc::Id,
     width: u32,
@@ -19614,6 +19735,10 @@ fn encode_indirect_render_segment(
     // The slots the pipeline bound so far installed a dynamic stride; their
     // draw must bind through the attribute-stride selector.
     let mut dynamic_slots: Vec<u8> = Vec::new();
+    // Index buffers a vertexless rect list synthesized. The command buffer
+    // retains resources named by encoded draws, but keep them until this
+    // encoder ends so the lifetime is the same as `RenderEncoder`'s scratch.
+    let mut rect_list_scratch: Vec<ObjcObject> = Vec::new();
     for op in ops {
         match op {
             PreparedRenderOp::Pipeline {
@@ -19829,6 +19954,80 @@ fn encode_indirect_render_segment(
                 return Err(
                     MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into()
                 );
+            }
+            PreparedRenderOp::DrawRectListVertexless {
+                vertex_start,
+                vertex_count,
+                instance_count,
+                base_instance,
+                pipeline_id,
+                guest_topology: _,
+            } => {
+                // A vertexless rect list needs no vertex data, so it can be
+                // encoded on this raw path too: the ids become an index buffer
+                // and the shader reads them through `[[vertex_id]]`.
+                match crate::macos::render::plan_rect_list_vertexless(
+                    *vertex_start,
+                    *vertex_count,
+                ) {
+                    Ok(chunks) => {
+                        for chunk in &chunks {
+                            // SAFETY: `device` is a live `MTLDevice`; storage
+                            // mode 0 is shared, the length is nonzero, and the
+                            // returned object is retained (+1).
+                            let raw = unsafe {
+                                objc::msg_send_new_buffer(device, chunk.bytes.len(), 0)
+                            };
+                            let Some(buffer) = ObjcObject::from_retained(raw) else {
+                                return Err(MetalError::InternalError(
+                                    "rect-list index scratch allocation returned null"
+                                        .to_string(),
+                                ));
+                            };
+                            // SAFETY: `buffer` is a live shared-storage
+                            // `MTLBuffer` with exactly `chunk.bytes.len()` bytes.
+                            unsafe {
+                                let contents =
+                                    objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents"));
+                                if contents.is_null() {
+                                    return Err(MetalError::InternalError(
+                                        "rect-list index scratch has no CPU-visible contents"
+                                            .to_string(),
+                                    ));
+                                }
+                                std::ptr::copy_nonoverlapping(
+                                    chunk.bytes.as_ptr(),
+                                    contents.cast::<u8>(),
+                                    chunk.bytes.len(),
+                                );
+                            }
+                            let raw_index = buffer.as_raw();
+                            // SAFETY: `enc` is a live render encoder; the buffer
+                            // is live and retained in `rect_list_scratch` below;
+                            // the index window is inside its declared length.
+                            unsafe {
+                                msg_send_set_index_buffer(enc, raw_index, 0, 0);
+                                msg_send_draw_indexed_primitives_instanced(
+                                    enc,
+                                    PrimitiveType::Triangle as usize,
+                                    chunk.index_count,
+                                    chunk.index_type.mtl_value(),
+                                    raw_index,
+                                    0,
+                                    *instance_count,
+                                    0,
+                                    *base_instance,
+                                );
+                            }
+                            rect_list_scratch.push(buffer);
+                        }
+                        pipeline_pass_census::note_rect_list(*pipeline_id, true, false);
+                    }
+                    Err(reason) => {
+                        crate::macos::render::note_rect_list_refusal(reason);
+                        pipeline_pass_census::note_rect_list(*pipeline_id, false, false);
+                    }
+                }
             }
             PreparedRenderOp::DrawIndexed {
                 primitive,
@@ -20129,6 +20328,23 @@ unsafe fn msg_send_draw_primitives_instanced(
             vertex_count,
             instance_count,
             base_instance,
+        )
+    }
+}
+
+/// `-[MTLRenderCommandEncoder setIndexBuffer:offset:atIndex:]`.
+unsafe fn msg_send_set_index_buffer(enc: objc::Id, buffer: objc::Id, offset: usize, index: usize) {
+    type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, usize, usize);
+    // SAFETY: Caller supplies a live render encoder and a live index buffer.
+    let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
+    // SAFETY: `send` matches the selector's documented argument layout.
+    unsafe {
+        send(
+            enc,
+            objc::sel(c"setIndexBuffer:offset:atIndex:"),
+            buffer,
+            offset,
+            index,
         )
     }
 }

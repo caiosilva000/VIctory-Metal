@@ -516,10 +516,16 @@ pub enum RectListRefusal {
     ScratchLimit,
     /// The bound `MTLBuffer` has no CPU-visible contents (private storage).
     BufferNotCpuReadable,
+    /// A vertexless rect list named a `start_vertex` that is not on a
+    /// three-vertex rectangle boundary.
+    StartVertexNotRectAligned,
 }
 
 impl RectListRefusal {
     /// Stable index used by the bounded refusal histogram.
+    ///
+    /// Appending [`Self::StartVertexNotRectAligned`] at index 6 keeps every
+    /// earlier index stable.
     pub const fn index(self) -> usize {
         match self {
             Self::VertexCountNotRectMultiple => 0,
@@ -528,6 +534,7 @@ impl RectListRefusal {
             Self::VertexRangeUnreadable => 3,
             Self::ScratchLimit => 4,
             Self::BufferNotCpuReadable => 5,
+            Self::StartVertexNotRectAligned => 6,
         }
     }
 
@@ -540,6 +547,7 @@ impl RectListRefusal {
             Self::VertexRangeUnreadable => "vertex_range_unreadable",
             Self::ScratchLimit => "scratch_limit",
             Self::BufferNotCpuReadable => "buffer_not_cpu_readable",
+            Self::StartVertexNotRectAligned => "start_vertex_not_rect_aligned",
         }
     }
 }
@@ -576,9 +584,17 @@ pub struct RectListStats {
     pub expanded_vertices: u64,
     /// Encoded triangle indices across those calls.
     pub encoded_indices: u64,
+    /// Vertexless rect-list calls (no bound position stream) that encoded.
+    pub vertexless_drawn_calls: u64,
+    /// Rectangles those vertexless calls encoded.
+    pub vertexless_rects: u64,
+    /// Synthesized vertex ids (four per rectangle) those calls fed the shader.
+    pub vertexless_expanded_ids: u64,
+    /// Triangle indices those vertexless calls encoded.
+    pub vertexless_encoded_indices: u64,
     /// Refusals per [`RectListRefusal`], indexed by
     /// [`RectListRefusal::index`].
-    pub refusals: [u64; 6],
+    pub refusals: [u64; 7],
 }
 
 /// Process-wide rect-list counters, bounded to counters only (no payloads).
@@ -586,7 +602,12 @@ static RECT_LIST_DRAWN_CALLS: AtomicU64 = AtomicU64::new(0);
 static RECT_LIST_DRAWN_RECTS: AtomicU64 = AtomicU64::new(0);
 static RECT_LIST_EXPANDED_VERTICES: AtomicU64 = AtomicU64::new(0);
 static RECT_LIST_ENCODED_INDICES: AtomicU64 = AtomicU64::new(0);
-static RECT_LIST_REFUSALS: [AtomicU64; 6] = [
+static RECT_LIST_VERTEXLESS_DRAWN_CALLS: AtomicU64 = AtomicU64::new(0);
+static RECT_LIST_VERTEXLESS_RECTS: AtomicU64 = AtomicU64::new(0);
+static RECT_LIST_VERTEXLESS_EXPANDED_IDS: AtomicU64 = AtomicU64::new(0);
+static RECT_LIST_VERTEXLESS_ENCODED_INDICES: AtomicU64 = AtomicU64::new(0);
+static RECT_LIST_REFUSALS: [AtomicU64; 7] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -597,7 +618,7 @@ static RECT_LIST_REFUSALS: [AtomicU64; 6] = [
 
 /// Reads the rect-list counters without clearing them.
 pub fn rect_list_stats() -> RectListStats {
-    let mut refusals = [0u64; 6];
+    let mut refusals = [0u64; 7];
     for (slot, counter) in refusals.iter_mut().zip(RECT_LIST_REFUSALS.iter()) {
         *slot = counter.load(Ordering::Relaxed);
     }
@@ -606,6 +627,10 @@ pub fn rect_list_stats() -> RectListStats {
         drawn_rects: RECT_LIST_DRAWN_RECTS.load(Ordering::Relaxed),
         expanded_vertices: RECT_LIST_EXPANDED_VERTICES.load(Ordering::Relaxed),
         encoded_indices: RECT_LIST_ENCODED_INDICES.load(Ordering::Relaxed),
+        vertexless_drawn_calls: RECT_LIST_VERTEXLESS_DRAWN_CALLS.load(Ordering::Relaxed),
+        vertexless_rects: RECT_LIST_VERTEXLESS_RECTS.load(Ordering::Relaxed),
+        vertexless_expanded_ids: RECT_LIST_VERTEXLESS_EXPANDED_IDS.load(Ordering::Relaxed),
+        vertexless_encoded_indices: RECT_LIST_VERTEXLESS_ENCODED_INDICES.load(Ordering::Relaxed),
         refusals,
     }
 }
@@ -616,6 +641,10 @@ pub fn reset_rect_list_stats() {
     RECT_LIST_DRAWN_RECTS.store(0, Ordering::Relaxed);
     RECT_LIST_EXPANDED_VERTICES.store(0, Ordering::Relaxed);
     RECT_LIST_ENCODED_INDICES.store(0, Ordering::Relaxed);
+    RECT_LIST_VERTEXLESS_DRAWN_CALLS.store(0, Ordering::Relaxed);
+    RECT_LIST_VERTEXLESS_RECTS.store(0, Ordering::Relaxed);
+    RECT_LIST_VERTEXLESS_EXPANDED_IDS.store(0, Ordering::Relaxed);
+    RECT_LIST_VERTEXLESS_ENCODED_INDICES.store(0, Ordering::Relaxed);
     for counter in &RECT_LIST_REFUSALS {
         counter.store(0, Ordering::Relaxed);
     }
@@ -628,8 +657,125 @@ fn note_rect_list_drawn(rects: usize) {
     RECT_LIST_ENCODED_INDICES.fetch_add((rects * 6) as u64, Ordering::Relaxed);
 }
 
-fn note_rect_list_refusal(reason: RectListRefusal) {
+fn note_rect_list_vertexless_drawn(rects: usize) {
+    RECT_LIST_VERTEXLESS_DRAWN_CALLS.fetch_add(1, Ordering::Relaxed);
+    RECT_LIST_VERTEXLESS_RECTS.fetch_add(rects as u64, Ordering::Relaxed);
+    RECT_LIST_VERTEXLESS_EXPANDED_IDS.fetch_add((rects * 4) as u64, Ordering::Relaxed);
+    RECT_LIST_VERTEXLESS_ENCODED_INDICES.fetch_add((rects * 6) as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn note_rect_list_refusal(reason: RectListRefusal) {
     RECT_LIST_REFUSALS[reason.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// One encoded chunk of a vertexless rect-list index sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RectListVertexlessChunk {
+    /// Index element width this chunk encodes.
+    pub(crate) index_type: IndexType,
+    /// Little-endian index values, exactly [`Self::index_count`] of them.
+    pub(crate) bytes: Vec<u8>,
+    /// Triangle indices in this chunk (`6` per rectangle).
+    pub(crate) index_count: usize,
+    /// Rectangles this chunk covers.
+    pub(crate) rects: usize,
+    /// Index of the first rectangle this chunk covers.
+    pub(crate) first_rect: usize,
+}
+
+/// Plans the index sequence a vertexless rect list feeds its vertex shader.
+///
+/// The guest submits three vertices per rectangle and no position stream; the
+/// shader derives its position from `[[vertex_id]]`, so the host synthesizes
+/// the fourth id. For rectangle `r` the ids are `4r+0, 4r+1, 4r+2, 4r+3`
+/// (where `p3 = p1 + p2 - p0`) and the two triangles are `(0,1,2)` and
+/// `(1,3,2)`, i.e. six ids per rectangle:
+///
+/// ```text
+/// 4r+0, 4r+1, 4r+2, 4r+1, 4r+3, 4r+2
+/// ```
+///
+/// Metal's `[[vertex_id]]` for `drawIndexedPrimitives` is the fetched index
+/// value, so this buffer gives the shader exactly the ids the guest's own rect
+/// list would. `start_vertex` offsets every id (and the first rectangle runs
+/// `start_vertex/3`); a `start_vertex` that is not a rectangle boundary is a
+/// named refusal. A very large list is split into chunks that respect
+/// [`MAX_RECT_LIST_RECTS`] and [`MAX_RECT_LIST_SCRATCH_BYTES`] instead of being
+/// refused.
+pub(crate) fn plan_rect_list_vertexless(
+    vertex_start: usize,
+    vertex_count: usize,
+) -> Result<Vec<RectListVertexlessChunk>, RectListRefusal> {
+    if !vertex_start.is_multiple_of(3) {
+        return Err(RectListRefusal::StartVertexNotRectAligned);
+    }
+    if vertex_count < 3 || !vertex_count.is_multiple_of(3) {
+        return Err(RectListRefusal::VertexCountNotRectMultiple);
+    }
+    let rects = vertex_count / 3;
+    let Some(last_id) = rects
+        .checked_mul(4)
+        .and_then(|ids| vertex_start.checked_add(ids))
+        .and_then(|end| end.checked_sub(1))
+    else {
+        return Err(RectListRefusal::VertexRangeUnreadable);
+    };
+    // The id space is never renumbered: a u16 buffer is used only when every
+    // id (including `start_vertex`) fits it.
+    let index_type = if last_id > usize::from(u16::MAX) {
+        IndexType::Uint32
+    } else {
+        IndexType::Uint16
+    };
+    let width = index_type.stride();
+    let max_rects_by_bytes = MAX_RECT_LIST_SCRATCH_BYTES
+        .checked_div(6 * width)
+        .unwrap_or(0)
+        .max(1);
+    let per_chunk = MAX_RECT_LIST_RECTS.min(max_rects_by_bytes).max(1);
+
+    let mut chunks = Vec::new();
+    let mut first_rect = 0;
+    while first_rect < rects {
+        let chunk_rects = (rects - first_rect).min(per_chunk);
+        let index_count = chunk_rects * 6;
+        let mut bytes = Vec::with_capacity(index_count * width);
+        for rect in 0..chunk_rects {
+            let base = first_rect
+                .checked_add(rect)
+                .and_then(|index| index.checked_mul(4))
+                .and_then(|offset| vertex_start.checked_add(offset))
+                .ok_or(RectListRefusal::VertexRangeUnreadable)?;
+            for offset in [0usize, 1, 2, 1, 3, 2] {
+                let Some(id) = base.checked_add(offset) else {
+                    return Err(RectListRefusal::VertexRangeUnreadable);
+                };
+                match index_type {
+                    IndexType::Uint16 => {
+                        let Ok(id) = u16::try_from(id) else {
+                            return Err(RectListRefusal::VertexRangeUnreadable);
+                        };
+                        bytes.extend_from_slice(&id.to_le_bytes());
+                    }
+                    IndexType::Uint32 => {
+                        let Ok(id) = u32::try_from(id) else {
+                            return Err(RectListRefusal::VertexRangeUnreadable);
+                        };
+                        bytes.extend_from_slice(&id.to_le_bytes());
+                    }
+                }
+            }
+        }
+        chunks.push(RectListVertexlessChunk {
+            index_type,
+            bytes,
+            index_count,
+            rects: chunk_rects,
+            first_rect,
+        });
+        first_rect += chunk_rects;
+    }
+    Ok(chunks)
 }
 
 /// Reads the two `f32` position components of one rect-list vertex.
@@ -658,7 +804,7 @@ pub enum IndexType {
 }
 
 impl IndexType {
-    const fn mtl_value(self) -> usize {
+    pub(crate) const fn mtl_value(self) -> usize {
         match self {
             Self::Uint16 => MTL_INDEX_TYPE_UINT16,
             Self::Uint32 => MTL_INDEX_TYPE_UINT32,
@@ -3267,6 +3413,99 @@ impl<'a> RenderEncoder<'a> {
             return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
         };
         self.expand_rect_list(source, stride, vertex_buffer_index, vertex_count, None)
+    }
+
+    /// Encodes a rect list whose vertices carry no position stream.
+    ///
+    /// The guest submits three vertices per rectangle and the pipeline's
+    /// vertex function derives its position from `[[vertex_id]]`, so the host
+    /// synthesizes the missing fourth id as an index buffer and encodes two
+    /// triangles per rectangle with `drawIndexedPrimitives`. For rectangle `r`
+    /// the ids are `4r+0, 4r+1, 4r+2, 4r+3` and the encoded index sequence is
+    /// `4r+0, 4r+1, 4r+2, 4r+1, 4r+3, 4r+2`; Metal's `[[vertex_id]]` is the
+    /// fetched index value, so the shader sees exactly the ids the guest's rect
+    /// list would. `vertex_start` offsets every id (the first rectangle runs
+    /// `vertex_start/3`); a `vertex_start` that is not a rectangle boundary is
+    /// a named [`RectListRefusal::StartVertexNotRectAligned`].
+    ///
+    /// `instance_count` and `base_instance` are forwarded unchanged: an
+    /// instanced vertexless rect list is legal, and the pipeline's vertex
+    /// function may read `[[instance_id]]`.
+    ///
+    /// The index buffer lives in shared-storage scratch retained until the
+    /// encoder ends (the command buffer also retains it). A list larger than
+    /// [`MAX_RECT_LIST_RECTS`] or [`MAX_RECT_LIST_SCRATCH_BYTES`] is split into
+    /// several encoded draws, never refused.
+    pub fn draw_rect_list_vertexless(
+        &mut self,
+        vertex_start: usize,
+        vertex_count: usize,
+        instance_count: usize,
+        base_instance: usize,
+    ) -> Result<RectListOutcome, MetalError> {
+        // This path reads no vertex positions, so any corners an earlier
+        // position-stream expansion published must not be attributed to it.
+        self.last_rect_list_clip = None;
+        if instance_count == 0 {
+            return Err(MetalError::InvalidArg(
+                "draw instance count must be nonzero",
+            ));
+        }
+        let chunks = match plan_rect_list_vertexless(vertex_start, vertex_count) {
+            Ok(chunks) => chunks,
+            Err(reason) => return Ok(self.refuse_rect_list(reason)),
+        };
+        let mut rects = 0usize;
+        let mut indices = 0usize;
+        for chunk in &chunks {
+            let index_buffer = self.new_rect_list_scratch(chunk.bytes.len())?;
+            // SAFETY: the scratch buffer is a shared-storage `MTLBuffer` with at
+            // least `chunk.bytes.len()` bytes; the copy is exactly that length.
+            unsafe {
+                let contents =
+                    objc::msg_send_ptr_0(index_buffer.as_raw(), objc::sel(c"contents"));
+                if contents.is_null() {
+                    return Err(MetalError::InternalError(
+                        "rect-list index scratch buffer has no CPU-visible contents".to_string(),
+                    ));
+                }
+                std::ptr::copy_nonoverlapping(
+                    chunk.bytes.as_ptr(),
+                    contents.cast::<u8>(),
+                    chunk.bytes.len(),
+                );
+            }
+            let index_raw = index_buffer.as_raw();
+            // The encoder owns the buffer until it ends; the command buffer also
+            // retains it once the draw below is encoded.
+            self.rect_list_scratch.push(index_buffer);
+            // SAFETY: the scratch buffer is live and retained above, holds
+            // exactly `chunk.index_count` aligned indices, and the window is
+            // inside its declared length.
+            unsafe {
+                self.draw_indexed_primitives_instanced(
+                    PrimitiveType::Triangle,
+                    chunk.index_count,
+                    chunk.index_type,
+                    index_raw,
+                    0,
+                    instance_count,
+                    0,
+                    base_instance,
+                )?;
+            }
+            rects += chunk.rects;
+            indices += chunk.index_count;
+        }
+        note_rect_list_vertexless_drawn(rects);
+        Ok(RectListOutcome::Drawn {
+            rects,
+            vertices: rects * 4,
+            indices,
+            // There is no synthesized vertex data on this path: the shader
+            // derives every position from the id the index buffer carries.
+            vertex_bytes: 0,
+        })
     }
 
     /// Expands a rect list straight out of a bound `MTLBuffer`'s CPU-visible
@@ -10646,6 +10885,141 @@ mod tests {
         assert!(
             matches!(compute, MetalError::InvalidArg(message) if message.contains("not followed")),
             "unexpected error: {compute:?}"
+        );
+    }
+
+    /// Decodes one vertexless rect-list chunk as its integer id sequence.
+    fn vertexless_ids(chunk: &RectListVertexlessChunk) -> Vec<u32> {
+        match chunk.index_type {
+            IndexType::Uint16 => chunk
+                .bytes
+                .chunks_exact(2)
+                .map(|pair| u32::from(u16::from_le_bytes([pair[0], pair[1]])))
+                .collect(),
+            IndexType::Uint32 => chunk
+                .bytes
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn vertexless_rect_list_three_vertices_synthesise_the_fourth_id() {
+        let chunks =
+            plan_rect_list_vertexless(0, 3).expect("one vertexless rectangle is legal");
+        assert_eq!(chunks.len(), 1, "one rectangle is one encoded chunk");
+        let chunk = &chunks[0];
+        assert_eq!(chunk.index_type, IndexType::Uint16);
+        assert_eq!(chunk.index_count, 6);
+        assert_eq!(chunk.rects, 1);
+        assert_eq!(chunk.bytes.len(), 12);
+        assert_eq!(
+            vertexless_ids(chunk),
+            vec![0, 1, 2, 1, 3, 2],
+            "the synthesized fourth id fills the missing corner"
+        );
+    }
+
+    #[test]
+    fn vertexless_rect_list_three_rectangles_keep_the_global_id_space() {
+        let chunks =
+            plan_rect_list_vertexless(0, 9).expect("three vertexless rectangles are legal");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            vertexless_ids(&chunks[0]),
+            vec![
+                0, 1, 2, 1, 3, 2, // rectangle 0
+                4, 5, 6, 5, 7, 6, // rectangle 1
+                8, 9, 10, 9, 11, 10, // rectangle 2
+            ]
+        );
+    }
+
+    #[test]
+    fn vertexless_rect_list_start_vertex_offsets_every_id() {
+        let chunks = plan_rect_list_vertexless(9, 6).expect("a rect-aligned start is legal");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].first_rect, 0);
+        assert_eq!(
+            vertexless_ids(&chunks[0]),
+            vec![
+                9, 10, 11, 10, 12, 11, // first rectangle runs start_vertex/3 = 3
+                13, 14, 15, 14, 16, 15, // second rectangle
+            ]
+        );
+    }
+
+    #[test]
+    fn vertexless_rect_list_switches_to_u32_when_an_id_exceeds_u16() {
+        // 16,384 rectangles end at id 65,535: the u16 ceiling still fits.
+        let fits = plan_rect_list_vertexless(0, 3 * MAX_RECT_LIST_RECTS)
+            .expect("a u16-sized list is legal");
+        assert_eq!(fits.len(), 1);
+        assert_eq!(fits[0].index_type, IndexType::Uint16);
+        assert_eq!(fits[0].index_count, MAX_RECT_LIST_RECTS * 6);
+
+        // A start vertex that pushes the first id past u16 must widen.
+        let widened =
+            plan_rect_list_vertexless(65_535, 3).expect("a u32-sized list is legal");
+        assert_eq!(widened[0].index_type, IndexType::Uint32);
+        assert_eq!(
+            vertexless_ids(&widened[0]),
+            vec![65_535, 65_536, 65_537, 65_536, 65_538, 65_537]
+        );
+    }
+
+    #[test]
+    fn vertexless_rect_list_splits_a_list_past_the_scratch_bounds() {
+        let rects = MAX_RECT_LIST_RECTS + 1;
+        let chunks = plan_rect_list_vertexless(0, 3 * rects).expect("a large list splits");
+        assert_eq!(chunks.len(), 2, "one chunk per MAX_RECT_LIST_RECTS");
+        assert_eq!(chunks[0].rects, MAX_RECT_LIST_RECTS);
+        assert_eq!(chunks[1].rects, 1);
+        assert_eq!(chunks[1].first_rect, MAX_RECT_LIST_RECTS);
+        assert_eq!(chunks[0].index_type, IndexType::Uint32);
+        let mut total = 0usize;
+        for chunk in &chunks {
+            assert!(
+                chunk.bytes.len() <= MAX_RECT_LIST_SCRATCH_BYTES,
+                "chunk bytes {} exceed the scratch bound",
+                chunk.bytes.len()
+            );
+            assert_eq!(chunk.bytes.len(), chunk.index_count * chunk.index_type.stride());
+            total += chunk.rects;
+        }
+        // The second chunk's first rectangle keeps the global id space.
+        assert_eq!(
+            vertexless_ids(&chunks[1]),
+            vec![
+                65_536, 65_537, 65_538, 65_537, 65_539, 65_538,
+            ]
+        );
+        assert_eq!(total, rects);
+    }
+
+    #[test]
+    fn vertexless_rect_list_names_a_misaligned_start_and_count() {
+        assert_eq!(
+            plan_rect_list_vertexless(1, 3),
+            Err(RectListRefusal::StartVertexNotRectAligned)
+        );
+        assert_eq!(
+            RectListRefusal::StartVertexNotRectAligned.index(),
+            6,
+            "the new refusal is appended after the existing six"
+        );
+        assert_eq!(
+            RectListRefusal::StartVertexNotRectAligned.name(),
+            "start_vertex_not_rect_aligned"
+        );
+        assert_eq!(
+            plan_rect_list_vertexless(0, 4),
+            Err(RectListRefusal::VertexCountNotRectMultiple)
+        );
+        assert_eq!(
+            plan_rect_list_vertexless(0, 0),
+            Err(RectListRefusal::VertexCountNotRectMultiple)
         );
     }
 

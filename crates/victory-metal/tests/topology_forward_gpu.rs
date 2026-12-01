@@ -552,7 +552,7 @@ fn rect_list_expands_to_two_triangles() {
     assert_eq!(stats.drawn_rects, 1, "one expanded rectangle");
     assert_eq!(stats.expanded_vertices, 4, "four synthesized vertices");
     assert_eq!(stats.encoded_indices, 6, "six encoded triangle indices");
-    assert_eq!(stats.refusals, [0; 6], "no rect-list refusal");
+    assert_eq!(stats.refusals, [0; 7], "no rect-list refusal");
     eprintln!(
         "topology_forward_gpu: rect_list_stats drawn_calls={} drawn_rects={} \
          expanded_vertices={} encoded_indices={} refusals={:?}",
