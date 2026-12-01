@@ -19747,6 +19747,11 @@ impl DirectMetalTransport {
         // runs outside the submission/resource-state lock.
         static COMPILE: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
         let shard = usize::from(key.digest()[0]) % COMPILE.len();
+        // The canonical (Metal-visible) identity hashes every stage's metallib,
+        // so it is computed before the registry lock is taken: the lock then
+        // never covers hashing, and a duplicate that shares the compiled
+        // object still pays exactly one hash, not one per locked registration.
+        let canonical = layout.canonical_digest(stages);
         let _compiling = {
             let _wait = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::ShardWait);
             COMPILE[shard].lock().unwrap_or_else(|e| e.into_inner())
@@ -19758,9 +19763,6 @@ impl DirectMetalTransport {
         let pipeline = match content_pipeline_registry(self, &mut state)?.reuse_by_key(&key) {
             Some(id) => id,
             None => {
-                // Only a miss pays for the canonical (metallib-hashing)
-                // digest; an exact raw-key hit already carries its own.
-                let canonical = layout.canonical_digest(stages);
                 let canonical_hit = {
                     let registry = content_pipeline_registry(self, &mut state)?;
                     registry.reuse_canonical_staged(&canonical, key.clone(), &layout, state_bytes)
