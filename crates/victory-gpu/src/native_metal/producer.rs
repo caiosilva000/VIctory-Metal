@@ -4505,12 +4505,11 @@ impl MetalProducer {
                 OP_COPY_BUFFER_TO_TEXTURE,
             ));
         }
-        if !offset.is_multiple_of(4) {
-            return Err(ProducerError::unsupported_opcode(
-                "CopyTextureRegion: a buffer upload offset is not 4-byte aligned",
-                OP_COPY_BUFFER_TO_TEXTURE,
-            ));
-        }
+        // The wire offset is a byte address, not a word index: a legal
+        // placed-footprint row can start on a 16-bit boundary. The host
+        // re-aligns an unaligned source through staging when it encodes the
+        // blit (Cycle 53), so refusing here would drop a copy the title asked
+        // for.
         self.close_pass()?;
         // The destination is a texture the copy may be the only use of; the
         // source is a registered buffer range and needs no kind 8 request.

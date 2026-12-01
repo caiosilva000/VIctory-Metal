@@ -711,7 +711,9 @@ pub(crate) mod census {
         DestinationUnbound,
         /// The byte range leaves the backing window it resolved to.
         SizeExceedsRange,
-        /// The in-allocation source offset is not 4-byte aligned.
+        /// Kept for the fixed census vocabulary; the upload seam no longer
+        /// produces it because an unaligned placed-footprint row is legal and
+        /// the host re-aligns it at encode time (Cycle 53).
         OffsetMisaligned,
         /// A guest or in-allocation byte offset overflowed.
         RangeOverflow,
@@ -4448,9 +4450,13 @@ struct UploadCopy {
 ///
 /// `source_box` is the guest `[left, top, front, right, bottom, back]` box in
 /// footprint texels; `None` copies the whole footprint. A box outside the
-/// footprint, deeper than the one slice a wire command carries, or whose
-/// first row is not 4-byte aligned is refused with a name instead of being
-/// approximated.
+/// footprint or deeper than the one slice a wire command carries is refused
+/// with a name instead of being approximated.
+///
+/// The first row's byte offset is **not** required to be 4-byte aligned: a
+/// placed-footprint row address follows the format's element size, so a 16-bit
+/// row may begin two bytes into a word. The host re-aligns such a source when
+/// it encodes the copy (Cycle 53), so a legal box is carried exactly.
 fn upload_copy(
     source: crate::native_metal::producer::ResourceId,
     destination: victory_metal::wire_v3::TextureSubresource,
@@ -4498,9 +4504,6 @@ fn upload_copy(
         .offset
         .checked_add(first)
         .ok_or("CopyTextureRegion: the upload offset overflows")?;
-    if !offset.is_multiple_of(4) {
-        return Err("CopyTextureRegion: the upload offset is not 4-byte aligned");
-    }
     for ((start, extent), limit) in destination_origin.into_iter().zip(size).zip(destination_extent)
     {
         if start.checked_add(extent).is_none_or(|end| end > limit) {
@@ -7719,6 +7722,22 @@ mod tests {
         .expect("a boxed upload");
         assert_eq!(boxed.offset, 0x100 + 4 * 256 + 8 * 4);
         assert_eq!(boxed.extent, [16, 16, 1]);
+
+        // A 16-bit placed row starting at texel 1 lands two bytes into a
+        // word: a legal D3D12 row address the wire must carry exactly.
+        let r16 = crate::resource::PlacedFootprint::new(0x100, 56, 8, 4, 32);
+        let unaligned = upload_copy(
+            source,
+            destination,
+            [8, 8, 1],
+            [0, 0, 0],
+            &r16,
+            Some([1, 0, 0, 5, 4, 1]),
+        )
+        .expect("a 2-byte-aligned R16 row is a legal upload");
+        assert_eq!(unaligned.offset, 0x100 + 2);
+        assert_eq!(unaligned.bytes_per_row, 32);
+        assert_eq!(unaligned.extent, [4, 4, 1]);
 
         // A volume footprint needs one command per slice.
         let volume = crate::resource::PlacedFootprint {

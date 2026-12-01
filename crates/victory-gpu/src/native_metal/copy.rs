@@ -218,7 +218,10 @@ impl From<ProducerError> for GuestTextureUploadError {
 /// `None` is the unregistered case: the guest range did not resolve to a share
 /// allocation, so no submission could name it. The in-allocation offset is
 /// `byte_offset + (address & (PAGE - 1))`, the same relation a root buffer view
-/// uses, so an unaligned address stays exact.
+/// uses, so an unaligned address stays exact. An unaligned offset is legal:
+/// a placed-footprint row or a boxed `CopyTextureRegion` may start on a 16-bit
+/// boundary, and the host re-aligns it through a staging buffer when it
+/// encodes the copy (Cycle 53).
 pub fn plan_guest_texture_upload(
     range: Option<&GuestRange>,
     request: &GuestTextureUpload,
@@ -279,11 +282,6 @@ pub fn plan_guest_texture_upload(
             .ok_or(GuestTextureUploadError::InvalidRange(
                 "the guest upload offset overflows",
             ))?;
-    if !source_offset.is_multiple_of(4) {
-        return Err(GuestTextureUploadError::InvalidRange(
-            "the guest upload offset is not 4-byte aligned",
-        ));
-    }
 
     Ok(GuestTextureUploadPlan {
         allocation_id: range.allocation_id,
@@ -473,15 +471,18 @@ mod tests {
     }
 
     #[test]
-    fn a_misaligned_deep_or_empty_upload_is_refused_before_any_command() {
+    fn an_unaligned_source_offset_is_planned_exactly() {
         let range = registered(0);
-        let planar = plan_guest_texture_upload(Some(&range), &request(0x42, 4096))
-            .expect_err("a 2-byte-aligned source offset cannot be copied");
-        assert_eq!(
-            planar,
-            GuestTextureUploadError::InvalidRange("the guest upload offset is not 4-byte aligned")
-        );
+        // A placed row may start two bytes into a word; the plan keeps the
+        // exact offset and the host re-aligns it at encode time (Cycle 53).
+        let plan = plan_guest_texture_upload(Some(&range), &request(0x42, 4096))
+            .expect("a 2-byte-aligned source offset is a legal copy");
+        assert_eq!(plan.source_offset, 0x42);
+    }
 
+    #[test]
+    fn a_deep_or_empty_upload_is_refused_before_any_command() {
+        let range = registered(0);
         let mut deep = request(0x40, 4096);
         deep.extent = [4, 4, 2];
         assert_eq!(

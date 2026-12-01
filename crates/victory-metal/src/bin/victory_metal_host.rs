@@ -574,6 +574,11 @@ struct Stats {
     unknown_handle_site: Option<String>,
     /// ADR-052: wire allocation id the last texture refusal named.
     unknown_handle_id: u64,
+    /// Cycle 53: bounded per-bucket census of every refused buffer range. The
+    /// key is `(site, why, allocation id, generation, offset, length)`; the
+    /// value is the JSON object [`victory_metal::macos::device::buffer_range_miss_census_json`]
+    /// renders, so a boot can never hide a second site behind the first.
+    buffer_range_miss_census: String,
     /// ADR-051: MEMORY_SPACE parameters bound and bytes allocated.
     memory_space_bound: u64,
     memory_space_bytes: u64,
@@ -657,6 +662,7 @@ impl Default for Stats {
             clear_ops_pass_load: 0,
             unknown_handle_site: None,
             unknown_handle_id: 0,
+            buffer_range_miss_census: "{\"total\": 0, \"distinct\": 0, \"overflow\": 0, \"buckets\": []}".to_string(),
             memory_space_bound: 0,
             memory_space_bytes: 0,
             abi_refusals: 0,
@@ -1971,6 +1977,7 @@ fn write_telemetry(
             "  \"clear_ops_pass_load\": {clear_ops_pass_load},\n",
             "  \"unknown_handle_site\": {unknown_handle_site},\n",
             "  \"unknown_handle_id\": {unknown_handle_id},\n",
+            "  \"buffer_range_miss_census\": {buffer_range_miss_census},\n",
             "  \"memory_space_bound\": {memory_space_bound},\n",
             "  \"memory_space_bytes\": {memory_space_bytes},\n",
             "  \"memory_space_updates\": {memory_space_updates},\n",
@@ -2088,6 +2095,7 @@ fn write_telemetry(
             .as_deref()
             .map_or_else(|| "null".to_string(), |site| format!("\"{site}\"")),
         unknown_handle_id = stats.unknown_handle_id,
+        buffer_range_miss_census = &stats.buffer_range_miss_census,
         memory_space_bound = stats.memory_space_bound,
         memory_space_bytes = stats.memory_space_bytes,
         memory_space_updates = memory_space.updates,
@@ -2461,6 +2469,10 @@ fn run(args: Args) -> Result<(), String> {
         );
     }
 
+    // Cycle 53: the per-bucket buffer-range census, printed once with each
+    // bucket's total so no site can hide behind an earlier one.
+    victory_metal::macos::device::report_buffer_range_misses();
+
     // Cycle 22: one bounded refusal summary in host.log, so a boot digest can
     // read the count, the per-class map, the command family and the last named
     // reason without opening telemetry.json. The reason is already sanitized,
@@ -2502,6 +2514,10 @@ fn run(args: Args) -> Result<(), String> {
             snapshot.pool_status = victory_metal::ipc_host::shared_pool_status();
             snapshot.pool = pool;
         }
+        // Cycle 53: the census is read once, at the boot boundary, after every
+        // submission has been counted.
+        snapshot.buffer_range_miss_census =
+            victory_metal::macos::device::buffer_range_miss_census_json();
         if let Err(error) = write_telemetry(path, port, &snapshot, &loaded) {
             if outcome.is_ok() {
                 outcome = Err(error);
@@ -2560,6 +2576,7 @@ impl Clone for Stats {
             clear_ops_pass_load: self.clear_ops_pass_load,
             unknown_handle_site: self.unknown_handle_site.clone(),
             unknown_handle_id: self.unknown_handle_id,
+            buffer_range_miss_census: self.buffer_range_miss_census.clone(),
             memory_space_bound: self.memory_space_bound,
             memory_space_bytes: self.memory_space_bytes,
             descriptor_table_inert: self.descriptor_table_inert,
@@ -2996,6 +3013,7 @@ mod draw_trace_json_tests {
             "clear_ops_pass_load",
             "unknown_handle_site",
             "unknown_handle_id",
+            "buffer_range_miss_census",
             "memory_space_bound",
             "memory_space_bytes",
             "memory_space_updates",

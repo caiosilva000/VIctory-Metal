@@ -76,14 +76,15 @@ const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 const MTL_RESOURCE_USAGE_READ: usize = 1;
 /// `MTLResourceUsageWrite`.
 const MTL_RESOURCE_USAGE_WRITE: usize = 2;
-/// Conservative byte alignment for a bound range offset.
+/// Byte alignment some Metal buffer selectors require, applied per consumer.
 ///
-/// `setBuffer:offset:atIndex:` accepts 4-byte-aligned offsets for general
-/// buffers. Shader-declared types may require stricter natural alignment (for
-/// example 16 bytes for a `float4`), which the host cannot infer from the wire
-/// frame. This entry point therefore enforces the 4-byte ABI minimum and leaves
-/// stricter shader-specific alignment to Metal's runtime validation; application
-/// layouts should place every typed declaration on its natural alignment.
+/// This is **not** a rule for a wire buffer range: a range is legal at any byte
+/// offset, and a placed footprint's first row can begin two bytes into a word.
+/// The consumers that hand an offset straight to a 4-byte selector —
+/// `setBuffer:offset:atIndex:`, indirect argument words and the 4-byte buffer
+/// blit — call [`require_buffer_alignment`] with this value instead. The index
+/// buffer path aligns to its own element width, and a pitched buffer→texture
+/// upload stages an unaligned source (Cycle 53).
 pub(crate) const MTL_BUFFER_OFFSET_ALIGNMENT: u64 = 4;
 
 /// Maximum bytes of a GPU-failure reason carried host-side or on a Wire v3
@@ -3454,7 +3455,7 @@ impl DirectMetalTransport {
     ///   [`MetalTransport::register_zerocopy`].
     /// * `offset`/`length` must describe the UAV range inside the registered
     ///   backing. The range is validated here: nonzero, at most
-    ///   [`wire::MAX_RESOURCE_LEN`], 4-byte offset alignment, no overflow, and
+    ///   [`wire::MAX_RESOURCE_LEN`], no overflow, and
     ///   `offset + length <= registered_len`. Invalid ranges fail before any
     ///   Metal object or command buffer is created.
     /// * `threads_per_group` above the pipeline's
@@ -6857,6 +6858,364 @@ pub fn last_unknown_id() -> u64 {
     UNKNOWN_HANDLE_ID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Hard bound on the distinct buffer-range miss buckets a boot publishes.
+///
+/// A census key is `(site, why, allocation id, generation)`; the exact
+/// `(offset, length)` and command identity of every miss under that key are
+/// summarised on the bucket (first values plus distinct counts). The first
+/// [`MAX_BUFFER_RANGE_MISS_BUCKETS`] distinct keys are kept; any later key
+/// only moves the overflow counter, so a title cannot grow the telemetry
+/// without limit. Every rejection is counted, whether or not its bucket fits,
+/// so `total` never under-reports.
+const MAX_BUFFER_RANGE_MISS_BUCKETS: usize = 24;
+
+/// One distinct buffer-range refusal: where it was attempted, why it missed
+/// and the exact wire range that named it.
+///
+/// The site is the *consumer* (for example `copy-buffer-to-texture`,
+/// `index-buffer` or `root-view`), so a boot can say which command refused the
+/// submission instead of publishing only the last attempted handle class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferRangeMiss {
+    /// Consumer that attempted the resolution.
+    pub site: &'static str,
+    /// Fixed reason word the resolution refused with.
+    pub why: &'static str,
+    /// Wire allocation id named by the command.
+    pub allocation_id: u64,
+    /// Wire generation named by the command.
+    pub generation: u32,
+    /// First wire byte offset seen under this key.
+    pub offset: u64,
+    /// First wire byte length seen under this key.
+    pub length: u64,
+    /// Refusals counted for this `(site, why, id, generation)` key.
+    pub count: u64,
+    /// Distinct `(offset, length)` pairs seen under the key. A title whose
+    /// range moves every frame keeps one bucket and still reports how many
+    /// exact ranges it named.
+    pub distinct_ranges: u64,
+    /// First wire submission sequence that produced this key, so the host
+    /// census can be matched against the guest's `METAL_REFUSAL_SITE` line.
+    pub first_sequence: u64,
+    /// Last wire submission sequence that produced this key.
+    pub last_sequence: u64,
+    /// Index in the submission of the first command that refused under this
+    /// key. `u32::MAX` when no command scope was active.
+    pub command_index: u32,
+    /// Wire opcode of that command, or `0` outside a command scope.
+    pub opcode: u16,
+    /// Distinct `(command_index, opcode)` pairs seen under the key.
+    pub distinct_commands: u64,
+    /// Index of the submission's first work/handle-bearing command, the same
+    /// probe the guest publishes as `METAL_REFUSAL_SITE`.
+    pub probe_index: u32,
+    /// Wire opcode of that probe (`0` when the submission had none).
+    pub probe_opcode: u16,
+    /// Distinct probe opcodes seen under the key.
+    pub distinct_probes: u64,
+}
+
+thread_local! {
+    /// Wire sequence of the submission currently being prepared on this
+    /// thread; `0` outside a submission. The handle resolver is several call
+    /// frames below `prepare_v3`, so this is the one way a refusal can name
+    /// the submission the guest also logs without threading a parameter
+    /// through every consumer.
+    static CURRENT_SUBMISSION_SEQUENCE: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
+/// Installs the current submission sequence for as long as it lives.
+struct SubmissionSequenceScope(u64);
+
+impl SubmissionSequenceScope {
+    fn new(sequence: u64) -> Self {
+        let previous =
+            CURRENT_SUBMISSION_SEQUENCE.with(|current| current.replace(sequence));
+        Self(previous)
+    }
+}
+
+impl Drop for SubmissionSequenceScope {
+    fn drop(&mut self) {
+        CURRENT_SUBMISSION_SEQUENCE.with(|current| current.set(self.0));
+    }
+}
+
+fn current_submission_sequence() -> u64 {
+    CURRENT_SUBMISSION_SEQUENCE.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// Command being prepared on this thread: `(index, opcode)`. The pass
+    /// attachment resolution runs before its body loop, so the caller installs
+    /// the `BeginRenderPass` identity first.
+    static CURRENT_COMMAND: std::cell::Cell<(u32, u16)> =
+        const { std::cell::Cell::new((u32::MAX, 0)) };
+}
+
+/// Records which command the following resolutions belong to.
+fn set_current_command(index: usize, opcode: u16) {
+    CURRENT_COMMAND.with(|current| {
+        current.set((u32::try_from(index).unwrap_or(u32::MAX), opcode))
+    });
+}
+
+fn current_command() -> (u32, u16) {
+    CURRENT_COMMAND.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// First work/handle-bearing command of the submission being prepared.
+    /// The guest's `METAL_REFUSAL_SITE` line names the same command, so a
+    /// host census row can be matched to an opcode-16 or opcode-53 refusal.
+    static CURRENT_PROBE: std::cell::Cell<(u32, u16)> =
+        const { std::cell::Cell::new((u32::MAX, 0)) };
+}
+
+fn set_current_probe(index: usize, opcode: u16) {
+    CURRENT_PROBE.with(|current| {
+        current.set((u32::try_from(index).unwrap_or(u32::MAX), opcode))
+    });
+}
+
+fn current_probe() -> (u32, u16) {
+    CURRENT_PROBE.with(std::cell::Cell::get)
+}
+
+/// The same command class the guest's refusal probe uses: the first draw,
+/// dispatch, pipeline, binding, copy or present command in stream order.
+fn is_probe_command(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        1 | 2             // dispatch
+            | 3 | 4       // draw
+            | 27 | 28     // instanced draw
+            | 40..=43     // indirect
+            | 7 | 20..=22 // pipeline
+            | 8 | 9 | 16 | 24..=26 // binding
+            | 29 | 30 | 44 | 45 | 53 // copy
+            | 31          // present
+    )
+}
+
+fn first_probe(commands: &[CommandV3]) -> (u32, u16) {
+    commands
+        .iter()
+        .enumerate()
+        .find(|(_, command)| is_probe_command(command.opcode()))
+        .map_or((u32::MAX, 0), |(index, command)| {
+            (u32::try_from(index).unwrap_or(u32::MAX), command.opcode())
+        })
+}
+
+static BUFFER_RANGE_MISSES: Mutex<Vec<BufferRangeMiss>> = Mutex::new(Vec::new());
+static BUFFER_RANGE_MISS_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static BUFFER_RANGE_MISS_OVERFLOW: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Records one buffer-range refusal under its `(site, why, id, generation)`
+/// bucket, keeping the exact range and command that produced it.
+///
+/// The first time a new bucket appears the host prints one bounded line so a
+/// live log names it immediately; the per-bucket total is printed again by
+/// [`report_buffer_range_misses`] when the boot ends. The old single budget of
+/// 24 lines is gone: later misses of a *different* bucket are still named, and
+/// every miss moves `total`.
+fn note_buffer_range_miss(
+    site: &'static str,
+    why: &'static str,
+    allocation_id: u64,
+    generation: u32,
+    offset: u64,
+    length: u64,
+) {
+    use std::sync::atomic::Ordering;
+    BUFFER_RANGE_MISS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let sequence = current_submission_sequence();
+    let (command_index, opcode) = current_command();
+    let (probe_index, probe_opcode) = current_probe();
+    let mut census = BUFFER_RANGE_MISSES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(bucket) = census.iter_mut().find(|bucket| {
+        bucket.site == site
+            && bucket.why == why
+            && bucket.allocation_id == allocation_id
+            && bucket.generation == generation
+    }) {
+        bucket.count = bucket.count.saturating_add(1);
+        bucket.last_sequence = sequence;
+        if bucket.offset != offset || bucket.length != length {
+            bucket.distinct_ranges = bucket.distinct_ranges.saturating_add(1);
+        }
+        if bucket.command_index != command_index || bucket.opcode != opcode {
+            bucket.distinct_commands = bucket.distinct_commands.saturating_add(1);
+        }
+        if bucket.probe_opcode != probe_opcode {
+            bucket.distinct_probes = bucket.distinct_probes.saturating_add(1);
+        }
+        return;
+    }
+    if census.len() >= MAX_BUFFER_RANGE_MISS_BUCKETS {
+        let seen = BUFFER_RANGE_MISS_OVERFLOW.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen == 1 {
+            eprintln!(
+                "victory-metal-host: buffer range miss census overflow after \
+                 {MAX_BUFFER_RANGE_MISS_BUCKETS} buckets; every later miss still counts"
+            );
+        }
+        return;
+    }
+    eprintln!(
+        "victory-metal-host: buffer range miss first-seen site={site} why={why} \
+         id={allocation_id:#x} generation={generation} offset={offset} length={length}"
+    );
+    census.push(BufferRangeMiss {
+        site,
+        why,
+        allocation_id,
+        generation,
+        offset,
+        length,
+        count: 1,
+        distinct_ranges: 1,
+        first_sequence: sequence,
+        last_sequence: sequence,
+        command_index,
+        opcode,
+        distinct_commands: 1,
+        probe_index,
+        probe_opcode,
+        distinct_probes: 1,
+    });
+}
+
+/// Prints the final per-bucket totals once, when a host boot ends.
+pub fn report_buffer_range_misses() {
+    use std::sync::atomic::Ordering;
+    let census = BUFFER_RANGE_MISSES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let total = BUFFER_RANGE_MISS_TOTAL.load(Ordering::Relaxed);
+    let overflow = BUFFER_RANGE_MISS_OVERFLOW.load(Ordering::Relaxed);
+    if total == 0 {
+        return;
+    }
+    eprintln!(
+        "victory-metal-host: buffer range miss census total={total} distinct={} overflow={overflow}",
+        census.len()
+    );
+    for bucket in census.iter() {
+        eprintln!(
+            "victory-metal-host: buffer range miss bucket site={} why={} id={:#x} \
+             generation={} offset={} length={} total={} ranges={} sequences={}..={} \
+             command={} opcode={} commands={} probe={} probe_opcode={} probes={}",
+            bucket.site,
+            bucket.why,
+            bucket.allocation_id,
+            bucket.generation,
+            bucket.offset,
+            bucket.length,
+            bucket.count,
+            bucket.distinct_ranges,
+            bucket.first_sequence,
+            bucket.last_sequence,
+            bucket.command_index,
+            bucket.opcode,
+            bucket.distinct_commands,
+            bucket.probe_index,
+            bucket.probe_opcode,
+            bucket.distinct_probes
+        );
+    }
+}
+
+/// The bounded buffer-range miss census as the telemetry member's JSON value.
+///
+/// No addresses are published: only the fixed site/why words, the wire
+/// allocation id/generation and the wire offset/length.
+pub fn buffer_range_miss_census_json() -> String {
+    use std::sync::atomic::Ordering;
+    let census = BUFFER_RANGE_MISSES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let buckets = census
+        .iter()
+        .map(|bucket| {
+            format!(
+                "{{\"site\":\"{}\",\"why\":\"{}\",\"allocation_id\":{},\"generation\":{},\
+                 \"offset\":{},\"length\":{},\"count\":{},\"distinct_ranges\":{},\
+                 \"first_sequence\":{},\"last_sequence\":{},\"command_index\":{},\
+                 \"opcode\":{},\"distinct_commands\":{},\"probe_index\":{},\
+                 \"probe_opcode\":{},\"distinct_probes\":{}}}",
+                bucket.site,
+                bucket.why,
+                bucket.allocation_id,
+                bucket.generation,
+                bucket.offset,
+                bucket.length,
+                bucket.count,
+                bucket.distinct_ranges,
+                bucket.first_sequence,
+                bucket.last_sequence,
+                bucket.command_index,
+                bucket.opcode,
+                bucket.distinct_commands,
+                bucket.probe_index,
+                bucket.probe_opcode,
+                bucket.distinct_probes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{{\"total\": {}, \"distinct\": {}, \"overflow\": {}, \"buckets\": [{}]}}",
+        BUFFER_RANGE_MISS_TOTAL.load(Ordering::Relaxed),
+        census.len(),
+        BUFFER_RANGE_MISS_OVERFLOW.load(Ordering::Relaxed),
+        buckets
+    )
+}
+
+/// The current bounded census rows (tests and diagnostics).
+pub fn buffer_range_miss_census() -> Vec<BufferRangeMiss> {
+    BUFFER_RANGE_MISSES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+/// Clears the census. Test-only: a process-wide census must not leak one
+/// test's synthetic misses into another's assertion.
+#[doc(hidden)]
+pub fn reset_buffer_range_miss_census() {
+    use std::sync::atomic::Ordering;
+    BUFFER_RANGE_MISSES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+    BUFFER_RANGE_MISS_TOTAL.store(0, Ordering::Relaxed);
+    BUFFER_RANGE_MISS_OVERFLOW.store(0, Ordering::Relaxed);
+}
+
+/// Resolves one wire buffer range against `allocations` and the registry.
+///
+/// Returns the raw `MTLBuffer`, the exact byte offset and the declared range
+/// length. `None` means an unknown handle, a zero field or an out-of-bounds
+/// range, which the caller reports as `UnknownHandle` exactly like
+/// [`Self::submit_batch`].
+///
+/// `site` names the consumer that attempted the range. The alignment rule is
+/// **not** applied here: a wire range is legal at any byte offset, and each
+/// consumer states the alignment its own Metal selector needs (an index buffer
+/// is aligned to its element width, a pitched upload is staged when its first
+/// row is not 4-byte aligned, and so on). Applying one global 4-byte rule was
+/// Cycle 53's refusal: a legal 16-bit index or placed-footprint row address was
+/// refused before the owning command could execute it.
 fn resolve_buffer_range(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
@@ -6864,22 +7223,11 @@ fn resolve_buffer_range(
     generation: u32,
     offset: u64,
     length: u64,
+    site: &'static str,
 ) -> Option<(objc::Id, usize, u64)> {
     note_unknown_site("buffer");
-    // Bounded stderr naming why a buffer range missed (Cycle 52): the
-    // UnknownHandle reply alone cannot tell an unregistered allocation from a
-    // misaligned or overlong range.
-    let miss = |why: &str, registered: Option<usize>| {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NOTES: AtomicU64 = AtomicU64::new(0);
-        if NOTES.fetch_add(1, Ordering::Relaxed) < 24 {
-            eprintln!(
-                "victory-metal-host: buffer range miss why={why} id={allocation_id:#x} \
-                 generation={generation} offset={offset} length={length} registered_len={registered:?} \
-                 id_known_other_generation={}",
-                allocations.keys().any(|(id, g)| *id == allocation_id && *g != generation),
-            );
-        }
+    let miss = |why: &'static str, _registered: Option<usize>| {
+        note_buffer_range_miss(site, why, allocation_id, generation, offset, length);
         None
     };
     if allocation_id == 0 || generation == 0 {
@@ -6887,9 +7235,6 @@ fn resolve_buffer_range(
     }
     if length == 0 || length > wire::MAX_RESOURCE_LEN {
         return miss("length", None);
-    }
-    if !offset.is_multiple_of(MTL_BUFFER_OFFSET_ALIGNMENT) {
-        return miss("offset-alignment", None);
     }
     let Some(registered_id) = allocations.get(&(allocation_id, generation)).copied() else {
         return miss("not-in-session-snapshot", None);
@@ -6908,6 +7253,43 @@ fn resolve_buffer_range(
         usize::try_from(offset).ok()?,
         length,
     ))
+}
+
+/// Refuses a resolved range whose consumer's Metal selector cannot honour the
+/// offset, naming both the caller and the requirement.
+///
+/// This is the check the old global rule conflated with handle resolution: a
+/// legal range is not an unknown handle merely because one consumer needs a
+/// stricter offset. The refusal still lands in the same bounded census under
+/// `requires-N-byte-alignment`, so a boot can name the exact site.
+fn require_buffer_alignment(
+    site: &'static str,
+    allocation_id: u64,
+    generation: u32,
+    offset: u64,
+    length: u64,
+    alignment: u64,
+) -> Result<(), PrepareAbort> {
+    if offset.is_multiple_of(alignment) {
+        return Ok(());
+    }
+    note_buffer_range_miss(
+        site,
+        "requires-aligned-offset",
+        allocation_id,
+        generation,
+        offset,
+        length,
+    );
+    let reason = match site {
+        "vertex-buffer" => "vertex buffer offset is not 4-byte aligned",
+        "compute-binding" => "compute binding offset is not 4-byte aligned",
+        "indirect-arguments" => "indirect argument offset is not 4-byte aligned",
+        "indirect-count" => "indirect count offset is not 4-byte aligned",
+        "copy-buffer" => "buffer copy offset is not 4-byte aligned",
+        _ => "buffer offset is not 4-byte aligned",
+    };
+    Err(MetalError::InvalidArg(reason).into())
 }
 
 /// Where a resolved texture handle was found, so a miss names the right map.
@@ -7409,8 +7791,17 @@ fn resolve_binding_slots(
             binding.generation,
             binding.offset,
             binding.length,
+            "compute-binding",
         )
         .ok_or(PrepareAbort::UnknownHandle)?;
+        require_buffer_alignment(
+            "compute-binding",
+            binding.allocation_id,
+            binding.generation,
+            binding.offset,
+            binding.length,
+            MTL_BUFFER_OFFSET_ALIGNMENT,
+        )?;
         let slot = start_slot
             .checked_add(index)
             .ok_or(MetalError::InvalidArg("buffer slot overflows usize"))?;
@@ -7442,8 +7833,17 @@ fn resolve_indirect_arguments(
         arguments.generation,
         arguments.offset,
         length,
+        "indirect-arguments",
     )
     .ok_or(PrepareAbort::UnknownHandle)?;
+    require_buffer_alignment(
+        "indirect-arguments",
+        arguments.allocation_id,
+        arguments.generation,
+        arguments.offset,
+        length,
+        MTL_BUFFER_OFFSET_ALIGNMENT,
+    )?;
     let count = match &arguments.count {
         Some(count) => {
             let (buffer, offset, _) = resolve_buffer_range(
@@ -7453,8 +7853,17 @@ fn resolve_indirect_arguments(
                 count.generation,
                 count.offset,
                 4,
+                "indirect-count",
             )
             .ok_or(PrepareAbort::UnknownHandle)?;
+            require_buffer_alignment(
+                "indirect-count",
+                count.allocation_id,
+                count.generation,
+                count.offset,
+                4,
+                MTL_BUFFER_OFFSET_ALIGNMENT,
+            )?;
             Some(indirect::IndirectCount { buffer, offset })
         }
         None => None,
@@ -8319,8 +8728,12 @@ fn encode_table_entry(
                 binding.generation,
                 binding.offset,
                 binding.length,
+                "descriptor-table",
             )
             .ok_or(PrepareAbort::UnknownHandle)?;
+            // A descriptor buffer range becomes a GPU address plus a length;
+            // the shader's own element alignment decides what it may read, so
+            // the resolver never rounds or refuses a legal byte offset here.
             let address = buffer_gpu_address(buffer)
                 .checked_add(offset as u64)
                 .ok_or(MetalError::InvalidArg(
@@ -12793,6 +13206,7 @@ fn bind_abi_root_view(
         view.generation,
         view.offset,
         view.length,
+        "root-view",
     )
     .ok_or(PrepareAbort::UnknownHandle)?;
     let slot = resolve_wire_root_argument(
@@ -13285,6 +13699,7 @@ fn prepare_compute_segment(
     let mut current_pipeline_id = 0u64;
     for &index in indexes {
         let command = &commands[index];
+        set_current_command(index, command.opcode());
         match command {
             CommandV3::SetComputePipeline(pipeline) => {
                 let pso = resolve_compute_pipeline(state, pipeline.pipeline_id)?;
@@ -13697,8 +14112,17 @@ fn prepare_compute_segment(
                         view.generation,
                         view.offset,
                         view.length,
+                        "compute-root-view",
                     )
                     .ok_or(PrepareAbort::UnknownHandle)?;
+                    require_buffer_alignment(
+                        "compute-root-view",
+                        view.allocation_id,
+                        view.generation,
+                        view.offset,
+                        view.length,
+                        MTL_BUFFER_OFFSET_ALIGNMENT,
+                    )?;
                     ops.push(PreparedComputeOp::Bind(vec![(
                         buffer,
                         offset,
@@ -14635,6 +15059,7 @@ fn build_render_ops(
         if index >= body_start && index < work_from && is_work_command(&commands[index]) {
             continue;
         }
+        set_current_command(index, commands[index].opcode());
         match &commands[index] {
             CommandV3::BeginRenderPass(_) | CommandV3::EndRenderPass => continue,
             CommandV3::ClearRenderTargetView(_) | CommandV3::ClearDepthStencilView(_) => continue,
@@ -15287,8 +15712,17 @@ fn build_render_ops(
                             buffer.generation,
                             buffer.offset,
                             buffer.length,
+                            "vertex-buffer",
                         )
                         .ok_or(PrepareAbort::UnknownHandle)?;
+                        require_buffer_alignment(
+                            "vertex-buffer",
+                            buffer.allocation_id,
+                            buffer.generation,
+                            buffer.offset,
+                            buffer.length,
+                            MTL_BUFFER_OFFSET_ALIGNMENT,
+                        )?;
                         let slot = physical_start
                             .checked_add(offset)
                             .ok_or(MetalError::InvalidArg("vertex buffer slot overflows usize"))?;
@@ -15328,9 +15762,13 @@ fn build_render_ops(
                     binding.generation,
                     binding.offset,
                     binding.length,
+                    "index-buffer",
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
                 let index_type = map_index_format(binding.format);
+                // Metal aligns an index buffer to its own element width, not
+                // to 4 bytes: a placed 16-bit index range at byte offset 2 is
+                // legal. Cycle 53's global 4-byte rule refused exactly this.
                 if !offset.is_multiple_of(index_stride(index_type) as usize) {
                     return Err(MetalError::InvalidArg(
                         "index buffer offset is not aligned to the index type",
@@ -15538,8 +15976,17 @@ fn build_render_ops(
                         view.generation,
                         view.offset,
                         view.length,
+                        "graphics-root-view",
                     )
                     .ok_or(PrepareAbort::UnknownHandle)?;
+                    require_buffer_alignment(
+                        "graphics-root-view",
+                        view.allocation_id,
+                        view.generation,
+                        view.offset,
+                        view.length,
+                        MTL_BUFFER_OFFSET_ALIGNMENT,
+                    )?;
                     ops.push(PreparedRenderOp::VertexBuffers(vec![BoundVertex {
                         buffer,
                         offset,
@@ -16427,6 +16874,60 @@ fn stage_rotated_4444_upload(
     Ok(staging)
 }
 
+/// Re-aligns one unaligned pitched source range into a shared staging buffer.
+///
+/// A wire copy names a byte offset that need not be a multiple of Metal's
+/// 4-byte source alignment: a D3D12 placed footprint's first row can begin two
+/// bytes into a word. The host executes that copy instead of refusing it by
+/// copying the guest's CPU-written bytes into a host-owned shared buffer at
+/// offset zero and encoding the same pitch and row bytes from there.
+///
+/// Only CPU-visible (shared) storage is read: a private GPU-written resource
+/// yields a named refusal rather than a GPU→CPU readback, so the present path
+/// never gains a readback.
+fn stage_unaligned_upload(
+    source: objc::Id,
+    source_offset: usize,
+    len: usize,
+) -> Result<ObjcObject, MetalError> {
+    let bytes = copy_readable_bytes(source, source_offset, len).ok_or_else(|| {
+        MetalError::NotSupported(
+            "buffer-to-texture copy source offset is unaligned and the source is not CPU-visible",
+        )
+    })?;
+    // SAFETY: `source` is a live registered `MTLBuffer`; `device` is its
+    // `MTLDevice` property and outlives the new buffer.
+    let device = unsafe { objc::msg_send_ptr_0(source, objc::sel(c"device")) };
+    if device.is_null() {
+        return Err(MetalError::InternalError(
+            "unaligned upload source has no device".to_string(),
+        ));
+    }
+    // SAFETY: `device` is live and `len` is the exact validated source range;
+    // storage mode `0` is `MTLResourceStorageModeShared`.
+    let raw =
+        unsafe { objc::msg_send_new_buffer(device.cast(), len, MTL_RESOURCE_STORAGE_MODE_SHARED) };
+    let staging = ObjcObject::from_retained(raw).ok_or_else(|| {
+        MetalError::InternalError(format!(
+            "newBufferWithLength returned null for {len} unaligned staging bytes"
+        ))
+    })?;
+    // SAFETY: the staging buffer is shared storage and exposes `contents` for
+    // exactly `len` bytes.
+    let contents = unsafe { objc::msg_send_ptr_0(staging.as_raw(), objc::sel(c"contents")) };
+    if contents.is_null() {
+        return Err(MetalError::InternalError(
+            "unaligned upload staging contents returned null".to_string(),
+        ));
+    }
+    // SAFETY: `bytes` has exactly `len` readable bytes and `contents` is
+    // writable for the same length; the ranges do not overlap.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), len);
+    }
+    Ok(staging)
+}
+
 fn prepare_blit_segment(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
@@ -16435,6 +16936,7 @@ fn prepare_blit_segment(
 ) -> Result<Vec<PreparedBlitOp>, PrepareAbort> {
     let mut ops = Vec::new();
     for &index in indexes {
+        set_current_command(index, commands[index].opcode());
         match &commands[index] {
             CommandV3::CopyBuffer(copy) => {
                 if copy.length == 0 || !copy.length.is_multiple_of(4) {
@@ -16450,8 +16952,17 @@ fn prepare_blit_segment(
                     copy.src_generation,
                     copy.src_offset,
                     copy.length,
+                    "copy-buffer",
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
+                require_buffer_alignment(
+                    "copy-buffer",
+                    copy.src_allocation_id,
+                    copy.src_generation,
+                    copy.src_offset,
+                    copy.length,
+                    MTL_BUFFER_OFFSET_ALIGNMENT,
+                )?;
                 let (dst, dst_offset, _) = resolve_buffer_range(
                     state,
                     allocations,
@@ -16459,8 +16970,17 @@ fn prepare_blit_segment(
                     copy.dst_generation,
                     copy.dst_offset,
                     copy.length,
+                    "copy-buffer",
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
+                require_buffer_alignment(
+                    "copy-buffer",
+                    copy.dst_allocation_id,
+                    copy.dst_generation,
+                    copy.dst_offset,
+                    copy.length,
+                    MTL_BUFFER_OFFSET_ALIGNMENT,
+                )?;
                 ops.push(PreparedBlitOp::CopyBuffer {
                     src,
                     src_offset,
@@ -16667,12 +17187,15 @@ fn prepare_blit_segment(
                     copy.generation,
                     copy.offset,
                     needed,
+                    "copy-buffer-to-texture",
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
                 // The console's 4-4-4-4 texels hold the same channels as
                 // Metal's ABGR4 at rotated bit positions: stage a rotated copy
-                // so every channel lands by name (Cycle 52).
-                let rotated = if info.mtl_format == TextureFormat::Bgra4Unorm.mtl_pixel_format() {
+                // so every channel lands by name (Cycle 52). The rotation
+                // staging path already copies the source bytes itself, so it
+                // serves an unaligned first row too.
+                let staging = if info.mtl_format == TextureFormat::Bgra4Unorm.mtl_pixel_format() {
                     Some(stage_rotated_4444_upload(
                         buffer,
                         offset,
@@ -16680,13 +17203,24 @@ fn prepare_blit_segment(
                         destination_row_bytes as usize,
                         rows as usize,
                     )?)
+                } else if !offset.is_multiple_of(MTL_BUFFER_OFFSET_ALIGNMENT as usize) {
+                    // A D3D12 placed-footprint row address is legal at any
+                    // byte offset: an R16 row or a boxed copy can start two
+                    // bytes into a word. Metal's pitched upload wants a
+                    // 4-byte-aligned source, so re-align through one
+                    // host-owned shared staging buffer. The bytes are the
+                    // guest's CPU-written range; this is never a readback of
+                    // a GPU-written resource.
+                    let len = usize::try_from(needed)
+                        .map_err(|_| MetalError::InvalidArg("copy source range exceeds usize"))?;
+                    Some(stage_unaligned_upload(buffer, offset, len)?)
                 } else {
                     None
                 };
-                let (buffer, offset) = rotated
+                let (buffer, offset) = staging
                     .as_ref()
-                    .map_or((buffer, offset), |staging| (staging.as_raw(), 0));
-                if let Some(staging) = rotated {
+                    .map_or((buffer, offset), |staged| (staged.as_raw(), 0));
+                if let Some(staging) = staging {
                     ops.push(PreparedBlitOp::Retain(staging));
                 }
                 ops.push(PreparedBlitOp::CopyBufferToTexture(
@@ -16832,7 +17366,13 @@ fn prepare_v3(
     commands: &[CommandV3],
     plan: &[crate::macos::render::Segment],
     root_plan: Option<&RootParameterPlan>,
+    sequence: u64,
 ) -> Result<(Vec<PreparedSegment>, HashMap<(usize, usize), ObjcObject>), PrepareAbort> {
+    // Every handle resolution below this frame names this sequence, so the
+    // bounded miss census can be matched to the guest's own refusal line.
+    let _sequence_scope = SubmissionSequenceScope::new(sequence);
+    let (probe_index, probe_opcode) = first_probe(commands);
+    set_current_probe(probe_index as usize, probe_opcode);
     let passes: Vec<&BeginRenderPass> = commands
         .iter()
         .filter_map(|command| match command {
@@ -16873,6 +17413,9 @@ fn prepare_v3(
                 let pass = passes.get(*pass_index).ok_or(MetalError::InternalError(
                     "render segment names a missing BeginRenderPass".to_string(),
                 ))?;
+                // The attachment resolution runs before the body loop, so it
+                // is attributed to the `BeginRenderPass` command that owns it.
+                set_current_command(*pass_index, crate::wire_v3::OP_BEGIN_RENDER_PASS);
                 let (passes, width, height) = prepare_render_segment(
                     state,
                     transport,
@@ -17738,6 +18281,7 @@ impl DirectMetalTransport {
             &submission.commands,
             &plan,
             root_plan,
+            u64::from(submission.sequence),
         ) {
             Ok(prepared) => prepared,
             Err(PrepareAbort::UnknownHandle) => {
@@ -24285,6 +24829,93 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             .submit_v3_with_stats(&empty, &HashMap::new())
             .expect("a replay should return a reply");
         assert_eq!(reply.status, ReplyStatus::AlreadyExecuted);
+    }
+
+    /// Cycle 53: every distinct `(site, why, id, generation, offset, length)`
+    /// bucket counts independently, the printed/JSON form is bounded, and an
+    /// overflow still moves the total. The old one-budget-of-24-lines rule
+    /// could hide a second site behind the first.
+    #[test]
+    fn buffer_range_misses_are_counted_per_bucket_and_bounded() {
+        use super::{
+            MAX_BUFFER_RANGE_MISS_BUCKETS, buffer_range_miss_census,
+            buffer_range_miss_census_json, note_buffer_range_miss,
+            reset_buffer_range_miss_census, set_current_command, set_current_probe,
+        };
+        reset_buffer_range_miss_census();
+        note_buffer_range_miss("copy-buffer-to-texture", "past-the-end", 0x8, 1, 0x84c1dd2, 0x48002);
+        note_buffer_range_miss("copy-buffer-to-texture", "past-the-end", 0x8, 1, 0x84c1dd2, 0x48002);
+        note_buffer_range_miss("index-buffer", "requires-aligned-offset", 0x8, 1, 0x84c1dd2, 0x48002);
+        set_current_command(7, crate::wire_v3::OP_COPY_BUFFER_TO_TEXTURE);
+        set_current_probe(1, crate::wire_v3::OP_COPY_BUFFER_TO_TEXTURE);
+        note_buffer_range_miss("copy-buffer-to-texture", "past-the-end", 0x9, 1, 0x84c1dd2, 0x48002);
+        // Same key, moved range: one bucket, two exact ranges.
+        note_buffer_range_miss("copy-buffer-to-texture", "past-the-end", 0x8, 1, 0x84c1de2, 0x48002);
+        // The old 24-line budget hid the rest of a 32-miss boot: prove all 32
+        // are counted in one bucket.
+        for _ in 0..29 {
+            note_buffer_range_miss(
+                "copy-buffer-to-texture",
+                "past-the-end",
+                0x8,
+                1,
+                0x84c1dd2,
+                0x48002,
+            );
+        }
+
+        let census = buffer_range_miss_census();
+        assert_eq!(census.len(), 3, "three distinct buckets: {census:?}");
+        let copy = census
+            .iter()
+            .find(|row| row.site == "copy-buffer-to-texture" && row.allocation_id == 0x8)
+            .expect("the copy bucket");
+        assert_eq!(copy.count, 32, "all 32 identical misses are counted");
+        assert_eq!(copy.distinct_ranges, 2);
+        assert_eq!(copy.why, "past-the-end");
+        assert_eq!(copy.offset, 0x84c1dd2);
+        assert_eq!(copy.length, 0x48002);
+        assert_eq!(
+            census
+                .iter()
+                .find(|row| row.site == "index-buffer")
+                .expect("the index bucket")
+                .count,
+            1
+        );
+        let copy_nine = census
+            .iter()
+            .find(|row| row.site == "copy-buffer-to-texture" && row.allocation_id == 0x9)
+            .expect("the second copy bucket");
+        assert_eq!(copy_nine.command_index, 7);
+        assert_eq!(copy_nine.opcode, crate::wire_v3::OP_COPY_BUFFER_TO_TEXTURE);
+        assert_eq!(copy_nine.probe_index, 1);
+        assert_eq!(copy_nine.probe_opcode, crate::wire_v3::OP_COPY_BUFFER_TO_TEXTURE);
+        let json = buffer_range_miss_census_json();
+        assert!(json.contains("\"total\": 34"), "{json}");
+        assert!(json.contains("\"buckets\":"), "{json}");
+        assert!(json.contains("\"site\":\"index-buffer\""), "{json}");
+        assert!(json.contains("\"distinct_ranges\":2"), "{json}");
+
+        // A boot may not grow the map without limit; the overflow still
+        // counts, so no refusal is invisible.
+        for allocation_id in 0..(MAX_BUFFER_RANGE_MISS_BUCKETS as u64 + 4) {
+            note_buffer_range_miss("vertex-buffer", "past-the-end", 0x100 + allocation_id, 1, 0, 4);
+        }
+        let census = buffer_range_miss_census();
+        assert_eq!(census.len(), MAX_BUFFER_RANGE_MISS_BUCKETS);
+        let json = buffer_range_miss_census_json();
+        assert!(json.contains("\"overflow\": 7"), "{json}");
+        assert!(
+            json.contains(&format!(
+                "\"total\": {}",
+                34 + MAX_BUFFER_RANGE_MISS_BUCKETS as u64 + 4
+            )),
+            "{json}"
+        );
+        set_current_command(usize::MAX, 0);
+        set_current_probe(usize::MAX, 0);
+        reset_buffer_range_miss_census();
     }
 }
 
