@@ -1798,7 +1798,7 @@ impl<'a> Lower<'a> {
     /// expanded gives on that wave.
     fn shape(&mut self, shape: super::wave::Shape) -> Result<V, Why> {
         use super::wave::{Op, Shape};
-        const ACROSS: Why = "a wave reduction over both 32-lane halves (wave64 on a 32-lane host)";
+        const ACROSS: Why = halves::REDUCTION_ACROSS;
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
@@ -7977,9 +7977,7 @@ impl<'a> Lower<'a> {
                 };
                 if self.halves && !self.one_host_wave() {
                     if !self.across_here() || !lane_alike {
-                        return Err(
-                            "a lane read that may cross 32-lane halves (wave64 on a 32-lane host)",
-                        );
+                        return Err(halves::LANE_READ_ACROSS);
                     }
                     let r = self.read_lane_across(a, lane)?;
                     return int(self, r);

@@ -258,6 +258,8 @@ mod diff_tests;
 mod flow_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
+/// The phase-safe cross-half design and its threadgroup budget (ADR-216).
+mod halves_cross;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]

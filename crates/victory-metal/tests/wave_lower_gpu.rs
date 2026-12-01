@@ -1505,3 +1505,79 @@ fn first_lane_and_lane_reads_across_halves_run_like_the_console_on_metal() {
         1,
     );
 }
+
+/// A lane-tagged console wave64 whose value crosses the halves twice: every
+/// lane writes its own id into threadgroup memory (LDS), reads the id of the
+/// lane 32 away — the other host half — after a group barrier, and sums the
+/// ids over both halves through the staging buffer. Three dwords per thread at
+/// `l * 32`: the lane id, the other half's lane id, the wave's sum.
+fn lane_tagged_across_halves() -> Vec<u32> {
+    let vop2 = |word: u32| word & !(0x3F << 25) | V_ADD_U32 << 25;
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0 (this lane's UAV row)
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0 (this lane's LDS dword)
+        0xD834_0000,
+        0x0000_0002, // ds_write_b32 v2, v0 (the lane tag)
+        S_WAITCNT_LGKM,
+        0x3A08_00A0, // v_xor_b32 v4, 32, v0 (the lane 32 away)
+        0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+        0xD8D8_0000,
+        0x0500_0004, // ds_read_b32 v5, v4 (the other half's tag)
+        S_WAITCNT_LGKM,
+        V_MOV_V3_V0, // v_mov_b32 v3, v0 (the value the sum folds)
+        0xBE8C_25C1, // s_or_saveexec_b64 s[12:13], -1
+        0xD501_0001,
+        0x0032_0600 | 0x80, // v_cndmask_b32 v1, 0x80, v3, s[12:13]
+    ]);
+    for control in [0x161, 0x162, 0x164, 0x168] {
+        w.extend([
+            vop2(0x0602_02FA),
+            0xFF00_0001 | control << 8, // v_add_u32 v1, v1, v1 row_xmask
+        ]);
+    }
+    w.extend([
+        0xD778_0002,
+        0x0201_0101,       // v_permlanex16_b32 v2, v1, 0, 0
+        vop2(0x0602_0302), // v_add_u32 v1, v2, v1
+        0xD760_000E,
+        0x0001_4101,       // v_readlane_b32 s14, v1, 32 (the other half's total)
+        vop2(0x0602_020E), // v_add_u32 v1, s14, v1
+        0xD760_000F,
+        0x0001_0101, // v_readlane_b32 s15, v1, 0
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E02_020F, // v_mov_b32 v1, s15
+    ]);
+    w.extend(store(0, 0)); // the lane tag
+    w.extend(store(5, 4)); // the other half's lane tag
+    w.extend(store(1, 8)); // the wave's sum over both halves
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The crossing proof: all 64 lanes of one console wave write lane-tagged
+/// values 0..63 into threadgroup memory, exchange them across the two 32-lane
+/// halves, and reduce them over both halves. Every lane 0..63 must read the
+/// exact array `[l, l ^ 32, 2016]`, and the three columns must sum to the
+/// checksums 2,016, 2,016 and 129,024.
+#[test]
+#[ignore = "hardware: run once on an exclusive GPU with --ignored --test-threads=1"]
+fn a_lane_tagged_group_exchanges_across_the_halves_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+    let threads = 64u32;
+
+    // The console semantics: lane `l` reads the tag of lane `l ^ 32` (the
+    // other half, through LDS and a group barrier) and the sum 0..63 = 2,016
+    // (over both halves, through the staging buffer and its barriers).
+    let want: Vec<u32> = (0..threads).flat_map(|l| [l, l ^ 32, 2016]).collect();
+    let got = run(&lane_tagged_across_halves(), threads, 256, true);
+    assert_lanes("lane-tagged group, both halves", &got, &want, 3);
+
+    let dword = |lane: u32, k: usize| got[lane as usize * 8 + k];
+    let tagged: u32 = (0..threads).map(|l| dword(l, 0)).sum();
+    let exchanged: u32 = (0..threads).map(|l| dword(l, 1)).sum();
+    let reduced: u32 = (0..threads).map(|l| dword(l, 2)).sum();
+    assert_eq!(tagged, 2016, "lanes 0..63 wrote their own tags");
+    assert_eq!(exchanged, 2016, "every lane read the other half's tag");
+    assert_eq!(reduced, 2016 * threads, "every lane holds the wave's 2,016");
+}

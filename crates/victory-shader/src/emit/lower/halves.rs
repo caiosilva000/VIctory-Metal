@@ -52,6 +52,12 @@
 //! console waves order their LDS with barriers, and those of 32 threads or
 //! fewer are one host wave.
 //!
+//! Every cross-half value passes through the one named threadgroup array
+//! `halves_cross::STAGE_NAME`, between two group barriers
+//! ([`Lower::exchange_halves`]); the phase-safety argument, the slot mapping
+//! and the exact threadgroup budget (8 bytes per console wave, 32 KiB per
+//! pipeline) are written down at the top of `emit::halves_cross`.
+//!
 //! Approach after DexNom's fork (DexNom/Victory 5f4c3df, `set_host_max_wave`
 //! and the thread relabelling into halves) and upstream PR #2176
 //! (n-romanovich: the setting keyed in the shader cache); here the setting
@@ -61,6 +67,7 @@
 //! wave ([`lane_uniform`]): justrealyme's analysis (chippy01/VIctory#1),
 //! ported from fxceless/victory-fork (#497 there).
 
+use super::super::halves_cross;
 use super::*;
 
 /// Console lanes per host wave in halves.
@@ -76,8 +83,7 @@ impl Lower<'_> {
     /// Why a program in halves cannot run: LDS a group of one console wave
     /// shares without barriers, split across two host waves.
     pub(super) fn halves_lds(group: u32, lds_dwords: u32) -> Option<Why> {
-        (lds_dwords > 0 && group > HALF && group <= 64)
-            .then_some("LDS one console wave64 shares without barriers, on a host of 32-lane waves")
+        (lds_dwords > 0 && group > HALF && group <= 64).then_some(LDS_ACROSS)
     }
 
     /// The flat thread id, relabelled so that each host wave holds a run of
@@ -203,8 +209,10 @@ impl Lower<'_> {
     /// reads its console wave's two after a group barrier; a barrier before
     /// the store keeps it from overwriting what the other half has not read
     /// of an earlier exchange. A console wave with no upper half (a group not
-    /// a multiple of 64) reads `missing` for it. Every lane of the group must
-    /// run `at` together ([`in_step`]), in halves.
+    /// a multiple of 64) reads `missing` for it, from the lower half's own
+    /// (written) slot. Every lane of the group must run `at` together
+    /// ([`in_step`]), in halves. The staging buffer, its slot mapping and its
+    /// byte bound are [`halves_cross`]'s.
     pub(super) fn exchange_halves(&mut self, own: V, missing: V, at: usize) -> Result<(V, V), Why> {
         #[cfg(test)]
         {
@@ -213,17 +221,16 @@ impl Lower<'_> {
         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
         // Two dwords per console wave, so the high dword of the last one is
         // inside even where the group has no upper half.
-        let dwords = group.div_ceil(2 * HALF) * 2;
-        if self.s.lds_dwords + dwords > GROUP_SHARED_DWORDS {
-            return Err("no group-shared memory left to pass values between 32-lane halves");
+        if !halves_cross::stage_fits(group, self.s.lds_dwords) {
+            return Err(halves_cross::NO_STAGE);
         }
         let i32t = self.s.t.i32;
         let f = self.relabelled_flat();
         let words = match self.half_words {
             Some(g) => g,
             None => {
-                let arr = self.s.m.array(dwords, i32t);
-                let g = self.s.m.global("half_words", arr, 3);
+                let arr = self.s.m.array(halves_cross::stage_dwords(group), i32t);
+                let g = self.s.m.global(halves_cross::STAGE_NAME, arr, 3);
                 self.half_words = Some(g);
                 g
             }
@@ -246,16 +253,24 @@ impl Lower<'_> {
         let mine = self.s.m.element(at, words, slot);
         self.s.m.store(at, mine, own);
         sync(self);
-        let lo = self.s.m.element(at, words, low);
-        let lo = self.s.m.load(at, lo);
-        let hi = self.s.m.element(at, words, high);
-        let mut hi = self.s.m.load(at, hi);
-        if !group.is_multiple_of(2 * HALF) {
+        let lo_slot = self.s.m.element(at, words, low);
+        let lo = self.s.m.load(at, lo_slot);
+        // A group that is not a multiple of 64 has a last console wave with no
+        // upper half: its upper slot has no writer, so the read takes the
+        // lower half's written slot instead, and `missing` is selected over
+        // it. Every threadgroup read is then of a value some lane stored.
+        let hi = if group.is_multiple_of(2 * HALF) {
+            let hi_slot = self.s.m.element(at, words, high);
+            self.s.m.load(at, hi_slot)
+        } else {
             let first = self.s.m.bin(at, Bin::Shl, high, five);
             let n = self.s.m.i32(group);
             let there = self.s.m.cmp(at, pred::IULT, first, n);
-            hi = self.s.m.select(at, there, hi, missing);
-        }
+            let index = self.s.m.select(at, there, high, low);
+            let hi_slot = self.s.m.element(at, words, index);
+            let stored = self.s.m.load(at, hi_slot);
+            self.s.m.select(at, there, stored, missing)
+        };
         Ok((lo, hi))
     }
 
@@ -355,9 +370,21 @@ impl Lower<'_> {
 /// bit tests and every value computed from them.
 pub(super) const MASK_ACROSS: Why = "a lane mask read as data (wave64 on a 32-lane host)";
 
-/// The group-shared dwords a D3D12 compute program may declare, at most
-/// (32 KiB).
-const GROUP_SHARED_DWORDS: u32 = 8192;
+/// Why LDS a one-console-wave group shares stops in halves: the console's
+/// lockstep ordered the lanes' accesses without barriers, and a host of
+/// 32-lane waves has two waves to order ([`Lower::halves_lds`]).
+pub(super) const LDS_ACROSS: Why =
+    "LDS one console wave64 shares without barriers, on a host of 32-lane waves";
+
+/// Why a wave reduction stops in halves: a half's lanes are only half the
+/// console's, and the other half's result has to cross ([`Lower::reduce_across`]).
+pub(super) const REDUCTION_ACROSS: Why =
+    "a wave reduction over both 32-lane halves (wave64 on a 32-lane host)";
+
+/// Why a lane read stops in halves: the lane asked for may be in the other
+/// half, and the exchange carries one value per half ([`Lower::read_lane_across`]).
+pub(super) const LANE_READ_ACROSS: Why =
+    "a lane read that may cross 32-lane halves (wave64 on a 32-lane host)";
 
 /// Why a first-lane read stops in halves: the console's first lane may be
 /// in the other half, and the value is not known to be the same there.
@@ -2028,7 +2055,144 @@ mod cross_half_tests {
         );
     }
 
-    /// The re-census of the historical 111 compute rejects on a synthetic
+    /// The five families of a wave64 compute program on a 32-lane host, one
+    /// row each: a shape the design proves safe (lowered in halves, through
+    /// the named staging buffer and its barriers) and the adversarial shape
+    /// that keeps the family's word; and the staging budget of every admitted
+    /// shape, which is the exact bytes the pipeline declares beside its LDS.
+    #[test]
+    fn cross_half_family_table_and_the_staging_bound() {
+        use super::lane_mask_tests::{
+            per_wave_count_loop_reading_inside, uniform_count_loop_reading_inside,
+        };
+        use super::{LANE_READ_ACROSS, LDS_ACROSS, MASK_ACROSS, REDUCTION_ACROSS};
+        use crate::emit::halves_cross::{GROUP_SHARED_DWORDS, stage_bytes, stage_dwords};
+
+        /// One family's row: its word, the shape the design admits, and the
+        /// divergent shape that keeps the word.
+        struct Case {
+            family: &'static str,
+            admitted: Vec<u32>,
+            threads: u32,
+            lds_bytes: u32,
+            /// Whether the admitted shape passes a value through the staging
+            /// buffer (LDS passes through LDS itself, needing only barriers).
+            staged: bool,
+            refused: Vec<u32>,
+            refused_threads: u32,
+        }
+        let cases: Vec<Case> = vec![
+            Case {
+                family: MASK_ACROSS,
+                admitted: uniform_count_loop_reading_inside(),
+                threads: 64,
+                lds_bytes: 0,
+                staged: true,
+                refused: per_wave_count_loop_reading_inside(),
+                refused_threads: 128,
+            },
+            Case {
+                family: LDS_ACROSS,
+                admitted: lds_straight(),
+                threads: 64,
+                lds_bytes: 512,
+                staged: false,
+                refused: lds_accesses_in_a_lane_region(),
+                refused_threads: 64,
+            },
+            Case {
+                family: REDUCTION_ACROSS,
+                admitted: reduction_entry(),
+                threads: 64,
+                lds_bytes: 0,
+                staged: true,
+                refused: reduction_in_a_lane_region(),
+                refused_threads: 64,
+            },
+            Case {
+                family: FIRST_ACROSS,
+                admitted: first_lane_of_the_thread_id(),
+                threads: 64,
+                lds_bytes: 0,
+                staged: true,
+                refused: first_lane_in_a_lane_region(),
+                refused_threads: 64,
+            },
+            Case {
+                family: LANE_READ_ACROSS,
+                admitted: lane_read_constant(),
+                threads: 64,
+                lds_bytes: 0,
+                staged: true,
+                refused: lane_read_per_lane_index(),
+                refused_threads: 64,
+            },
+        ];
+        for Case {
+            family,
+            admitted: words,
+            threads,
+            lds_bytes: lds,
+            staged,
+            refused: refused_words,
+            refused_threads,
+        } in cases
+        {
+            let l = lower_with(&words, threads, lds, true)
+                .unwrap_or_else(|e| panic!("{family:?}: refused ({e})"));
+            assert_eq!(l.wave_size, Some(32), "{family:?}: a 32-lane wave");
+            assert!(l.wave_ops, "{family:?}: wave operations");
+            if staged {
+                assert!(
+                    l.half_exchanges > 0,
+                    "{family:?}: a value crossed the halves through the staging buffer"
+                );
+            } else {
+                // LDS passes between the halves through LDS itself; what the
+                // split needs is the barrier, not the staging buffer.
+                assert!(
+                    l.split_barriers > 0,
+                    "{family:?}: the console wave's LDS got a group barrier"
+                );
+                assert_eq!(l.half_exchanges, 0, "{family:?}: no staging");
+            }
+            // The byte accounting: two dwords (8 bytes) per console wave,
+            // counted beside the program's own LDS against the 32 KiB bound.
+            let stage = stage_dwords(threads);
+            assert_eq!(stage_bytes(threads), stage * 4, "{family:?}");
+            assert_eq!(stage, 2 * threads.div_ceil(64), "{family:?}: slots");
+            let declared = lds / 4 + if staged { stage } else { 0 };
+            assert!(
+                declared <= GROUP_SHARED_DWORDS,
+                "{family:?}: {declared} threadgroup dwords are over the bound"
+            );
+            let got = match lower_with(&refused_words, refused_threads, lds, true) {
+                Ok(_) => panic!("{family:?}: the adversarial shape lowered"),
+                Err(e) => e.to_string(),
+            };
+            assert!(got.contains(family), "{family:?}: expected its word, got {got}");
+        }
+
+        // The bound itself: a group of 128 threads stages 4 dwords, so the
+        // largest LDS a pipeline may still pass a cross-half value beside is
+        // 8,188 dwords; the declaration is 512-byte quantised, so the largest
+        // one that fits is 8,064 dwords (32,256 bytes), and a program that
+        // declares 32 KiB of LDS has no room for any staging and keeps the
+        // word.
+        assert_eq!(stage_dwords(128), 4);
+        assert_eq!(stage_bytes(128), 16);
+        assert!(lower_with(&reduction_entry(), 128, 8064 * 4, true).is_ok());
+        let full = match lower_with(&reduction_entry(), 128, 4 * GROUP_SHARED_DWORDS, true) {
+            Ok(_) => panic!("all 32 KiB of LDS left room for staging"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            full.contains("no group-shared memory left to pass values between 32-lane halves"),
+            "{full}"
+        );
+    }
+
+
     /// corpus (`wave_audit`, "Census of the title run"). The title shaders and
     /// the diagnostic log are not in the repository, so the corpus here is
     /// synthetic: the shapes each bucket is made of, as the fixtures in this
