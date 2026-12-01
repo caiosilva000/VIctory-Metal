@@ -62,7 +62,10 @@
 //! without a combined library.
 
 mod binary_archive;
-pub use binary_archive::{CompilePriority, compile_gate_stats};
+pub use binary_archive::{
+    CompileGateReport, CompilePriority, CompileSession, compile_gate_report, compile_gate_stats,
+    compile_session, gate_timeout_ms,
+};
 
 /// Enables the persistent PSO archive for the native host daemon.
 pub fn initialize_binary_archive(transport: &DirectMetalTransport) {
@@ -255,6 +258,22 @@ pub enum RegistryError {
     /// A Metal object could not be created.
     #[error(transparent)]
     Metal(#[from] MetalError),
+    /// The one-at-a-time Metal compiler slot was not admitted in time.
+    ///
+    /// This is a named refusal for one pipeline, not a host failure: the guest
+    /// sees "the {stage} pipeline was not admitted" with the wait, and the
+    /// process keeps serving. The bounded wait exists so a wedged compiler
+    /// cannot hold a guest socket forever.
+    #[error(
+        "the {stage} pipeline was not admitted: the Metal compiler slot was busy for the whole \
+         {waited_ms} ms bounded wait"
+    )]
+    CompileGateTimeout {
+        /// Pipeline family whose registration was refused.
+        stage: &'static str,
+        /// The admission wait that expired.
+        waited_ms: u64,
+    },
 }
 
 /// Texture dimensionality.
@@ -3739,12 +3758,19 @@ impl PipelineEntry {
         let variant = self.depth_only.as_ref()?;
         variant.object.get_or_init(|| {
             let _pool = AutoreleasePool::new();
+            // A lazy depth-only compile is a compiler unit like any other: the
+            // first draw that needs it admits it through the same gate.
+            let _compile = admit_compile("depth-only").ok()?;
             let descriptor = variant.descriptor.lock()
                 .unwrap_or_else(|poison| poison.into_inner()).take()?;
             let mut error = objc::empty_id();
-            let raw = binary_archive::compile(
-                device, descriptor.as_raw(), variant.kind, variant.key, &mut error,
-            );
+            let raw = admitted(
+                binary_archive::compile(
+                    device, descriptor.as_raw(), variant.kind, variant.key, &mut error,
+                ),
+                "depth-only",
+            )
+            .ok()?;
             ObjcObject::from_retained(raw)
         }).as_ref().map(ObjcObject::as_raw)
     }
@@ -3936,6 +3962,9 @@ impl PipelineRegistry {
         }
 
         let _pool = AutoreleasePool::new();
+        // The single-metallib path is a whole compile too: one admission for
+        // the library load, the function lookups and the creation.
+        let _compile = admit_compile(stage.as_str())?;
         let (object, depth_only, raster_sample_count) = match stage {
             PipelineStage::Compute => (
                 create_compute_pso(self.device.as_raw(), key.digest(), metallib, entry)?,
@@ -4135,6 +4164,31 @@ pub(crate) struct StagedPipelineLayout {
     compute_threadgroup: Option<[u32; 3]>,
 }
 
+/// Takes the process-wide Metal compiler slot for one whole pipeline compile.
+///
+/// Loads the stage libraries, resolves the functions, builds the descriptor and
+/// creates the state under one admission, so no two threads are inside Apple's
+/// compiler at once — not even for the library load. `None` is the bounded
+/// wait expiring, which becomes a named per-pipeline refusal.
+fn admit_compile(stage: &'static str) -> Result<binary_archive::CompileSession, RegistryError> {
+    binary_archive::compile_session().ok_or(RegistryError::CompileGateTimeout {
+        stage,
+        waited_ms: binary_archive::gate_timeout_ms(),
+    })
+}
+
+/// Maps a creation that never reached Metal to its named refusal.
+fn admitted(
+    raw: Result<objc::Id, binary_archive::CompileRefusal>,
+    stage: &'static str,
+) -> Result<objc::Id, RegistryError> {
+    raw.map_err(|refusal| match refusal {
+        binary_archive::CompileRefusal::NotAdmitted { waited_ms } => {
+            RegistryError::CompileGateTimeout { stage, waited_ms }
+        }
+    })
+}
+
 impl StagedPipelineLayout {
     pub(crate) fn validate(
         stages: &[StageLibrary<'_>],
@@ -4174,6 +4228,9 @@ impl StagedPipelineLayout {
         state: &[u8],
     ) -> Result<PipelineEntry, RegistryError> {
         let _pool = AutoreleasePool::new();
+        // One admission before the first metallib byte is read: the library
+        // load, the function lookups and the creation are one compiler unit.
+        let _compile = admit_compile(self.stage.as_str())?;
         let (object, depth_only, raster_sample_count) = match self.stage {
             PipelineStage::Graphics => {
                 let built = create_graphics_pso_stages(device, key.digest(), stages, &self.parsed)?;
@@ -4299,13 +4356,16 @@ fn build_compute_pso(
         objc::msg_send_void_1(descriptor.as_raw(), objc::sel(c"setComputeFunction:"), function);
     }
     let mut err = objc::empty_id();
-    let raw = binary_archive::compile(
-        device,
-        descriptor.as_raw(),
-        binary_archive::Kind::Compute,
-        binary_archive::Key::new(key, 0),
-        &mut err,
-    );
+    let raw = admitted(
+        binary_archive::compile(
+            device,
+            descriptor.as_raw(),
+            binary_archive::Kind::Compute,
+            binary_archive::Key::new(key, 0),
+            &mut err,
+        ),
+        "compute",
+    )?;
     ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
         RegistryError::Metal(MetalError::CompileFailed(format!(
@@ -4423,6 +4483,7 @@ fn create_graphics_pso_stages(
 ) -> Result<CreatedPipeline, RegistryError> {
     let vertex_stage = stage_with_role(stages, FunctionRole::Vertex)?;
     let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
+    // Both libraries are held across the creation, on success and failure.
     let (_vertex_library, vertex) = stage_function(device, vertex_stage)?;
     let (_fragment_library, fragment) = stage_function(device, fragment_stage)?;
     build_graphics_pso(
@@ -4480,13 +4541,16 @@ fn build_graphics_pso(
     let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
     let mut depth_variant = 2;
-    let mut raw = binary_archive::compile(
-        device,
-        descriptor.as_raw(),
-        binary_archive::Kind::Render,
-        binary_archive::Key::new(key, 0),
-        &mut err,
-    );
+    let mut raw = admitted(
+        binary_archive::compile(
+            device,
+            descriptor.as_raw(),
+            binary_archive::Kind::Render,
+            binary_archive::Key::new(key, 0),
+            &mut err,
+        ),
+        "graphics",
+    )?;
     // A host whose Metal predates dynamic vertex strides refuses the whole
     // pipeline, but the guest layout is still expressible at its packed stride.
     // Retry exactly once with that stride and record the fallback, so the boot
@@ -4501,13 +4565,16 @@ fn build_graphics_pso(
         depth_variant = 3;
         note_dynamic_stride_fallback(layout, &packed);
         err = objc::empty_id();
-        raw = binary_archive::compile(
-            device,
-            descriptor.as_raw(),
-            binary_archive::Kind::Render,
-            binary_archive::Key::new(key, 1),
-            &mut err,
-        );
+        raw = admitted(
+            binary_archive::compile(
+                device,
+                descriptor.as_raw(),
+                binary_archive::Kind::Render,
+                binary_archive::Key::new(key, 1),
+                &mut err,
+            ),
+            "graphics",
+        )?;
     }
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
@@ -4771,20 +4838,31 @@ fn create_mesh_pso(
 /// The mesh, optional object and fragment functions each come from their own
 /// stage's library; a frame that names an object entry must carry an object
 /// stage, which the role validation has already enforced.
+///
+/// Every stage library is held in `held` until the creation has returned, on
+/// success *and* on failure. Metal's compiler reads the function's library
+/// while it builds the program key, and this path historically dropped the
+/// fragment library as soon as its `MTLLibrary` binding left scope — the only
+/// stage arm that did. The guest's mesh pipelines take exactly this shape
+/// (one library per stage, a separate pixel library), so the retention is part
+/// of the fix for the compiler crash, not a tidiness pass.
 fn create_mesh_pso_stages(
     device: objc::Id,
     key: [u8; 32],
     stages: &[StageLibrary<'_>],
     state: &PipelineState,
 ) -> Result<CreatedPipeline, RegistryError> {
+    let mut held: Vec<ObjcObject> = Vec::with_capacity(stages.len());
     let mesh_stage = stage_with_role(stages, FunctionRole::Mesh)?;
-    let (_mesh_library, mesh) = stage_function(device, mesh_stage)?;
+    let (mesh_library, mesh) = stage_function(device, mesh_stage)?;
+    held.push(mesh_library);
     // Only a pipeline whose state names a fragment entry has a fragment stage;
     // a depth-only mesh pipeline has none.
     let fragment = match state.fragment_entry.as_deref() {
         Some(_) => {
             let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
-            let (_fragment_library, fragment) = stage_function(device, fragment_stage)?;
+            let (fragment_library, fragment) = stage_function(device, fragment_stage)?;
+            held.push(fragment_library);
             Some((fragment_stage.entry, fragment))
         }
         None => None,
@@ -4792,23 +4870,25 @@ fn create_mesh_pso_stages(
     let object = match state.object_entry.as_deref() {
         Some(_) => {
             let object_stage = stage_with_role(stages, FunctionRole::Object)?;
-            let (library, function) = stage_function(device, object_stage)?;
-            Some((library, function))
+            let (object_library, function) = stage_function(device, object_stage)?;
+            held.push(object_library);
+            Some(function)
         }
         None => None,
     };
-    build_mesh_pso(
+    let built = build_mesh_pso(
         device,
         key,
         mesh.as_raw(),
         fragment.as_ref().map(|(_entry, function)| function.as_raw()),
-        object
-            .as_ref()
-            .map(|(_library, function)| function.as_raw()),
+        object.as_ref().map(ObjcObject::as_raw),
         mesh_stage.entry,
         fragment.as_ref().map_or("", |(entry, _function)| *entry),
         state,
-    )
+    );
+    // Released exactly once, after the creation and its failure path.
+    drop(held);
+    built
 }
 
 /// Creates one `MTLRenderPipelineState` with a mesh descriptor.
@@ -4918,13 +4998,16 @@ fn build_mesh_pso(
 
     let raster_sample_count = descriptor_raster_sample_count(descriptor.as_raw());
     let mut err = objc::empty_id();
-    let raw = binary_archive::compile(
-        device,
-        descriptor.as_raw(),
-        binary_archive::Kind::Mesh,
-        binary_archive::Key::new(key, 0),
-        &mut err,
-    );
+    let raw = admitted(
+        binary_archive::compile(
+            device,
+            descriptor.as_raw(),
+            binary_archive::Kind::Mesh,
+            binary_archive::Key::new(key, 0),
+            &mut err,
+        ),
+        "mesh",
+    )?;
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
         if fragment_entry.is_empty() {
@@ -5172,6 +5255,7 @@ fn load_library(
     kind: &'static str,
 ) -> Result<ObjcObject, RegistryError> {
     let _library = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Library);
+    binary_archive::note_library_load();
     if metallib.is_empty() {
         return Err(RegistryError::InvalidMetallib(format!(
             "{kind} metallib bytes are empty"
@@ -5201,6 +5285,7 @@ fn new_function(
     expected_type: usize,
 ) -> Result<ObjcObject, RegistryError> {
     let _function = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Function);
+    binary_archive::note_function_lookup();
     if entry.is_empty() {
         return Err(RegistryError::EntryPointNotFound(String::new()));
     }

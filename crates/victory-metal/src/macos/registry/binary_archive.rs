@@ -88,7 +88,26 @@ impl Key {
     }
 }
 
-pub(super) fn compile(device: Id, descriptor: Id, kind: Kind, key: Key, error: &mut Id) -> Id {
+/// Why a creation never reached Metal.
+///
+/// A refusal here is a named host outcome, not a silent success: the caller
+/// turns it into a per-pipeline refusal naming the stage and the wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompileRefusal {
+    /// The bounded wait for the one compile slot expired.
+    NotAdmitted {
+        /// How long the admission point was prepared to wait.
+        waited_ms: u64,
+    },
+}
+
+pub(super) fn compile(
+    device: Id,
+    descriptor: Id,
+    kind: Kind,
+    key: Key,
+    error: &mut Id,
+) -> Result<Id, CompileRefusal> {
     if let Some(Some(archive)) = ARCHIVE.get() {
         return archive.compile(device, descriptor, kind, key, error);
     }
@@ -112,6 +131,21 @@ const FAIL_ON_ARCHIVE_MISS: usize = 1 << 2;
 /// one guest thread binds pipelines serially. A speculative creation (a
 /// prewarm registration, `CompilePriority`) now waits while any first bind is
 /// waiting, so a bind waits for at most the one creation already running.
+///
+/// Cycle 54b: the gate is the **whole** compile, not only
+/// `newRenderPipelineState…`. The daemon's mesh registration died inside
+/// Apple's compiler (`MTLCompilerFSCache::getElementImpl`) while nine request
+/// threads were creating pipelines; loading a stage's `MTLLibrary`, resolving
+/// its function and building the descriptor are compiler work too, so a caller
+/// takes one [`CompileSession`] before any of it and holds it until the state
+/// exists. Entry is reentrant for the holding thread, so the inner
+/// `create_pipeline` call cannot deadlock on its own outer session.
+///
+/// The wait is bounded: a thread that cannot be admitted inside
+/// [`gate_timeout_ms`] gets [`CompileRefusal::NotAdmitted`], which the registry
+/// turns into a named refusal for that pipeline instead of blocking a guest
+/// socket forever. Concurrent holders, peak holders and violations are counted
+/// so a stress test can prove the invariant instead of asserting it by reading.
 struct CompileGate {
     state: std::sync::Mutex<GateState>,
     ready: std::sync::Condvar,
@@ -134,9 +168,40 @@ static COMPILE_GATE: CompileGate = CompileGate {
 static GATE_URGENT: AtomicUsize = AtomicUsize::new(0);
 static GATE_SPECULATIVE: AtomicUsize = AtomicUsize::new(0);
 static GATE_YIELDS: AtomicUsize = AtomicUsize::new(0);
+static GATE_WAITS: AtomicUsize = AtomicUsize::new(0);
+static GATE_WAIT_MAX_US: AtomicUsize = AtomicUsize::new(0);
+static GATE_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+static GATE_NESTED: AtomicUsize = AtomicUsize::new(0);
+static GATE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static GATE_PEAK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static GATE_VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
+static GATE_LIBRARIES_OUTSIDE: AtomicUsize = AtomicUsize::new(0);
+static GATE_FUNCTIONS_OUTSIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// How long one thread may wait for the compile slot before it is refused.
+///
+/// A single mesh creation was measured at 207-788 ms, so the default leaves
+/// room for a queue of a few hundred creations and still bounds a wedged
+/// compiler to two minutes rather than forever.
+const DEFAULT_GATE_TIMEOUT_MS: u64 = 120_000;
+
+/// The bounded admission wait, in milliseconds.
+///
+/// `VICTORY_METAL_COMPILE_GATE_TIMEOUT_MS` overrides it for a measurement; a
+/// value of `0` is treated as the default rather than an instant refusal.
+pub fn gate_timeout_ms() -> u64 {
+    std::env::var("VICTORY_METAL_COMPILE_GATE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_GATE_TIMEOUT_MS)
+}
 
 thread_local! {
     static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Nonzero while this thread holds a compile session. Makes entry
+    /// reentrant so a nested creation does not deadlock on its own session.
+    static GATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Marks the current thread's pipeline creations as speculative (a guest
@@ -166,41 +231,185 @@ pub fn compile_gate_stats() -> (usize, usize, usize) {
     )
 }
 
-struct GatePass<'a>(&'a CompileGate);
+/// The compile gate's counters, the evidence a concurrency proof reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileGateReport {
+    /// Creations admitted on the first-bind path.
+    pub urgent: usize,
+    /// Creations admitted on the speculative (prewarm) path.
+    pub speculative: usize,
+    /// Speculative creations that yielded to a waiting first bind.
+    pub yields: usize,
+    /// Outermost admissions, i.e. whole compile sessions, not nested entries.
+    pub sessions: usize,
+    /// Reentrant entries that reused the thread's own session.
+    pub nested: usize,
+    /// Longest single wait for admission, in microseconds.
+    pub max_wait_us: usize,
+    /// Bounded waits that expired and were refused by name.
+    pub timeouts: usize,
+    /// Most sessions that were inside the gate at once. Must be `1`.
+    pub peak_active: usize,
+    /// Times the invariant "one session at a time" was observed broken.
+    pub violations: usize,
+    /// `MTLLibrary` loads performed with no compile session held. Must be `0`:
+    /// loading a stage library is compiler work and belongs inside the gate.
+    pub libraries_outside_session: usize,
+    /// `newFunctionWithName:` lookups performed with no compile session held.
+    pub functions_outside_session: usize,
+}
+
+/// Notes a stage library load, counting the ones made outside a session.
+pub(crate) fn note_library_load() {
+    if GATE_DEPTH.with(std::cell::Cell::get) == 0 {
+        GATE_LIBRARIES_OUTSIDE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Notes a function lookup, counting the ones made outside a session.
+pub(crate) fn note_function_lookup() {
+    if GATE_DEPTH.with(std::cell::Cell::get) == 0 {
+        GATE_FUNCTIONS_OUTSIDE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Reads [`CompileGateReport`] without taking the gate.
+pub fn compile_gate_report() -> CompileGateReport {
+    CompileGateReport {
+        urgent: GATE_URGENT.load(Ordering::Relaxed),
+        speculative: GATE_SPECULATIVE.load(Ordering::Relaxed),
+        yields: GATE_YIELDS.load(Ordering::Relaxed),
+        sessions: GATE_WAITS.load(Ordering::Relaxed),
+        nested: GATE_NESTED.load(Ordering::Relaxed),
+        max_wait_us: GATE_WAIT_MAX_US.load(Ordering::Relaxed),
+        timeouts: GATE_TIMEOUTS.load(Ordering::Relaxed),
+        peak_active: GATE_PEAK_ACTIVE.load(Ordering::Relaxed),
+        violations: GATE_VIOLATIONS.load(Ordering::Relaxed),
+        libraries_outside_session: GATE_LIBRARIES_OUTSIDE.load(Ordering::Relaxed),
+        functions_outside_session: GATE_FUNCTIONS_OUTSIDE.load(Ordering::Relaxed),
+    }
+}
+
+struct GatePass<'a> {
+    gate: &'a CompileGate,
+    nested: bool,
+}
 
 impl CompileGate {
-    fn enter(&self, speculative: bool) -> GatePass<'_> {
+    fn enter(&self, speculative: bool) -> Option<GatePass<'_>> {
+        self.enter_within(
+            speculative,
+            std::time::Duration::from_millis(gate_timeout_ms()),
+        )
+    }
+
+    fn enter_within(
+        &self,
+        speculative: bool,
+        timeout: std::time::Duration,
+    ) -> Option<GatePass<'_>> {
+        if GATE_DEPTH.with(std::cell::Cell::get) > 0 {
+            GATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+            GATE_NESTED.fetch_add(1, Ordering::Relaxed);
+            return Some(GatePass {
+                gate: self,
+                nested: true,
+            });
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let started = std::time::Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if speculative {
-            let mut yielded = false;
-            while state.busy || state.urgent_waiting > 0 {
-                yielded |= state.urgent_waiting > 0;
-                state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());
+        // Register a first bind *before* the wait so a speculative waiter
+        // already queued cannot take the next slot ahead of it (Cycle 52).
+        if !speculative {
+            state.urgent_waiting += 1;
+        }
+        let mut yielded = false;
+        loop {
+            let blocked = if speculative {
+                state.busy || state.urgent_waiting > 0
+            } else {
+                state.busy
+            };
+            if !blocked {
+                break;
             }
+            yielded |= speculative && state.urgent_waiting > 0;
+            let now = std::time::Instant::now();
+            let Some(left) = deadline.checked_duration_since(now) else {
+                if !speculative {
+                    state.urgent_waiting = state.urgent_waiting.saturating_sub(1);
+                }
+                drop(state);
+                GATE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let waited = self
+                .ready
+                .wait_timeout(state, left)
+                .unwrap_or_else(|p| p.into_inner());
+            state = waited.0;
+        }
+        if speculative {
             if yielded {
                 GATE_YIELDS.fetch_add(1, Ordering::Relaxed);
             }
             GATE_SPECULATIVE.fetch_add(1, Ordering::Relaxed);
         } else {
-            state.urgent_waiting += 1;
-            while state.busy {
-                state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());
-            }
-            state.urgent_waiting -= 1;
+            state.urgent_waiting = state.urgent_waiting.saturating_sub(1);
             GATE_URGENT.fetch_add(1, Ordering::Relaxed);
         }
         state.busy = true;
-        GatePass(self)
+        let wait_us: usize = started
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .unwrap_or(usize::MAX);
+        GATE_WAITS.fetch_add(1, Ordering::Relaxed);
+        GATE_WAIT_MAX_US.fetch_max(wait_us, Ordering::Relaxed);
+        let active = GATE_ACTIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        GATE_PEAK_ACTIVE.fetch_max(active, Ordering::Relaxed);
+        if active != 1 {
+            GATE_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        GATE_DEPTH.with(|depth| depth.set(1));
+        Some(GatePass {
+            gate: self,
+            nested: false,
+        })
     }
 }
 
 impl Drop for GatePass<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.nested {
+            GATE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+            return;
+        }
+        GATE_DEPTH.with(|depth| depth.set(0));
+        let mut state = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
         state.busy = false;
+        GATE_ACTIVE.fetch_sub(1, Ordering::Relaxed);
         drop(state);
-        self.0.ready.notify_all();
+        self.gate.ready.notify_all();
     }
+}
+
+/// One admission to Metal's compiler: every library load, function lookup and
+/// pipeline creation this thread performs until the session drops.
+///
+/// The registry takes exactly one of these per pipeline registration, before
+/// it touches the metallib bytes, and `binary_archive::create_pipeline` joins
+/// it instead of taking a second one.
+pub struct CompileSession(#[allow(dead_code)] GatePass<'static>);
+
+/// Takes the one compile slot, or reports the bounded wait expired.
+///
+/// `None` is a refusal for the caller to name; it is never a silent skip.
+pub fn compile_session() -> Option<CompileSession> {
+    COMPILE_GATE
+        .enter(SPECULATIVE.with(std::cell::Cell::get))
+        .map(CompileSession)
 }
 
 fn create_pipeline(
@@ -210,10 +419,19 @@ fn create_pipeline(
     options: usize,
     error: &mut Id,
     elapsed: Option<&mut std::time::Duration>,
-) -> Id {
+) -> Result<Id, CompileRefusal> {
     let _serialized = {
         let _wait = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::CompileWait);
-        COMPILE_GATE.enter(SPECULATIVE.with(std::cell::Cell::get))
+        match COMPILE_GATE.enter(SPECULATIVE.with(std::cell::Cell::get)) {
+            Some(pass) => pass,
+            // The outer session (when there is one) already holds the slot, so
+            // this only fires for a caller that enters creation directly.
+            None => {
+                return Err(CompileRefusal::NotAdmitted {
+                    waited_ms: gate_timeout_ms(),
+                });
+            }
+        }
     };
     let _pso = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Pso);
     let started = elapsed.as_ref().map(|_| std::time::Instant::now());
@@ -232,7 +450,7 @@ fn create_pipeline(
     if let Some((elapsed, started)) = elapsed.zip(started) {
         *elapsed = started.elapsed();
     }
-    result
+    Ok(result)
 }
 
 /// Host pipeline-creation time, so the shutdown line answers how much of a
@@ -352,6 +570,20 @@ fn archive_call(archive: Id, selector: Sel, argument: Id, error: &mut Id) -> boo
 const MAX_ENTRIES: usize = 1024;
 const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024 - 1;
 const SLOW_COMPILE: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// The recording threshold: creations at least this slow are archived.
+///
+/// Defaults to [`SLOW_COMPILE`]. `VICTORY_METAL_BINARY_ARCHIVE_THRESHOLD_MS`
+/// lowers it for a measurement that needs a populated archive (a stress run
+/// that reopens the archive then exercises the strict-lookup path): `0`
+/// records every creation, an unparsable value keeps the default.
+fn slow_compile_threshold() -> std::time::Duration {
+    std::env::var("VICTORY_METAL_BINARY_ARCHIVE_THRESHOLD_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(SLOW_COMPILE)
+}
 const INDEX_MAGIC: &[u8] = b"VPSOIDX2";
 
 fn index_path(path: &Path) -> PathBuf {
@@ -407,13 +639,18 @@ fn record_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| value == "1")
 }
 
+/// Whether an environment switch is set to anything other than `0`/empty.
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
 impl BinaryArchive {
     fn open(device: Id, path: PathBuf) -> Option<Self> {
         Self::open_with(
             device,
             path,
             record_enabled(std::env::var_os("VICTORY_METAL_BINARY_ARCHIVE_RECORD").as_deref()),
-            SLOW_COMPILE,
+            slow_compile_threshold(),
         )
     }
 
@@ -447,6 +684,16 @@ impl BinaryArchive {
             loaded.is_some(),
             index.len(),
         );
+        // Cycle 54b measurement: Metal's own function cache is the frame that
+        // crashed. Whether the process was started with a cache opt-out is a
+        // fact worth printing before any pipeline exists; it is never forced
+        // here, because disabling the cache is a measurement, not the fix.
+        eprintln!(
+            "victory-metal-host: metal_compiler_cache fscache_disabled={} shader_cache_disabled={} pso_cache_disabled={}",
+            env_flag("MTL_DISABLE_FSCACHE"),
+            env_flag("MTL_SHADER_CACHE_DISABLE"),
+            env_flag("MTL_DISABLE_PSO_CACHE"),
+        );
         Some(Self {
             device: ObjcObject::from_retained(unsafe {
                 objc::msg_send_id_0(device, objc::sel(c"retain"))
@@ -460,7 +707,14 @@ impl BinaryArchive {
         })
     }
 
-    fn compile(&self, device: Id, descriptor: Id, kind: Kind, key: Key, error: &mut Id) -> Id {
+    fn compile(
+        &self,
+        device: Id,
+        descriptor: Id,
+        kind: Kind,
+        key: Key,
+        error: &mut Id,
+    ) -> Result<Id, CompileRefusal> {
         let mut elapsed = std::time::Duration::ZERO;
         if let Some(loaded) = &self.loaded
             && self.index.contains(&key)
@@ -487,10 +741,11 @@ impl BinaryArchive {
                     Some(&mut elapsed),
                 );
                 unsafe { objc::msg_send_void_1(descriptor, setter, objc::empty_id()) };
+                let hit = hit?;
                 if !hit.is_null() {
                     self.hits[kind as usize].fetch_add(1, Ordering::Relaxed);
                     note_compile_ms(elapsed, kind, true);
-                    return hit;
+                    return Ok(hit);
                 }
                 if self.misses[kind as usize].fetch_add(1, Ordering::Relaxed) < 3 {
                     log_error("lookup_miss", Some(kind), lookup_error);
@@ -500,7 +755,7 @@ impl BinaryArchive {
             self.bypassed.fetch_add(1, Ordering::Relaxed);
         }
 
-        let result = create_pipeline(device, descriptor, kind, 0, error, Some(&mut elapsed));
+        let result = create_pipeline(device, descriptor, kind, 0, error, Some(&mut elapsed))?;
         note_compile_ms(elapsed, kind, false);
         if !result.is_null()
             && let Some(recorder) = &self.recorder
@@ -515,7 +770,7 @@ impl BinaryArchive {
                 descriptor,
             );
         }
-        result
+        Ok(result)
     }
 
     fn flush(&self) {
@@ -576,6 +831,17 @@ impl Recorder {
     fn save(&self, device: Id, loaded: Option<&ObjcObject>, index: &HashSet<Key>) {
         let _record =
             crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::ArchiveRecord);
+        // `add*PipelineFunctionsWithDescriptor:error:` runs the Metal compiler
+        // too, so the save joins the same one-at-a-time admission point. A save
+        // that cannot be admitted is reported, never silently dropped.
+        let Some(_session) = compile_session() else {
+            eprintln!(
+                "victory-metal-host: binary_archive_save_skipped reason=compile-gate-timeout waited_ms={}",
+                gate_timeout_ms()
+            );
+            self.report(false, index.len(), 0);
+            return;
+        };
         let mut jobs = self
             .jobs
             .lock()
@@ -692,6 +958,23 @@ fn report_compile() {
     eprintln!(
         "victory-metal-host: compile_gate urgent={urgent} speculative={speculative} yields={yields}"
     );
+    let gate = compile_gate_report();
+    eprintln!(
+        "victory-metal-host: compile_gate_sessions sessions={} nested={} peak_active={} \
+         violations={} timeouts={} max_wait_us={} urgent={} speculative={} yields={} \
+         libraries_outside_session={} functions_outside_session={}",
+        gate.sessions,
+        gate.nested,
+        gate.peak_active,
+        gate.violations,
+        gate.timeouts,
+        gate.max_wait_us,
+        gate.urgent,
+        gate.speculative,
+        gate.yields,
+        gate.libraries_outside_session,
+        gate.functions_outside_session,
+    );
     eprintln!(
         "victory-metal-host: binary_archive_compile_ms total={} max={} count={}",
         COMPILE_TOTAL_US.load(Ordering::Relaxed) / 1_000,
@@ -716,12 +999,16 @@ mod tests {
             ready: std::sync::Condvar::new(),
         };
         let order = std::sync::Mutex::new(Vec::new());
-        let held = gate.enter(true);
+        let held = gate
+            .enter_within(true, Duration::from_secs(5))
+            .expect("idle gate");
         std::thread::scope(|scope| {
             for name in ["speculative-a", "speculative-b"] {
                 let (gate, order) = (&gate, &order);
                 scope.spawn(move || {
-                    let _pass = gate.enter(true);
+                    let _pass = gate
+                        .enter_within(true, Duration::from_secs(5))
+                        .expect("speculative admission");
                     order.lock().unwrap().push(name);
                 });
             }
@@ -729,7 +1016,9 @@ mod tests {
             {
                 let (gate, order) = (&gate, &order);
                 scope.spawn(move || {
-                    let _pass = gate.enter(false);
+                    let _pass = gate
+                        .enter_within(false, Duration::from_secs(5))
+                        .expect("bind admission");
                     order.lock().unwrap().push("bind");
                 });
             }
@@ -744,6 +1033,70 @@ mod tests {
         let order = order.into_inner().unwrap();
         assert_eq!(order.len(), 3);
         assert_eq!(order[0], "bind", "order {order:?}");
+    }
+
+    /// Cycle 54b: the gate is one creation at a time, the entry is reentrant
+    /// for the holding thread, and a bounded wait that expires is a refusal.
+    ///
+    /// The `peak` counter is incremented *inside* the guarded region by every
+    /// worker, so `peak == 1` is a measurement of the invariant, not a reading
+    /// of the gate's own bookkeeping.
+    #[test]
+    fn compile_gate_is_one_at_a_time_reentrant_and_bounded() {
+        let gate = CompileGate {
+            state: std::sync::Mutex::new(GateState::default()),
+            ready: std::sync::Condvar::new(),
+        };
+        // Reentrant: a second entry on the same thread joins the first session
+        // instead of blocking on it.
+        let outer = gate
+            .enter_within(false, Duration::from_secs(1))
+            .expect("idle gate");
+        let inner = gate
+            .enter_within(false, Duration::from_secs(1))
+            .expect("reentrant entry cannot deadlock");
+        assert!(inner.nested, "the nested pass reports itself as nested");
+        drop(inner);
+        drop(outer);
+
+        // One at a time across threads.
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (gate, active, peak) = (&gate, &active, &peak);
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        let _pass = gate
+                            .enter_within(false, Duration::from_secs(5))
+                            .expect("idle gate");
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(1));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "the gate admits exactly one creation at a time"
+        );
+
+        // A holder that outlives the bound makes the waiter refuse, not hang.
+        let held = gate
+            .enter_within(false, Duration::from_secs(1))
+            .expect("idle gate");
+        let refusal = std::thread::scope(|scope| {
+            let gate = &gate;
+            scope
+                .spawn(move || gate.enter_within(false, Duration::from_millis(40)))
+                .join()
+                .expect("waiter thread")
+        });
+        assert!(refusal.is_none(), "the bounded wait expired and refused");
+        drop(held);
     }
 
     const SOURCE: &str = r#"
@@ -1033,7 +1386,7 @@ struct VertexOut { float4 position [[position]]; };
         let key = |kind: Kind| Key::new([kind as u8; 32], 0);
         for (kind, descriptor) in &descriptors {
             let raw = cold.compile(device, descriptor.as_raw(), *kind, key(*kind), &mut error);
-            let _state = ObjcObject::from_retained(raw)
+            let _state = ObjcObject::from_retained(raw.expect("compile admitted"))
                 .unwrap_or_else(|| panic!("{}", unsafe { objc::nserror_message(error) }));
         }
 
@@ -1047,11 +1400,12 @@ struct VertexOut { float4 position [[position]]; };
             Key::new([4; 32], 0),
             &mut error,
         );
-        let _depth_state = ObjcObject::from_retained(raw).unwrap_or_else(|| {
-            panic!("depth-only pipeline: {}", unsafe {
-                objc::nserror_message(error)
-            })
-        });
+        let _depth_state = ObjcObject::from_retained(raw.expect("compile admitted"))
+            .unwrap_or_else(|| {
+                panic!("depth-only pipeline: {}", unsafe {
+                    objc::nserror_message(error)
+                })
+            });
         assert!(
             !archivable(Kind::Render, depth_only.as_raw()),
             "no fragment stage"
@@ -1088,7 +1442,8 @@ struct VertexOut { float4 position [[position]]; };
         assert!(warm.loaded.is_some());
         for (kind, descriptor) in &descriptors {
             let raw = warm.compile(device, descriptor.as_raw(), *kind, key(*kind), &mut error);
-            let _state = ObjcObject::from_retained(raw).expect("warm pipeline");
+            let _state =
+                ObjcObject::from_retained(raw.expect("compile admitted")).expect("warm pipeline");
         }
         assert_eq!(
             warm.hits.each_ref().map(|n| n.load(Ordering::Relaxed)),
@@ -1118,12 +1473,14 @@ struct VertexOut { float4 position [[position]]; };
             Key::new([9; 32], 0),
             &mut error,
         );
-        let _uncached = ObjcObject::from_retained(uncached).expect("unindexed pipeline");
+        let _uncached = ObjcObject::from_retained(uncached.expect("compile admitted"))
+            .expect("unindexed pipeline");
         assert_eq!(warm.bypassed.load(Ordering::Relaxed), 1);
 
         // A stale index entry triggers a strict miss, then an ordinary compile.
         let fallback = warm.compile(device, descriptor.as_raw(), *kind, key(*kind), &mut error);
-        let _fallback = ObjcObject::from_retained(fallback).expect("strict miss fallback");
+        let _fallback = ObjcObject::from_retained(fallback.expect("compile admitted"))
+            .expect("strict miss fallback");
         assert_eq!(warm.misses[*kind as usize].load(Ordering::Relaxed), 1);
 
         drop(warm);
@@ -1158,7 +1515,8 @@ struct VertexOut { float4 position [[position]]; };
             Key::new([1; 32], 0),
             &mut error,
         );
-        let _state = ObjcObject::from_retained(raw).expect("cold pipeline");
+        let _state =
+            ObjcObject::from_retained(raw.expect("compile admitted")).expect("cold pipeline");
         cold.flush();
         let recorder = cold.recorder.as_ref().unwrap();
         assert_eq!(recorder.saved.load(Ordering::Relaxed), 1);
@@ -1178,7 +1536,8 @@ struct VertexOut { float4 position [[position]]; };
             Key::new([2; 32], 0),
             &mut error,
         );
-        let _state = ObjcObject::from_retained(raw).expect("second pipeline");
+        let _state =
+            ObjcObject::from_retained(raw.expect("compile admitted")).expect("second pipeline");
         let obstruction = dir
             .path()
             .join(format!(".victory-pso-{}.metallib", std::process::id()));
