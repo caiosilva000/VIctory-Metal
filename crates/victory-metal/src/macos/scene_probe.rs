@@ -17,11 +17,12 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 /// Environment variable that arms the probe.
 pub const SCENE_PROBE_ENV: &str = "VICTORY_METAL_SCENE_PROBE";
 
-/// Distinct attachments one submission may read back.
-pub const MAX_TARGETS_PER_SUBMISSION: usize = 4;
+/// Distinct attachments one submission may read back. A multi-render-target
+/// pass can carry eight, so the bound is the pass width.
+pub const MAX_TARGETS_PER_SUBMISSION: usize = 8;
 
 /// Attachments one host process may read back in total.
-pub const MAX_SAMPLES: u64 = 12;
+pub const MAX_SAMPLES: u64 = 24;
 
 /// Largest attachment (in texels) the probe will copy back.
 pub const MAX_TEXELS: u64 = 4096 * 4096;
@@ -34,6 +35,40 @@ pub const MAX_DISTINCT_TEXELS: usize = 4096;
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
 static SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Colour attachments recorded for the submission currently being prepared.
+    /// Thread-local because preparation and the readback run on the same thread
+    /// in one `submit` call; drained by `take_targets`.
+    static TARGETS: std::cell::RefCell<Vec<crate::macos::trace::TraceTarget>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Forgets any target recorded for a previous submission.
+pub fn clear_targets() {
+    TARGETS.with_borrow_mut(|targets| targets.clear());
+}
+
+/// Records one colour attachment of the pass being prepared.
+///
+/// Deduplicated by object address. A multi-render-target pass records every
+/// attachment, not only the first: the HDR scene target and the composed
+/// surface can be different attachments of the same pass.
+pub fn record_target(target: crate::macos::trace::TraceTarget) {
+    TARGETS.with_borrow_mut(|targets| {
+        if targets.len() >= MAX_TARGETS_PER_SUBMISSION
+            || targets.iter().any(|seen| seen.texture == target.texture)
+        {
+            return;
+        }
+        targets.push(target);
+    });
+}
+
+/// Takes the targets recorded for the submission just prepared.
+pub fn take_targets() -> Vec<crate::macos::trace::TraceTarget> {
+    TARGETS.with_borrow_mut(std::mem::take)
+}
 
 /// Whether the probe is armed. Cached after the first read, like the other
 /// host diagnostics.

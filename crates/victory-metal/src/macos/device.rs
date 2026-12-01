@@ -6223,33 +6223,6 @@ struct PreparedRenderPass {
     audit: Option<trace::AuditPoint>,
 }
 
-/// Cycle 55: the distinct colour attachments one submission renders into.
-///
-/// Only attachments the pass already recorded as a trace target are eligible,
-/// which means the caller is inside a frame audit and the object is the pass's
-/// first colour attachment. Deduplicated by object address and bounded.
-fn collect_scene_targets(prepared: &[PreparedSegment]) -> Vec<crate::macos::trace::TraceTarget> {
-    let mut targets: Vec<crate::macos::trace::TraceTarget> = Vec::new();
-    for segment in prepared {
-        let PreparedSegment::Render { passes, .. } = segment else {
-            continue;
-        };
-        for target in passes.iter().filter_map(|pass| pass.trace_target) {
-            if targets.len() >= crate::macos::scene_probe::MAX_TARGETS_PER_SUBMISSION {
-                return targets;
-            }
-            if targets
-                .iter()
-                .any(|seen| seen.texture == target.texture)
-            {
-                continue;
-            }
-            targets.push(target);
-        }
-    }
-    targets
-}
-
 /// Counts the draw-family ops one prepared sub-pass encodes.
 fn draw_op_count(ops: &[PreparedRenderOp]) -> u32 {
     ops.iter()
@@ -15799,6 +15772,22 @@ fn prepare_render_segment(    state: &mut DeviceState,
                     .any(|surface| surface.as_raw() == texture),
             });
         }
+        // Cycle 55: a multi-render-target pass is recorded attachment by
+        // attachment, so the scene probe can tell the HDR scene target from the
+        // surface in the same pass instead of assuming attachment 0 is the one
+        // that matters. Off unless the probe is armed and a frame is audited.
+        if crate::macos::scene_probe::armed() && trace::audit_point().is_some() {
+            crate::macos::scene_probe::record_target(crate::macos::trace::TraceTarget {
+                texture: base_texture as usize,
+                width: info.width,
+                height: info.height,
+                format: format.name(),
+                swapchain: state
+                    .surfaces
+                    .values()
+                    .any(|surface| surface.as_raw() == texture),
+            });
+        }
         colors.push(RawColorAttachment {
             texture,
             load: map_load_op(color.load),
@@ -19908,6 +19897,11 @@ impl DirectMetalTransport {
         }
 
         UNKNOWN_HANDLE_ID.store(0, std::sync::atomic::Ordering::Relaxed);
+        // Cycle 55: drop any scene-probe target a previous submission left
+        // behind (a refused submission never reaches the drain).
+        if crate::macos::scene_probe::armed() {
+            crate::macos::scene_probe::clear_targets();
+        }
         // `twin_views` must outlive `encode_v3_segments`: the prepared passes
         // hold raw pointers into these retained view objects.
         let (prepared, _twin_views) = match prepare_v3(
@@ -19967,17 +19961,15 @@ impl DirectMetalTransport {
         } else {
             None
         };
-        // Cycle 55: env-gated scene-target probe. When armed and the frame is
-        // under audit, every distinct colour attachment this submission renders
-        // into is read back after the command buffer completes, so the boot can
-        // answer "did the title render world pixels" independently of what the
-        // presented drawable happens to hold. Bounded by
+        // Cycle 55: env-gated scene-target probe. Every colour attachment the
+        // submission just prepared is read back after the command buffer
+        // completes, so the boot answers "did the title render world pixels"
+        // independently of what the presented drawable happens to hold. The
+        // recording happened in the pass builder; this drains it. Bounded by
         // `scene_probe::MAX_TARGETS_PER_SUBMISSION` and a process-wide sample
         // budget; never armed on the production path.
-        let scene_targets = if crate::macos::scene_probe::armed()
-            && crate::macos::trace::audit_point().is_some()
-        {
-            collect_scene_targets(&prepared)
+        let scene_targets = if crate::macos::scene_probe::armed() {
+            crate::macos::scene_probe::take_targets()
         } else {
             Vec::new()
         };
