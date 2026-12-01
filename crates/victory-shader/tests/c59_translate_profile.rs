@@ -25,8 +25,49 @@
 //! `VICTORY_SHADER_PROFILE_REPEAT=n` repeats each translation and reports the
 //! best time.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Counts allocations and bytes so a translation's allocator traffic can be
+/// stated instead of inferred: under Wine on Rosetta the same translation takes
+/// an order of magnitude longer than the same code built for macOS, and the
+/// heap is the difference that is measurable from here.
+struct Counting;
+
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: it forwards every call to the system allocator unchanged and only
+// adds relaxed counters.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        // SAFETY: the caller's layout is passed through unchanged.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the pointer and layout came from `alloc` above.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        BYTES.fetch_add(size as u64, Ordering::Relaxed);
+        // SAFETY: the caller's arguments are passed through unchanged.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn allocations() -> (u64, u64) {
+    (ALLOCATIONS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed))
+}
 
 use victory_shader::emit::{self, Options};
 use victory_shader::{native_programs, HwStage};
@@ -37,6 +78,8 @@ struct Timings {
     bytes: usize,
     blocks: usize,
     insts: usize,
+    allocations: u64,
+    allocated_bytes: u64,
     parse: u64,
     native: u64,
     patched: u64,
@@ -102,11 +145,29 @@ fn micros(d: Duration) -> u64 {
     d.as_micros() as u64
 }
 
-/// The options to translate with: the guest's own (`runtime`) or the
-/// translator's defaults. A wave64 compute program's lowering cascade only
-/// runs under the guest's options, so the tail has to be measured with them.
+/// The options to translate with: the guest's own (`runtime`), the ones this
+/// guest actually resolves under Wine (`wine`, which is `runtime` with the
+/// atomic locks' rounds on, as `shader_cache::runtime_options` decides when
+/// `VICTORY_ATOMIC_LOCK_ROUNDS` is unset), or the translator's defaults. A
+/// wave64 compute program's lowering cascade only runs under the guest's
+/// options, and the rounds alone change the emitted program, so the tail has
+/// to be measured with the real set.
 fn options() -> (Options, &'static str) {
     match std::env::var("VICTORY_SHADER_PROFILE_OPTIONS").as_deref() {
+        Ok("wine") => (
+            Options {
+                view_marks: true,
+                atomic_locks: true,
+                atomic_lock_rounds: true,
+                atomic_umax: false,
+                bias_as_gradients: true,
+                host_wave32: true,
+                narrow_waves: true,
+                bvh_no_hit: false,
+                wave64_two_slot: false,
+            },
+            "wine",
+        ),
         Ok("runtime") => (
             Options {
                 view_marks: true,
@@ -144,6 +205,7 @@ fn time_one(bytes: &[u8]) -> Result<(Timings, &'static str), String> {
     };
     let started = Instant::now();
 
+    let (allocations_before, bytes_before) = allocations();
     let begin = Instant::now();
     let c = victory_shader::Container::parse(bytes).map_err(|e| format!("parse: {e}"))?;
     t.parse = micros(begin.elapsed());
@@ -205,6 +267,9 @@ fn time_one(bytes: &[u8]) -> Result<(Timings, &'static str), String> {
     t.digest = digest_of(&translated);
 
     t.total = micros(started.elapsed());
+    let (allocations_after, bytes_after) = allocations();
+    t.allocations = allocations_after - allocations_before;
+    t.allocated_bytes = bytes_after - bytes_before;
     Ok((t, stage))
 }
 
@@ -312,7 +377,8 @@ fn heavy_container_translation_is_attributed_to_a_stage() {
              total us: p50={} p95={} max={}\n  \
              mean us: parse={} native={} patched={} ir={} structure={} track={} io={} emit={} \
              (accounted={} of total={})\n  \
-             mean share: ir={}% structure={}% emit={}%",
+             mean share: ir={}% structure={}% emit={}%\n  \
+             mean allocations: {} per translation, {} bytes",
             percentile(&totals, 0.50),
             percentile(&totals, 0.95),
             totals.last().copied().unwrap_or(0),
@@ -329,6 +395,8 @@ fn heavy_container_translation_is_attributed_to_a_stage() {
             100 * mean(|t| t.ir) / mean(|t| t.total),
             100 * mean(|t| t.structure) / mean(|t| t.total),
             100 * mean(|t| t.emit) / mean(|t| t.total),
+            mean(|t| t.allocations),
+            mean(|t| t.allocated_bytes),
         );
         eprintln!("  slowest five (bytes, blocks, insts, total, ir, structure, emit):");
         for t in set.iter().rev().take(5) {
