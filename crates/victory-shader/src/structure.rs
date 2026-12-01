@@ -161,6 +161,17 @@ const MAX_MEET: usize = 1 << 16;
 /// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
 const MAX_MEMO: usize = 1 << 18;
 
+/// Nodes a diagram holds when its tables are reserved for a heavy one: a
+/// small program's diagram is far below this and pays nothing, while a heavy
+/// program's (hundreds of thousands of nodes) skips the early doublings that
+/// rehash every node once per doubling — the pass's largest allocation
+/// traffic (about 25 MB of tables per heavy container).
+const LARGE_DIAGRAM: usize = 1 << 14;
+/// What the node and unique tables are reserved to at [`LARGE_DIAGRAM`]:
+/// growth past it is unchanged, so the reservation only removes the doublings
+/// below it.
+const RESERVE_NODES: usize = 1 << 18;
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -179,6 +190,24 @@ impl Bools {
             ids: Map::default(),
             overflow: false,
         }
+    }
+
+    /// Reserves the node tables once a diagram is known to be large (see
+    /// [`LARGE_DIAGRAM`]). Four times the reservation made a heavy diagram
+    /// overshoot (a table sized for a million nodes where 619,000 were used),
+    /// which cost more than the doublings it removed.
+    fn reserve_for_a_large_diagram(&mut self) {
+        if self.nodes.capacity() >= RESERVE_NODES {
+            return;
+        }
+        self.nodes.reserve(RESERVE_NODES - self.nodes.len());
+        self.width.reserve(RESERVE_NODES - self.width.len());
+        self.unique
+            .reserve(RESERVE_NODES.saturating_sub(self.unique.len()));
+        self.ands
+            .reserve(RESERVE_NODES / 4 - self.ands.len().min(RESERVE_NODES / 4));
+        self.ors
+            .reserve(RESERVE_NODES / 4 - self.ors.len().min(RESERVE_NODES / 4));
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -241,6 +270,9 @@ impl Bools {
             v.max(self.width[lo.0 as usize])
                 .max(self.width[hi.0 as usize]),
         );
+        if self.nodes.len() == LARGE_DIAGRAM {
+            self.reserve_for_a_large_diagram();
+        }
         self.unique.insert((v, lo, hi), b);
         b
     }

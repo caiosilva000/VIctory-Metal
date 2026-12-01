@@ -1168,7 +1168,7 @@ fn sampler_descriptor_at(ctx: &Ctx<'_>, site: resource::Site) -> bool {
     ctx.res.is_some_and(|res| {
         res.descriptors.iter().any(|d| {
             d.role == resource::Role::Sampler
-                && d.source.leaves().iter().any(
+                && d.source.any_leaf(
                     |leaf| matches!(leaf, resource::Source::Loaded { load, .. } if *load == site),
                 )
         })
@@ -2870,7 +2870,7 @@ mod tests {
         assert!(
             pages.res.descriptors.iter().any(|d| {
                 d.role == resource::Role::Sampler
-                    && d.source.leaves().iter().any(|leaf| {
+                    && d.source.any_leaf(|leaf| {
                         matches!(leaf, resource::Source::Loaded { load, first }
                             if *load == sampler_site && *first == 0)
                     })

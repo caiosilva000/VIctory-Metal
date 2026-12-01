@@ -1559,20 +1559,16 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let addresses: Vec<&crate::resource::Address> = self
-                    .x
-                    .res
-                    .scalar
-                    .iter()
-                    .map(|s| &s.1)
-                    .chain(self.x.res.descriptors.iter().flat_map(|d| {
-                        d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(address),
-                            _ => None,
-                        })
-                    }))
-                    .filter(|a| a.param == CODE)
-                    .collect();
+                let mut addresses: Vec<&crate::resource::Address> =
+                    self.x.res.scalar.iter().map(|s| &s.1).collect();
+                for d in &self.x.res.descriptors {
+                    d.source.each_leaf(&mut |leaf| {
+                        if let Source::Built { address, .. } = leaf {
+                            addresses.push(address);
+                        }
+                    });
+                }
+                addresses.retain(|a| a.param == CODE);
                 let lowest = addresses.iter().map(|a| a.offset & !3).min().ok_or("a code table")?;
                 let first = code_table_start(self.x.p, &addresses, lowest);
                 let code = &self.x.native.code;
@@ -5657,12 +5653,7 @@ impl<'a> Lower<'a> {
                 .descriptors
                 .iter()
                 .filter(|d| d.role == Role::Resource)
-                .find_map(|d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == site => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
+                .find_map(|d| d.source.loaded_at(site).map(|first| (d.site, first)))
         };
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
@@ -6847,13 +6838,15 @@ impl<'a> Lower<'a> {
                 .and_then(|a| self.x.native.layout.get(a.param))
                 .is_some_and(|p| p.root == RootType::ResourceHeap)
         };
-        let leaves = src.leaves();
-        if leaves.is_empty()
-            || !leaves.iter().all(|l| match l {
+        let (mut any, mut every) = (false, true);
+        src.each_leaf(&mut |leaf| {
+            any = true;
+            every &= match leaf {
                 Source::Loaded { load, .. } | Source::Fetched { load, .. } => heap(load),
                 _ => false,
-            })
-        {
+            };
+        });
+        if !any || !every {
             return Err(WHY);
         }
         let index = match src {
@@ -7177,7 +7170,7 @@ impl<'a> Lower<'a> {
     /// Whether a descriptor comes from the resource heap itself (root type
     /// 5, not a table) on some path.
     fn is_heap_direct(&self, src: &Source) -> bool {
-        src.leaves().iter().any(|l| match l {
+        src.any_leaf(|leaf| match leaf {
             Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
                 .scalar
                 .get(load)

@@ -93,14 +93,58 @@ pub enum Source {
 impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
+        let mut out = Vec::new();
+        self.each_leaf(&mut |leaf| out.push(leaf));
+        out
+    }
+
+    /// Calls `f` on every source this one picks from, in the order
+    /// [`Source::leaves`] lists them, without building that list. A descriptor
+    /// source is a tree that many instructions resolve, and listing its leaves
+    /// once per instruction (~1.8M allocations per heavy container) was the
+    /// translator's largest allocator client.
+    pub fn each_leaf<'s>(&'s self, f: &mut impl FnMut(&'s Source)) {
         match self {
             Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
+                for arg in args {
+                    arg.each_leaf(f);
+                }
             }
             Source::LanePhi { args, .. } => {
-                args.iter().flatten().flat_map(Source::leaves).collect()
+                for arg in args.iter().flatten() {
+                    arg.each_leaf(f);
+                }
             }
-            s => vec![s],
+            leaf => f(leaf),
+        }
+    }
+
+    /// The first leaf `f` accepts, stopping the walk there: whether some leaf
+    /// has a property costs only the path to it, not the whole tree.
+    pub fn find_leaf<'s>(&'s self, f: &mut impl FnMut(&'s Source) -> bool) -> Option<&'s Source> {
+        match self {
+            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                args.iter().find_map(|arg| arg.find_leaf(f))
+            }
+            Source::LanePhi { args, .. } => args.iter().flatten().find_map(|arg| arg.find_leaf(f)),
+            leaf => f(leaf).then_some(leaf),
+        }
+    }
+
+    /// Whether some leaf `f` accepts.
+    pub fn any_leaf(&self, f: impl FnMut(&Source) -> bool) -> bool {
+        let mut f = f;
+        self.find_leaf(&mut f).is_some()
+    }
+
+    /// The dword offset of the first [`Source::Loaded`] leaf reading from the
+    /// scalar load at `site`.
+    pub fn loaded_at(&self, site: Site) -> Option<u8> {
+        match self.find_leaf(&mut |leaf| {
+            matches!(leaf, Source::Loaded { load, .. } if *load == site)
+        }) {
+            Some(&Source::Loaded { first, .. }) => Some(first),
+            _ => None,
         }
     }
 }

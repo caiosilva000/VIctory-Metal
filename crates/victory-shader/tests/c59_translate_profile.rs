@@ -72,6 +72,36 @@ fn allocations() -> (u64, u64) {
 use victory_shader::emit::{self, Options};
 use victory_shader::{native_programs, HwStage};
 
+/// Allocation traffic between two samples of the counters: what one stage of
+/// a translation cost the heap, counted rather than inferred from its time.
+#[derive(Default, Clone, Copy)]
+struct Alloc {
+    count: u64,
+    bytes: u64,
+}
+
+fn alloc_since((count, bytes): (u64, u64)) -> Alloc {
+    let (now_count, now_bytes) = allocations();
+    Alloc {
+        count: now_count - count,
+        bytes: now_bytes - bytes,
+    }
+}
+
+/// The stages a translation allocates in, in the order they run.
+const PARSE: usize = 0;
+const NATIVE: usize = 1;
+const PATCHED: usize = 2;
+const IR: usize = 3;
+const STRUCTURE: usize = 4;
+const TRACK: usize = 5;
+const IO: usize = 6;
+const EMIT: usize = 7;
+const STAGES: usize = 8;
+const STAGE_NAMES: [&str; STAGES] = [
+    "parse", "native", "patched", "ir", "structure", "track", "io", "emit",
+];
+
 /// One container's measurement, in microseconds.
 #[derive(Default, Clone)]
 struct Timings {
@@ -89,6 +119,8 @@ struct Timings {
     io: u64,
     emit: u64,
     total: u64,
+    /// Allocations and bytes per stage, in the order the stages run.
+    alloc: [Alloc; STAGES],
     /// A digest of the translated payload and its statistics: two runs of two
     /// builds agree only when they produced the same translation.
     digest: u64,
@@ -206,15 +238,18 @@ fn time_one(bytes: &[u8]) -> Result<(Timings, &'static str), String> {
     let started = Instant::now();
 
     let (allocations_before, bytes_before) = allocations();
+    let mark = allocations();
     let begin = Instant::now();
     let c = victory_shader::Container::parse(bytes).map_err(|e| format!("parse: {e}"))?;
     t.parse = micros(begin.elapsed());
+    t.alloc[PARSE] = alloc_since(mark);
 
     let dxil = c
         .part(victory_shader::FourCC::DXIL)
         .or(c.part(victory_shader::FourCC::ACCC))
         .ok_or_else(|| "no DXIL part".to_string())?;
 
+    let mark = allocations();
     let begin = Instant::now();
     let native = native_programs(dxil.data)
         .map_err(|e| format!("native: {e}"))?
@@ -227,43 +262,56 @@ fn time_one(bytes: &[u8]) -> Result<(Timings, &'static str), String> {
         })
         .ok_or_else(|| "no supported program in the container".to_string())?;
     t.native = micros(begin.elapsed());
+    t.alloc[NATIVE] = alloc_since(mark);
     let stage = stage_tag(native.stage);
 
+    let mark = allocations();
     let begin = Instant::now();
     let code = native.patched_code();
     t.patched = micros(begin.elapsed());
+    t.alloc[PATCHED] = alloc_since(mark);
 
     // The two halves of `range::build`, measured apart: the decoder, CFG and
     // SSA construction, then the dominator/loop/structured-form pass.
+    let mark = allocations();
     let begin = Instant::now();
     let p = victory_shader::ir::build(&code, native.wave64, native.vgprs)
         .map_err(|e| format!("ir: {e}"))?;
     t.ir = micros(begin.elapsed());
+    t.alloc[IR] = alloc_since(mark);
     t.blocks = p.blocks.len();
     t.insts = p.blocks.iter().map(|b| b.insts.len()).sum();
 
+    let mark = allocations();
     let begin = Instant::now();
     let st = victory_shader::structure::structure(&p);
     t.structure = micros(begin.elapsed());
+    t.alloc[STRUCTURE] = alloc_since(mark);
 
+    let mark = allocations();
     let begin = Instant::now();
     let res = victory_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
         .map_err(|e| format!("track: {e}"))?;
     t.track = micros(begin.elapsed());
+    t.alloc[TRACK] = alloc_since(mark);
 
+    let mark = allocations();
     let begin = Instant::now();
     let io = victory_shader::io::raise(&p, &native).map_err(|e| format!("io: {e}"))?;
     t.io = micros(begin.elapsed());
+    t.alloc[IO] = alloc_since(mark);
 
     let st = st.map_err(|e| format!("structure: {e}"))?;
 
     // Everything after the earlier stages ran: lowering to DXIL, the bitcode
     // writer and the container's own assembly.
+    let mark = allocations();
     let begin = Instant::now();
     let translated =
         emit::emit_shader(&c, &native, &p, &st, &io, &res, options().0)
             .map_err(|e| format!("emit: {e}"))?;
     t.emit = micros(begin.elapsed());
+    t.alloc[EMIT] = alloc_since(mark);
     t.digest = digest_of(&translated);
 
     t.total = micros(started.elapsed());
@@ -398,6 +446,15 @@ fn heavy_container_translation_is_attributed_to_a_stage() {
             mean(|t| t.allocations),
             mean(|t| t.allocated_bytes),
         );
+        let stage_alloc: Vec<String> = (0..STAGES)
+            .map(|s| {
+                let (count, bytes) = set.iter().fold((0u64, 0u64), |(c, b), t| {
+                    (c + t.alloc[s].count, b + t.alloc[s].bytes)
+                });
+                format!("{}={} ({} B)", STAGE_NAMES[s], count / n.max(1), bytes / n.max(1))
+            })
+            .collect();
+        eprintln!("  mean allocations by stage: {}", stage_alloc.join(" "));
         eprintln!("  slowest five (bytes, blocks, insts, total, ir, structure, emit):");
         for t in set.iter().rev().take(5) {
             eprintln!(
