@@ -1959,6 +1959,22 @@ mod tests {
             classify_copy(123, 130, [64, 64, 1], level, level).relation,
             CopyRelation::Refuse(CopyRefusal::RecastTexelSize)
         );
+        // Boot #173b's exact pair and shape: a 512x512 `R32G32B32A32_UINT`
+        // source into a whole 2048x2048 `BC1_UNORM_SRGB` level. One 16-byte
+        // source texel is two 8-byte destination blocks, so no byte-identical
+        // recast exists and the copy stays a named refusal.
+        assert_eq!(
+            classify_copy(123, 131, [512, 512, 1], [512, 512, 1], [2048, 2048, 1]).relation,
+            CopyRelation::Refuse(CopyRefusal::RecastTexelSize)
+        );
+        // The same source against a 16-byte block (BC3_UNORM_SRGB) is exactly
+        // one texel per block and stays the legal recast.
+        let plan = classify_copy(123, 135, [512, 512, 1], [512, 512, 1], [2048, 2048, 1]);
+        assert_eq!(
+            plan.relation,
+            CopyRelation::TexelRecast(RecastDirection::TexelToBlock)
+        );
+        assert_eq!(plan.destination_box, [2048, 2048, 1]);
         // A source box of 32 texels cannot be one block of a 64-texel level.
         assert_eq!(
             classify_copy(103, 130, [32, 32, 1], [32, 32, 1], level).relation,

@@ -8899,6 +8899,81 @@ fn copy_level_extent(geometry: &crate::macos::render::TextureGeometry, mip: u32)
     ]
 }
 
+/// The refusal a cross-format copy reports when one texel is not one block.
+///
+/// `MetalError::InvalidArg` carries a `&'static str`, so the sentence cannot be
+/// formatted with the two exact `DXGI_FORMAT_*` names. It names both formats by
+/// their storage shape instead — the property the recast actually needs — and
+/// the bounded `attachment copy pixel formats do not match` line beside it
+/// carries both format names and the two subresources. The sentence is
+/// selected generically from the modelled storage widths, never for one title
+/// pair.
+fn recast_texel_size_refusal(src_mtl: usize, dst_mtl: usize) -> &'static str {
+    let width = |mtl: usize| {
+        TextureFormat::from_mtl_pixel_format(mtl).and_then(|format| {
+            format
+                .bytes_per_pixel()
+                .or_else(|| format.block_bytes())
+                .map(|bytes| (bytes, format.is_block_compressed()))
+        })
+    };
+    let (src_bytes, src_block) = width(src_mtl).unwrap_or((0, false));
+    let (dst_bytes, dst_block) = width(dst_mtl).unwrap_or((0, false));
+    // Only unequal storage widths reach this reason (equal widths are the
+    // accepted recast), so every arm below is a reachable refusal.
+    match (src_block, src_bytes, dst_block, dst_bytes) {
+        (false, 16, true, 8) => {
+            "a texture copy from a 16-byte texel format to an 8-byte block format is not one texel per block"
+        }
+        (false, 4, true, 8) => {
+            "a texture copy from a 4-byte texel format to an 8-byte block format is not one texel per block"
+        }
+        (false, 2, true, 8) => {
+            "a texture copy from a 2-byte texel format to an 8-byte block format is not one texel per block"
+        }
+        (false, 1, true, 8) => {
+            "a texture copy from a 1-byte texel format to an 8-byte block format is not one texel per block"
+        }
+        (false, 8, true, 16) => {
+            "a texture copy from an 8-byte texel format to a 16-byte block format is not one texel per block"
+        }
+        (false, 4, true, 16) => {
+            "a texture copy from a 4-byte texel format to a 16-byte block format is not one texel per block"
+        }
+        (false, 2, true, 16) => {
+            "a texture copy from a 2-byte texel format to a 16-byte block format is not one texel per block"
+        }
+        (false, 1, true, 16) => {
+            "a texture copy from a 1-byte texel format to a 16-byte block format is not one texel per block"
+        }
+        (true, 8, false, 16) => {
+            "a texture copy from an 8-byte block format to a 16-byte texel format is not one texel per block"
+        }
+        (true, 8, false, 4) => {
+            "a texture copy from an 8-byte block format to a 4-byte texel format is not one texel per block"
+        }
+        (true, 8, false, 2) => {
+            "a texture copy from an 8-byte block format to a 2-byte texel format is not one texel per block"
+        }
+        (true, 8, false, 1) => {
+            "a texture copy from an 8-byte block format to a 1-byte texel format is not one texel per block"
+        }
+        (true, 16, false, 8) => {
+            "a texture copy from a 16-byte block format to an 8-byte texel format is not one texel per block"
+        }
+        (true, 16, false, 4) => {
+            "a texture copy from a 16-byte block format to a 4-byte texel format is not one texel per block"
+        }
+        (true, 16, false, 2) => {
+            "a texture copy from a 16-byte block format to a 2-byte texel format is not one texel per block"
+        }
+        (true, 16, false, 1) => {
+            "a texture copy from a 16-byte block format to a 1-byte texel format is not one texel per block"
+        }
+        _ => "a texture copy between these formats is not one texel per block",
+    }
+}
+
 /// Classifies one copy and refuses an illegal pair by name.
 ///
 /// Three relations are possible ([`blit::CopyRelation`]): identical pixel
@@ -8906,6 +8981,7 @@ fn copy_level_extent(geometry: &crate::macos::render::TextureGeometry, mip: u32)
 /// one-texel-per-block recast through a transient buffer. Anything else is a
 /// named, counted refusal - never a silent no-op and never a widened
 /// render-attachment format table.
+#[allow(clippy::too_many_arguments)]
 fn classify_copy_or_refuse(
     src: &crate::macos::render::TextureGeometry,
     dst: &crate::macos::render::TextureGeometry,
@@ -8914,6 +8990,8 @@ fn classify_copy_or_refuse(
     destination_origin: [usize; 3],
     source_level: [usize; 3],
     destination_level: [usize; 3],
+    source_subresource: (usize, usize),
+    destination_subresource: (usize, usize),
 ) -> Result<blit::CopyPlan, MetalError> {
     let source_plan_origin = if TextureFormat::from_mtl_pixel_format(src.mtl_format)
         .is_some_and(TextureFormat::is_block_compressed)
@@ -8984,12 +9062,17 @@ fn classify_copy_or_refuse(
     };
     blit::note_copy_path(blit::CopyRelation::Refuse(reason));
     note_attachment_miss(format_args!(
-        "copy pixel formats do not match src_mtl={} src={} dst_mtl={} dst={} \
+        "copy pixel formats do not match src_mtl={} src={} src_mip={} src_slice={} \
+         dst_mtl={} dst={} dst_mip={} dst_slice={} \
          src_level={}x{} dst_level={}x{} size={}x{}x{} relation={}",
         src.mtl_format,
         mtl_format_name(src.mtl_format),
+        source_subresource.0,
+        source_subresource.1,
         dst.mtl_format,
         mtl_format_name(dst.mtl_format),
+        destination_subresource.0,
+        destination_subresource.1,
         source_level[0],
         source_level[1],
         destination_level[0],
@@ -9005,8 +9088,13 @@ fn classify_copy_or_refuse(
         blit::CopyRefusal::FormatFamily | blit::CopyRefusal::DepthFormat => {
             "texture copy source and destination formats must match"
         }
+        // One side is block-compressed and the other is not, but the two
+        // storage widths differ: no byte-identical recast exists. The sentence
+        // names both formats by storage shape (a `&'static str` cannot carry
+        // the exact `DXGI_FORMAT_*` names); the line above names both formats
+        // and both subresources.
         blit::CopyRefusal::RecastTexelSize => {
-            "a texture copy between these formats is not one texel per block"
+            recast_texel_size_refusal(src.mtl_format, dst.mtl_format)
         }
         blit::CopyRefusal::RecastExtent => {
             "a texture copy between these formats does not cover one texel per block"
@@ -13090,7 +13178,7 @@ fn unique_stage_table_candidate(
 ///    the counted ABI refusal (and census key, because it explains the miss);
 /// 2. a plan entry naming no declared table is **not** a refusal by itself: the
 ///    bound signature may have lowered that table to directly indexed heap
-///    access, so the set falls through to steps 3–5 (counted in
+///    access, so the set falls through to steps 3–6 (counted in
 ///    [`DirectMetalTransport::plan_fallback_count`]) and only a set that truly
 ///    resolves nowhere is refused as stale/correlated (counted in
 ///    [`DirectMetalTransport::descriptor_table_stale_refusal_count`]). The plan
@@ -13102,14 +13190,21 @@ fn unique_stage_table_candidate(
 ///    rather than guessed (ADR-062);
 /// 4. the set as a flattened root-parameter index, when that slot really is a
 ///    table (the legacy guest shape);
-/// 5. a set that names none of those on a signature that declares **no table at
+/// 5. a **planned** set the ladder cannot place at all is rerouted onto the
+///    bound signature's only declared table when that table's range can carry
+///    the wire kind ([`unique_declared_table`]), the table analogue of the root
+///    argument ladder's unique-kind step. It is counted in
+///    [`DirectMetalTransport::plan_fallback_count`] and its census outcome word
+///    is `fallback-unique-table`, never `fallback`; two declarations, or a
+///    single range that cannot carry the wire kind, keep the named refusal;
+/// 6. a set that names none of those on a signature that declares **no table at
 ///    all** is a named, counted **inert acceptance** (`Ok(None)`): the
 ///    translated signature lowers every title table to directly indexed heap
 ///    access, so no root parameter can address it. The batch encodes and
 ///    `abi_refusals` stays 0; [`DirectMetalTransport::count_descriptor_table_inert_acceptance`]
 ///    and the census `outcome: "inert"` keep the class visible. Nothing is
 ///    silently dropped;
-/// 6. any other set is a named, counted refusal.
+/// 7. any other set is a named, counted refusal.
 fn resolve_descriptor_table_set(
     transport: &DirectMetalTransport,
     abi: &PipelineAbi,
@@ -13139,7 +13234,7 @@ fn resolve_descriptor_table_set(
                 DescriptorTableLadder::Declared(slot) => {
                     transport.count_plan_fallback();
                     note_descriptor_table_event(abi, plan, pipeline_id, set, OUTCOME_PLAN_FALLBACK);
-                    note_plan_table_fallback(pipeline_id, set, entry, &slot);
+                    note_plan_table_fallback(pipeline_id, set, entry, &slot, "ladder");
                     Ok(Some(slot))
                 }
                 DescriptorTableLadder::NoTable => {
@@ -13181,7 +13276,22 @@ fn resolve_descriptor_table_set(
                 // refusing the whole submission.
                 transport.count_plan_fallback();
                 note_descriptor_table_event(abi, plan, pipeline_id, set, OUTCOME_PLAN_FALLBACK);
-                note_plan_table_fallback(pipeline_id, set, entry, &slot);
+                note_plan_table_fallback(pipeline_id, set, entry, &slot, "ladder");
+                return Ok(Some(slot));
+            }
+            PlannedTable::UniqueTableFallback(slot) => {
+                // The set is past every table ordinal that could name it, but
+                // the bound signature declares exactly one table whose range can
+                // carry the wire kind: bind it under its own counted reason.
+                transport.count_plan_fallback();
+                note_descriptor_table_event(
+                    abi,
+                    plan,
+                    pipeline_id,
+                    set,
+                    OUTCOME_PLAN_FALLBACK_UNIQUE_TABLE,
+                );
+                note_plan_table_fallback(pipeline_id, set, entry, &slot, "unique-table");
                 return Ok(Some(slot));
             }
             PlannedTable::Ambiguous => {
@@ -13284,6 +13394,14 @@ fn resolve_descriptor_table_set(
 /// the bounded census key carries this fixed word beside them.
 const OUTCOME_PLAN_FALLBACK: &str = "fallback";
 
+/// Census outcome word for a plan entry rerouted onto the bound signature's
+/// **only** declared table after the ladder found nothing at the wire set.
+///
+/// It is a fixed word of the same bounded census, so a boot can tell the two
+/// reroute reasons apart: `fallback` is an ordinal/index placement, this one is
+/// the unique-declaration rule.
+pub const OUTCOME_PLAN_FALLBACK_UNIQUE_TABLE: &str = "fallback-unique-table";
+
 /// What the descriptor-table ladder names for one wire set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DescriptorTableLadder {
@@ -13346,6 +13464,11 @@ enum PlannedTable {
     Declared(RootParameterSlot),
     /// The plan names no declared table; the ladder placed the set.
     Fallback(RootParameterSlot),
+    /// The plan names no declared table and the ladder found none at this set,
+    /// but the bound signature declares exactly one table whose range can carry
+    /// the wire kind: the unique declaration is the only parameter the set can
+    /// address.
+    UniqueTableFallback(RootParameterSlot),
     /// Two shader stages describe the set's ordinal differently.
     Ambiguous,
     /// The signature declares no table at all: the named inert acceptance.
@@ -13365,6 +13488,14 @@ enum PlannedTable {
 /// uses, and a placed table is reported as [`PlannedTable::Fallback`] so the
 /// caller counts the reroute. A placement is always a declared table parameter
 /// of the bound pipeline, so a fallback never invents one.
+///
+/// A set the ladder cannot place at all is still not a refusal when the bound
+/// signature declares exactly **one** table whose range can carry the wire
+/// kind: every other parameter is a different root argument, so the unique
+/// declaration is the only one the set can address. That reroute is reported as
+/// [`PlannedTable::UniqueTableFallback`] and counted under its own reason.
+/// Two declarations, or a single one whose range cannot carry the wire kind,
+/// keep [`PlannedTable::Unresolved`] and the existing named refusal.
 fn resolve_planned_table(
     abi: &PipelineAbi,
     entry: &RootPlanEntry,
@@ -13390,26 +13521,99 @@ fn resolve_planned_table(
         {
             PlannedTable::StaleCompute
         }
-        DescriptorTableLadder::Missing => PlannedTable::Unresolved,
+        DescriptorTableLadder::Missing => unique_declared_table(abi, table)
+            .map_or(PlannedTable::Unresolved, PlannedTable::UniqueTableFallback),
     }
+}
+
+/// The only descriptor table parameter the bound signature declares, when its
+/// range can carry the wire kind.
+///
+/// This is the table analogue of [`unique_declared_root_kind`], counted by
+/// **parameter position** rather than by reflected identity: converter
+/// reflection reports every table with the wildcard `(u32::MAX, u32::MAX,
+/// Unspecified)` identity, so two neighbouring tables are only distinguishable
+/// by their ordinal. A stage layout that declares two or more tables therefore
+/// answers `None` before identity is ever compared.
+///
+/// A plan entry's translated identity can be absent from a *different*
+/// pipeline's signature (D3D12 root state outlives the pipeline that wrote it),
+/// and a wire set can name an ordinal past every table the bound signature
+/// declares. A signature with exactly one table parameter still has exactly one
+/// parameter the set can address, so binding it is deterministic and never a
+/// choice between two declarations. Two parameters (in one stage or across
+/// stages), or one whose range kind cannot carry the wire kind, answer `None` so
+/// the caller keeps the named refusal instead of guessing.
+fn unique_declared_table(
+    abi: &PipelineAbi,
+    table: &crate::wire_v3::DescriptorTableV3,
+) -> Option<RootParameterSlot> {
+    let mut only: Option<RootParameterSlot> = None;
+    // The authoritative translated map is one declaration per root-parameter
+    // slot: more than one table there is never a unique identity.
+    if let Some(map) = abi.root_parameters.as_ref() {
+        let mut map_tables = map
+            .slots()
+            .iter()
+            .filter(|slot| matches!(slot.kind(), RootParameterKind::DescriptorTable(_)));
+        match (map_tables.next(), map_tables.next()) {
+            (Some(_), Some(_)) => return None,
+            (Some(slot), None) => only = Some(*slot),
+            (None, _) => {}
+        }
+    }
+    for layout in abi.layouts() {
+        let mut tables = layout
+            .parameters()
+            .iter()
+            .filter(|parameter| matches!(parameter.kind(), RootParameterKind::DescriptorTable(_)));
+        match (tables.next(), tables.next()) {
+            (None, _) => continue,
+            (Some(_), Some(_)) => return None,
+            (Some(parameter), None) => {
+                let slot = parameter_slot(parameter);
+                match only {
+                    None => only = Some(slot),
+                    Some(existing) if same_descriptor_table(&existing, &slot) => {
+                        if slot.size() > existing.size() {
+                            only = Some(RootParameterSlot::new(
+                                existing.space(),
+                                existing.register(),
+                                existing.kind(),
+                                slot.size(),
+                            ));
+                        }
+                    }
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    let only = only?;
+    let RootParameterKind::DescriptorTable(kind) = only.kind() else {
+        return None;
+    };
+    crate::macos::root_arguments::wire_kind_fills_table(kind, table.kind).then_some(only)
 }
 
 /// Bounded stderr evidence that a planned descriptor table was rerouted.
 ///
 /// At most eight lines name the pipeline, the wire set, the plan's own
-/// identity and the declared table the ladder bound. No title text and no
-/// descriptor entries are reproduced.
+/// identity, the declared table the resolver bound and the named reason
+/// (`ladder` for the ordinal/index rule, `unique-table` for the only declared
+/// table). No title text and no descriptor entries are reproduced.
 fn note_plan_table_fallback(
     pipeline_id: u64,
     set: u16,
     entry: &RootPlanEntry,
     bound: &RootParameterSlot,
+    reason: &'static str,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NOTES: AtomicU64 = AtomicU64::new(0);
     if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
         eprintln!(
-            "victory-metal-host: legacy root binding pipeline={pipeline_id} domain=descriptor_table wire_slot={set} plan_present=true plan_kind={} plan_space={} plan_register={} fallback=yes bound_space={} bound_register={} bound_kind={}",
+            "victory-metal-host: legacy root binding pipeline={pipeline_id} domain=descriptor_table wire_slot={set} plan_present=true plan_kind={} plan_space={} plan_register={} fallback=yes reason={reason} bound_space={} bound_register={} bound_kind={}",
             entry.kind.name(),
             entry.space,
             entry.register,
@@ -18668,6 +18872,8 @@ fn prepare_blit_segment(
                     [0; 3],
                     copy_level_extent(&src_info, u32::from(copy.src_mip)),
                     copy_level_extent(&dst_info, u32::from(copy.dst_mip)),
+                    (usize::from(copy.src_mip), usize::from(copy.src_slice)),
+                    (usize::from(copy.dst_mip), usize::from(copy.dst_slice)),
                 )?;
                 let source = blit::TextureSubresourceRef {
                     texture: src,
@@ -18727,6 +18933,14 @@ fn prepare_blit_segment(
                     destination_origin,
                     copy_level_extent(&src_info, u32::from(copy.src.mip_level)),
                     copy_level_extent(&dst_info, u32::from(copy.dst.mip_level)),
+                    (
+                        usize::from(copy.src.mip_level),
+                        usize::from(copy.src.slice),
+                    ),
+                    (
+                        usize::from(copy.dst.mip_level),
+                        usize::from(copy.dst.slice),
+                    ),
                 )?;
                 let source = blit::TextureSubresourceRef {
                     texture: src,
@@ -26488,12 +26702,61 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             [0; 3],
             level(64),
             level(64),
+            (0, 0),
+            (0, 0),
         )
         .expect_err("a mismatch refuses");
         assert_eq!(
             error.to_string(),
             "invalid argument: texture copy source and destination formats must match"
         );
+
+        // Boot #173b's refused copy: a 512x512 `R32G32B32A32_UINT` source into
+        // a whole 2048x2048 `BC1_UNORM_SRGB` destination. One 16-byte source
+        // texel is two 8-byte destination blocks, so no byte-identical recast
+        // exists; the refusal names both format storage shapes, and the
+        // bounded diagnostic names both formats with their mip/slice.
+        let wide = |mtl_format, width| TextureGeometry {
+            width,
+            height: width,
+            mtl_format,
+            mip_levels: 1,
+            slices: 1,
+        };
+        let error = super::classify_copy_or_refuse(
+            &wide(123, 512),
+            &wide(131, 2048),
+            [512, 512, 1],
+            [0; 3],
+            [0; 3],
+            level(512),
+            level(2048),
+            (7, 0),
+            (3, 1),
+        )
+        .expect_err("one texel is two blocks, so the recast refuses");
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: a texture copy from a 16-byte texel format to an 8-byte block format is not one texel per block"
+        );
+        // A legal one-texel-per-block pair still resolves: 16-byte texel into a
+        // 16-byte block (BC3/BC7) is the recast, not a refusal.
+        let plan = super::classify_copy_or_refuse(
+            &wide(123, 512),
+            &wide(135, 2048),
+            [512, 512, 1],
+            [0; 3],
+            [0; 3],
+            level(512),
+            level(2048),
+            (0, 0),
+            (0, 0),
+        )
+        .expect("a 16-byte texel into a 16-byte block is the legal recast");
+        assert!(matches!(
+            plan.relation,
+            CopyRelation::TexelRecast(RecastDirection::TexelToBlock)
+        ));
         assert_eq!(copy_level_extent(&geometry(130), 0), [4, 4, 1]);
         assert_eq!(copy_level_extent(&geometry(130), 4), [1, 1, 1]);
     }
@@ -27764,8 +28027,8 @@ mod plan_fallback_tests {
         resolve_planned_argument, resolve_planned_table,
     };
     use crate::macos::bindings::{
-        DescriptorTableKind, ReflectedStage, RootParameterKind, RootParameterSpec,
-        RootSignatureLayout,
+        DescriptorTableKind, ReflectedStage, RootParameterKind, RootParameterMap,
+        RootParameterSlot, RootParameterSpec, RootSignatureLayout,
     };
     use crate::root_arguments::{PlanArgumentKind, RootPlanEntry};
     use crate::wire::BufferBinding;
@@ -28077,6 +28340,223 @@ mod plan_fallback_tests {
             descriptor_table_ladder(&table_abi, &wire),
             DescriptorTableLadder::Declared(_)
         ));
+    }
+
+    /// Cycle 55, Boot #173b: a planned set whose ordinal is past the bound
+    /// signature's only table (wire set 2 against one declared table) resolves
+    /// onto that table instead of refusing the submission. The plan's own
+    /// identity `(1, 7)` is absent, and the ladder's ordinal/index steps find
+    /// nothing at set 2.
+    #[test]
+    fn a_stale_planned_table_set_falls_back_to_the_only_declared_table() {
+        let abi = PipelineAbi::graphics(
+            Some(layout(
+                ReflectedStage::Vertex,
+                &[
+                    constants(16, 0, 0),
+                    table_spec(DescriptorTableKind::Texture, 0, 1),
+                ],
+            )),
+            None,
+        );
+        let plan = entry(2, 1, PlanArgumentKind::DescriptorTable, 7);
+        let wire = texture_table(2, DescriptorKind::Srv);
+        assert_eq!(
+            descriptor_table_ladder(&abi, &wire),
+            DescriptorTableLadder::Missing,
+            "the fixture must be past every ordinal the ladder can place"
+        );
+        match resolve_planned_table(&abi, &plan, &wire) {
+            PlannedTable::UniqueTableFallback(slot) => {
+                assert_eq!(
+                    slot.kind(),
+                    RootParameterKind::DescriptorTable(DescriptorTableKind::Texture)
+                );
+                assert_eq!((slot.space(), slot.register()), (1, 0));
+            }
+            other => panic!("the only declared table is the deterministic reroute: {other:?}"),
+        }
+    }
+
+    /// The same stale set against a signature that declares two different
+    /// tables has no deterministic answer, so the existing named refusal stays.
+    #[test]
+    fn a_stale_planned_table_set_stays_refused_when_two_tables_are_declared() {
+        let abi = PipelineAbi::graphics(
+            None,
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[
+                    table_spec(DescriptorTableKind::Texture, 0, 1),
+                    table_spec(DescriptorTableKind::Texture, 1, 1),
+                ],
+            )),
+        );
+        let plan = entry(3, 1, PlanArgumentKind::DescriptorTable, 7);
+        let wire = texture_table(3, DescriptorKind::Srv);
+        assert_eq!(
+            descriptor_table_ladder(&abi, &wire),
+            DescriptorTableLadder::Missing,
+            "two tables at ordinals 0 and 1 leave set 3 unplaced"
+        );
+        assert_eq!(
+            resolve_planned_table(&abi, &plan, &wire),
+            PlannedTable::Unresolved,
+            "two candidates are never guessed between"
+        );
+    }
+
+    /// A single declared table whose range cannot carry the wire kind is not a
+    /// reroute: binding it would only move the refusal to the later kind gate.
+    #[test]
+    fn the_only_table_must_carry_the_wire_kind() {
+        let abi = PipelineAbi::graphics(
+            None,
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[table_spec(DescriptorTableKind::Sampler, 0, 1)],
+            )),
+        );
+        let plan = entry(2, 1, PlanArgumentKind::DescriptorTable, 7);
+        let wire = texture_table(2, DescriptorKind::Srv);
+        assert_eq!(
+            descriptor_table_ladder(&abi, &wire),
+            DescriptorTableLadder::Missing
+        );
+        assert_eq!(
+            resolve_planned_table(&abi, &plan, &wire),
+            PlannedTable::Unresolved
+        );
+    }
+
+    /// A single `Unspecified` table (the converter's own reflection) carries
+    /// every wire kind, so the Boot #173b shape resolves.
+    #[test]
+    fn an_unspecified_only_table_carries_any_wire_kind() {
+        let abi = PipelineAbi::graphics(
+            None,
+            Some(layout(
+                ReflectedStage::Vertex,
+                &[table_spec(DescriptorTableKind::Unspecified, 0, 1)],
+            )),
+        );
+        let plan = entry(2, 1, PlanArgumentKind::DescriptorTable, 7);
+        for wire in [
+            texture_table(2, DescriptorKind::Srv),
+            texture_table(2, DescriptorKind::Uav),
+            buffer_table(2, DescriptorKind::Cbv),
+            texture_table(2, DescriptorKind::Sampler),
+        ] {
+            assert!(
+                matches!(
+                    resolve_planned_table(&abi, &plan, &wire),
+                    PlannedTable::UniqueTableFallback(_)
+                ),
+                "an Unspecified range carries wire kind {:?}",
+                wire.kind
+            );
+        }
+    }
+
+    /// A compute signature keeps its own inert stale-set acceptance: the unique
+    /// table rule is the graphics/absent-ordinal reroute, never a widening of
+    /// the compute stale rule.
+    #[test]
+    fn a_stale_compute_set_keeps_its_inert_acceptance() {
+        let abi = PipelineAbi::compute(layout(
+            ReflectedStage::Compute,
+            &[table_spec(DescriptorTableKind::Texture, 0, 1)],
+        ));
+        let plan = entry(4, 1, PlanArgumentKind::DescriptorTable, 7);
+        assert_eq!(
+            resolve_planned_table(&abi, &plan, &texture_table(4, DescriptorKind::Srv)),
+            PlannedTable::StaleCompute
+        );
+    }
+
+    /// Converter reflection reports every table with the wildcard identity. A
+    /// translated pipeline always carries an authoritative map (which may
+    /// declare only constants), so [`PipelineAbi::root_parameter_for_argument`]
+    /// answers from the map and never from the layouts; two wildcard table
+    /// parameters in one stage must still not collapse into a "unique" answer.
+    #[test]
+    fn two_wildcard_tables_in_one_stage_are_not_a_unique_table() {
+        let layout = layout(
+            ReflectedStage::Fragment,
+            &[
+                table_spec(DescriptorTableKind::Unspecified, u32::MAX, u32::MAX),
+                table_spec(DescriptorTableKind::Unspecified, u32::MAX, u32::MAX),
+            ],
+        );
+        let map = RootParameterMap::from_slots(vec![RootParameterSlot::new(
+            0,
+            0,
+            RootParameterKind::Constants,
+            16,
+        )]);
+        let abi = PipelineAbi::graphics(None, Some(layout)).with_root_parameters(map);
+        let plan = entry(2, 1, PlanArgumentKind::DescriptorTable, 7);
+        let wire = texture_table(2, DescriptorKind::Srv);
+        assert_eq!(
+            descriptor_table_ladder(&abi, &wire),
+            DescriptorTableLadder::Missing
+        );
+        assert_eq!(
+            resolve_planned_table(&abi, &plan, &wire),
+            PlannedTable::Unresolved,
+            "two positions are never one declaration, wildcard or not"
+        );
+    }
+
+    /// Converter reflection can report a table with the wildcard identity; such
+    /// a table already matches every planned identity through
+    /// [`PipelineAbi::root_parameter_for_argument`] when the pipeline has no
+    /// authoritative map, so it never reaches the unique-declaration step. The
+    /// step is for concrete identities, and the same concrete table declared by
+    /// two stages is one declaration.
+    #[test]
+    fn one_table_declared_by_two_stages_is_one_declaration() {
+        let abi = PipelineAbi::graphics(
+            Some(layout(
+                ReflectedStage::Vertex,
+                &[table_spec(DescriptorTableKind::Texture, 0, 1)],
+            )),
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[table_spec(DescriptorTableKind::Texture, 0, 1)],
+            )),
+        );
+        let plan = entry(2, 1, PlanArgumentKind::DescriptorTable, 7);
+        assert!(matches!(
+            resolve_planned_table(&abi, &plan, &texture_table(2, DescriptorKind::Srv)),
+            PlannedTable::UniqueTableFallback(_)
+        ));
+    }
+
+    /// One table per stage at two different concrete identities is two
+    /// declarations, so a stale set is never placed on the first one.
+    #[test]
+    fn one_table_per_stage_at_different_identities_is_not_unique() {
+        let abi = PipelineAbi::graphics(
+            Some(layout(
+                ReflectedStage::Vertex,
+                &[table_spec(DescriptorTableKind::Texture, 0, 1)],
+            )),
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[table_spec(DescriptorTableKind::Texture, 1, 1)],
+            )),
+        );
+        let plan = entry(2, 1, PlanArgumentKind::DescriptorTable, 7);
+        let wire = texture_table(2, DescriptorKind::Srv);
+        assert_eq!(
+            descriptor_table_ladder(&abi, &wire),
+            DescriptorTableLadder::Missing
+        );
+        assert_eq!(
+            resolve_planned_table(&abi, &plan, &wire),
+            PlannedTable::Unresolved
+        );
     }
 }
 
