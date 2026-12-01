@@ -24,6 +24,7 @@
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
+pub mod fatal_capture;
 pub mod masked;
 pub mod wide;
 #[cfg(windows)]
@@ -86,6 +87,7 @@ pub mod fatal_predicate {
     /// How many bytes before the site are searched for the comparison.
     pub const BEFORE_BYTES: usize = 15;
 
+    #[repr(u8)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Classification {
         Timing,
@@ -103,9 +105,26 @@ pub mod fatal_predicate {
                 Self::Unknown => "unknown",
             }
         }
+
+        /// The discriminant stored in a capture record.
+        pub fn code(self) -> u8 {
+            self as u8
+        }
+
+        /// The classification a stored code names.
+        pub fn from_code(code: u8) -> Option<Self> {
+            match code {
+                0 => Some(Self::Timing),
+                1 => Some(Self::Hresult),
+                2 => Some(Self::Consistency),
+                3 => Some(Self::Unknown),
+                _ => None,
+            }
+        }
     }
 
     /// A conditional jump's condition, from the low nibble of its opcode.
+    #[repr(u8)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Condition {
         Overflow,
@@ -171,10 +190,63 @@ pub mod fatal_predicate {
                     | Self::Greater
             )
         }
+
+        /// The discriminant stored in a capture record.
+        pub fn code(self) -> u8 {
+            self as u8
+        }
+
+        /// The condition a stored code names.
+        pub fn from_code(code: u8) -> Option<Self> {
+            match code {
+                0 => Some(Self::Overflow),
+                1 => Some(Self::NoOverflow),
+                2 => Some(Self::Below),
+                3 => Some(Self::AboveOrEqual),
+                4 => Some(Self::Equal),
+                5 => Some(Self::NotEqual),
+                6 => Some(Self::BelowOrEqual),
+                7 => Some(Self::Above),
+                8 => Some(Self::Sign),
+                9 => Some(Self::NoSign),
+                10 => Some(Self::Parity),
+                11 => Some(Self::NoParity),
+                12 => Some(Self::Less),
+                13 => Some(Self::GreaterOrEqual),
+                14 => Some(Self::LessOrEqual),
+                15 => Some(Self::Greater),
+                16 => Some(Self::RcxZero),
+                _ => None,
+            }
+        }
+
+        /// The assembler mnemonic the condition selects.
+        pub fn name(self) -> &'static str {
+            match self {
+                Self::Overflow => "jo",
+                Self::NoOverflow => "jno",
+                Self::Below => "jb",
+                Self::AboveOrEqual => "jae",
+                Self::Equal => "je",
+                Self::NotEqual => "jne",
+                Self::BelowOrEqual => "jbe",
+                Self::Above => "ja",
+                Self::Sign => "js",
+                Self::NoSign => "jns",
+                Self::Parity => "jp",
+                Self::NoParity => "jnp",
+                Self::Less => "jl",
+                Self::GreaterOrEqual => "jge",
+                Self::LessOrEqual => "jle",
+                Self::Greater => "jg",
+                Self::RcxZero => "jrcxz",
+            }
+        }
     }
 
     /// The instruction before the branch whose flags (or registers) the
     /// branch reads. `None` is a site whose predecessor could not be decoded.
+    #[repr(u8)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CompareKind {
         Cmp,
@@ -192,6 +264,23 @@ pub mod fatal_predicate {
                 Self::Comiss => "comiss",
                 Self::Ucomiss => "ucomiss",
                 Self::None => "none",
+            }
+        }
+
+        /// The discriminant stored in a capture record.
+        pub fn code(self) -> u8 {
+            self as u8
+        }
+
+        /// The comparison a stored code names.
+        pub fn from_code(code: u8) -> Option<Self> {
+            match code {
+                0 => Some(Self::Cmp),
+                1 => Some(Self::Test),
+                2 => Some(Self::Comiss),
+                3 => Some(Self::Ucomiss),
+                4 => Some(Self::None),
+                _ => None,
             }
         }
     }

@@ -129,6 +129,10 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
+    // The opt-in fatal-predicate capture: emit any published records, then
+    // restore every thread's debug registers before they are ended.
+    crate::crash::drain_capture_records();
+    crate::crash::disarm_capture_threads();
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
@@ -245,6 +249,14 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     }
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
+    }
+    // Debug registers are per-thread: arm this thread on its attach callback
+    // (before any title code runs on it) and restore them on detach. With no
+    // VICTORY_FATAL_PREDICATE_CAPTURE opt-in both return before touching a DR.
+    if reason == DLL_THREAD_ATTACH {
+        crate::crash::arm_capture_on_current_thread();
+    } else {
+        crate::crash::disarm_capture_on_current_thread();
     }
     // A snapshot: title code may map and attach another DLL from here.
     let notify: Vec<_> = images()

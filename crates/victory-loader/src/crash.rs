@@ -13,7 +13,7 @@
 //! crash log too.
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP,
@@ -415,48 +415,279 @@ pub fn report_crashes() {
 }
 
 /// An armed fatal-predicate capture: the branch the title's fatal routine is
-/// entered through, the bytes it had, and the comparison decoded before it.
-struct FatalPredicate {
+/// entered through, its RVA, and the comparison decoded at arm time.
+struct ArmedCapture {
     rva: u32,
     site: usize,
-    original: [u8; 32],
-    len: usize,
+    image_base: usize,
     decoded: crate::fatal_predicate::Site,
-    started: std::time::Instant,
+    /// The RIP-relative constant the comparison reads, resolved at arm time.
+    /// It is never read again from the handler: a fault while doing so would
+    /// recurse into the exception path.
+    memory: Option<u64>,
+    /// A TSC reading from the arm, so records can report elapsed ticks.
+    arm_tsc: u64,
 }
 
 /// Armed only while `VICTORY_FATAL_PREDICATE_CAPTURE` names an RVA that
 /// decodes as a conditional branch; off is the default and costs nothing.
-static FATAL_PREDICATE: std::sync::OnceLock<FatalPredicate> = std::sync::OnceLock::new();
-static FATAL_PREDICATE_CAPTURED: AtomicBool = AtomicBool::new(false);
-/// The thread stepping over the restored branch, or 0. A single-step
-/// exception is ours only while it names this thread.
-static FATAL_PREDICATE_STEPPING: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+static ARMED: std::sync::OnceLock<ArmedCapture> = std::sync::OnceLock::new();
+
+/// The bounded, preallocated record ring. Everything is fixed at compile time.
+static RING: crate::fatal_capture::CaptureRing = crate::fatal_capture::CaptureRing::new();
+
+/// A bitmask of the records already emitted by the normal path (capacity <= 64).
+static EMITTED: AtomicU64 = AtomicU64::new(0);
+/// Whether the ring-exhaustion line has been reported.
+static DROPS_REPORTED: AtomicBool = AtomicBool::new(false);
+/// The first per-thread arm refusal, as a [`crate::fatal_capture::DrRefusal`]
+/// code. Set on the normal thread-attach path, reported later from the normal
+/// path (the TLS callback does not log, format or allocate).
+static THREAD_REFUSAL: AtomicU8 = AtomicU8::new(0);
+
+/// A per-thread saved debug-register state. DR registers are per-thread, so
+/// arming a process means arming each title thread at its attach callback and
+/// restoring that thread's exact values on its hit or its detach.
+const THREAD_FREE: u8 = 0;
+const THREAD_CLAIMING: u8 = 1;
+const THREAD_READY: u8 = 2;
+const MAX_CAPTURE_THREADS: usize = 256;
+
+struct ThreadDebugState {
+    state: AtomicU8,
+    tid: std::sync::atomic::AtomicU32,
+    dr: [AtomicU64; 4],
+    dr6: AtomicU64,
+    dr7: AtomicU64,
+    slot: AtomicU8,
+}
+
+impl ThreadDebugState {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(THREAD_FREE),
+            tid: std::sync::atomic::AtomicU32::new(0),
+            dr: [const { AtomicU64::new(0) }; 4],
+            dr6: AtomicU64::new(0),
+            dr7: AtomicU64::new(0),
+            slot: AtomicU8::new(0),
+        }
+    }
+}
+
+static THREADS: [ThreadDebugState; MAX_CAPTURE_THREADS] =
+    [const { ThreadDebugState::new() }; MAX_CAPTURE_THREADS];
+
+/// The x86-64 hardware execution breakpoint. An execution breakpoint in a
+/// debug register traps before the instruction executes, with the branch's
+/// operands and flags intact, and changes no guest register, flag or byte.
+#[cfg(target_arch = "x86_64")]
+mod debug_registers {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64, GetThreadContext, SetThreadContext,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+
+    use crate::fatal_capture::DrRefusal;
+
+    /// One thread's debug-register state exactly as it was before arming.
+    #[derive(Clone, Copy)]
+    pub(super) struct Saved {
+        pub dr: [u64; 4],
+        pub dr6: u64,
+        pub dr7: u64,
+        pub slot: u8,
+    }
+
+    /// `GetThreadContext`/`SetThreadContext` require a 16-byte aligned
+    /// `CONTEXT` on x86-64; the plain struct only has 8-byte alignment.
+    #[repr(align(16))]
+    struct Aligned(CONTEXT);
+
+    fn empty_context() -> Aligned {
+        // SAFETY: a zeroed CONTEXT is a valid context value.
+        unsafe { std::mem::zeroed() }
+    }
+
+    fn debug_context() -> Aligned {
+        let mut context = empty_context();
+        context.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+        context
+    }
+
+    unsafe fn get(thread: HANDLE) -> Result<CONTEXT, DrRefusal> {
+        let mut context = debug_context();
+        // SAFETY: `context` is a valid, aligned, sized CONTEXT for this
+        // thread, whose debug registers the caller asked for.
+        if unsafe { GetThreadContext(thread, &mut context.0) } == 0 {
+            return Err(DrRefusal::DebugRegistersUnavailable);
+        }
+        Ok(context.0)
+    }
+
+    /// Arms one of DR0..DR3 for an execution breakpoint at `site`.
+    ///
+    /// The slot must have both its local and global enable bits clear; its
+    /// RW/LEN bits are set to 00 (execute, one byte) and its L bit is set.
+    /// The whole DR state read first is returned so the caller can restore it
+    /// exactly. A failed write is refused by name; the previous state is put
+    /// back before returning.
+    ///
+    /// # Safety
+    /// Must run on the thread being armed.
+    pub(super) unsafe fn arm(site: usize) -> Result<Saved, DrRefusal> {
+        if !cfg!(target_arch = "x86_64") {
+            return Err(DrRefusal::UnsupportedArchitecture);
+        }
+        // SAFETY: a plain query of the calling thread.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: the calling thread's own debug-register context.
+        let before = unsafe { get(thread)? };
+        let saved = Saved {
+            dr: [before.Dr0, before.Dr1, before.Dr2, before.Dr3],
+            dr6: before.Dr6,
+            dr7: before.Dr7,
+            slot: 0,
+        };
+        // A slot is free for an execution breakpoint when both enable bits are
+        // clear. Reusing a stale address is harmless and it is restored below.
+        let Some(slot) = (0..4u8).find(|slot| {
+            let l = (before.Dr7 >> (2 * u64::from(*slot))) & 1;
+            let g = (before.Dr7 >> (2 * u64::from(*slot) + 1)) & 1;
+            l == 0 && g == 0
+        }) else {
+            return Err(DrRefusal::NoFreeDebugRegister);
+        };
+        let mut context = debug_context();
+        // The saved values, with only this slot changed.
+        context.0.Dr0 = saved.dr[0];
+        context.0.Dr1 = saved.dr[1];
+        context.0.Dr2 = saved.dr[2];
+        context.0.Dr3 = saved.dr[3];
+        context.0.Dr6 = 0; // clear any stale status bit before the first hit
+        let mut dr7 = saved.dr7;
+        let shift = 2 * u64::from(slot);
+        // RW=00 and LEN=00 for an execution breakpoint on one byte.
+        dr7 &= !(0b1111u64 << (16 + 4 * u64::from(slot)));
+        // Global enable off, local enable on.
+        dr7 &= !(1u64 << (shift + 1));
+        dr7 |= 1u64 << shift;
+        context.0.Dr7 = dr7;
+        match slot {
+            0 => context.0.Dr0 = site as u64,
+            1 => context.0.Dr1 = site as u64,
+            2 => context.0.Dr2 = site as u64,
+            _ => context.0.Dr3 = site as u64,
+        }
+        // SAFETY: a valid, aligned CONTEXT for the current thread, with the
+        // debug register flag set.
+        if unsafe { SetThreadContext(thread, &context.0) } == 0 {
+            return Err(DrRefusal::DebugRegistersUnavailable);
+        }
+        // Read it back: a context write that silently dropped the DR state
+        // must be refused, not trusted (a breakpoint that keeps firing is
+        // worse than no capture).
+        // SAFETY: the calling thread's own debug-register context.
+        let after = unsafe { get(thread) };
+        let applied = after.is_ok_and(|after| {
+            let address = match slot {
+                0 => after.Dr0,
+                1 => after.Dr1,
+                2 => after.Dr2,
+                _ => after.Dr3,
+            };
+            (after.Dr7 >> shift) & 1 == 1 && address == site as u64
+        });
+        if !applied {
+            // SAFETY: the same thread the saved state came from.
+            unsafe { restore(thread, &saved) };
+            return Err(DrRefusal::DebugRegistersUnavailable);
+        }
+        Ok(Saved { slot, ..saved })
+    }
+
+    /// Writes `saved` back into `thread`'s debug registers. Called only from
+    /// the normal path (capture teardown or thread detach), never the handler.
+    ///
+    /// # Safety
+    /// `thread` must be this thread or a suspended thread of this process.
+    pub(super) unsafe fn restore(thread: HANDLE, saved: &Saved) {
+        let mut context = debug_context();
+        context.0.Dr0 = saved.dr[0];
+        context.0.Dr1 = saved.dr[1];
+        context.0.Dr2 = saved.dr[2];
+        context.0.Dr3 = saved.dr[3];
+        context.0.Dr6 = saved.dr6;
+        context.0.Dr7 = saved.dr7;
+        // SAFETY: a valid, aligned CONTEXT and the caller's thread contract.
+        unsafe { SetThreadContext(thread, &context.0) };
+    }
+
+    /// Restores this thread's debug registers.
+    ///
+    /// # Safety
+    /// Must run on the thread whose state was saved.
+    pub(super) unsafe fn restore_current(saved: &Saved) {
+        // SAFETY: a plain query of the calling thread.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: the caller guarantees this is the thread the state came from.
+        unsafe { restore(thread, saved) };
+    }
+}
+
+/// The unsupported-architecture refusal surface. The loader's Windows path is
+/// x86-64 today; this keeps the named refusal honest on anything else instead
+/// of failing to compile or silently arming nothing.
+#[cfg(not(target_arch = "x86_64"))]
+mod debug_registers {
+    use crate::fatal_capture::DrRefusal;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Saved {
+        pub dr: [u64; 4],
+        pub dr6: u64,
+        pub dr7: u64,
+        pub slot: u8,
+    }
+
+    pub(super) unsafe fn arm(_site: usize) -> Result<Saved, DrRefusal> {
+        Err(DrRefusal::UnsupportedArchitecture)
+    }
+
+    pub(super) unsafe fn restore(_thread: *mut core::ffi::c_void, _saved: &Saved) {}
+
+    pub(super) unsafe fn restore_current(_saved: &Saved) {}
+}
 
 /// Arms `VICTORY_FATAL_PREDICATE_CAPTURE` before any title thread runs.
 ///
 /// The value is one or more RVAs (hex, `0x` optional, comma-separated). Each
-/// is decoded first: only a conditional branch is armed, and a site that is
-/// not one is refused by name with its bytes. Nothing is assumed about the
-/// consult's candidate; a wrong RVA is reported, not patched.
+/// is decoded first: only a conditional branch is accepted, and a site that
+/// is not one is refused by name with no guess. Nothing is patched and no
+/// byte is emitted; the runtime decode names the condition and the comparison
+/// shape only. The per-thread hardware breakpoints are set later, on each
+/// thread's attach callback, because DR registers are per-thread.
 fn arm_fatal_predicate() {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(value) = std::env::var_os("VICTORY_FATAL_PREDICATE_CAPTURE") else {
         return;
     };
-    let candidates = crate::fatal_predicate::parse_candidates(Some(value.as_os_str()));
-    if candidates.is_empty() {
-        tracing::warn!(
-            value = %value.to_string_lossy(),
-            "VICTORY_FATAL_PREDICATE_CAPTURE names no RVA; the capture stays inert"
-        );
+    let request = crate::fatal_capture::request_from_env_value(Some(&value));
+    let crate::fatal_capture::Request::Rvas(candidates) = request else {
+        if request == crate::fatal_capture::Request::Unparsable {
+            tracing::warn!(
+                value = %value.to_string_lossy(),
+                "VICTORY_FATAL_PREDICATE_CAPTURE names no RVA; the capture stays inert"
+            );
+        }
         return;
-    }
+    };
     let base = MAIN_IMAGE.load(Relaxed);
     if base == 0 {
         tracing::warn!(
-            "VICTORY_FATAL_PREDICATE_CAPTURE: no title image is mapped; refusing to arm"
+            reason = crate::fatal_capture::DrRefusal::NoImage.name(),
+            "VICTORY_FATAL_PREDICATE_CAPTURE: refusing to arm"
         );
         return;
     }
@@ -467,56 +698,66 @@ fn arm_fatal_predicate() {
         let Some((_image_base, image_end)) = image_containing(base + rva_usize) else {
             tracing::warn!(
                 rva = format_args!("{rva:#x}"),
-                "VICTORY_FATAL_PREDICATE_CAPTURE: this RVA is outside the mapped image"
+                reason = crate::fatal_capture::DrRefusal::OutsideImage.name(),
+                "VICTORY_FATAL_PREDICATE_CAPTURE: not armed"
             );
             continue;
         };
-        let roof = base + rva_usize;
-        let room = image_end.saturating_sub(roof).min(crate::fatal_predicate::MAX_INSTRUCTION_BYTES);
+        let site = base + rva_usize;
+        let room = image_end.saturating_sub(site).min(crate::fatal_predicate::MAX_INSTRUCTION_BYTES);
         if room < 2 {
             tracing::warn!(
                 rva = format_args!("{rva:#x}"),
-                "VICTORY_FATAL_PREDICATE_CAPTURE: no room for an instruction"
+                reason = crate::fatal_capture::DrRefusal::NoRoom.name(),
+                "VICTORY_FATAL_PREDICATE_CAPTURE: not armed"
             );
             continue;
         }
         // SAFETY: the bytes are inside the mapped title image's code.
-        let code = unsafe { std::slice::from_raw_parts(roof as *const u8, room) };
+        let code = unsafe { std::slice::from_raw_parts(site as *const u8, room) };
         let before_len = rva_usize.min(crate::fatal_predicate::BEFORE_BYTES);
         // SAFETY: the bytes end exactly at the site, inside the same image.
-        let before = unsafe {
-            std::slice::from_raw_parts((roof - before_len) as *const u8, before_len)
-        };
+        let before =
+            unsafe { std::slice::from_raw_parts((site - before_len) as *const u8, before_len) };
         match crate::fatal_predicate::decode_site(code, before) {
             Ok(decoded) => {
-                let mut original = [0u8; 32];
-                original[..room].copy_from_slice(code);
-                if !crate::patch::patch_code(
-                    base as u64,
+                // Resolve the one RIP-relative constant now, on the normal
+                // path, so the handler never has to touch memory.
+                let memory = [&decoded.left, &decoded.right]
+                    .into_iter()
+                    .find(|operand| {
+                        operand.kind == crate::fatal_predicate::OperandKind::Memory
+                            && operand.rip_relative
+                    })
+                    .and_then(|operand| {
+                        let at = site
+                            .wrapping_add(decoded.len)
+                            .wrapping_add(operand.value as usize);
+                        readable_u32(at).map(u64::from)
+                    });
+                let armed = ArmedCapture {
                     rva,
-                    &[original[0]],
-                    &[0xcc],
-                ) {
-                    tracing::warn!(
-                        rva = format_args!("{rva:#x}"),
-                        "VICTORY_FATAL_PREDICATE_CAPTURE: the trap could not be written; refusing"
-                    );
-                    continue;
-                }
-                let armed = FatalPredicate {
-                    rva,
-                    site: roof,
-                    original,
-                    len: decoded.len,
+                    site,
+                    image_base: base,
                     decoded,
-                    started: std::time::Instant::now(),
+                    memory,
+                    // SAFETY: reads the time-stamp counter, touches no memory.
+                    arm_tsc: unsafe { std::arch::x86_64::_rdtsc() },
                 };
-                let _ = FATAL_PREDICATE.set(armed);
+                // Commit the ring's pages before any thread can arm and hit.
+                RING.pretouch();
+                if ARMED.set(armed).is_err() {
+                    tracing::warn!(
+                        "VICTORY_FATAL_PREDICATE_CAPTURE: a site is already armed; ignoring this one"
+                    );
+                    return;
+                }
                 tracing::warn!(
                     rva = format_args!("{rva:#x}"),
-                    condition = ?decoded.condition,
+                    condition = decoded.condition.name(),
                     compare = decoded.compare.name(),
-                    bytes = %crate::fatal_predicate::hex(&original[..decoded.len.min(room)]),
+                    length = decoded.len,
+                    displacement = decoded.displacement,
                     "title_fatal_predicate_armed"
                 );
                 return;
@@ -525,7 +766,6 @@ fn arm_fatal_predicate() {
                 tracing::warn!(
                     rva = format_args!("{rva:#x}"),
                     reason = refusal.reason(),
-                    bytes = %crate::fatal_predicate::hex(code),
                     "VICTORY_FATAL_PREDICATE_CAPTURE: not armed at this RVA"
                 );
             }
@@ -536,39 +776,256 @@ fn arm_fatal_predicate() {
     );
 }
 
-/// Captures the armed predicate once and preserves the title's control flow.
+/// Arms this thread's hardware execution breakpoint if a site is armed.
 ///
-/// At the trap the original bytes are restored, the thread's trap flag is set
-/// so the branch runs exactly once, and the handler returns
-/// `EXCEPTION_CONTINUE_EXECUTION`; the single-step exception that follows
-/// clears the flag. No register is changed except the trap flag itself, which
-/// is cleared before the title runs again. `None` for every other exception.
+/// Called from the TLS thread-attach callback, i.e. on the normal path, before
+/// title code runs on that thread. It does not log, format or allocate: a
+/// refusal is stored in [`THREAD_REFUSAL`] and reported later by
+/// [`drain_capture_records`]. With no env opt-in `ARMED` is empty and this
+/// returns before the first debug-register API.
+pub(crate) fn arm_capture_on_current_thread() {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let Some(armed) = ARMED.get() else {
+        return;
+    };
+    // SAFETY: a plain query of the calling thread.
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if tid == 0 || find_thread(tid).is_some() {
+        return;
+    }
+    let Some(index) = claim_thread(tid) else {
+        record_thread_refusal(crate::fatal_capture::DrRefusal::ThreadTableFull);
+        return;
+    };
+    // SAFETY: runs on the attach callback of the thread being armed.
+    match unsafe { debug_registers::arm(armed.site) } {
+        Ok(saved) => {
+            let state = &THREADS[index];
+            for (slot, value) in saved.dr.iter().enumerate() {
+                state.dr[slot].store(*value, Relaxed);
+            }
+            state.dr6.store(saved.dr6, Relaxed);
+            state.dr7.store(saved.dr7, Relaxed);
+            state.slot.store(saved.slot, Relaxed);
+            state.tid.store(tid, Relaxed);
+            state.state.store(THREAD_READY, Release);
+        }
+        Err(refusal) => {
+            release_thread(index);
+            record_thread_refusal(refusal);
+        }
+    }
+}
+
+/// Restores this thread's debug registers on its detach callback, so a thread
+/// that never hit the site does not end with a breakpoint armed.
+pub(crate) fn disarm_capture_on_current_thread() {
+    use std::sync::atomic::Ordering::Acquire;
+    // SAFETY: a plain query of the calling thread.
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let Some(index) = find_thread(tid) else {
+        return;
+    };
+    if THREADS[index].state.load(Acquire) != THREAD_READY {
+        return;
+    }
+    let saved = saved_debug_state(index);
+    // SAFETY: this is the thread the state was saved on.
+    unsafe { debug_registers::restore_current(&saved) };
+    release_thread(index);
+}
+
+/// Restores every recorded thread's debug registers at run teardown.
+///
+/// Best effort: the current thread is restored directly, another thread is
+/// suspended for the write and resumed. A thread that has already ended is
+/// just released. Called from the normal path only.
+pub(crate) fn disarm_capture_threads() {
+    use std::sync::atomic::Ordering::Acquire;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+        THREAD_SUSPEND_RESUME, THREAD_SET_CONTEXT,
+    };
+    // SAFETY: plain queries of the calling thread.
+    let me = unsafe { GetCurrentThreadId() };
+    for (index, state) in THREADS.iter().enumerate() {
+        if state.state.load(Acquire) != THREAD_READY {
+            continue;
+        }
+        let tid = state.tid.load(Acquire);
+        if tid == 0 {
+            continue;
+        }
+        let saved = saved_debug_state(index);
+        if tid == me {
+            // SAFETY: the current thread.
+            unsafe { debug_registers::restore_current(&saved) };
+            release_thread(index);
+            continue;
+        }
+        // SAFETY: a thread of this process; its handle is closed below.
+        unsafe {
+            let thread = OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                0,
+                tid,
+            );
+            if thread.is_null() {
+                release_thread(index);
+                continue;
+            }
+            if SuspendThread(thread) != u32::MAX {
+                debug_registers::restore(thread, &saved);
+                ResumeThread(thread);
+            }
+            CloseHandle(thread);
+        }
+        release_thread(index);
+    }
+}
+
+/// Emits the published capture records and any named refusal on the normal
+/// path. Never called from the exception handler.
+pub(crate) fn drain_capture_records() {
+    use std::sync::atomic::Ordering::AcqRel;
+    let Some(armed) = ARMED.get() else {
+        return;
+    };
+    let refusal = THREAD_REFUSAL.swap(0, AcqRel);
+    if let Some(refusal) = crate::fatal_capture::DrRefusal::from_code(refusal) {
+        tracing::warn!(
+            reason = refusal.name(),
+            "VICTORY_FATAL_PREDICATE_CAPTURE: this thread could not be armed; the capture is partial"
+        );
+    }
+    for index in 0..RING.capacity() {
+        let Some(record) = RING.read(index) else {
+            continue;
+        };
+        let bit = 1u64 << index;
+        if EMITTED.fetch_or(bit, AcqRel) & bit != 0 {
+            continue;
+        }
+        // Formatting and emission live here, after the hit, never in the
+        // handler that wrote the record.
+        let text = crate::fatal_capture::format_record(
+            &record,
+            &armed.decoded,
+            armed.image_base as u64,
+            armed.arm_tsc,
+        );
+        tracing::warn!(capture = %text, "title_fatal_predicate_taken");
+    }
+    let dropped = RING.dropped();
+    if dropped > 0 && !DROPS_REPORTED.swap(true, AcqRel) {
+        tracing::warn!(
+            dropped,
+            capacity = RING.capacity(),
+            "title_fatal_predicate_ring_exhausted"
+        );
+    }
+}
+
+/// Claims a free slot in the fixed per-thread table.
+fn claim_thread(tid: u32) -> Option<usize> {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    for (index, state) in THREADS.iter().enumerate() {
+        if state
+            .state
+            .compare_exchange(THREAD_FREE, THREAD_CLAIMING, AcqRel, Relaxed)
+            .is_ok()
+        {
+            state.tid.store(tid, Relaxed);
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The slot of a fully armed thread, if any.
+fn find_thread(tid: u32) -> Option<usize> {
+    use std::sync::atomic::Ordering::Acquire;
+    THREADS.iter().position(|state| {
+        state.state.load(Acquire) == THREAD_READY && state.tid.load(Acquire) == tid
+    })
+}
+
+fn release_thread(index: usize) {
+    use std::sync::atomic::Ordering::Release;
+    let state = &THREADS[index];
+    state.tid.store(0, Release);
+    state.state.store(THREAD_FREE, Release);
+}
+
+fn saved_debug_state(index: usize) -> debug_registers::Saved {
+    use std::sync::atomic::Ordering::Relaxed;
+    let state = &THREADS[index];
+    debug_registers::Saved {
+        dr: [
+            state.dr[0].load(Relaxed),
+            state.dr[1].load(Relaxed),
+            state.dr[2].load(Relaxed),
+            state.dr[3].load(Relaxed),
+        ],
+        dr6: state.dr6.load(Relaxed),
+        dr7: state.dr7.load(Relaxed),
+        slot: state.slot.load(Relaxed),
+    }
+}
+
+/// Records the first per-thread arm refusal without logging on the TLS
+/// callback path.
+fn record_thread_refusal(refusal: crate::fatal_capture::DrRefusal) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = THREAD_REFUSAL.compare_exchange(0, refusal.code(), Relaxed, Relaxed);
+}
+
+/// Captures the armed predicate once on the thread that executes it and
+/// preserves the title's control flow exactly.
+///
+/// A hardware execution breakpoint raises `EXCEPTION_SINGLE_STEP` before the
+/// instruction runs. The handler:
+///
+/// 1. confirms the exception is this thread's armed DR slot at the armed
+///    instruction pointer (and not the title's own breakpoint or a real
+///    single step);
+/// 2. reads the branch's operands and flags from the exception `CONTEXT` and
+///    publishes one fixed record into [`RING`] — no allocation, formatting,
+///    logging or syscall;
+/// 3. writes the thread's exact pre-arm DR state back into the `CONTEXT` it
+///    returns with `EXCEPTION_CONTINUE_EXECUTION`, so the breakpoint is gone
+///    before the instruction executes. No guest register, flag or code byte is
+///    changed, and the trap flag is never touched.
+///
+/// `None` for every other exception.
 ///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 unsafe fn fatal_predicate_exception(info: *mut EXCEPTION_POINTERS) -> Option<i32> {
-    use std::sync::atomic::Ordering::SeqCst;
-    let armed = FATAL_PREDICATE.get()?;    // SAFETY: the system passes valid exception pointers.
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let armed = ARMED.get()?;
+    // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-    let thread = unsafe {
-        windows_sys::Win32::System::Threading::GetCurrentThreadId()
-    };
-    if record.ExceptionCode == EXCEPTION_SINGLE_STEP {
-        if FATAL_PREDICATE_STEPPING.load(SeqCst) == thread {
-            FATAL_PREDICATE_STEPPING.store(0, SeqCst);
-            context.EFlags &= !0x100;
-            return Some(-1); // EXCEPTION_CONTINUE_EXECUTION
-        }
+    if record.ExceptionCode != EXCEPTION_SINGLE_STEP {
         return None;
     }
-    if record.ExceptionCode != EXCEPTION_BREAKPOINT
-        || record.ExceptionAddress as usize != armed.site
-    {
+    let ip = context.Rip as usize;
+    if ip != armed.site || record.ExceptionAddress as usize != armed.site {
         return None;
     }
-    // The site is restored at the first trap, so a second one is another
-    // thread racing the restore. Let it reach the normal crash report.
-    if FATAL_PREDICATE_CAPTURED.swap(true, SeqCst) {
+    // A #DB can also be a single step or the title's/debugger's own hardware
+    // breakpoint. Only one of our four DR slots firing counts.
+    let fired = context.Dr6 & 0b1111;
+    if fired == 0 {
+        return None;
+    }
+    let slot = fired.trailing_zeros() as u8;
+    // SAFETY: a plain query of the calling thread.
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let index = find_thread(tid)?;
+    let state = &THREADS[index];
+    if state.state.load(Acquire) != THREAD_READY || state.slot.load(Acquire) != slot {
         return None;
     }
     let mut registers = [0u64; 16];
@@ -581,64 +1038,32 @@ unsafe fn fatal_predicate_exception(info: *mut EXCEPTION_POINTERS) -> Option<i32
         // the faulting thread.
         *value = unsafe { context.Anonymous.FltSave.XmmRegisters[number].Low };
     }
-    let memory = [&armed.decoded.left, &armed.decoded.right]
-        .into_iter()
-        .find(|operand| {
-            operand.kind == crate::fatal_predicate::OperandKind::Memory && operand.rip_relative
-        })
-        .and_then(|operand| {
-            let at = armed.site.wrapping_add(armed.decoded.len).wrapping_add(operand.value as usize);
-            readable_u32(at).map(u64::from)
-        });
-    let values = crate::fatal_predicate::Values {
-        registers: &registers,
-        xmm: &xmm,
-        flags: context.EFlags,
-        memory,
-    };
-    let edge = crate::fatal_predicate::taken(&armed.decoded, &values);
-    let classification = crate::fatal_predicate::classify(&armed.decoded, &values);
-    let caller_rva = {
-        let stack = context.Rsp as usize;
-        // The branch is a leaf: the return address of its caller sits at
-        // [rsp]. The stack is this thread's own and mapped.
-        // SAFETY: reads eight bytes of the current thread's stack.
-        let return_address = unsafe { (stack as *const u64).read_unaligned() } as usize;
-        image_containing(return_address).map(|(base, _)| return_address - base)
-    };
-    let caller_rva = caller_rva
-        .map(|rva| format!("{rva:#x}"))
-        .unwrap_or_else(|| "unknown".to_owned());
-    let micros = armed.started.elapsed().as_micros() as u64;
-    tracing::warn!(
-        counter = "title_fatal_predicate_taken",
-        classification = classification.name(),
-        site_rva = format_args!("{:#x}", armed.rva),
-        caller_rva = %caller_rva,
-        edge = if edge { "taken" } else { "not-taken" },
-        tid = thread,
-        us = micros,
-        flags = format_args!("{:#x}", context.EFlags),
-        compare = armed.decoded.compare.name(),
-        left = %crate::fatal_predicate::operand_text(&armed.decoded.left, &values),
-        right = %crate::fatal_predicate::operand_text(&armed.decoded.right, &values),
-        bytes = %crate::fatal_predicate::hex(&armed.original[..armed.len.min(armed.original.len())]),
-        "title_fatal_predicate_taken"
-    );
-    // Put the original opcode back before the thread runs the branch.
-    if !crate::patch::patch_code(
-        MAIN_IMAGE.load(SeqCst) as u64,
+    // SAFETY: the time-stamp counter is a plain instruction.
+    let tsc = unsafe { std::arch::x86_64::_rdtsc() };
+    let _ = crate::fatal_capture::capture_into_ring(
+        &RING,
+        &armed.decoded,
         armed.rva,
-        &[0xcc],
-        &[armed.original[0]],
-    ) {
-        tracing::warn!(
-            "title_fatal_predicate_taken: the site could not be restored; leaving the title's control flow"
-        );
-        return None;
-    }
-    FATAL_PREDICATE_STEPPING.store(thread, SeqCst);
-    context.EFlags |= 0x100;
+        ip as u64,
+        context.EFlags,
+        &registers,
+        &xmm,
+        armed.memory,
+        tid,
+        tsc,
+    );
+    // Restore this thread's exact pre-arm DR state through the context the
+    // OS applies on EXCEPTION_CONTINUE_EXECUTION. This is the only way to
+    // clear the breakpoint without a system call inside the handler.
+    context.Dr0 = state.dr[0].load(Relaxed);
+    context.Dr1 = state.dr[1].load(Relaxed);
+    context.Dr2 = state.dr[2].load(Relaxed);
+    context.Dr3 = state.dr[3].load(Relaxed);
+    context.Dr6 = state.dr6.load(Relaxed);
+    context.Dr7 = state.dr7.load(Relaxed);
+    context.ContextFlags |= windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_DEBUG_REGISTERS_AMD64;
+    state.tid.store(0, Release);
+    state.state.store(THREAD_FREE, Release);
     Some(-1) // EXCEPTION_CONTINUE_EXECUTION
 }
 
@@ -1110,9 +1535,9 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-    // The opt-in fatal-predicate capture sees its own trap and single step
-    // before any other handling; off, it returns immediately for every
-    // exception.
+    // The opt-in fatal-predicate capture sees its own hardware-breakpoint
+    // exception before any other handling; off, it returns immediately for
+    // every exception.
     // SAFETY: the system passes valid exception pointers.
     if let Some(continue_here) = unsafe { fatal_predicate_exception(info) } {
         return continue_here;
@@ -1167,6 +1592,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // Emit any capture records before the crash report, on this normal path;
+    // the handler itself only wrote the fixed records.
+    drain_capture_records();
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }
