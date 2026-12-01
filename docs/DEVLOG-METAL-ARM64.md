@@ -5646,3 +5646,95 @@ one boot that took that path), then any fall-out from that path. Compute
 dispatches are the other standing gap: the guest reports 208,410 attempted and
 135,711 refused dispatches over a boot, and 1,856 graphics pipelines refused at
 translation with `stage-in-component-mismatch`.
+
+## Cycle 54: The three walls of Boot #168, and what they were made of
+
+Boot #168 (Cycle 53) entered the scene window with 142 refusals and three
+named walls: 86 indirect rect lists, 48 `descriptor address not 8-byte aligned`,
+and 2,067 pipelines refused before a handle existed, with 135,711 refused
+compute dispatches behind them. Cycle 54 attacked all three, then discovered a
+fourth wall that had been killing the host whenever the title actually crossed
+consent.
+
+**ADR-212 — a wide stage-in element is legal.** The largest pipeline family was
+not a count disagreement: the guest and the signature described the same
+attributes, and one index fetched *more* components than the shader read. On the
+console that is legal (the shader reads a prefix); only the reverse is not. The
+comparison now admits `guest >= signature` under its own published word,
+`stage-in-wide-match`, so the census cannot merge an acceptance into `match`,
+and 1,855 graphics plus 10 mesh refusals at translation become zero in the
+measured scene boot.
+
+**ADR-213 — a descriptor value is a console byte address.** Boots 161–166 had
+zero descriptor-address refusals under the old global `offset % 4` gate; the 48
+appeared only after Cycle 53 removed that gate, so the values were sub-4-byte
+typed-view byte offsets, not host alignment loss. The table now refuses only
+zero, stores the address byte-exactly, keeps range and provenance enforcement
+upstream, and logs one bounded line per non-8-aligned value. The hardware proof
+reads the exact bytes at residues 4, 2 and 1 and still refuses a zero and a
+past-the-end address.
+
+**ADR-214 — no dispatch is refused anonymously.** The dispatches behind those
+pipelines were a cascade: 202,822 attempted minus 70,492 encoded is exactly
+132,330, and 132,330 divided by 169 refused compute PSOs is 783 refusals per
+PSO. The refusal now carries a bounded per-reason census
+(`pso-refused`, `missing-pso`, `threadgroup-unset`, `zero-threadgroup`,
+`capacity`, `wire`), a refused compute PSO keeps a named fail-safe instead of a
+silently cleared stage, and a zero-group `Dispatch` is the counted no-op D3D12
+defines.
+
+**ADR-215 — key the root-argument plan, do not append to it.** 6,632 refusals of
+`a root-argument plan is already at its capacity` is about 26 fills of a
+256-entry plan, which only a duplicate bind stream produces. The plan is now
+keyed by identity with last-write-wins for views and tables and a widened union
+for constants. `MAX_ROOT_ARGUMENTS` stays 256; a full D3D12 signature exposes at
+most 64 identities, so the cap was never the defect.
+
+**ADR-216 — cross-half wave64 compute stays refused this cycle.** The 169
+refused compute shaders do reach lowering; 164 fail in halves (mask-as-data 66,
+one-wave LDS 60, cross-half reduction 18, first-lane 13, lane read 3). The
+architect consultation (ESC-20261201-061734) held that inserting barriers into
+divergent control flow can deadlock and a second-dispatch fallback is not
+generally correct for mutually dependent halves, and that an admitted-but-wrong
+pipeline silently corrupts culling, Hi-Z and lighting. They keep their own
+refusal words; general cross-half execution moves to a separately budgeted
+design.
+
+**ADR-217 — one bounded compile session.** Boot #169b crossed consent and the
+host died with `SIGSEGV` inside `MTLCompilerFSCache::getElementImpl` while
+creating mesh pipeline states; the same signature appears in four crash reports
+from the previous cycle, so it is a latent host defect. The registry gate had
+covered only the device create call (a 9-thread harness ran 291 library loads
+ungated). Every registry creation now takes one reentrant, bounded, counted
+compile session, a gate timeout is a named refusal, and every stage library is
+held across creation. Boot #170 then crossed consent and completed 2,581
+presenting frames with `compile_gate_sessions sessions=17895 nested=17895
+peak_active=1 violations=0 timeouts=0 libraries_outside_session=0
+functions_outside_session=0`.
+
+### Measured, boot by boot
+
+| boot | presents | host | refusals | note |
+|---|---:|---|---:|---|
+| #168 (Cycle 53) | 2,481 | 0 | 142 | indirect rect list 86, descriptor 48, table 6, mip 1 |
+| #169 | 6,854 | 0 | 0 | stayed on the consent page: no scene work |
+| #169b | 0 | **139** | — | Metal compiler SIGSEGV after consent |
+| #169c | 2,527 | 0 | 56 | consent crossed; indirect indexed 43, position 9, table 4 |
+| #170 | 2,581 | 0 | 77 | compile session installed; indexed 53, position 21, table 2 |
+| #171 | 2,422 | 0 | 51 | GPU-side expansion + streamed lists; ledger 49, table 2 |
+
+The three Cycle 54 target classes are closed on the scene path: indirect
+primitive rect lists `86 -> 0`, unaligned descriptor addresses `48 -> 0`,
+translation-refused graphics pipelines `1,855 -> 0`. Boot #171's composition
+targets real scene render targets (`rgba16float` 2560x1440, `r16float` 640x360,
+`rgba16float` 1280x720) for the first time, but the presented surface is still a
+single flat colour: the ledger refusal of 49 streamed continuations
+(`list 92 generation 104 was already executed`) and two undeclared descriptor
+tables keep the scene composite from landing. Compute dispatches remain
+dominated by the command-stream class (`capacity` 103,850 in #170) and the
+deferred wave halves.
+
+A guard form was also wrong in this cycle's task prompts: `timeout-guard <secs>
+-- <command>` makes `--` the child's `argv[0]`; the correct form is
+`timeout-guard <secs> <command>`. Three worker validations reported false
+failures until the orchestrator re-ran them.
