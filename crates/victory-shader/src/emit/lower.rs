@@ -316,8 +316,11 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// Phis whose incoming value has no DXIL form were read: redo with them
+    /// missing. Every such phi one pass can name is collected together, so a
+    /// program with many of them needs one more pass, not one per phi (a wide
+    /// cascade used to re-lower the whole program once per join).
+    Retry(Vec<(Value, Why)>),
     Fail(ShaderError),
 }
 
@@ -354,8 +357,31 @@ pub(crate) fn lower_pruned(
     loop {
         match Lower::new(parts, &bad, keep).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(missing)) => {
+                // A value that fails in this pass fails in every pass with a
+                // larger `bad` (a missing value is absorbing: every read of it
+                // is missing too), so the set of failing phis only grows. One
+                // pass may therefore name all of them, and the fixpoint is the
+                // same as adding them one at a time. A phi read on several
+                // edges is named once per edge; the batch collapses those.
+                let mut added = false;
+                let mut seen = HashSet::new();
+                for (v, why) in missing {
+                    if !seen.insert(v) {
+                        continue;
+                    }
+                    if bad.contains_key(&v) {
+                        // It was dropped in an earlier pass and still fails:
+                        // the passes do not settle.
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "a phi that does not settle",
+                        });
+                    }
+                    bad.insert(v, why);
+                    added = true;
+                }
+                if !added {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
@@ -463,6 +489,9 @@ struct Lower<'a> {
     mask_phis: Map<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
+    /// Joins whose incoming value has no DXIL form, collected so one redo can
+    /// drop them all (`Stop::Retry`).
+    retries: Vec<(Value, Why)>,
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
@@ -1311,6 +1340,7 @@ impl<'a> Lower<'a> {
             mask_phis: Map::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
+            retries: Vec::new(),
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -12885,7 +12915,9 @@ impl<'a> Lower<'a> {
                         self.s.m.undef(self.s.t.i32)
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        self.retries
+                            .push((phi.value, "an SCC joined with SGPR values"));
+                        self.s.m.i32(0)
                     }
                     // A lane mask joined with data at a join every lane
                     // enters along one edge: the register holds the mask's
@@ -12896,13 +12928,21 @@ impl<'a> Lower<'a> {
                         && (self.x.st.masks.contains_key(&arg) || self.x.st.highs.contains_key(&arg))
                         && self.uniform_join(b) =>
                     {
-                        self.mask_dword(arg).map_err(|w| Stop::Retry(phi.value, w))?
+                        match self.mask_dword(arg) {
+                            Ok(x) => x,
+                            Err(w) => {
+                                self.retries.push((phi.value, w));
+                                self.s.m.i32(0)
+                            }
+                        }
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        self.retries.push((phi.value, why));
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        self.retries.push((phi.value, "a join of mismatched values"));
+                        if bit { self.s.m.bool(false) } else { self.s.m.i32(0) }
                     }
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
@@ -12939,7 +12979,11 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
-        Ok(())
+        if self.retries.is_empty() {
+            Ok(())
+        } else {
+            Err(Stop::Retry(std::mem::take(&mut self.retries)))
+        }
     }
 }
 
