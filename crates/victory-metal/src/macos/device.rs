@@ -13926,6 +13926,28 @@ fn prepare_render_segment(    state: &mut DeviceState,
         }
         pass_sample_count = samples;
         if trace_target.is_none() {
+            // The identity half of a pass target: the guest attachment
+            // allocation, the swapchain surface id it aliases (if any) and the
+            // shape. Ordered before the first draw of the pass so the ordinal
+            // a draw prints names the same object this line describes.
+            if let Some(point) = trace::audit_point() {
+                let surface_id = state
+                    .surfaces
+                    .iter()
+                    .find(|(_, registered)| registered.as_raw() == base_texture)
+                    .map_or(0, |(id, _)| *id);
+                let rt = trace::audit_texture(base_texture as usize);
+                eprintln!(
+                    "frame_audit {point} kind=pass_target rt={rt} alloc={:#x} gen={} \
+                     surface_id={surface_id:#x} size={}x{} format={} view_format={}",
+                    color.allocation_id,
+                    color.generation,
+                    info.width,
+                    info.height,
+                    info.format.name(),
+                    color.view_format,
+                );
+            }
             trace_target = Some(crate::macos::trace::TraceTarget {
                 texture: base_texture as usize,
                 width: info.width,
@@ -17639,7 +17661,26 @@ impl DirectMetalTransport {
                     && let Some(surface) = state.surfaces.get(&present.surface_id)
                 {
                     let rt = trace::audit_texture(surface.as_raw() as usize);
-                    eprintln!("frame_audit {point} kind=present rt={rt}");
+                    // The identity half of the present: which guest surface id
+                    // the frame names, and which registered surface ids exist.
+                    // Ordinals are intra-frame texture tokens (never addresses).
+                    let mut registered: Vec<String> = state
+                        .surfaces
+                        .iter()
+                        .map(|(id, texture)| {
+                            format!(
+                                "{id:#x}:{}",
+                                trace::audit_texture(texture.as_raw() as usize)
+                            )
+                        })
+                        .collect();
+                    registered.sort();
+                    eprintln!(
+                        "frame_audit {point} kind=present rt={rt} surface_id={:#x} \
+                         registered=[{}]",
+                        present.surface_id,
+                        registered.join(",")
+                    );
                 }
             }
         }
