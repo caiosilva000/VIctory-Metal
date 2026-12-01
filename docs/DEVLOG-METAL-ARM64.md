@@ -5738,3 +5738,99 @@ A guard form was also wrong in this cycle's task prompts: `timeout-guard <secs>
 -- <command>` makes `--` the child's `argv[0]`; the correct form is
 `timeout-guard <secs> <command>`. Three worker validations reported false
 failures until the orchestrator re-ran them.
+
+## Cycle 55: what the scene target actually held, and the transition that still ends the boot
+
+Cycle 54 could not decide whether the flat presented surface meant "the
+composition dropped the image" or "the title rendered nothing", because the only
+pixels it sampled were the presentation drawable's. Cycle 55 added the
+measurement that distinguishes them.
+
+**ADR-218 — measure the pass target, not the drawable.** An opt-in,
+env-gated readback of every colour attachment a submission renders into now
+publishes numbers only: texel count, non-black texels, per-channel extremes and
+means, NaN/Inf counts, occupied luma buckets and a capped distinct-texel count
+(`VICTORY_METAL_SCENE_PROBE`; `VICTORY_METAL_FRAME_AUDIT` accepts a
+comma-separated frame list). The first boot with it settled the identity
+question: the scene pass' first colour attachment *is* the presented swapchain
+surface (`swapchain=true`, 3840x2160 `rgba8unorm`). There was never a separate
+composite to blame. The probe is bounded per submission and per process and
+never runs on the production path.
+
+**What the audit frames held.** On a 240 s boot the surface is exactly uniform
+`(32,32,44,255)` at frames 2100/2200/2300 and black at 2400, and the audited
+submission carries a compute dispatch plus five small draws (3-vertex fullscreen
+quads and 30-index quads): the loading page. Later, in a longer window, frame
+2400 holds a real scene: a compute dispatch, nineteen indexed draws of 312 to
+4,518 indices into the surface, then a fullscreen composite pass, and the
+drawable probe reads `non_black=4096/4096`, `unique_luma_buckets=7`,
+`distinct_sample_values=14`, `uniform_color=mixed`. The world does render and it
+does reach the presented surface (ADR-219).
+
+**ADR-220 — a stale plan resolves onto the only declared table.** Boot #173b's
+six remaining "descriptor table set names a table the bound pipeline does not
+declare" refusals came from two stale plan keys whose bound signature declares
+exactly one table. A set the ordinal/index ladder cannot place is now rerouted
+onto that only declaration under its own census word
+(`fallback-unique-table`); two declarations, or one that cannot carry the wire
+kind, keep the named refusal. The seventh refusal, a 16-byte-texel to 8-byte
+block copy, is not a legal one-texel-per-block family and stays refused with a
+reason that names both storage shapes.
+
+**ADR-221 — an over-budget mesh is re-linked before it is uploaded.** The
+remaining mesh refusal was a 38,400-byte program against Metal's 32,768-byte
+mesh budget. An over-budget program is now linked against its pixel consumer
+before translation, so rows the fragment stage provably never reads are pruned:
+38,400 B packs to 32,256 B when 30 of 36 rows are read, and the linked pair drew
+256 exact pixels on Apple M4 Max. A payload that still cannot fit is refused
+with the link step's existing named reason; nothing is truncated.
+
+**ADR-222 — cross-half wave64 has an exact staging budget.** The five published
+refusal families (lane mask as data, one-wave LDS, cross-half reduction,
+first-lane read, cross-half lane read) keep their words wherever no group
+barrier can be placed. Where one can, a console wave is two 32-lane host waves
+of the group, a crossing value goes through one named threadgroup array between
+two group barriers, and the budget is exact:
+`4 * (LDS dwords + 2 * ceil(threads / 64)) <= 32768`. A lane-tagged compute
+group returned `[l, l^32, 2016]` for every lane 0..63 on Apple M4 Max. The
+exchange also stopped reading an unwritten staging slot when the group is not a
+multiple of 64.
+
+**ADR-223 — a connection is a session; a transport failure is terminal.** A
+world-load boot once died when one submission exceeded the client's 10 s
+timeout: the reconnect kept the old sequence, the host answered "expected 1, got
+11838", every later send failed and the title wrote through a null object. The
+client now numbers frames per session from 1, re-opens a real session on
+reconnect (clearing per-session state, re-registering the fence page and
+replaying allocation, texture, sampler and surface payloads before the first
+submission), keeps a frame already in the session so a genuine duplicate is
+still refused, and turns a transport failure into one bounded retry and one
+named terminal state counted once.
+
+**Measured, Cycle 54 -> Cycle 55 (identical binaries `c203ad6f` guest /
+`3c492ff2` host in #177 and #178)**
+
+| boot | presents | host exit | refused submissions | watchdog | D3DMetal |
+|---|---:|---:|---:|---|---:|
+| #172 (Cycle 54) | 2,495 | 0 | 1 | no | 0 |
+| #173b (Cycle 54) | 2,501 | 0 | 7 | no | 0 |
+| #177 (Cycle 55) | 2,498 | 0 | **0** | yes (at the world transition) | 0 |
+| #178 (Cycle 55) | 2,427 | 0 | **0** | yes (at the world transition) | 0 |
+
+- guest pipeline census: `graphics/host-cannot-register` `32 -> 19/18`,
+  `mesh/host-translation` `10 -> 1/1`, `compute/translation` `163 -> 135/133`
+- host refusals `1-7 -> 0`; refused compute dispatches `5,613` of 202,822
+  attempted -> **0** of 3,233 attempted (`0%`, on the smaller world-load
+  workload these boots reach); stale descriptor-table refusals `1 -> 0`;
+  ABI refusals `0`; texture registration refusals `0`
+- window pacing `p50/p95/p99 = 33.336 / 34.827 / 64.913 ms` (#177) and
+  `33.333 / 35.015 / 72.889 ms` (#178): a 30 Hz frame budget with tail frames
+  past 60 Hz's 16.7 ms
+- host submission `p50/p95/p99 = 0.008 / 4.636 / 5.115 ms` (#177)
+
+**Still open.** Both verification boots reach the world transition and then the
+guest takes `0xc0000005` writing to address 0 at `victory-image+0x23cf683`, with
+zero host refusals and zero transport errors, immediately after a pipeline
+registration burst. The remaining pipeline families are the vertex-only
+depth-only graphics stage set, whose registration needs host work the cycle did
+not land, and the cross-half family table that no safe barrier block covers.
