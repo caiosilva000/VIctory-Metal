@@ -4535,6 +4535,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 // `host_wave32`; this fixture is a plain 64-lane-wave host.
                 host_wave32: false,
                 narrow_waves: false,
+                wave64_two_slot: false,
                 bvh_no_hit: false,
             },
         )
