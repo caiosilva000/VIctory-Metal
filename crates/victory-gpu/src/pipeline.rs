@@ -2145,6 +2145,11 @@ mod prewarm_queue {
             }
         }
 
+        /// Jobs waiting for a worker.
+        pub(super) fn len(&self) -> usize {
+            self.jobs.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
         /// The next job if one is queued, without waiting.
         #[cfg(test)]
         pub(super) fn try_pop(&self) -> Option<J> {
@@ -2164,8 +2169,11 @@ mod prewarm_queue {
 
 /// Queue owned PSO inputs so COM release can proceed independently. First
 /// bind can claim queued work directly or join an in-flight registration.
+///
+/// Returns whether the job was queued (`false` when the bound was reached and
+/// first bind will translate it itself).
 #[cfg(windows)]
-fn prewarm_native(pipeline: &Pipeline) {
+fn prewarm_native(pipeline: &Pipeline) -> bool {
     use std::sync::{Mutex, OnceLock};
     type Job = (Arc<Mutex<Registration>>, Arc<make::Pending>, Vec<Arc<Shader>>);
     static QUEUE: OnceLock<Arc<prewarm_queue::PrewarmQueue<Job>>> = OnceLock::new();
@@ -2208,16 +2216,35 @@ fn prewarm_native(pipeline: &Pipeline) {
     });
     // A full queue preserves creation latency. First bind handles overflow.
     let heavy = prewarm_queue::is_heavy(&pipeline.shaders);
-    if queue.push(
+    let queued = queue.push(
         heavy,
         (
             Arc::clone(&pipeline.native),
             Arc::clone(&pipeline.host),
             pipeline.shaders.clone(),
         ),
-    ) {
+    );
+    if queued {
         crate::prewarm::note_queued();
+    } else {
+        crate::prewarm::note_overflow();
     }
+    if heavy {
+        // Cycle 59: one line per heavy creation, so a boot can say whether a
+        // slow first bind's container was created long before it (and sat in
+        // the queue) or just before it (nothing could start it earlier).
+        for shader in pipeline.shaders.iter().filter(|s| s.size >= prewarm_queue::HEAVY_BYTES) {
+            tracing::info!(
+                stage = shader.stage,
+                size = shader.size,
+                hash = %shader.hash,
+                queued,
+                backlog = queue.len(),
+                "heavy pipeline created"
+            );
+        }
+    }
+    queued
 }
 
 /// A heavy container is translated before lighter ones queued after it, so a
@@ -2274,7 +2301,7 @@ fn hand_out(
     });
     #[cfg(windows)]
     if crate::native_metal::client::live_pipeline_session().is_some() {
-        prewarm_native(&pipeline);
+        let _ = prewarm_native(&pipeline);
     }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

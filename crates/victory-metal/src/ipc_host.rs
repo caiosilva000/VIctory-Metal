@@ -4694,7 +4694,12 @@ impl<E: BatchExecutor> IpcHost<E> {
             .compiler_pool
             .get_or_insert_with(shared_compiler_pool)
             .clone();
-        let _translate =
+        // Cycle 59: the scope covers the per-stage translations only. Before,
+        // the guard lived to the end of this function, so `translate` also
+        // counted the ABI build, shard wait, state lock, library, function and
+        // PSO creation; the boot reported 33.8 s of `translate` with 5.2 s of
+        // translation inside it.
+        let translate_scope =
             crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Translate);
         let results: Vec<Result<crate::compiler_pool::CompiledShader, PoolError>> =
             std::thread::scope(|scope| {
@@ -4716,6 +4721,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                     .map(|handle| handle.join().unwrap_or(Err(PoolError::Closed)))
                     .collect()
             });
+        drop(translate_scope);
         let cache_hits = results.iter().filter(|result| {
             result.as_ref().is_ok_and(|shader| matches!(
                 shader.translation, crate::compiler_pool::TranslationPath::Cache
@@ -4998,6 +5004,8 @@ impl<E: BatchExecutor> IpcHost<E> {
         // the ABI moves into registration, so the census and the indexed-draw
         // probe can name what the pipeline declared without a second parse.
         let declared = declared_root_counts(&abi);
+        let register_scope =
+            crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Register);
         let outcome = match request.kind {
             PIPELINE_KIND_COMPUTE => self
                 .executor
@@ -5013,6 +5021,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                 return self.reject_host_translation("unknown pipeline kind");
             }
         };
+        drop(register_scope);
         if let Err(error) = outcome {
             self.release_content_pipeline_handle(handle);
             let reason = format!(

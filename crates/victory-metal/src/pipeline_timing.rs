@@ -52,9 +52,13 @@ pub enum Bucket {
     CompileWait,
     /// Writing the kind 129 reply.
     Reply,
+    /// Cycle 59: the executor registration of one translated pipeline (shard
+    /// wait, state lock, library, function and PSO creation together), so the
+    /// tail of a request is measured instead of folded into `translate`.
+    Register,
 }
 
-const BUCKETS: usize = 15;
+const BUCKETS: usize = 16;
 
 /// Number of buckets in a per-request breakdown (`[u64; BUCKET_COUNT]`).
 pub const BUCKET_COUNT: usize = BUCKETS;
@@ -80,6 +84,7 @@ const NAMES: [&str; BUCKETS] = [
     "pso",
     "compile_wait",
     "reply",
+    "register",
 ];
 
 static TOTAL_US: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
@@ -277,5 +282,17 @@ mod tests {
             line.contains("dominant=shard_wait"),
             "the dominant term must be named, not assumed to be pso: {line}"
         );
+    }
+
+    #[test]
+    fn registration_has_its_own_bucket_after_reply() {
+        // Cycle 59: `register` is appended, so every earlier index (and the
+        // log line's field order) is unchanged.
+        assert_eq!(BUCKET_COUNT, 16);
+        assert_eq!(bucket_name(index(Bucket::Reply)), "reply");
+        assert_eq!(bucket_name(index(Bucket::Register)), "register");
+        assert_eq!(index(Bucket::Register), BUCKET_COUNT - 1);
+        record(Bucket::Register, Duration::from_micros(250));
+        assert!(report().contains("; register="), "{}", report());
     }
 }

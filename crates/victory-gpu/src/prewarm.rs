@@ -29,6 +29,7 @@ static LAZY_OWNED: AtomicU64 = AtomicU64::new(0);
 static LAZY_WAITED: AtomicU64 = AtomicU64::new(0);
 static LAZY_OWNED_US: AtomicU64 = AtomicU64::new(0);
 static FRAME_LAZY_MAX: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
 fn add(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
@@ -42,6 +43,12 @@ fn add_us(counter: &AtomicU64, elapsed: Duration) {
 /// A pipeline was handed to the prewarm queue.
 pub fn note_queued() {
     add(&QUEUED);
+}
+
+/// A pipeline was not queued because the queue was at its bound; its first
+/// bind translates it (Cycle 59).
+pub fn note_overflow() {
+    add(&OVERFLOW);
 }
 
 /// A prewarm worker took the job off the queue.
@@ -91,7 +98,7 @@ pub fn note_frame_lazy(count: u64) {
 /// The session totals as `key=value` fields for the frame telemetry line.
 pub fn fields() -> String {
     format!(
-        "prewarm_queued={} prewarm_started={} prewarm_completed={} prewarm_allowance_used={} prewarm_paused={} prewarm_paused_ms={} prewarm_pause_max_ms={} lazy_first_binds={} lazy_waited={} lazy_first_bind_ms={} lazy_frame_max={}",
+        "prewarm_queued={} prewarm_started={} prewarm_completed={} prewarm_allowance_used={} prewarm_paused={} prewarm_paused_ms={} prewarm_pause_max_ms={} lazy_first_binds={} lazy_waited={} lazy_first_bind_ms={} lazy_frame_max={} prewarm_overflow={}",
         QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         COMPLETED.load(Ordering::Relaxed),
@@ -103,6 +110,7 @@ pub fn fields() -> String {
         LAZY_WAITED.load(Ordering::Relaxed),
         LAZY_OWNED_US.load(Ordering::Relaxed) / 1_000,
         FRAME_LAZY_MAX.load(Ordering::Relaxed),
+        OVERFLOW.load(Ordering::Relaxed),
     )
 }
 
@@ -129,5 +137,16 @@ mod tests {
         note_allowance_used();
         assert_eq!(ALLOWANCE_USED.load(Ordering::Relaxed), used + 1);
         assert!(fields().contains("prewarm_allowance_used="));
+    }
+
+    #[test]
+    fn counts_overflow_as_the_last_field() {
+        let before = OVERFLOW.load(Ordering::Relaxed);
+        note_overflow();
+        assert_eq!(OVERFLOW.load(Ordering::Relaxed), before + 1);
+        let line = fields();
+        // Appended last so earlier field parsers keep their positions.
+        let last = line.split(' ').next_back().expect("a field");
+        assert!(last.starts_with("prewarm_overflow="), "{line}");
     }
 }
