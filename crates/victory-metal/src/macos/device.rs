@@ -408,7 +408,7 @@ fn pipeline_thread_limit(pso: &ObjcObject) -> u64 {
 /// `setVertexBuffer:offset:attributeStride:atIndex:` and the stride is only
 /// known at the draw that set it. A legacy path that carries no wire stride
 /// leaves it `0` and binds with `setVertexBuffer:offset:atIndex:`.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct BoundVertex {
     /// Live `MTLBuffer`.
     buffer: objc::Id,
@@ -2573,6 +2573,139 @@ impl DirectMetalTransport {
         Ok(raw)
     }
 
+    /// Cycle 54C: one expansion kernel's pipeline, compiled once per device.
+    ///
+    /// The five kernels share one MSL source, so the library is compiled on the
+    /// first request and every later kernel resolves its entry point from that
+    /// same library. The returned id is owned by the cache for the process's
+    /// lifetime, so a prepared op and the pre-pass may hold the raw pointer.
+    fn rect_list_expand_pipeline(
+        &self,
+        kernel: indirect::RectListExpandKernel,
+    ) -> Result<objc::Id, MetalError> {
+        let mut cache = self.rect_list_indirect.lock().map_err(|_| {
+            MetalError::InternalError("Metal state mutex poisoned".to_string())
+        })?;
+        let index = kernel.index();
+        if let Some(pipeline) = cache.expand_pipelines[index].as_ref() {
+            return Ok(pipeline.as_raw());
+        }
+        let _pool = AutoreleasePool::new();
+        if cache.expand_library.is_none() {
+            let source = objc::nsstring(indirect::RECT_LIST_EXPAND_MSL).ok_or(
+                MetalError::InvalidArg("expansion MSL source string allocation failed"),
+            )?;
+            let mut ns_err = objc::empty_id();
+            // SAFETY: `device` is a live `MTLDevice`, `source` is an immutable
+            // `NSString`, `options` is nil and `ns_err` receives an `NSError *`.
+            let lib_raw = unsafe {
+                objc::msg_send_id_3_err(
+                    self.device.as_raw(),
+                    objc::sel(c"newLibraryWithSource:options:error:"),
+                    source.as_raw(),
+                    objc::empty_id(),
+                    &mut ns_err,
+                )
+            };
+            let library = ObjcObject::from_retained(lib_raw).ok_or_else(|| {
+                // SAFETY: Metal populated `ns_err` when compilation failed.
+                let message = unsafe { objc::nserror_message(ns_err) };
+                MetalError::CompileFailed(format!("rect-list expansion MSL: {message}"))
+            })?;
+            cache.expand_library = Some(library);
+            cache.expand_compiles += 1;
+        }
+        let library = cache
+            .expand_library
+            .as_ref()
+            .expect("the expansion library was just built");
+        let entry = objc::nsstring(kernel.entry()).ok_or(MetalError::InvalidArg(
+            "expansion entry name allocation failed",
+        ))?;
+        // SAFETY: `library` is a live `MTLLibrary` and `entry` an `NSString`.
+        let function_raw = unsafe {
+            objc::msg_send_id_1(
+                library.as_raw(),
+                objc::sel(c"newFunctionWithName:"),
+                entry.as_raw(),
+            )
+        };
+        let function = ObjcObject::from_retained(function_raw).ok_or_else(|| {
+            MetalError::NotFound(format!(
+                "rect-list expansion entry `{}` is not in the compiled library",
+                kernel.entry()
+            ))
+        })?;
+        let mut ns_err = objc::empty_id();
+        // SAFETY: `device` and `function` are live Metal objects and `ns_err`
+        // receives an autoreleased `NSError *`.
+        let pso_raw = unsafe {
+            objc::msg_send_id_err(
+                self.device.as_raw(),
+                objc::sel(c"newComputePipelineStateWithFunction:error:"),
+                function.as_raw(),
+                &mut ns_err,
+            )
+        };
+        let pipeline = ObjcObject::from_retained(pso_raw).ok_or_else(|| {
+            // SAFETY: Metal populated `ns_err` when pipeline creation failed.
+            let message = unsafe { objc::nserror_message(ns_err) };
+            MetalError::CompileFailed(format!(
+                "rect-list expansion pipeline `{}`: {message}",
+                kernel.entry()
+            ))
+        })?;
+        let raw = pipeline.as_raw();
+        cache.expand_pipelines[index] = Some(pipeline);
+        Ok(raw)
+    }
+
+    /// Cycle 54C: the position-stream id sequence, uploaded once.
+    ///
+    /// Six ids per rectangle (`4r+0, 4r+1, 4r+2, 4r+0, 4r+2, 4r+3`) close the
+    /// copied quad the way the direct CPU expansion does. The ids start at zero
+    /// and each record's own region of the copied vertices is named by its
+    /// rewritten `baseVertex`, so one buffer serves every draw.
+    fn rect_list_position_index_buffer(&self) -> Result<objc::Id, MetalError> {
+        let mut cache = self.rect_list_indirect.lock().map_err(|_| {
+            MetalError::InternalError("Metal state mutex poisoned".to_string())
+        })?;
+        if let Some(buffer) = cache.position_index_buffer.as_ref() {
+            return Ok(buffer.as_raw());
+        }
+        let ids = indirect::rect_list_position_index_ids();
+        // SAFETY: `device` is a live `MTLDevice`; storage mode 0 is shared and
+        // the length is nonzero, so the returned object is retained (+1).
+        let raw = unsafe {
+            objc::msg_send_new_buffer(
+                self.device.as_raw(),
+                ids.len(),
+                MTL_RESOURCE_STORAGE_MODE_SHARED,
+            )
+        };
+        let buffer = ObjcObject::from_retained(raw).ok_or_else(|| {
+            MetalError::InternalError(
+                "rect-list position id buffer allocation returned null".to_string(),
+            )
+        })?;
+        // SAFETY: `buffer` is a live shared-storage `MTLBuffer` with exactly
+        // `ids.len()` bytes and the copy is that length.
+        unsafe {
+            let contents = objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents"));
+            if contents.is_null() {
+                return Err(MetalError::InternalError(
+                    "rect-list position id buffer has no CPU-visible contents".to_string(),
+                ));
+            }
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), contents.cast::<u8>(), ids.len());
+        }
+        let raw = buffer.as_raw();
+        cache.position_index_bytes = ids.len();
+        cache.position_index_buffer = Some(buffer);
+        cache.index_buffer_builds += 1;
+        Ok(raw)
+    }
+
     /// ADR-210: rewrites every indirect rect-list record this pass draws.
     ///
     /// Runs on the submission's command buffer **before** the render encoder
@@ -2587,12 +2720,16 @@ impl DirectMetalTransport {
         pending: &mut Vec<PendingRectListRewrite>,
     ) -> Result<(), MetalError> {
         if !ops.iter().any(|op| {
-            matches!(op, PreparedRenderOp::DrawRectListIndirect { .. })
+            matches!(
+                op,
+                PreparedRenderOp::DrawRectListIndirect { .. }
+                    | PreparedRenderOp::DrawRectListIndirectPosition { .. }
+                    | PreparedRenderOp::DrawRectListIndirectIndexed { .. }
+                    | PreparedRenderOp::DrawRectList { .. }
+            )
         }) {
             return Ok(());
         }
-        let pipeline = self.rect_list_rewrite_pipeline()?;
-        let index_buffer = self.rect_list_index_buffer()?;
         // SAFETY: `cb` is a live uncommitted command buffer.
         let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
         if enc.is_null() {
@@ -2606,45 +2743,268 @@ impl DirectMetalTransport {
         }
         let mut failure: Option<MetalError> = None;
         for op in ops.iter_mut() {
-            let PreparedRenderOp::DrawRectListIndirect {
-                input,
-                records,
-                rewrite,
-                ..
-            } = op
-            else {
-                continue;
-            };
-            match self.rewrite_rect_list_records(enc, pipeline, index_buffer, input, *records) {
-                Ok((output, status)) => {
-                    let words = *records as usize;
-                    // The submission keeps its own reference to both buffers:
-                    // the op is dropped when this pass ends, but the command
-                    // buffer's pre-pass output has to outlive the GPU read.
-                    match (
-                        retain_object(output.as_raw()),
-                        retain_object(status.as_raw()),
-                    ) {
-                        (Some(output_keep), Some(status_keep)) => {
-                            pending.push(PendingRectListRewrite {
-                                status: status_keep,
-                                output: output_keep,
-                                words,
-                            });
-                            *rewrite = Some(RectListRewriteTarget { output, status });
-                        }
-                        _ => {
-                            failure = Some(MetalError::InternalError(
-                                "rect-list pre-pass buffer retain returned null".to_string(),
-                            ));
-                            break;
+            let outcome: Result<(), MetalError> = match op {
+                PreparedRenderOp::DrawRectListIndirect {
+                    input,
+                    records,
+                    index_buffer,
+                    rewrite,
+                    ..
+                } => match self.rect_list_rewrite_pipeline() {
+                    Ok(pipeline) => {
+                        match self.rewrite_rect_list_records(
+                            enc, pipeline, *index_buffer, input, *records,
+                        ) {
+                            Ok((output, status)) => {
+                                let words = *records as usize;
+                                // The submission keeps its own reference to both
+                                // buffers: the op is dropped when this pass ends,
+                                // but the pre-pass output has to outlive the GPU
+                                // read.
+                                match (
+                                    retain_object(output.as_raw()),
+                                    retain_object(status.as_raw()),
+                                ) {
+                                    (Some(output_keep), Some(status_keep)) => {
+                                        pending.push(PendingRectListRewrite {
+                                            status: status_keep,
+                                            output: output_keep,
+                                            words,
+                                            keep: Vec::new(),
+                                        });
+                                        *rewrite = Some(RectListRewriteTarget { output, status });
+                                        Ok(())
+                                    }
+                                    _ => Err(MetalError::InternalError(
+                                        "rect-list pre-pass buffer retain returned null"
+                                            .to_string(),
+                                    )),
+                                }
+                            }
+                            Err(error) => Err(error),
                         }
                     }
+                    Err(error) => Err(error),
+                },
+                PreparedRenderOp::DrawRectListIndirectPosition {
+                    input,
+                    records,
+                    position,
+                    capacity,
+                    expand,
+                    ..
+                } => {
+                    let stride = position.binding.stride;
+                    match self.rect_list_position_index_buffer() {
+                        Ok(ids) => {
+                            let planned = self.plan_rect_list_expand(
+                                enc,
+                                RectListExpandShape::Position,
+                                input,
+                                *records,
+                                *capacity,
+                                stride,
+                                0,
+                                Some(indirect::RectListBinding {
+                                    buffer: position.binding.buffer,
+                                    offset: position.binding.offset,
+                                }),
+                                position.length,
+                                None,
+                                0,
+                                ids,
+                            );
+                            match planned {
+                                Ok(mut target) => {
+                                    target.slot = position.binding.slot;
+                                    match self.keep_rect_list_expand(&target, *records) {
+                                        Some(kept) => {
+                                            pending.push(kept);
+                                            *expand = Some(target);
+                                            Ok(())
+                                        }
+                                        None => Err(MetalError::InternalError(
+                                            "rect-list expansion retain returned null".to_string(),
+                                        )),
+                                    }
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
+                PreparedRenderOp::DrawRectListIndirectIndexed {
+                    input,
+                    records,
+                    index_buffer: guest_indices,
+                    index_offset,
+                    index_type,
+                    index_length,
+                    position,
+                    capacity,
+                    expand,
+                    ..
+                } => {
+                    let indices = indirect::RectListBinding {
+                        buffer: *guest_indices,
+                        offset: *index_offset,
+                    };
+                    let width = index_stride(*index_type);
+                    let bound = position.as_ref().copied();
+                    let shape = if bound.is_some() {
+                        RectListExpandShape::IndexedPosition
+                    } else {
+                        RectListExpandShape::IndexedIds
+                    };
+                    let ids = if bound.is_some() {
+                        self.rect_list_position_index_buffer()
+                    } else {
+                        self.rect_list_index_buffer()
+                    };
+                    match ids {
+                        Ok(ids) => {
+                            let planned = self.plan_rect_list_expand(
+                                enc,
+                                shape,
+                                input,
+                                *records,
+                                *capacity,
+                                bound.map_or(0, |position| position.binding.stride),
+                                u32::try_from(width).unwrap_or(0),
+                                bound.map(|position| indirect::RectListBinding {
+                                    buffer: position.binding.buffer,
+                                    offset: position.binding.offset,
+                                }),
+                                bound.map_or(0, |position| position.length),
+                                Some(indices),
+                                *index_length,
+                                ids,
+                            );
+                            match planned {
+                                Ok(mut target) => {
+                                    target.slot = bound.map_or(0, |position| position.binding.slot);
+                                    match self.keep_rect_list_expand(&target, *records) {
+                                        Some(kept) => {
+                                            pending.push(kept);
+                                            *expand = Some(target);
+                                            Ok(())
+                                        }
+                                        None => Err(MetalError::InternalError(
+                                            "rect-list expansion retain returned null".to_string(),
+                                        )),
+                                    }
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
+                PreparedRenderOp::DrawRectList {
+                    vertex_buffer,
+                    offset,
+                    stride,
+                    slot,
+                    vertex_start,
+                    vertex_count,
+                    length,
+                    expand,
+                    ..
+                } => {
+                    // A direct rect list inside an indirect pass: the counts are
+                    // host-known, so the host writes the record and the GPU
+                    // copies the vertices exactly as it does for a GPU-written
+                    // one. A shape the direct path would refuse keeps its own
+                    // name and draws nothing.
+                    let stride_bytes = usize::try_from(*stride).unwrap_or(0);
+                    if *stride < indirect::MIN_RECT_LIST_POSITION_STRIDE {
+                        *expand = RectListExpansion::Refused(rect_list_census::REFUSAL_RECT_STRIDE);
+                        continue;
+                    }
+                    if *vertex_count < 3 || !(*vertex_count).is_multiple_of(3) {
+                        *expand = RectListExpansion::Refused(
+                            rect_list_census::REFUSAL_RECT_VERTEX_COUNT,
+                        );
+                        continue;
+                    }
+                    if !(*vertex_start).is_multiple_of(3) {
+                        *expand =
+                            RectListExpansion::Refused(rect_list_census::REFUSAL_START_VERTEX);
+                        continue;
+                    }
+                    let capacity = indirect::rect_list_expand_capacity(stride_bytes);
+                    let Ok(capacity) = u32::try_from(capacity) else {
+                        *expand =
+                            RectListExpansion::Refused(rect_list_census::REFUSAL_RECT_CAPACITY);
+                        continue;
+                    };
+                    if capacity == 0 {
+                        *expand =
+                            RectListExpansion::Refused(rect_list_census::REFUSAL_RECT_CAPACITY);
+                        continue;
+                    }
+                    match self.rect_list_direct_record(*vertex_count, 1, *vertex_start, 0) {
+                        Ok(record) => {
+                            let input = indirect::IndirectArguments {
+                                argument_buffer: record.as_raw(),
+                                argument_offset: 0,
+                                max_count: 1,
+                                count: None,
+                            };
+                            match self.rect_list_position_index_buffer() {
+                                Ok(ids) => {
+                                    let planned = self.plan_rect_list_expand(
+                                        enc,
+                                        RectListExpandShape::Position,
+                                        &input,
+                                        1,
+                                        capacity,
+                                        *stride,
+                                        0,
+                                        Some(indirect::RectListBinding {
+                                            buffer: *vertex_buffer,
+                                            offset: *offset,
+                                        }),
+                                        *length,
+                                        None,
+                                        0,
+                                        ids,
+                                    );
+                                    match planned {
+                                        Ok(mut target) => {
+                                            target.slot = *slot;
+                                            let kept = self.keep_rect_list_expand(&target, 1);
+                                            // The record itself must outlive the
+                                            // dispatch that reads it.
+                                            let held = retain_object(record.as_raw());
+                                            match (kept, held) {
+                                                (Some(mut kept), Some(held)) => {
+                                                    kept.keep.push(held);
+                                                    pending.push(kept);
+                                                    *expand = RectListExpansion::Gpu(target);
+                                                    Ok(())
+                                                }
+                                                _ => Err(MetalError::InternalError(
+                                                    "rect-list expansion retain returned null"
+                                                        .to_string(),
+                                                )),
+                                            }
+                                        }
+                                        Err(error) => Err(error),
+                                    }
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => continue,
+            };
+            if let Err(error) = outcome {
+                failure = Some(error);
+                break;
             }
         }
         // SAFETY: `enc` is a live compute encoder awaiting its end.
@@ -2708,6 +3068,221 @@ impl DirectMetalTransport {
             status.as_raw(),
         )?;
         Ok((output, status))
+    }
+
+    /// Cycle 54C: allocates and dispatches one rect-list expansion.
+    ///
+    /// Two dispatches share one `MTLComputeCommandEncoder`: the status kernel
+    /// writes the rewritten records and one outcome word per record, and the
+    /// vertices kernel copies the guest's three vertices plus the synthesized
+    /// fourth into the record's own region. Both recompute the rectangle
+    /// layout from the same GPU-resident records, so neither depends on the
+    /// other's completion, and both are complete before the render encoder
+    /// opens.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_rect_list_expand(
+        &self,
+        enc: objc::Id,
+        shape: RectListExpandShape,
+        input: &indirect::IndirectArguments,
+        records: u32,
+        capacity: u32,
+        stride: u32,
+        index_width: u32,
+        source: Option<indirect::RectListBinding>,
+        source_length: u64,
+        indices: Option<indirect::RectListBinding>,
+        index_length: u64,
+        ids: objc::Id,
+    ) -> Result<RectListExpandTarget, MetalError> {
+        if records == 0 {
+            return Err(MetalError::InvalidArg(
+                "indirect rect-list expansion has no records",
+            ));
+        }
+        let out_len = (records as usize)
+            .checked_mul(indirect::DRAW_INDEXED_ARGUMENT_STRIDE as usize)
+            .ok_or(MetalError::InvalidArg(
+                "indirect rect-list output range overflows usize",
+            ))?;
+        let status_len = (records as usize)
+            .checked_mul(4)
+            .ok_or(MetalError::InvalidArg(
+                "indirect rect-list status range overflows usize",
+            ))?;
+        // SAFETY: `device` is a live `MTLDevice` and both lengths are nonzero.
+        let output = unsafe {
+            objc::msg_send_new_buffer(
+                self.device.as_raw(),
+                out_len,
+                MTL_RESOURCE_STORAGE_MODE_PRIVATE,
+            )
+        };
+        let output = ObjcObject::from_retained(output).ok_or_else(|| {
+            MetalError::InternalError("rect-list expansion output is null".to_string())
+        })?;
+        // SAFETY: same device, nonzero length, shared storage so the host can
+        // count the outcome words once the command buffer completes.
+        let status = unsafe {
+            objc::msg_send_new_buffer(
+                self.device.as_raw(),
+                status_len,
+                MTL_RESOURCE_STORAGE_MODE_SHARED,
+            )
+        };
+        let status = ObjcObject::from_retained(status).ok_or_else(|| {
+            MetalError::InternalError("rect-list expansion status is null".to_string())
+        })?;
+        let expanded = if shape.copies_vertices() {
+            let stride_bytes = usize::try_from(stride).map_err(|_| {
+                MetalError::InvalidArg("rect-list vertex stride exceeds the host usize")
+            })?;
+            let bytes = (capacity as usize)
+                .checked_mul(4)
+                .and_then(|vertices| vertices.checked_mul(stride_bytes))
+                .filter(|bytes| *bytes != 0)
+                .ok_or(MetalError::InvalidArg(
+                    "rect-list expansion capacity cannot hold one rectangle",
+                ))?;
+            // SAFETY: `device` is a live `MTLDevice`; the length is nonzero.
+            let raw = unsafe {
+                objc::msg_send_new_buffer(
+                    self.device.as_raw(),
+                    bytes,
+                    MTL_RESOURCE_STORAGE_MODE_PRIVATE,
+                )
+            };
+            Some(ObjcObject::from_retained(raw).ok_or_else(|| {
+                MetalError::InternalError("rect-list expanded vertices are null".to_string())
+            })?)
+        } else {
+            None
+        };
+        let config = indirect::RectListExpandConfig {
+            stride,
+            index_width,
+            source_length: u32::try_from(source_length).unwrap_or(u32::MAX),
+            index_length: u32::try_from(index_length).unwrap_or(u32::MAX),
+            rect_capacity: capacity,
+            records,
+        };
+        let status_kernel = shape.status_kernel();
+        let status_pipeline = self.rect_list_expand_pipeline(status_kernel)?;
+        indirect::encode_rect_list_expand(
+            enc,
+            status_pipeline,
+            status_kernel,
+            indirect::RectListExpandTargets {
+                input,
+                indices,
+                source,
+                output: output.as_raw(),
+                status: Some(status.as_raw()),
+            },
+            config,
+            records,
+        )?;
+        if let Some(vertices_kernel) = shape.vertices_kernel() {
+            let expanded_buffer = expanded.as_ref().ok_or_else(|| {
+                MetalError::InternalError("rect-list expansion has no vertex buffer".to_string())
+            })?;
+            let vertices_pipeline = self.rect_list_expand_pipeline(vertices_kernel)?;
+            indirect::encode_rect_list_expand(
+                enc,
+                vertices_pipeline,
+                vertices_kernel,
+                indirect::RectListExpandTargets {
+                    input,
+                    indices,
+                    source,
+                    output: expanded_buffer.as_raw(),
+                    status: None,
+                },
+                config,
+                capacity,
+            )?;
+        }
+        Ok(RectListExpandTarget {
+            output,
+            status,
+            expanded,
+            ids,
+            slot: 0,
+        })
+    }
+
+    /// Retains a planned expansion until the submission's command buffer ends.
+    fn keep_rect_list_expand(
+        &self,
+        target: &RectListExpandTarget,
+        records: u32,
+    ) -> Option<PendingRectListRewrite> {
+        let status = retain_object(target.status.as_raw())?;
+        let output = retain_object(target.output.as_raw())?;
+        let mut keep = Vec::new();
+        if let Some(expanded) = target.expanded.as_ref() {
+            keep.push(retain_object(expanded.as_raw())?);
+        }
+        keep.push(retain_object(target.ids)?);
+        Some(PendingRectListRewrite {
+            status,
+            output,
+            words: records as usize,
+            keep,
+        })
+    }
+
+    /// Cycle 54C: writes the 16-byte primitive record a *direct* rect list would
+    /// have carried, so the same GPU expansion serves a pre-pass that has no
+    /// argument buffer of its own.
+    ///
+    /// Only the host's own description of the draw lives here: the guest's
+    /// vertex bytes stay on the GPU.
+    fn rect_list_direct_record(
+        &self,
+        vertex_count: usize,
+        instance_count: usize,
+        vertex_start: usize,
+        base_instance: usize,
+    ) -> Result<ObjcObject, MetalError> {
+        let fields = [
+            u32::try_from(vertex_count)
+                .map_err(|_| MetalError::InvalidArg("rect-list vertex count exceeds u32"))?,
+            u32::try_from(instance_count)
+                .map_err(|_| MetalError::InvalidArg("rect-list instance count exceeds u32"))?,
+            u32::try_from(vertex_start)
+                .map_err(|_| MetalError::InvalidArg("rect-list start vertex exceeds u32"))?,
+            u32::try_from(base_instance)
+                .map_err(|_| MetalError::InvalidArg("rect-list base instance exceeds u32"))?,
+        ];
+        let mut bytes = Vec::with_capacity(16);
+        for field in fields {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        // SAFETY: `device` is a live `MTLDevice`; the length is nonzero and the
+        // buffer is shared so the host may write its own record into it.
+        let raw = unsafe {
+            objc::msg_send_new_buffer(
+                self.device.as_raw(),
+                bytes.len(),
+                MTL_RESOURCE_STORAGE_MODE_SHARED,
+            )
+        };
+        let buffer = ObjcObject::from_retained(raw).ok_or_else(|| {
+            MetalError::InternalError("rect-list record allocation returned null".to_string())
+        })?;
+        // SAFETY: `buffer` is a live shared-storage `MTLBuffer` of exactly
+        // `bytes.len()` bytes and the copy is that length.
+        unsafe {
+            let contents = objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents"));
+            if contents.is_null() {
+                return Err(MetalError::InternalError(
+                    "rect-list record buffer has no CPU-visible contents".to_string(),
+                ));
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), bytes.len());
+        }
+        Ok(buffer)
     }
 
     /// Registers one MSL vertex/fragment pair as a graphics pipeline.
@@ -5091,6 +5666,12 @@ enum PreparedRenderOp {
     /// An Xbox rect-list draw (ADR-065): three vertices per rect, expanded to
     /// two triangles on the CPU. `slot` is the vertex buffer the guest bound
     /// the positions in; `stride` is that buffer's stride.
+    ///
+    /// Cycle 54C: inside a pass that also encodes an indirect command this
+    /// index-only executor has no CPU expansion, so the pre-pass fills
+    /// [`Self::expand`] with a GPU-built copy instead and the draw consumes
+    /// that. Outside such a pass the field is always `None` and the CPU path
+    /// below is unchanged.
     DrawRectList {
         vertex_buffer: objc::Id,
         offset: usize,
@@ -5098,11 +5679,15 @@ enum PreparedRenderOp {
         slot: usize,
         vertex_start: usize,
         vertex_count: usize,
+        /// Wire byte length of the bound position range.
+        length: u64,
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
         /// The guest's own topology word (`rect_list`).
         guest_topology: &'static str,
+        /// What the GPU expansion pre-pass wrote, when this pass has one.
+        expand: RectListExpansion,
     },
     /// An Xbox rect-list draw with no bound position stream. The guest submits
     /// three vertices per rectangle and the vertex function derives its
@@ -5156,6 +5741,55 @@ enum PreparedRenderOp {
         /// What the pre-pass wrote for this draw; `None` until it ran.
         rewrite: Option<RectListRewriteTarget>,
     },
+    /// Cycle 54C: an Xbox rect-list `ExecuteIndirectDraw` with a **bound
+    /// position stream**.
+    ///
+    /// The guest's three-per-rectangle vertices are copied on the GPU into a
+    /// buffer that also holds the API's fourth corner `p3 = p0 + p2 - p1`, and
+    /// the record is rewritten to draw six synthesized ids per rectangle over
+    /// that copy. The rectangle count comes from the GPU-written record, so the
+    /// host never reads the arguments.
+    DrawRectListIndirectPosition {
+        /// The guest's 16-byte argument range.
+        input: indirect::IndirectArguments,
+        /// Records the guest's `MaxCommandCount` names.
+        records: u32,
+        /// The bound position stream the expansion fetches corners from.
+        position: RectPosition,
+        /// Rectangles one pass may expand for this stride.
+        capacity: u32,
+        /// Wire pipeline handle, for the per-pipeline rect-list census.
+        pipeline_id: u64,
+        /// What the pre-pass wrote for this draw; `None` until it ran.
+        expand: Option<RectListExpandTarget>,
+    },
+    /// Cycle 54C: an Xbox rect-list `ExecuteIndirectDrawIndexed`.
+    ///
+    /// The guest's 20-byte record names an index window. With a bound position
+    /// stream the window selects the vertices the API expands (`p3` synthesized
+    /// on the GPU); without one the index window must be the synthesized
+    /// rect-list id sequence, which is validated on the GPU before the record is
+    /// rewritten. Both shapes are GPU-driven; the host reads neither the record
+    /// nor the index values.
+    DrawRectListIndirectIndexed {
+        /// The guest's 20-byte argument range.
+        input: indirect::IndirectArguments,
+        /// Records the guest's `MaxCommandCount` names.
+        records: u32,
+        /// The guest's bound index stream.
+        index_buffer: objc::Id,
+        index_offset: usize,
+        index_type: IndexType,
+        index_length: u64,
+        /// The bound position stream, when the draw fetches vertices.
+        position: Option<RectPosition>,
+        /// Rectangles one pass may expand for this stride (`0` for ids-only).
+        capacity: u32,
+        /// Wire pipeline handle, for the per-pipeline rect-list census.
+        pipeline_id: u64,
+        /// What the pre-pass wrote for this draw; `None` until it ran.
+        expand: Option<RectListExpandTarget>,
+    },
     /// One mesh draw with the per-stage threadgroup sizes recorded on the
     /// registered mesh pipeline.
     DispatchMesh {
@@ -5193,6 +5827,8 @@ impl PreparedRenderOp {
             Self::DrawIndirect { .. }
                 | Self::DrawIndexedIndirect { .. }
                 | Self::DrawRectListIndirect { .. }
+                | Self::DrawRectListIndirectPosition { .. }
+                | Self::DrawRectListIndirectIndexed { .. }
                 | Self::DispatchMeshIndirect { .. }
         )
     }
@@ -5232,6 +5868,98 @@ struct RectListRewriteTarget {
     status: ObjcObject,
 }
 
+/// Cycle 54C: what one rect-list expansion pre-pass produced.
+///
+/// The rewritten records are private storage and are never mapped by the host.
+/// `expanded` holds the copied guest vertices plus the synthesized fourth
+/// corner, in one record per rectangle; a shape that only validates ids leaves
+/// it absent, which is the difference between the two families this cycle
+/// closes.
+struct RectListExpandTarget {
+    /// Rewritten 20-byte indexed records the render encoder reads.
+    output: ObjcObject,
+    /// One outcome word per input record, counted after completion.
+    status: ObjcObject,
+    /// Copied vertices (`4 * rects * stride` bytes), when the shape expands
+    /// positions.
+    expanded: Option<ObjcObject>,
+    /// The synthesized id sequence this draw consumes: the position-stream
+    /// sequence when vertices were copied, the vertexless one otherwise.
+    ids: objc::Id,
+    /// Metal vertex slot the copy replaces.
+    slot: usize,
+}
+
+/// The three rect-list shapes one expansion pass can produce.
+///
+/// Each picks a status kernel and, when the shape copies vertices, a vertices
+/// kernel: the ids-only shape needs neither a vertex copy nor a rectangle
+/// region, because its geometry *is* the synthesized id sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RectListExpandShape {
+    /// A primitive record with a bound position stream.
+    Position,
+    /// An indexed record whose index window is the synthesized id sequence.
+    IndexedIds,
+    /// An indexed record with a bound position stream.
+    IndexedPosition,
+}
+
+impl RectListExpandShape {
+    /// Whether the shape copies guest vertex records.
+    fn copies_vertices(self) -> bool {
+        matches!(self, Self::Position | Self::IndexedPosition)
+    }
+
+    /// The kernel that writes the rewritten records and the status words.
+    fn status_kernel(self) -> indirect::RectListExpandKernel {
+        match self {
+            Self::Position => indirect::RectListExpandKernel::PositionStatus,
+            Self::IndexedIds => indirect::RectListExpandKernel::IndexedStatus,
+            Self::IndexedPosition => indirect::RectListExpandKernel::IndexedPositionStatus,
+        }
+    }
+
+    /// The kernel that copies one rectangle's vertices, when the shape has any.
+    fn vertices_kernel(self) -> Option<indirect::RectListExpandKernel> {
+        match self {
+            Self::Position => Some(indirect::RectListExpandKernel::PositionVertices),
+            Self::IndexedIds => None,
+            Self::IndexedPosition => {
+                Some(indirect::RectListExpandKernel::IndexedPositionVertices)
+            }
+        }
+    }
+}
+
+/// How one position-stream rect list reaches the encoder inside an indirect
+/// pass.
+///
+/// A pass with an indirect command has no CPU-side expansion at all, so the
+/// pre-pass either copies the vertices on the GPU or refuses the shape by name.
+/// A pass without one keeps the CPU path unchanged.
+enum RectListExpansion {
+    /// The pre-pass did not run for this pass: the CPU expansion applies.
+    Cpu,
+    /// The GPU pre-pass copied the vertices and rewrote the counts.
+    Gpu(RectListExpandTarget),
+    /// The pre-pass refused the shape by its own counted name.
+    Refused(&'static str),
+}
+
+/// The bound position stream a rect list fetches its corners from.
+///
+/// The wire byte length travels with the binding because the GPU expansion
+/// bounds-checks every fetch against it: an index outside the declared range is
+/// a named refusal, never an out-of-bounds Metal read.
+#[derive(Debug, Clone, Copy)]
+struct RectPosition {
+    /// The bound stream.
+    binding: BoundVertex,
+    /// Wire byte length of the range, the readable window the GPU may fetch.
+    length: u64,
+}
+
 /// ADR-210: one completed submission's pre-pass status words.
 ///
 /// The status buffer is the pre-pass's own output — one word per rewritten
@@ -5247,6 +5975,10 @@ struct PendingRectListRewrite {
     output: ObjcObject,
     /// Words to read from `status`.
     words: usize,
+    /// Every other buffer of this pre-pass (the expanded vertex copy and the
+    /// copied-id buffer), held so it outlives the GPU work as well.
+    #[allow(dead_code)]
+    keep: Vec<ObjcObject>,
 }
 
 impl PendingRectListRewrite {
@@ -5285,7 +6017,11 @@ impl PendingRectListRewrite {
 /// compiles and the 6-per-rectangle id buffer is filled once per process. The
 /// ids do not depend on the guest's `vertexStart` (the rewritten record carries
 /// it as `baseVertex`), which is what makes one buffer serve every draw.
-#[derive(Default)]
+///
+/// Cycle 54C adds the expansion library: one MSL source holding five kernels
+/// (record status, vertex copy, and the indexed variants of both) and the
+/// second id sequence, which triangulates the copied corners as `(0,1,2)` and
+/// `(0,2,3)` because its `p3 = p0 + p2 - p1` is the corner opposite `p1`.
 struct RectListIndirectCache {
     /// `MTLComputePipelineState` of [`indirect::RECT_LIST_REWRITE_ENTRY`].
     pipeline: Option<ObjcObject>,
@@ -5297,6 +6033,36 @@ struct RectListIndirectCache {
     pipeline_compiles: u64,
     /// Index buffers built (0 or 1 in practice).
     index_buffer_builds: u64,
+    /// The Cycle-54C expansion library, compiled once.
+    expand_library: Option<ObjcObject>,
+    /// One `MTLComputePipelineState` per [`indirect::RectListExpandKernel`].
+    expand_pipelines: [Option<ObjcObject>; RECT_LIST_EXPAND_KERNELS],
+    /// The position-stream id sequence, six ids per rectangle.
+    position_index_buffer: Option<ObjcObject>,
+    /// Bytes the cached position id buffer holds.
+    position_index_bytes: usize,
+    /// Expansion libraries compiled (0 or 1 in practice).
+    expand_compiles: u64,
+}
+
+/// Expansion kernels the cache keeps a pipeline state for.
+const RECT_LIST_EXPAND_KERNELS: usize = 5;
+
+impl Default for RectListIndirectCache {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            index_buffer: None,
+            index_bytes: 0,
+            pipeline_compiles: 0,
+            index_buffer_builds: 0,
+            expand_library: None,
+            expand_pipelines: [None, None, None, None, None],
+            position_index_buffer: None,
+            position_index_bytes: 0,
+            expand_compiles: 0,
+        }
+    }
 }
 
 /// One validated blit-segment command.
@@ -6949,6 +7715,18 @@ mod rect_list_census {
     /// host then drew. This is an encoded class, not a refusal, and is reported
     /// beside the refusals so the two can never be confused.
     pub(super) const INDIRECT_ENCODED: usize = 7;
+    /// Cycle 54C: an indirect rect list whose bound vertex stride cannot hold a
+    /// position (`< 8` bytes), refused by its own name.
+    pub(super) const RECT_STRIDE: usize = 8;
+    /// Cycle 54C: a rect list whose expansion scratch cannot hold even one
+    /// rectangle at the bound stride.
+    pub(super) const RECT_CAPACITY: usize = 9;
+    /// Cycle 54C: a position-stream rect list the GPU pre-pass expanded and the
+    /// host then drew. An encoded class, reported beside the refusals.
+    pub(super) const POSITION_ENCODED: usize = 10;
+    /// Cycle 54C: an indexed GPU-driven rect list the GPU expansion rewrote and
+    /// the host then drew.
+    pub(super) const INDEXED_ENCODED: usize = 11;
 
     /// Named refusal: a rect list with a bound position stream that is neither
     /// one instance at base instance 0.
@@ -6966,15 +7744,27 @@ mod rect_list_census {
     pub(super) const REFUSAL_START_VERTEX: &str =
         "rect-list start vertex is not on a rectangle boundary";
     /// Named refusal: a position-stream rect list inside a pass that encodes an
-    /// indirect command.
+    /// indirect command, when the expansion pre-pass could not be built.
     pub(super) const REFUSAL_INDIRECT_POSITION: &str =
         "rect-list with a bound position stream is not honoured for an indirect draw";
-    /// Named refusal: a rect list submitted as a GPU-driven *indexed* draw.
+    /// Named refusal: a rect list submitted as a GPU-driven *indexed* draw, when
+    /// the expansion pre-pass could not be built.
     pub(super) const REFUSAL_INDIRECT_INDEXED: &str =
         "rect-list topology is not honoured for an indirect indexed draw";
+    /// Named refusal: the bound position stride cannot hold a `float2`.
+    pub(super) const REFUSAL_RECT_STRIDE: &str =
+        "rect-list vertex stride is smaller than a position";
+    /// Named refusal: the expansion scratch cannot hold one rectangle.
+    pub(super) const REFUSAL_RECT_CAPACITY: &str =
+        "rect-list expansion capacity cannot hold one rectangle";
+    /// Named refusal: the same count word the CPU expansion uses, for a
+    /// position-stream rect list with a vertex count off a rectangle boundary
+    /// inside an indirect pass.
+    pub(super) const REFUSAL_RECT_VERTEX_COUNT: &str =
+        "rect-list vertex count is not a multiple of three";
 
     /// Bounded histogram of every class above.
-    static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
     pub(super) fn note(outcome: usize) {
         let count = COUNTS[outcome].fetch_add(1, Relaxed) + 1;
@@ -6987,6 +7777,8 @@ mod rect_list_census {
                 rect_list_start_vertex = COUNTS[START_VERTEX].load(Relaxed),
                 rect_list_indirect_position = COUNTS[INDIRECT_POSITION].load(Relaxed),
                 rect_list_indirect_indexed = COUNTS[INDIRECT_INDEXED].load(Relaxed),
+                rect_list_rect_stride = COUNTS[RECT_STRIDE].load(Relaxed),
+                rect_list_rect_capacity = COUNTS[RECT_CAPACITY].load(Relaxed),
                 "rect-list draws the host could not expand"
             );
         }
@@ -7003,6 +7795,10 @@ mod rect_list_census {
             indirect_position: COUNTS[INDIRECT_POSITION].load(Relaxed),
             indirect_indexed: COUNTS[INDIRECT_INDEXED].load(Relaxed),
             indirect_encoded: COUNTS[INDIRECT_ENCODED].load(Relaxed),
+            rect_stride: COUNTS[RECT_STRIDE].load(Relaxed),
+            rect_capacity: COUNTS[RECT_CAPACITY].load(Relaxed),
+            position_encoded: COUNTS[POSITION_ENCODED].load(Relaxed),
+            indexed_encoded: COUNTS[INDEXED_ENCODED].load(Relaxed),
         }
     }
 }
@@ -7031,6 +7827,14 @@ pub struct RectListCensus {
     pub indirect_indexed: u64,
     /// GPU-driven rect lists the pre-pass rewrote and the host drew.
     pub indirect_encoded: u64,
+    /// Rect lists whose bound stride cannot hold a position.
+    pub rect_stride: u64,
+    /// Rect lists whose expansion scratch cannot hold one rectangle.
+    pub rect_capacity: u64,
+    /// Position-stream rect lists the GPU pre-pass expanded and the host drew.
+    pub position_encoded: u64,
+    /// Indexed rect lists the GPU expansion rewrote and the host drew.
+    pub indexed_encoded: u64,
 }
 
 /// Reads the rect-list census without clearing it.
@@ -7134,7 +7938,7 @@ fn push_draw_ops(
     ops: &mut Vec<PreparedRenderOp>,
     topology: PrimitiveType,
     rect_list: bool,
-    position: Option<BoundVertex>,
+    position: Option<RectPosition>,
     layout: Option<&crate::macos::vertex_layout::VertexLayout>,
     guest_topology: &'static str,
     vertex_start: usize,
@@ -7158,19 +7962,21 @@ fn push_draw_ops(
     match position {
         Some(position) if instance_count == 1 && base_instance == 0 => {
             ops.push(PreparedRenderOp::DrawRectList {
-                vertex_buffer: position.buffer,
-                offset: position.offset,
-                stride: position.stride,
-                slot: position.slot,
+                vertex_buffer: position.binding.buffer,
+                offset: position.binding.offset,
+                stride: position.binding.stride,
+                slot: position.binding.slot,
                 vertex_start,
                 vertex_count,
+                length: position.length,
                 pipeline_id,
                 guest_topology,
+                expand: RectListExpansion::Cpu,
             });
             // The expansion's own bind asks the encoder whether the corner slot
             // is dynamic; this row records the same predicate so a boot can
             // compare the prediction with the encoded bind.
-            let corner_dynamic = u8::try_from(position.slot)
+            let corner_dynamic = u8::try_from(position.binding.slot)
                 .is_ok_and(|slot| layout.is_some_and(|layout| layout.is_dynamic_slot(slot)));
             pipeline_pass_census::note_rect_list(pipeline_id, true, corner_dynamic);
             Ok(())
@@ -15467,7 +16273,7 @@ fn build_render_ops(
     // drawn as triangles. `rect_position` is the binding a rect-list draw
     // samples its three corners from: buffer, byte offset and stride.
     let mut rect_list = false;
-    let mut rect_position: Option<BoundVertex> = None;
+    let mut rect_position: Option<RectPosition> = None;
     // ADR-053: the viewport/scissor a traced draw ran with.
     let mut viewport_rect: Option<[u32; 4]> = None;
     let mut scissor_rect: Option<[u32; 4]> = None;
@@ -16201,9 +17007,19 @@ fn build_render_ops(
                         })
                     })
                     .collect::<Result<Vec<_>, PrepareAbort>>()?;
-                // ADR-065: a rect-list draw reads its corners from slot 0.
+                // ADR-065: a rect-list draw reads its corners from slot 0. The
+                // wire byte length travels with it so the GPU expansion can
+                // refuse an out-of-range fetch instead of reading past the
+                // declared window.
                 if logical_start == 0 {
-                    rect_position = bindings.first().copied();
+                    rect_position = bindings
+                        .first()
+                        .copied()
+                        .zip(set.buffers.first())
+                        .map(|(binding, wire)| RectPosition {
+                            binding,
+                            length: wire.length,
+                        });
                 }
                 probe_vertex_buffers = bindings
                     .iter()
@@ -17003,17 +17819,83 @@ fn build_render_ops(
                     // That expansion is the vertexless one: the shader derives
                     // its corner from `[[vertex_id]]`, so the id sequence is
                     // the geometry. A rect list whose pipeline binds a position
-                    // stream feeds those ids through the guest's own vertex
-                    // fetch instead, and `4r+3` would read the next
-                    // rectangle's first vertex -- a wrong draw. That class
-                    // cannot be expanded without the record's counts, so it
-                    // keeps its own named, counted refusal.
-                    if rect_position.is_some() {
-                        rect_list_census::note(rect_list_census::INDIRECT_POSITION);
-                        return Err(
-                            MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT_POSITION)
-                                .into(),
+                    // stream fetches its corners instead, so Cycle 54C copies
+                    // the guest's three vertices on the GPU, appends the API's
+                    // fourth corner `p3 = p0 + p2 - p1` and draws six
+                    // synthesized ids per rectangle over that copy.
+                    if let Some(position) = rect_position {
+                        let stride_bytes = usize::try_from(position.binding.stride).unwrap_or(0);
+                        if position.binding.stride < indirect::MIN_RECT_LIST_POSITION_STRIDE {
+                            rect_list_census::note(rect_list_census::RECT_STRIDE);
+                            return Err(
+                                MetalError::InvalidArg(rect_list_census::REFUSAL_RECT_STRIDE)
+                                    .into(),
+                            );
+                        }
+                        let capacity = indirect::rect_list_expand_capacity(stride_bytes);
+                        let Ok(capacity) = u32::try_from(capacity) else {
+                            rect_list_census::note(rect_list_census::RECT_CAPACITY);
+                            return Err(
+                                MetalError::InvalidArg(rect_list_census::REFUSAL_RECT_CAPACITY)
+                                    .into(),
+                            );
+                        };
+                        if capacity == 0 {
+                            rect_list_census::note(rect_list_census::RECT_CAPACITY);
+                            return Err(
+                                MetalError::InvalidArg(rect_list_census::REFUSAL_RECT_CAPACITY)
+                                    .into(),
+                            );
+                        }
+                        // Fail before any encoder exists if the pre-pass cannot
+                        // be built.
+                        for kernel in [
+                            indirect::RectListExpandKernel::PositionStatus,
+                            indirect::RectListExpandKernel::PositionVertices,
+                        ] {
+                            if let Err(error) = transport.rect_list_expand_pipeline(kernel) {
+                                rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                                return Err(error.into());
+                            }
+                        }
+                        if let Err(error) = transport.rect_list_position_index_buffer() {
+                            rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                            return Err(error.into());
+                        }
+                        let abi_bindings = flush_render_abi(
+                            transport,
+                            state,
+                            abi.as_ref(),
+                            mesh_pipeline.is_some(),
+                            &mut pending,
+                            &mut ops,
+                            true,
+                            current_pipeline_id,
+                        )?;
+                        transport.encode_counters.bump_indirect();
+                        pipeline_pass_census::note_draw(current_pipeline_id);
+                        trace_encoded_work(
+                            state,
+                            "draw_rect_list_indirect_position",
+                            current_pipeline_id,
+                            0,
+                            1,
+                            viewport_rect,
+                            scissor_rect,
+                            abi.as_ref(),
+                            mesh_pipeline.is_some(),
+                            abi_bindings,
+                            trace_target,
                         );
+                        ops.push(PreparedRenderOp::DrawRectListIndirectPosition {
+                            input: arguments,
+                            records: arguments.max_count,
+                            position,
+                            capacity,
+                            pipeline_id: current_pipeline_id,
+                            expand: None,
+                        });
+                        continue;
                     }
                     // Fail here, before any encoder exists, if the pre-pass
                     // cannot be built: a named, counted refusal instead of a
@@ -17097,14 +17979,130 @@ fn build_render_ops(
             }
             CommandV3::ExecuteIndirectDrawIndexed(draw) => {
                 if rect_list {
-                    // ADR-210 rewrites `MTLDrawPrimitivesIndirectArguments`
-                    // only; an indexed indirect record already names an index
-                    // range, and handing it the rect-list ids would renumber
-                    // them. Named and counted, never a guessed draw.
-                    rect_list_census::note(rect_list_census::INDIRECT_INDEXED);
-                    return Err(
-                        MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT_INDEXED).into(),
+                    // Cycle 54C: an indexed rect list either fetches its
+                    // corners through the guest's index stream (a position
+                    // stream is bound) or its index window *is* the synthesized
+                    // id sequence. Both are decided on the GPU: the pre-pass
+                    // validates the window and rewrites the record, so the host
+                    // never reads the arguments or the index values.
+                    if !current_pipeline || mesh_pipeline.is_some() {
+                        return Err(MetalError::InvalidArg(
+                            "draw requires a selected graphics pipeline in its render pass",
+                        )
+                        .into());
+                    }
+                    check_dynamic_bound_strides(active_layout.as_ref(), &probe_vertex_buffers)?;
+                    let Some((guest_indices, index_offset, index_type, index_length)) =
+                        index_binding
+                    else {
+                        return Err(MetalError::InvalidArg(
+                            "indirect indexed draw requires a preceding SetIndexBuffer",
+                        )
+                        .into());
+                    };
+                    let arguments = resolve_indirect_arguments(
+                        state,
+                        allocations,
+                        &draw.arguments,
+                        indirect::DRAW_INDEXED_ARGUMENT_STRIDE,
+                    )?;
+                    indirect::validate(&arguments)?;
+                    let (capacity, kernels): (
+                        u32,
+                        Vec<indirect::RectListExpandKernel>,
+                    ) = match rect_position {
+                        Some(position) => {
+                            let stride_bytes =
+                                usize::try_from(position.binding.stride).unwrap_or(0);
+                            if position.binding.stride
+                                < indirect::MIN_RECT_LIST_POSITION_STRIDE
+                            {
+                                rect_list_census::note(rect_list_census::RECT_STRIDE);
+                                return Err(MetalError::InvalidArg(
+                                    rect_list_census::REFUSAL_RECT_STRIDE,
+                                )
+                                .into());
+                            }
+                            let capacity = indirect::rect_list_expand_capacity(stride_bytes);
+                            let Ok(capacity) = u32::try_from(capacity) else {
+                                rect_list_census::note(rect_list_census::RECT_CAPACITY);
+                                return Err(MetalError::InvalidArg(
+                                    rect_list_census::REFUSAL_RECT_CAPACITY,
+                                )
+                                .into());
+                            };
+                            if capacity == 0 {
+                                rect_list_census::note(rect_list_census::RECT_CAPACITY);
+                                return Err(MetalError::InvalidArg(
+                                    rect_list_census::REFUSAL_RECT_CAPACITY,
+                                )
+                                .into());
+                            }
+                            (
+                                capacity,
+                                vec![
+                                    indirect::RectListExpandKernel::IndexedPositionStatus,
+                                    indirect::RectListExpandKernel::IndexedPositionVertices,
+                                ],
+                            )
+                        }
+                        None => (
+                            indirect::MAX_INDIRECT_RECTS,
+                            vec![indirect::RectListExpandKernel::IndexedStatus],
+                        ),
+                    };
+                    for kernel in kernels {
+                        if let Err(error) = transport.rect_list_expand_pipeline(kernel) {
+                            rect_list_census::note(rect_list_census::INDIRECT_INDEXED);
+                            return Err(error.into());
+                        }
+                    }
+                    let ids = match rect_position {
+                        Some(_) => transport.rect_list_position_index_buffer(),
+                        None => transport.rect_list_index_buffer(),
+                    };
+                    if let Err(error) = ids {
+                        rect_list_census::note(rect_list_census::INDIRECT_INDEXED);
+                        return Err(error.into());
+                    }
+                    let abi_bindings = flush_render_abi(
+                        transport,
+                        state,
+                        abi.as_ref(),
+                        mesh_pipeline.is_some(),
+                        &mut pending,
+                        &mut ops,
+                        true,
+                        current_pipeline_id,
+                    )?;
+                    transport.encode_counters.bump_indirect();
+                    pipeline_pass_census::note_draw(current_pipeline_id);
+                    trace_encoded_work(
+                        state,
+                        "draw_rect_list_indirect_indexed",
+                        current_pipeline_id,
+                        0,
+                        1,
+                        viewport_rect,
+                        scissor_rect,
+                        abi.as_ref(),
+                        mesh_pipeline.is_some(),
+                        abi_bindings,
+                        trace_target,
                     );
+                    ops.push(PreparedRenderOp::DrawRectListIndirectIndexed {
+                        input: arguments,
+                        records: arguments.max_count,
+                        index_buffer: guest_indices,
+                        index_offset,
+                        index_type,
+                        index_length,
+                        position: rect_position,
+                        capacity,
+                        pipeline_id: current_pipeline_id,
+                        expand: None,
+                    });
+                    continue;
                 }
                 if !current_pipeline || mesh_pipeline.is_some() {
                     return Err(MetalError::InvalidArg(
@@ -19248,6 +20246,23 @@ impl DirectMetalTransport {
                                     )
                                     .into());
                                 }
+                                PreparedRenderOp::DrawRectListIndirectPosition { .. } => {
+                                    // Cycle 54C: this op is indirect by
+                                    // construction too, so the CPU executor can
+                                    // never have expanded it.
+                                    rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                                    return Err(MetalError::InvalidArg(
+                                        rect_list_census::REFUSAL_INDIRECT_POSITION,
+                                    )
+                                    .into());
+                                }
+                                PreparedRenderOp::DrawRectListIndirectIndexed { .. } => {
+                                    rect_list_census::note(rect_list_census::INDIRECT_INDEXED);
+                                    return Err(MetalError::InvalidArg(
+                                        rect_list_census::REFUSAL_INDIRECT_INDEXED,
+                                    )
+                                    .into());
+                                }
                                 PreparedRenderOp::Pipeline {
                                     state,
                                     depth_state,
@@ -19462,6 +20477,7 @@ impl DirectMetalTransport {
                                     vertex_count,
                                     pipeline_id,
                                     guest_topology,
+                                    ..
                                 } => {
                                     // The expansion encodes its own triangles, so
                                     // the counter covers whatever it draws.
@@ -21064,18 +22080,62 @@ fn encode_indirect_render_segment(
                     );
                 }
             }
-            PreparedRenderOp::DrawRectList { .. } => {
-                // ADR-065: the CPU expansion lives on the encoder used by
-                // `encode_v3_segments`. A position-stream rect list inside a
-                // pass that also encodes an indirect command has no expansion
-                // available here, so it refuses by its own name instead of
-                // drawing a triangle that is not the rectangle. ADR-210 closed
-                // the vertexless indirect class; this is a different one.
-                rect_list_census::note(rect_list_census::INDIRECT_POSITION);
-                return Err(MetalError::InvalidArg(
-                    rect_list_census::REFUSAL_INDIRECT_POSITION,
-                )
-                .into());
+            PreparedRenderOp::DrawRectList {
+                vertex_count,
+                slot,
+                stride,
+                expand,
+                pipeline_id,
+                ..
+            } => {
+                // Cycle 54C: inside an indirect pass the pre-pass copied the
+                // vertices on the GPU, so this arm binds the copy and draws the
+                // six synthesized ids per rectangle. A shape the pre-pass
+                // refused keeps its own counted name and draws nothing.
+                let target = match expand {
+                    RectListExpansion::Gpu(target) => target,
+                    RectListExpansion::Refused(word) => {
+                        rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                        pipeline_pass_census::note_rect_list(*pipeline_id, false, false);
+                        return Err(MetalError::InvalidArg(word).into());
+                    }
+                    RectListExpansion::Cpu => {
+                        rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                        return Err(MetalError::InvalidArg(
+                            rect_list_census::REFUSAL_INDIRECT_POSITION,
+                        )
+                        .into());
+                    }
+                };
+                let Some(expanded) = target.expanded.as_ref() else {
+                    rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                    return Err(MetalError::InvalidArg(
+                        rect_list_census::REFUSAL_INDIRECT_POSITION,
+                    )
+                    .into());
+                };
+                let rects = vertex_count / 3;
+                // SAFETY: the copy is a live buffer owned by `target` (and held
+                // by the submission until completion); the id buffer is
+                // transport-cached for the device's lifetime.
+                unsafe {
+                    bind_rect_list_expansion(enc, &dynamic_slots, *slot, *stride, expanded.as_raw())?;
+                    objc::msg_send_use_resource(enc, expanded.as_raw(), MTL_RESOURCE_USAGE_READ);
+                    objc::msg_send_use_resource(enc, target.ids, MTL_RESOURCE_USAGE_READ);
+                    msg_send_draw_indexed_primitives_instanced(
+                        enc,
+                        PrimitiveType::Triangle as usize,
+                        rects * 6,
+                        IndexType::Uint32.mtl_value(),
+                        target.ids,
+                        0,
+                        1,
+                        0,
+                        0,
+                    );
+                }
+                indirect::note_expand_drawn(1);
+                pipeline_pass_census::note_rect_list(*pipeline_id, true, false);
             }
             PreparedRenderOp::DrawRectListIndirect {
                 input: _,
@@ -21121,6 +22181,132 @@ fn encode_indirect_render_segment(
                 )?;
                 indirect::note_rewrite_drawn(*records);
                 rect_list_census::note(rect_list_census::INDIRECT_ENCODED);
+                pipeline_pass_census::note_rect_list(*pipeline_id, true, false);
+            }
+            PreparedRenderOp::DrawRectListIndirectPosition {
+                records,
+                position,
+                pipeline_id,
+                expand,
+                ..
+            } => {
+                // Cycle 54C: the pre-pass copied the guest's three vertices per
+                // rectangle and appended the API's fourth corner, and rewrote
+                // the record to draw six synthesized ids over the copy. Both
+                // counts came from the GPU-resident record.
+                let Some(target) = expand else {
+                    rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                    return Err(MetalError::InvalidArg(
+                        rect_list_census::REFUSAL_INDIRECT_POSITION,
+                    )
+                    .into());
+                };
+                let Some(expanded) = target.expanded.as_ref() else {
+                    rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                    return Err(MetalError::InvalidArg(
+                        rect_list_census::REFUSAL_INDIRECT_POSITION,
+                    )
+                    .into());
+                };
+                // SAFETY: the copy, the rewritten records and the id buffer are
+                // all live for this encoder: the copy and the records are owned
+                // by `target` and retained by the submission, the ids are
+                // transport-cached.
+                unsafe {
+                    bind_rect_list_expansion(
+                        enc,
+                        &dynamic_slots,
+                        position.binding.slot,
+                        position.binding.stride,
+                        expanded.as_raw(),
+                    )?;
+                    objc::msg_send_use_resource(enc, expanded.as_raw(), MTL_RESOURCE_USAGE_READ);
+                    objc::msg_send_use_resource(
+                        enc,
+                        target.output.as_raw(),
+                        MTL_RESOURCE_USAGE_READ,
+                    );
+                    objc::msg_send_use_resource(enc, target.ids, MTL_RESOURCE_USAGE_READ);
+                }
+                let arguments = indirect::IndirectArguments {
+                    argument_buffer: target.output.as_raw(),
+                    argument_offset: 0,
+                    max_count: *records,
+                    count: None,
+                };
+                indirect::encode_draw_indexed(
+                    enc,
+                    PrimitiveType::Triangle,
+                    IndexType::Uint32,
+                    target.ids,
+                    0,
+                    &arguments,
+                )?;
+                indirect::note_expand_drawn(*records);
+                rect_list_census::note(rect_list_census::POSITION_ENCODED);
+                pipeline_pass_census::note_rect_list(*pipeline_id, true, false);
+            }
+            PreparedRenderOp::DrawRectListIndirectIndexed {
+                records,
+                position,
+                pipeline_id,
+                expand,
+                ..
+            } => {
+                // Cycle 54C: with a position stream the pre-pass copied the
+                // vertices the guest's index stream selects; without one it
+                // validated that the index window is the synthesized id
+                // sequence. Either way the record now names the six ids per
+                // rectangle.
+                let Some(target) = expand else {
+                    rect_list_census::note(rect_list_census::INDIRECT_INDEXED);
+                    return Err(MetalError::InvalidArg(
+                        rect_list_census::REFUSAL_INDIRECT_INDEXED,
+                    )
+                    .into());
+                };
+                // SAFETY: as above; a vertices shape also has the copy bound at
+                // the guest's own slot and stride.
+                unsafe {
+                    if let (Some(expanded), Some(position)) =
+                        (target.expanded.as_ref(), position.as_ref())
+                    {
+                        bind_rect_list_expansion(
+                            enc,
+                            &dynamic_slots,
+                            position.binding.slot,
+                            position.binding.stride,
+                            expanded.as_raw(),
+                        )?;
+                        objc::msg_send_use_resource(
+                            enc,
+                            expanded.as_raw(),
+                            MTL_RESOURCE_USAGE_READ,
+                        );
+                    }
+                    objc::msg_send_use_resource(
+                        enc,
+                        target.output.as_raw(),
+                        MTL_RESOURCE_USAGE_READ,
+                    );
+                    objc::msg_send_use_resource(enc, target.ids, MTL_RESOURCE_USAGE_READ);
+                }
+                let arguments = indirect::IndirectArguments {
+                    argument_buffer: target.output.as_raw(),
+                    argument_offset: 0,
+                    max_count: *records,
+                    count: None,
+                };
+                indirect::encode_draw_indexed(
+                    enc,
+                    PrimitiveType::Triangle,
+                    IndexType::Uint32,
+                    target.ids,
+                    0,
+                    &arguments,
+                )?;
+                indirect::note_expand_drawn(*records);
+                rect_list_census::note(rect_list_census::INDEXED_ENCODED);
                 pipeline_pass_census::note_rect_list(*pipeline_id, true, false);
             }
             PreparedRenderOp::DrawRectListVertexless {
@@ -21562,6 +22748,50 @@ unsafe fn msg_send_draw_indexed_primitives_instanced(
             base_instance,
         )
     }
+}
+
+/// Binds one rect-list expansion's copied vertices at the guest's own slot.
+///
+/// The copy keeps the guest's stride and attribute offsets, so the same binding
+/// decision every emitter uses (`vertex_binding_selector`) applies: a dynamic
+/// slot is bound through the attribute-stride selector with that stride, and a
+/// fixed slot through the plain one.
+///
+/// # Safety
+///
+/// `enc` must be a live render encoder and `expanded` a live `MTLBuffer`
+/// holding `4 * rects * stride` bytes.
+unsafe fn bind_rect_list_expansion(
+    enc: objc::Id,
+    dynamic_slots: &[u8],
+    slot: usize,
+    stride: u32,
+    expanded: objc::Id,
+) -> Result<(), MetalError> {
+    if expanded.is_null() {
+        return Err(MetalError::InternalError(
+            "rect-list expansion vertex buffer is nil".to_string(),
+        ));
+    }
+    let slot_u8 = u8::try_from(slot).unwrap_or(u8::MAX);
+    match vertex_binding_selector(dynamic_slots, slot_u8, stride) {
+        // SAFETY: the copy is a live buffer owned by the prepared op and
+        // retained by the submission until the command buffer completes.
+        Ok(VertexBindingSelector::AttributeStride) => unsafe {
+            msg_send_set_vertex_buffer_attribute_stride(
+                enc,
+                expanded,
+                0,
+                stride as usize,
+                slot,
+            );
+        },
+        Ok(VertexBindingSelector::Fixed) => unsafe {
+            msg_send_set_vertex_buffer(enc, expanded, 0, slot);
+        },
+        Err(reason) => return Err(MetalError::InvalidArg(reason)),
+    }
+    Ok(())
 }
 
 /// `-[MTLRenderCommandEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:]`.
