@@ -5914,3 +5914,89 @@ capture task above.
 `c56-regression.sh`: 221 steps, 0 failures, 0 PARTIAL; `aaa-preboot-gate.sh
 --runs 2` PASS; `git diff --check` clean; 70 GB free; 0 survivors; 0 temp
 sessions.
+
+## Cycle 57 - the predicate is not at either named RVA, the mesh round trip is gone, and the stall is the Metal compiler
+
+**The predicate capture ran and falsified its own premise.** Cycle 57 built an
+opt-in, decoder-gated capture (`VICTORY_FATAL_PREDICATE_CAPTURE=<rva>,...`) that
+refuses any site whose bytes are not a conditional branch and classifies a
+captured predicate as timing / HRESULT / consistency / unknown. Boot #185 armed
+both RVAs the previous consultation named and the log refused both: `0x6159e20`
+decodes to the IEEE-754 `300.0f` constant (`00 00 96 43`), and `0x2215a60` is a
+function prologue (`push r15..rbx; sub rsp,0x68`). The second consultation
+(`ESC-20261201-132628`, 1 of 3 for the cycle) then ruled the implementation
+itself non-compliant - it mutates the trap flag, patches and single-steps an
+opcode, formats and logs synchronously inside the exception handler, emits
+instruction bytes, and assumes `[rsp]` is the caller's return address - so the
+mode **stays disabled** and no corrective patch is derived from it (ADR-227).
+The routine is still the right place: the shell report times a `0x48`-stride
+pointer chase against that `300.0` constant, so the conditional predecessor is a
+float-compare branch *inside* the routine. Cycle 58 must capture it with
+instruction-boundary and control-flow validation, preallocated bounded records,
+deferred formatting and no flag change.
+
+**The mesh host round trip is gone.** The pre-flight that ADR-221 added was a
+structural no-op: it was handed the emitter's container (DXIL plus emitted
+signatures, no console program), so `translate_linked` could not re-lower it and
+the standalone 38,400-byte translation was uploaded and refused by Metal. It now
+re-links from the console container the stage program was selected from
+(`remember_console_container` / `mesh_link_container`). Boot #186 shows
+`mesh/host-translation=0` and a refusal *before upload*, with exact numbers:
+`declared_aligned=38,400`, `declared_packed=31,744`, `aligned_after=33,792`,
+`retained=20`, `pruned=1`. The class fits at 15 of 17 read rows - exactly
+32,768 B, 256 exact pixels, proven plain and under `MTL_DEBUG_LAYER=1` - but the
+live consumer reads at least 16, so no legal prune fits and the named refusal is
+kept (ADR-230). Truncation remains forbidden.
+
+**The wave64 residuals are a mechanism problem, not a placement problem.** The
+Cycle 57 census (`c57wave verdict: family=...`) proves every residual
+mask/reduction/first-lane/lane-read read sits in a block `barriers::in_step`
+does not enter - a lane branch's region, or a loop whose pass count differs
+between console waves - so a group barrier there is either skipped or separates
+two passes. Admissions are unchanged, two already-admitted shapes gained their
+first lane-tagged 64-lane hardware proofs, and the two-logical-lanes-per-host-lane
+emulation is Cycle 58 research with correctness gates, not an admission
+(ADR-228).
+
+**The conversion stall is mostly Apple's compiler.** A synthetic 75,980-byte
+console compute container costs 139.6 ms of guest translation (64.0 ms front end
++ 73.0 ms lowering) and 20.4 ms of converter work; the live first bind of the
+same class is 2,400-3,978 ms, so 2.2-3.7 s is Metal's library/PSO compile. The
+part that *was* ours is a quadratic retry cascade in the lowering: 160 joins cost
+1,039 ms before and 22 ms after batching every settled-once failure of one pass
+(11-48x), with byte-identical fixture digests and the whole shader suite green
+(`c425888a`). Heavy-first prewarm (containers >= 48 KiB) then cut the worst warm
+bind from 3,978 ms to 1,256-1,361 ms, but the floor stays above the title's
+300 ms constant.
+
+**Boots.** All six are matched 1280x720 windowed boots with the scene probe and
+grid probe on; #188 is the one permitted 420 s observation window, #186/#187 and
+#189/#190 are identical-binary pairs (`BINARY_IDENTICAL=yes`).
+
+| boot | window | cache | presents | distinct slow >=300 ms | >=1 s | worst ms | watchdog | refusal classes |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| #185 | 240 s | cold | 2,363 | 44 | 11 | 3,978 | yes | compute/translation=101 |
+| #186 | 240 s | warm | 2,479 | 38 | 8 | 1,490 | yes | compute/translation=128; mesh/translation=1 |
+| #187 | 240 s | warm | 2,373 | 37 | 17 | 1,644 | yes | compute/translation=126; graphics/host-translation=1 |
+| #188 | 420 s | cold | 2,471 | 46 | 8 | 3,767 | yes | none reported before the fatal |
+| #189 | 240 s | warm | 2,372 | 37 | 4 | 1,256 | yes | compute/translation=105; mesh/translation=1 |
+| #190 | 240 s | warm | 2,427 | 35 | 11 | 1,361 | yes | compute/translation=125; mesh/translation=1 |
+
+`graphics/host-cannot-register` is **0** in every boot. `mesh/host-translation`
+is **0**; the class is the pre-upload `mesh/translation` refusal above. The
+intermittent `graphics/host-translation` "depth-only graphics pipeline state does
+not match the vertex stage" also appears in `c56-boot182`, so it predates this
+cycle; it is named as a pre-existing intermittent class, not a Cycle 57
+regression. The final identical-binary pair is **0/2** and no boot reached the
+frame-2,400 scene probes, so the 3D world frame is **not re-observed** this
+cycle; #181 (Cycle 56) remains the last observed world frame (6,411 presents,
+326-327 distinct texels across frames 2,400-3,600).
+
+`c57-regression.sh` at `c425888a`: **237 steps, 0 failures, 0 PARTIAL**;
+`aaa-preboot-gate.sh --runs 2` PASS; `git diff --check` clean; 74 GB free;
+0 survivors; 0 temp sessions. The eight Cycle 57 additions are the predicate
+decoder/inertness assertions, the host warm-cache replay, the wave family
+census and its lane-tagged GPU proofs, the mesh CPU boundary and its plain and
+validation-layer GPU runs, and the boot-runner/metrics syntax checks. The
+guest-side `#![cfg(windows)]` cache-probe test is asserted present and
+reported as **not executed** on this host, not counted as coverage.
