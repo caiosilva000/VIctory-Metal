@@ -139,6 +139,7 @@ fn lower_vertex_with_console(
         atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
     })

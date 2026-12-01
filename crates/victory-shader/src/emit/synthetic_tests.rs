@@ -147,6 +147,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
             atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
         view_marks: false,
@@ -939,6 +940,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             bias_as_gradients: false,
             narrow_waves: false,
             host_wave32: false,
+            two_slot: false,
             bvh_no_hit: false,
             view_marks: false,
         })

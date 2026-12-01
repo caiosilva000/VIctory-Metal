@@ -945,6 +945,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
         view_marks: false,

@@ -296,6 +296,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_wave32: host_wave32(),
         narrow_waves: narrow_waves(),
         bvh_no_hit: bvh_no_hit(),
+        wave64_two_slot: false,
     }
 }
 

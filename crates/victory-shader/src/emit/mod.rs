@@ -553,6 +553,16 @@ pub struct Options {
     /// 32, and is refused where it reads across them (`lower::halves`).
     /// The translation differs, so the shader cache keys on it.
     pub host_wave32: bool,
+    /// A console wave64 compute program runs as two slots per host lane on a
+    /// 32-lane host (`lower::two_slot`): host lane `n` holds console lane `n`
+    /// in slot 0 and console lane `n + 32` in slot 1, so a cross-half mask,
+    /// reduction, first-lane or lane read is an in-register operation with no
+    /// barrier and no threadgroup exchange. Chosen per shader (after `halves`
+    /// refuses) and refused by name where it cannot be represented. Requires
+    /// [`Options::host_wave32`].
+    ///
+    /// The translation differs, so the shader cache keys on it.
+    pub wave64_two_slot: bool,
     /// The host runs wave64 programs in 32-lane waves whatever `WaveSize`
     /// says (D3DMetal): a compute group that is one console wave of more
     /// than 32 lanes gets group barriers where its lanes read LDS other
@@ -578,12 +588,22 @@ pub struct Options {
 pub(crate) const NARROW_WAVES_WITHOUT_HOST_WAVE32: &str =
     "narrow_waves requires host_wave32 (else the upper half of every lane mask reads as zero)";
 
+/// Why [`Options::wave64_two_slot`] is refused without
+/// [`Options::host_wave32`]: the two-slot model assumes the host's SIMD wave
+/// is 32 lanes, and its family builders take two host ballots, so a 64-lane
+/// host would combine two 32-bit ballots that are not the console's halves.
+pub(crate) const TWO_SLOT_WITHOUT_HOST_WAVE32: &str =
+    "wave64_two_slot requires host_wave32 (two-slot lanes assume a 32-lane SIMD wave)";
+
 impl Options {
     /// Why no sound translation can be made with these options, if none can
     /// (ADR-025a).
     pub(crate) fn refusal(self) -> Option<ShaderError> {
-        (self.narrow_waves && !self.host_wave32)
-            .then_some(ShaderError::Options(NARROW_WAVES_WITHOUT_HOST_WAVE32))
+        if self.narrow_waves && !self.host_wave32 {
+            return Some(ShaderError::Options(NARROW_WAVES_WITHOUT_HOST_WAVE32));
+        }
+        (self.wave64_two_slot && !self.host_wave32)
+            .then_some(ShaderError::Options(TWO_SLOT_WITHOUT_HOST_WAVE32))
     }
 }
 
@@ -1063,8 +1083,42 @@ fn emit_pruned_shader(
             Err(err) if is_halves_refusal(&err) => {}
             Err(err) => return Err(err),
         }
+    } else if wants_two_slot(input.native, options) {
+        // The caller declared a 32-lane host and opted into the two-slot
+        // model ([`Options::wave64_two_slot`]). Choose it per shader: the
+        // shader's own shapes decide, and a shape it cannot represent falls
+        // back to halves, which is exact for every shape it already admitted.
+        let two = Options {
+            host_wave32: true,
+            wave64_two_slot: true,
+            ..options
+        };
+        match emit_pruned_shader_with(input, two, keep) {
+            Ok(translated) => return Ok(translated),
+            Err(err) if is_two_slot_refusal(&err) => {}
+            Err(err) => return Err(err),
+        }
+        let halved = Options {
+            wave64_two_slot: false,
+            ..options
+        };
+        match emit_pruned_shader_with(input, halved, keep) {
+            Ok(translated) => return Ok(translated),
+            Err(err) if is_halves_refusal(&err) => {}
+            Err(err) => return Err(err),
+        }
     }
     emit_pruned_shader_with(input, options, keep)
+}
+
+/// Whether a caller that already chose a 32-lane host wants the two-slot model
+/// tried where halves refuses: a wave64 compute program, `host_wave32`, and
+/// [`Options::wave64_two_slot`].
+fn wants_two_slot(native: &NativeProgram, options: Options) -> bool {
+    native.stage == HwStage::Cs
+        && native.wave64
+        && options.host_wave32
+        && options.wave64_two_slot
 }
 
 /// Whether to try the 32-lane-halves lowering before the console's 64-lane one.
@@ -1089,6 +1143,18 @@ fn is_halves_refusal(error: &ShaderError) -> bool {
     match error {
         ShaderError::Unsupported { what, .. } => {
             what.contains("32-lane") || what.contains("halves")
+        }
+        _ => false,
+    }
+}
+
+/// Whether a two-slot lowering failed only because the program is outside the
+/// shapes it lowers (`lower::two_slot`'s named refusals). Those are the words
+/// "two-slot" and "two slots"; any other error is a real translation failure.
+fn is_two_slot_refusal(error: &ShaderError) -> bool {
+    match error {
+        ShaderError::Unsupported { what, .. } => {
+            what.contains("two-slot") || what.contains("two slots")
         }
         _ => false,
     }
@@ -1179,6 +1245,7 @@ fn emit_pruned_shader_with(
         atomic_umax: options.atomic_umax,
         bias_as_gradients: options.bias_as_gradients,
         host_wave32: options.host_wave32,
+        two_slot: options.wave64_two_slot,
         narrow_waves: options.narrow_waves,
         bvh_no_hit: options.bvh_no_hit,
     };

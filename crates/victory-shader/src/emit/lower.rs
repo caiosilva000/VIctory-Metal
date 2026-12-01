@@ -25,6 +25,7 @@ mod atomics;
 mod bvh;
 mod halves;
 mod mesh;
+mod two_slot;
 use barriers::{in_step, in_step_one_wave, split_wave_barriers};
 pub(crate) use mesh::KeptOutputs;
 use mesh::{pack_rows, prune_signature, row_order};
@@ -252,6 +253,10 @@ pub(crate) struct Lowered {
     /// reads and reductions that crossed them.
     #[cfg(test)]
     pub half_exchanges: u32,
+    /// Two-slot wave operations emitted, for tests: ballots, `waveReadLaneAt`
+    /// reads, whole-wave reductions and first-lane reads.
+    #[cfg(test)]
+    pub two_slot_ops: [u32; 4],
     /// Whether the module sets DXIL `ForceEarlyDepthStencil`.
     #[cfg(test)]
     pub early_depth_stencil: bool,
@@ -308,6 +313,9 @@ pub(crate) struct Parts<'a> {
     pub bias_as_gradients: bool,
     /// The host's waves have at most 32 lanes (`emit::Options::host_wave32`).
     pub host_wave32: bool,
+    /// A console wave64 runs as two slots per host lane
+    /// (`emit::Options::wave64_two_slot`), [`two_slot`].
+    pub two_slot: bool,
     /// See [`Options::narrow_waves`](super::Options); refused without
     /// [`Parts::host_wave32`] ([`NARROW_WAVES_WITHOUT_HOST_WAVE32`]).
     pub narrow_waves: bool,
@@ -569,6 +577,25 @@ struct Lower<'a> {
     halves: bool,
     /// Why such a program cannot run in halves.
     halves_refused: Option<Why>,
+    /// A console wave64 program as two slots per host lane
+    /// ([`two_slot`]).
+    two_slot: bool,
+    /// Why a two-slot program cannot be lowered.
+    two_slot_refused: Option<Why>,
+    /// In two slots: the slot being lowered (slot 1 when true).
+    slot1: bool,
+    /// In two slots: slot 1's value of each IR value.
+    vals1: Map<Value, Val>,
+    /// In two slots: slot 1's cached lane booleans, by block and boolean.
+    bools1: Map<(usize, Bool), V>,
+    /// In two slots: slot 1's lane bit of each mask.
+    lane_bits1: Map<Value, V>,
+    /// In two slots: slot 1's float form of each value.
+    floats1: Map<Value, V>,
+    /// In two slots: the slot 1 value a whole-wave section's shape produced
+    /// for the value being written (a prefix differs per slot; a reduction
+    /// does not).
+    shape1: Option<V>,
     /// [`Lower::relabelled_flat`], once made.
     relabelled: Option<V>,
     /// In halves: per IR block, whether every lane of the group runs it
@@ -580,6 +607,10 @@ struct Lower<'a> {
     /// Exchanges made between the halves, for tests.
     #[cfg(test)]
     half_exchanges: u32,
+    /// Two-slot wave operations emitted, for tests: ballots, `waveReadLaneAt`
+    /// reads, whole-wave reductions and first-lane reads.
+    #[cfg(test)]
+    two_slot_ops: [u32; 4],
     /// The DXIL block the instruction being lowered starts in: every lane
     /// running its IR block runs it (no guard of the instruction's own).
     level: usize,
@@ -1149,6 +1180,7 @@ impl<'a> Lower<'a> {
             || (!x.bvh_no_hit && insts().any(|i| i.name().starts_with("image_bvh")));
         let mut console_lanes = false;
         let (mut halves, mut halves_refused) = (false, None);
+        let (mut two_slot, mut two_slot_refused) = (false, None);
         let mut split_barriers = Set::default();
         // The group is one console wave, and that wave's LDS is synced by
         // the barriers [`split_wave_barriers`] placed: the one-wave proof
@@ -1235,12 +1267,16 @@ impl<'a> Lower<'a> {
             // refuse LDS only where no barriers sync it.
             let fits = (x.narrow_waves || host_splits) && (synced || group <= 32);
             let needs_wave = console_lanes || one_wave && s.lds_dwords > 0 && !fits;
-            halves = Self::halves_wanted(x, needs_wave);
+            two_slot = Self::two_slot_wanted(x, needs_wave);
+            if two_slot {
+                two_slot_refused = Self::two_slot_refusal(x);
+            }
+            halves = !two_slot && Self::halves_wanted(x, needs_wave);
             if halves && !synced {
                 halves_refused = Self::halves_lds(group, s.lds_dwords);
             }
             if needs_wave {
-                s.wave_size = Some(if halves { 32 } else { wave });
+                s.wave_size = Some(if halves || two_slot { 32 } else { wave });
             }
         }
         let mut no_barrier = Set::default();
@@ -1394,11 +1430,21 @@ impl<'a> Lower<'a> {
             console_lanes,
             halves,
             halves_refused,
+            two_slot,
+            two_slot_refused,
+            slot1: false,
+            vals1: Map::default(),
+            bools1: Map::default(),
+            lane_bits1: Map::default(),
+            floats1: Map::default(),
+            shape1: None,
             relabelled: None,
             step,
             half_words: None,
             #[cfg(test)]
             half_exchanges: 0,
+            #[cfg(test)]
+            two_slot_ops: [0; 4],
             level: 0,
             alike,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
@@ -1809,16 +1855,26 @@ impl<'a> Lower<'a> {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
-            let val = if self.section_out.contains(&w) {
+            let (val, slot1) = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh)) {
-                    Ok(x) => Val::I32(x),
-                    Err(why) => Val::Missing(why),
+                    Ok(x) => (Val::I32(x), self.shape1.take()),
+                    Err(why) => (Val::Missing(why), None),
                 }
             } else {
-                Val::Missing(UNKNOWN)
+                (Val::Missing(UNKNOWN), None)
             };
-            self.vals.insert(w, val);
+            self.put(w, val);
+            if self.two_slot {
+                // A reduction is one value for both slots; a prefix's slot 1
+                // value is the one `shape_two_slot` left. A value with no
+                // shape is missing in both.
+                let one = match (slot1, val) {
+                    (Some(y), _) => Val::I32(y),
+                    (None, v) => v,
+                };
+                self.vals1.insert(w, one);
+            }
         }
     }
 
@@ -1849,6 +1905,7 @@ impl<'a> Lower<'a> {
             Shape::Prefix(op, src, mask, ident, inclusive) => {
                 (op, src, mask, ident, Some(inclusive))
             }
+            Shape::Half(..) if self.two_slot => return Err(two_slot::HALF),
             Shape::Half(..) if self.halves => return Err(ACROSS),
             Shape::Half(_, src, mask, ident, hi) => {
                 // The high half is a console lane's: compute only.
@@ -1930,6 +1987,9 @@ impl<'a> Lower<'a> {
             .masks
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
+        if self.two_slot {
+            return self.shape_two_slot(op, src, m, ident, prefix);
+        }
         let on = self.boolean(m, c)?;
         let x = self.i32_of(src)?;
         let id = self.s.m.i32(ident);
@@ -2040,6 +2100,9 @@ impl<'a> Lower<'a> {
         if let Some(why) = self.halves_refused {
             return Err(unsupported(0, why));
         }
+        if let Some(why) = self.two_slot_refused {
+            return Err(unsupported(0, why));
+        }
         self.find_sections();
         self.inputs()?;
         if let Some(mesh) = self.s.mesh {
@@ -2071,7 +2134,7 @@ impl<'a> Lower<'a> {
                         Val::I32(v)
                     }
                 };
-                self.vals.insert(phi.value, val);
+                self.put(phi.value, val);
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
@@ -2092,6 +2155,28 @@ impl<'a> Lower<'a> {
                 }
                 self.level = self.cur;
                 self.inst(b, i)?;
+                if self.two_slot {
+                    let inst = &self.x.p.blocks[b].insts[i];
+                    let writes: Vec<Value> = inst.writes.iter().map(|w| w.1).collect();
+                    if Self::slot_invariant(inst) {
+                        // Scalars and constants are one value for both slots:
+                        // emitted once, then shared.
+                        for w in writes {
+                            if let Some(val) = self.vals.get(&w).copied() {
+                                self.vals1.insert(w, val);
+                            }
+                        }
+                    } else {
+                        // The same instruction for slot 1, into its own
+                        // register file and with its own lane index and
+                        // guards.
+                        self.slot1 = true;
+                        self.level = self.cur;
+                        let r = self.inst(b, i);
+                        self.slot1 = false;
+                        r?;
+                    }
+                }
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -2224,6 +2309,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             half_exchanges: self.half_exchanges,
             #[cfg(test)]
+            two_slot_ops: self.two_slot_ops,
+            #[cfg(test)]
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             raw_loads,
@@ -2294,7 +2381,19 @@ impl<'a> Lower<'a> {
                     }
                 },
             };
-            self.vals.insert(v, val);
+            self.put(v, val);
+            if self.two_slot {
+                // Slot 1's input: a thread id moves by 32 in its wave
+                // ([`Lower::thread_id`]); every other compute input is one
+                // value for both slots.
+                let one = match (reg, io_inputs.get(&v)) {
+                    (Reg::V(_), Some(&Input::ThreadIdInGroup(c))) => {
+                        self.in_slot(true, |l| l.thread_id(c))
+                    }
+                    _ => val,
+                };
+                self.vals1.insert(v, one);
+            }
         }
         Ok(())
     }
@@ -2540,7 +2639,11 @@ impl<'a> Lower<'a> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
         }
-        let found = self.vals.get(&v).copied();
+        let found = if self.slot1 {
+            self.vals1.get(&v).copied()
+        } else {
+            self.vals.get(&v).copied()
+        };
         // Most values have a DXIL form, which is the answer whatever they
         // are; only one without needs to know whether it is a lane mask.
         if let Some(val @ (Val::I32(_) | Val::Bit(_))) = found {
@@ -2569,11 +2672,79 @@ impl<'a> Lower<'a> {
         }
         if let Some(&(param, dword)) = self.params.get(&v) {
             let val = self.user(param, dword);
-            self.vals.insert(v, val);
+            self.put(v, val);
             return Ok(val);
         }
         Err("a value defined after its use")
     }
+
+    /// Records `v`'s value in the register file of the slot being lowered.
+    fn put(&mut self, v: Value, val: Val) {
+        if self.slot1 {
+            self.vals1.insert(v, val);
+        } else {
+            self.vals.insert(v, val);
+        }
+    }
+
+    /// Marks `v` as holding `val` unless the slot's register file already has
+    /// a value for it (a value a write only partly defines).
+    fn mark_if_absent(&mut self, v: Value, val: Val) {
+        if self.slot1 {
+            self.vals1.entry(v).or_insert(val);
+        } else {
+            self.vals.entry(v).or_insert(val);
+        }
+    }
+
+    /// The float form of `v` the slot being lowered recorded, if any.
+    fn float_at(&self, v: Value) -> Option<V> {
+        if self.slot1 {
+            self.floats1.get(&v).copied()
+        } else {
+            self.floats.get(&v).copied()
+        }
+    }
+
+    /// Records `v`'s float form for the slot being lowered.
+    fn put_float(&mut self, v: Value, f: V) {
+        if self.slot1 {
+            self.floats1.insert(v, f);
+        } else {
+            self.floats.insert(v, f);
+        }
+    }
+
+    /// Records `v`'s lane bit for the slot being lowered.
+    fn put_lane_bit(&mut self, v: Value, r: V) {
+        if self.slot1 {
+            self.lane_bits1.insert(v, r);
+        } else {
+            self.lane_bits.insert(v, r);
+        }
+    }
+
+    /// `v`'s value in `slot` (`false`: slot 0, `true`: slot 1), whatever slot
+    /// is being lowered: the register files are both live.
+    fn in_slot<T>(&mut self, slot1: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.slot1;
+        self.slot1 = slot1;
+        let r = f(self);
+        self.slot1 = saved;
+        r
+    }
+
+    /// The integer value of `v` in `slot`.
+    fn i32_of_slot(&mut self, v: Value, slot1: bool) -> Result<V, Why> {
+        self.in_slot(slot1, |l| l.i32_of(v))
+    }
+
+    /// The lane boolean `b` evaluated in `slot`, at DXIL block `at`.
+    fn boolean_slot(&mut self, b: Bool, at: usize, slot1: bool) -> Result<V, Why> {
+        self.in_slot(slot1, |l| l.boolean(b, at))
+    }
+    // SENTINEL_PUT
+
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
         match self.get(v)? {
@@ -2773,10 +2944,26 @@ impl<'a> Lower<'a> {
         // A group that is not a multiple of 64 dispatches fewer lanes, and
         // its live mask (EXEC on entry) is not all ones: that one goes through
         // the ballot, which sees the lanes that were dispatched.
-        if m == Bool::TRUE && self.halves && self.full_console_waves() {
+        if m == Bool::TRUE && (self.halves || self.two_slot) && self.full_console_waves() {
             let ones = self.s.m.i32(u32::MAX);
             self.ballots.insert(lo, (ones, ones));
             return Ok(if high { ones } else { ones });
+        }
+        // Two slots: the console mask's two dwords are the two slots' host
+        // ballots, in the one 32-lane wave. No barrier, so the ballot may be
+        // taken where the read is, whatever block that is.
+        if self.two_slot && !self.ballots.contains_key(&lo) {
+            let at = self.cur;
+            if !self.balloting.insert(lo) {
+                return Err("a lane mask whose lanes depend on its own value");
+            }
+            let b0 = self.boolean_slot(m, at, false);
+            let b1 = self.boolean_slot(m, at, true);
+            self.balloting.remove(&lo);
+            let (b0, b1) = (b0?, b1?);
+            let xy = self.two_slot_ballot(b0, b1);
+            self.ballots.insert(lo, xy);
+            return Ok(if high { xy.1 } else { xy.0 });
         }
         // A mask's number rebuilt from its write, or, where that write is not
         // one block every lane reaches (a join of a per-lane region, a
@@ -3136,8 +3323,8 @@ impl<'a> Lower<'a> {
                     Reg::S(reg)
                 };
                 let val = inst.read(r).ok_or("an unread operand")?;
-                match self.floats.get(&val) {
-                    Some(&f) => f,
+                match self.float_at(val) {
+                    Some(f) => f,
                     None => {
                         let x = self.i32_of(val)?;
                         self.as_float(x)
@@ -3653,7 +3840,11 @@ impl<'a> Lower<'a> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
-        if let Some(&v) = self.bools.get(&(at, b)) {
+        if self.slot1 {
+            if let Some(&v) = self.bools1.get(&(at, b)) {
+                return Ok(v);
+            }
+        } else if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
@@ -3680,17 +3871,27 @@ impl<'a> Lower<'a> {
             }
         };
         self.bools.insert((at, b), v);
+        if self.slot1 {
+            self.bools1.insert((at, b), v);
+        }
         Ok(v)
     }
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
-            Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
-                self.lane_fail
-                    .get(&v)
-                    .copied()
-                    .unwrap_or("a lane mask from a carry")
-            }),
+            Atom::Lane(v) => {
+                let bit = if self.slot1 {
+                    self.lane_bits1.get(&v).copied()
+                } else {
+                    self.lane_bits.get(&v).copied()
+                };
+                bit.ok_or_else(|| {
+                    self.lane_fail
+                        .get(&v)
+                        .copied()
+                        .unwrap_or("a lane mask from a carry")
+                })
+            }
             Atom::Uniform(v) => match self.get(v)? {
                 Val::Bit(x) => Ok(x),
                 Val::I32(x) => {
@@ -3859,7 +4060,7 @@ impl<'a> Lower<'a> {
 
     fn set(&mut self, v: Option<Value>, val: Val) {
         if let Some(v) = v {
-            self.vals.insert(v, val);
+            self.put(v, val);
         }
     }
 
@@ -3893,7 +4094,7 @@ impl<'a> Lower<'a> {
             }
             _ => x,
         };
-        self.vals.insert(new, Val::I32(x));
+        self.put(new, Val::I32(x));
     }
 
     /// The SDWA destination selection: a byte or word, and what the other
@@ -3969,7 +4170,7 @@ impl<'a> Lower<'a> {
             && Self::sdwa_dst(inst).is_none()
             && let Some(new) = inst.write(Reg::V(reg))
         {
-            self.floats.insert(new, f);
+            self.put_float(new, f);
         }
         Ok(())
     }
@@ -4050,7 +4251,29 @@ impl<'a> Lower<'a> {
         }
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
-        let f = self.relabelled_flat();
+        let f = if self.two_slot {
+            // The host flat id, relabelled into the console's flat id for the
+            // slot being lowered: `h + 32 * (h / 32 + slot)`.
+            let host = self.s.op(
+                e,
+                "flattenedThreadIdInGroup.i32",
+                Attr::ReadNone,
+                self.s.t.i32,
+                96,
+                &[],
+            );
+            let five = self.s.m.i32(5);
+            let wave = self.s.m.bin(e, Bin::LShr, host, five);
+            let slot = self.s.m.i32(u32::from(self.slot1));
+            let pairs = self.s.m.bin(e, Bin::Add, wave, slot);
+            let thirty_two = self.s.m.i32(two_slot::SLOT_LANES);
+            let top = self.s.m.bin(e, Bin::Mul, pairs, thirty_two);
+            let f = self.s.m.bin(e, Bin::Add, host, top);
+            self.s.flags |= flags::WAVE_OPS;
+            f
+        } else {
+            self.relabelled_flat()
+        };
         let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
         Val::I32(match c {
             0 => self.s.m.bin(e, Bin::URem, f, xk),
@@ -4223,7 +4446,7 @@ impl<'a> Lower<'a> {
 
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
-        if let Some(&f) = self.floats.get(&v) {
+        if let Some(f) = self.float_at(v) {
             return Ok(f);
         }
         let x = self.i32_of(v)?;
@@ -4653,7 +4876,7 @@ impl<'a> Lower<'a> {
             Err(why) if effect => Err(unsupported(offset, why)),
             Err(why) => {
                 for &(_, v) in &inst.writes {
-                    self.vals.insert(v, Val::Missing(why));
+                    self.put(v, Val::Missing(why));
                 }
                 Ok(())
             }
@@ -5126,7 +5349,7 @@ impl<'a> Lower<'a> {
                     Val::Bit(self.s.m.cmp(c, pred::NE, r, z))
                 }
             };
-            self.vals.insert(scc, val);
+            self.put(scc, val);
         }
         Ok(())
     }
@@ -5509,7 +5732,7 @@ impl<'a> Lower<'a> {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 None => {
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        self.vals.insert(v, Val::Missing(OTHER));
+                        self.put(v, Val::Missing(OTHER));
                     }
                 }
             }
@@ -5538,7 +5761,7 @@ impl<'a> Lower<'a> {
                 None => Val::Missing("a root-signature dword no parameter holds"),
             };
             if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                self.vals.insert(v, val);
+                self.put(v, val);
             }
         }
         Ok(())
@@ -6139,7 +6362,7 @@ impl<'a> Lower<'a> {
                 Val::Missing(OTHER)
             };
             if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                self.vals.insert(v, val);
+                self.put(v, val);
             }
         }
         Ok(())
@@ -7348,12 +7571,10 @@ impl<'a> Lower<'a> {
                     && let Some(w) = inst.write(Reg::S(code))
                 {
                     let carry = self.s.m.cmp(c, pred::IULT, r, addend);
-                    self.lane_bits.insert(w, carry);
+                    self.put_lane_bit(w, carry);
                 }
                 for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
+                    self.mark_if_absent(w, Val::Missing("a lane mask read as data"));
                 }
                 Ok(())
             }
@@ -7576,8 +7797,8 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
-                    Some(&x) => x,
+                let acc = match self.float_at(acc) {
+                    Some(x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
@@ -7802,7 +8023,7 @@ impl<'a> Lower<'a> {
                 let x = self.s.m.bin(c, Bin::Or, old, h);
                 self.write(inst, Reg::V(reg), x, guard);
                 if let (Some(w), Some(new)) = (unknown, inst.write(Reg::V(reg))) {
-                    self.vals.insert(new, Val::Missing(w));
+                    self.put(new, Val::Missing(w));
                     self.low16.insert(new, x);
                 }
                 Ok(())
@@ -7931,12 +8152,10 @@ impl<'a> Lower<'a> {
                 if let Some(Operand::Scalar { code, .. }) = v.carry
                     && let Some(w) = inst.write(Reg::S(code))
                 {
-                    self.lane_bits.insert(w, carry);
+                    self.put_lane_bit(w, carry);
                 }
                 for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
+                    self.mark_if_absent(w, Val::Missing("a lane mask read as data"));
                 }
                 Ok(())
             }
@@ -8005,6 +8224,27 @@ impl<'a> Lower<'a> {
                     Some(&Operand::Const(_) | &Operand::Literal(_)) => true,
                     _ => false,
                 };
+                if self.two_slot {
+                    // Both slots are in this thread: a per-lane lane index is
+                    // two host reads and a select, no exchange.
+                    let srcv = match v.src.first() {
+                        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+                        Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                            inst.read(Reg::S(code))
+                        }
+                        _ => None,
+                    };
+                    self.cross_lane(false)?;
+                    let (a0, a1) = match srcv {
+                        Some(x) => (
+                            self.i32_of_slot(x, false)?,
+                            self.i32_of_slot(x, true)?,
+                        ),
+                        None => (a, a),
+                    };
+                    let r = self.two_slot_read_lane(a0, a1, lane);
+                    return int(self, r);
+                }
                 if self.halves && !self.one_host_wave() {
                     if !self.across_here() || !lane_alike {
                         return Err(halves::LANE_READ_ACROSS);
@@ -8086,6 +8326,28 @@ impl<'a> Lower<'a> {
                 int(self, a)
             }
             "v_readfirstlane_b32" => {
+                // Two slots: the console's first active lane is slot 0's if
+                // any slot-0 lane is active, otherwise slot 1's; both slots'
+                // values are in this thread.
+                if self.two_slot
+                    && matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                        if !inst.read(Reg::V(reg)).is_some_and(|x| self.alike.contains(&x)))
+                {
+                    let srcv = match v.src.first() {
+                        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+                        _ => None,
+                    };
+                    let t = self.s.m.bool(true);
+                    let (a0, a1) = match srcv {
+                        Some(x) => (
+                            self.i32_of_slot(x, false)?,
+                            self.i32_of_slot(x, true)?,
+                        ),
+                        None => (s(self, 0)?, s(self, 0)?),
+                    };
+                    let r = self.two_slot_first(a0, a1, t, t);
+                    return int(self, r);
+                }
                 // In halves the host wave's first lane is the console's only
                 // for a value the same in both halves, or where the group is
                 // one host wave.
@@ -9457,12 +9719,10 @@ impl<'a> Lower<'a> {
             }
         };
         if let Some(lo) = code.and_then(|c| inst.write(Reg::S(c))) {
-            self.lane_bits.insert(lo, r);
+            self.put_lane_bit(lo, r);
         }
         for &(_, w) in &inst.writes {
-            self.vals
-                .entry(w)
-                .or_insert(Val::Missing("a lane mask read as data"));
+            self.mark_if_absent(w, Val::Missing("a lane mask read as data"));
         }
     }
 
@@ -12113,7 +12373,7 @@ impl<'a> Lower<'a> {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match value {
-                        StoreValue::Value(value) => self.floats.get(&value).copied(),
+                        StoreValue::Value(value) => self.float_at(value),
                         StoreValue::Literal(_) => None,
                     };
                     let f = match f {

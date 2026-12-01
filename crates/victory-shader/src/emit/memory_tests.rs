@@ -139,6 +139,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         bias_as_gradients: false,
         narrow_waves: false,
         host_wave32: false,
+        two_slot: false,
         bvh_no_hit: false,
         view_marks: true,
     })?;
@@ -306,6 +307,7 @@ fn program() -> HostShader {
         atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
         view_marks: false,
@@ -545,6 +547,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
             atomic_umax: false,
             bias_as_gradients: false,
             host_wave32: false,
+            two_slot: false,
             narrow_waves: false,
             bvh_no_hit: false,
             view_marks: false,
@@ -704,6 +707,7 @@ fn writes_through_views_mark_their_pages() {
         atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
         view_marks: true,
@@ -943,6 +947,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             prims: Vec::new(),
             mesh_stride: 0,
             host_wave32: false,
+            two_slot: false,
             view_marks: true,
             atomic_locks: false,
             atomic_lock_rounds: false,
@@ -1080,6 +1085,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         bias_as_gradients: false,
         narrow_waves: false,
         host_wave32: false,
+        two_slot: false,
         bvh_no_hit: false,
         view_marks: false,
     })
@@ -1283,6 +1289,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         bias_as_gradients: false,
         narrow_waves: false,
         host_wave32: false,
+        two_slot: false,
         bvh_no_hit: false,
         view_marks: false,
     })
@@ -1360,6 +1367,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         bias_as_gradients: false,
         narrow_waves: false,
         host_wave32: false,
+        two_slot: false,
         bvh_no_hit: false,
         view_marks: true,
     })

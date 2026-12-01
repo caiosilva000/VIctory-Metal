@@ -638,9 +638,36 @@ fn run(words: &[u32], threads: u32, lds_bytes: u32, narrow_waves: bool) -> Vec<u
     dispatch(&converted, threads)
 }
 
+/// Lowers `words` as a two-slot wave64 program (32 host threads carry 64
+/// console lanes), converts it, dispatches **32** host threads as one
+/// threadgroup, and returns the 64 console lanes' UAV rows.
+fn run_two_slot(words: &[u32]) -> Vec<u32> {
+    let dxil = emitted_dxil(
+        words,
+        64,
+        0,
+        Options {
+            host_wave32: true,
+            wave64_two_slot: true,
+            ..Options::default()
+        },
+    )
+    .expect("the fixture lowers as two slots");
+    let converted = convert(&dxil).expect("IRConverter conversion");
+    // 64 console lanes write one row each; 32 host threads run the group.
+    dispatch_with(&converted, 32, 32, 64)
+}
+
 /// Binds the converted shader's argument buffers and dispatches `threads`
 /// threads as one console threadgroup.
 fn dispatch(converted: &Converted, threads: u32) -> Vec<u32> {
+    dispatch_with(converted, threads, threads, threads)
+}
+
+/// [`dispatch`] with the grid and threadgroup sizes and the UAV's lane count
+/// independent: a two-slot program dispatches half the console lanes' threads
+/// and each thread writes two rows.
+fn dispatch_with(converted: &Converted, grid: u32, group: u32, lanes: u32) -> Vec<u32> {
     let gpu = Gpu::new();
     let _pool = AutoreleasePool::new();
     let library = new_library(&gpu, &converted.metallib);
@@ -648,7 +675,7 @@ fn dispatch(converted: &Converted, threads: u32) -> Vec<u32> {
     let pipeline = new_compute_pipeline(&gpu, function);
 
     // One 32-byte row per console lane: the table descriptor's base address.
-    let uav = shared_buffer(&gpu, threads as usize * 32);
+    let uav = shared_buffer(&gpu, lanes as usize * 32);
     // The resource descriptor heap argument buffer at `buffer(0)`.
     let heap = shared_buffer(&gpu, DESCRIPTOR_BYTES * (DESCRIPTOR_INDEX + 1));
     // User data: dword 0 is the table's first descriptor byte offset in the
@@ -656,7 +683,7 @@ fn dispatch(converted: &Converted, threads: u32) -> Vec<u32> {
     let user_data = shared_buffer(&gpu, 16);
     // SAFETY: the three buffers are at least the lengths just requested.
     unsafe {
-        std::ptr::write_bytes(contents(uav), 0, threads as usize * 32);
+        std::ptr::write_bytes(contents(uav), 0, lanes as usize * 32);
         std::ptr::write_bytes(contents(heap), 0, DESCRIPTOR_BYTES * (DESCRIPTOR_INDEX + 1));
         std::ptr::write_bytes(contents(user_data), 0, 16);
     }
@@ -711,12 +738,12 @@ fn dispatch(converted: &Converted, threads: u32) -> Vec<u32> {
         send_dispatch(
             encoder,
             MTLSize {
-                width: threads as usize,
+                width: grid as usize,
                 height: 1,
                 depth: 1,
             },
             MTLSize {
-                width: threads as usize,
+                width: group as usize,
                 height: 1,
                 depth: 1,
             },
@@ -728,9 +755,9 @@ fn dispatch(converted: &Converted, threads: u32) -> Vec<u32> {
     check_completion(command_buffer);
 
     // SAFETY: the command buffer completed; `uav` is a live shared buffer of
-    // `threads * 32` bytes.
+    // `lanes * 32` bytes.
     let out = contents(uav);
-    unsafe { std::slice::from_raw_parts(out.cast::<u32>(), threads as usize * 8).to_vec() }
+    unsafe { std::slice::from_raw_parts(out.cast::<u32>(), lanes as usize * 8).to_vec() }
 }
 
 /// Per-lane console semantics for the reduction fixture.
@@ -1819,4 +1846,110 @@ fn a_two_console_wave_group_reduces_each_wave_on_its_own_on_metal() {
         got[0],
         got[64 * 8]
     );
+}
+
+// ----- Cycle 58: `Wave64TwoSlot` on hardware ---------------------------------
+
+/// `s_bcnt1_i32_b64 s12, vcc`.
+const S_BCNT1_S12_VCC: u32 = 0xBE8C_106A;
+/// `v_readfirstlane_b32 s12, v0`.
+const V_READFIRSTLANE_S12_V0: u32 = 0x7E18_0500;
+/// `v_mov_b32 v2, s12`.
+const V_MOV_V2_S12: u32 = 0x7E04_020C;
+/// `v_mov_b32 v1, s12`.
+const V_MOV_V1_S12: u32 = 0x7E02_020C;
+/// `v_mbcnt_lo_u32_b32 v1, -1, 0` then `v_mbcnt_hi_u32_b32 v1, -1, v1`.
+const V_MBCNT_V1: [u32; 2] = [0xD765_0001, 0x0001_00C1];
+/// `v_cmp_gt_u32 vcc, 40, v0`: the lanes whose thread id is below 40.
+const V_CMP_BELOW_40: u32 = 0x7D88_00A8;
+/// `v_readlane_b32 s12, v0, 40`.
+const V_READLANE_S12_V0_40: [u32; 2] = [0xD760_000C, 0x0001_5100];
+/// `v_mov_b32 v3, v0`.
+const V_MOV_V3_V0_2S: u32 = 0x7E06_0300;
+
+/// A console program of one 64-lane group: the prologue, this lane's UAV row,
+/// `body` and the stored dword.
+fn two_slot_program(body: &[u32], vdata: u8) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    w.extend_from_slice(body);
+    w.extend(store(vdata, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The console's whole-wave sum of `v3 = v0` over lanes `0..64`.
+fn two_slot_reduction() -> Vec<u32> {
+    let ident = 0x80;
+    let vop2 = |word: u32| word & !(0x3F << 25) | 0x25 << 25;
+    let mut body = vec![
+        V_MOV_V3_V0_2S,
+        0xBE8C_25C1, // s_or_saveexec_b64 s[12:13], -1
+        0xD501_0001,
+        0x0032_0600 | ident, // v_cndmask_b32 v1, ident, v3, s[12:13]
+    ];
+    for control in [0x161, 0x162, 0x164, 0x168] {
+        body.extend([vop2(0x0602_02FA), 0xFF00_0001 | control << 8]);
+    }
+    body.extend([
+        0xD778_0002,
+        0x0201_0101,       // v_permlanex16_b32 v2, v1, 0, 0
+        vop2(0x0602_0302), // op v1, v2, v1
+        0xD760_000E,
+        0x0001_4101, // v_readlane_b32 s14, v1, 32
+        vop2(0x0602_020E),
+        0xD760_000F,
+        0x0001_0101, // v_readlane_b32 s15, v1, 0
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E02_020F, // v_mov_b32 v1, s15
+    ]);
+    two_slot_program(&body, 1)
+}
+
+/// Four probes of `Wave64TwoSlot` on one GPU: the four residual cross-half
+/// families, each read back at **all 64 console lanes**, dispatched as one
+/// threadgroup of **32 host threads** where the console group is 64.
+///
+/// The host dispatch is half the console group because one host lane carries
+/// console lane `h` in slot 0 and `h + 32` in slot 1. Every value is uniform
+/// across the wave (a mask's number, a reduction's total, the first lane and
+/// one read lane), so the expected array is one value in all 64 lanes.
+#[test]
+#[ignore = "GPU: run with --ignored --test-threads=1"]
+fn two_slot_families_run_lane_tagged_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+
+    // 1. A lane mask read as data: 40 lanes below 40.
+    let got = run_two_slot(&two_slot_program(
+        &[V_CMP_BELOW_40, S_BCNT1_S12_VCC, V_MOV_V1_S12],
+        1,
+    ));
+    assert_lanes("c58 two-slot mask", &got, &[40; 64], 1);
+    println!("c58 gpu two-slot mask: lanes=64 value=40 rows={}", got.len() / 8);
+
+    // 2. A whole-wave reduction: 0 + .. + 63.
+    let got = run_two_slot(&two_slot_reduction());
+    assert_lanes("c58 two-slot reduction", &got, &[2016; 64], 1);
+    println!("c58 gpu two-slot reduction: lanes=64 value={}", got[0]);
+
+    // 3. A first-lane read: console lane 0's thread id.
+    let got = run_two_slot(&two_slot_program(
+        &[
+            V_MBCNT_V1[0],
+            V_MBCNT_V1[1],
+            V_READFIRSTLANE_S12_V0,
+            V_MOV_V2_S12,
+        ],
+        2,
+    ));
+    assert_lanes("c58 two-slot first lane", &got, &[0; 64], 1);
+    println!("c58 gpu two-slot first: lanes=64 value={}", got[0]);
+
+    // 4. A lane read across the halves: console lane 40's thread id.
+    let got = run_two_slot(&two_slot_program(
+        &[V_READLANE_S12_V0_40[0], V_READLANE_S12_V0_40[1], V_MOV_V1_S12],
+        1,
+    ));
+    assert_lanes("c58 two-slot lane read", &got, &[40; 64], 1);
+    println!("c58 gpu two-slot lane-read: lanes=64 value={}", got[0]);
 }

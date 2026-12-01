@@ -124,8 +124,12 @@ impl Lower<'_> {
     }
 
     /// This lane's index in its console wave: the host lane, or in halves
-    /// the host lane in the half the host wave holds.
+    /// the host lane in the half the host wave holds, or in two slots the
+    /// host lane plus `32` for slot 1 ([`Lower::slot_lane`]).
     pub(super) fn console_lane(&mut self) -> V {
+        if self.two_slot {
+            return self.slot_lane();
+        }
         if !self.halves {
             return self.lane_index();
         }
@@ -799,6 +803,7 @@ mod lane_mask_tests {
             bias_as_gradients: false,
             narrow_waves: false,
             host_wave32: true,
+            two_slot: false,
             bvh_no_hit: false,
         })
     }
@@ -1725,6 +1730,7 @@ mod cross_half_tests {
             bias_as_gradients: false,
             narrow_waves,
             host_wave32,
+            two_slot: false,
             bvh_no_hit: false,
         })
     }

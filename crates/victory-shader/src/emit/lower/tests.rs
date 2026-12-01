@@ -81,6 +81,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
             atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
         view_marks: false,
@@ -139,6 +140,7 @@ fn lower_wave(
         atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
         view_marks: false,
@@ -424,6 +426,7 @@ fn perm_features(selector: u32) -> u64 {
         atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
+        two_slot: false,
         narrow_waves: false,
         bvh_no_hit: false,
         view_marks: false,
@@ -1429,6 +1432,7 @@ fn try_lowered(
         bias_as_gradients: false,
         narrow_waves,
         host_wave32,
+        two_slot: false,
         bvh_no_hit: false,
         view_marks: false,
     })
@@ -1984,6 +1988,7 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
             bias_as_gradients: false,
             narrow_waves: false,
             host_wave32: false,
+            two_slot: false,
             bvh_no_hit: false,
             view_marks: false,
         })
@@ -2083,6 +2088,7 @@ fn lower_ps_for_early_z(
         bias_as_gradients: false,
         narrow_waves: false,
         host_wave32: false,
+        two_slot: false,
         bvh_no_hit: false,
         view_marks,
     })
@@ -2331,6 +2337,7 @@ fn bvh_no_hit_skips_memory_and_lowers() {
             bias_as_gradients: false,
             narrow_waves: false,
             host_wave32: false,
+            two_slot: false,
             bvh_no_hit,
             view_marks: false,
         })
