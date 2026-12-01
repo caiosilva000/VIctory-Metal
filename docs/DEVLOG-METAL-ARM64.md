@@ -5834,3 +5834,83 @@ zero host refusals and zero transport errors, immediately after a pipeline
 registration burst. The remaining pipeline families are the vertex-only
 depth-only graphics stage set, whose registration needs host work the cycle did
 not land, and the cross-half family table that no safe barrier block covers.
+
+## Cycle 56: the depth-only stage set, the compile stall, and the predicate still unnamed
+
+Cycle 55 ended with three open items and one measurement to defend. Cycle 56
+closed the first outright, measured the second into a correlation it can stand
+behind, and turned the third into a census instead of a slogan.
+
+**The vertex-only depth-only graphics stage set is closed.** A lone `[Vertex]`
+stage with a depth format and zero colour formats is now a
+`PipelineKind::Graphics` depth-only pipeline: `pso.rs` stops refusing the stage
+set, `registry.rs` admits the state under the same rules the depth-only mesh
+path already used (no fragment entry, no colour formats, a depth format, no
+blend), `render.rs` builds the descriptor with `fragmentFunction = nil`, and
+`ipc_host.rs`/`device.rs` encode a render pass with no colour attachment and
+refuse a depth-less pass by the new word
+`pipeline/pass depth-attachment-missing`. Boot #180's census reads
+`pipeline_by_kind=[graphics:10134/0/0/0/0; ...]`: **`graphics/host-cannot-register`
+`20 -> 0`** on hardware.
+
+The proof is a hardware readback, not a code-path argument. Two triangles write
+`0.25` and `0.75` into a `Depth32Float` target and, through the v3 copy path,
+into a `Depth32Float_Stencil8` target's depth plane; a later `Less` pass paints
+exactly the 2,048 texels of the right half and leaves the left half's `0.25`
+untouched, an `Always` control paints all 4,096, and a colour format with no
+pixel stage is still refused with no encoder opened. The suite runs twice, the
+second time under `MTL_DEBUG_LAYER=1` with no validation error.
+
+**The transition fault is a timing correlation, not a closed defect.** Cycle 55
+could only say the boot ends at `victory-image+0x23cf683` with zero host
+refusals. Cycle 56 measured the burst (`30.26 s`, 2,645 pipelines, 11.44 ms
+each) and then changed the one thing it could measure: the ADR-217 compile gate
+now admits four sessions by default (still `1..=4` by environment, still
+`peak_active <= cap` measured, `violations=0`, zero library or function created
+outside a session).
+
+| boot | gate cap | slow first binds (>1 s) | worst first bind | presents | watchdog | refusals | D3DMetal |
+|---|---:|---:|---:|---:|---|---:|---:|
+| #180 | 2 | 56 | 3,923 ms | 2,481 | yes | 0 | 0 |
+| #181 | 4 | **0** | under 1 s | **6,411** | **no** | 0 | 0 |
+| #182 | 4 | 61 | 1,883 ms | 2,297 | yes | 0 | 0 |
+| #183 | 4 (default) | 68 | 1,515 ms | 2,364 | yes | 0 | 0 |
+| #184 | 4 (default) | 118 | 1,211 ms | 2,439 | yes | 0 | 0 |
+
+The separation is clean and it is not the frame number, the wall time, the
+refusal count or the device state: the one boot with no first bind at or above
+one second presented 6,411 frames and ended only on the 240 s timeout, and every
+boot with 56-118 such binds ended at the same guest offset. That makes the fault
+host-reachable through the synchronous first-bind cost, but it does **not** name
+the title predicate that fires, and Cycle 56 does not pretend otherwise: one
+architect consultation (`ESC-20261201-115203`) decided against fabricating
+bindings and directed Cycle 57 to capture the predicate (`title_fatal_predicate_taken`,
+classified timing / HRESULT / consistency / unknown) before any corrective
+patch. The honest result of the verification pair is **0/2**.
+
+**The compute bucket is a census now, not a rumour.** Boot #179's
+`compute/translation` bucket is 152 distinct console compute shaders, split by
+the word the lowering printed: `mask-across` 61, `lds-across` 53,
+`reduction-across` 16, `first-across` 11, `lane-mask-data` 4, `lane-mask-join` 4,
+`lane-read-across` 3. None failed on a GFX10 instruction word; the "512-byte
+stub" is the container prefix every one carries. The largest subclass then got a
+proof: `barriers::split_wave_barriers` names an LDS access's place (address
+value, constant offset, width) and the lanes that run it, so a read at the place
+the same lanes wrote is the lane's own write and needs no group barrier wherever
+it sits - which admits the console compiler's per-lane scratch dword inside a
+lane region. A broadcast, a read of another lane's dword, and every shape the
+old rules refused keep their published words. On hardware a 64-lane
+one-console-wave group is lane-tagged `[tid, value, readback]` and matches the
+console with no barrier in the emitted module. Live effect: `compute/translation`
+`132 -> 114`.
+
+**What remains.** The remaining 114 console compute shaders (91 of them in the
+mask/reduction/first-lane/lane-read families) need a mechanism, not a barrier
+placement; the single `mesh/host-translation` refusal is a 38,400-byte mesh
+output against Metal's 32,768-byte budget and stays a named refusal until the
+lowering links that pair under budget; and the transition predicate is the
+capture task above.
+
+`c56-regression.sh`: 221 steps, 0 failures, 0 PARTIAL; `aaa-preboot-gate.sh
+--runs 2` PASS; `git diff --check` clean; 70 GB free; 0 survivors; 0 temp
+sessions.
