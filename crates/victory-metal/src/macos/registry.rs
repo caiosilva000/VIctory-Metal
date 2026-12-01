@@ -62,6 +62,7 @@
 //! without a combined library.
 
 mod binary_archive;
+pub use binary_archive::{CompilePriority, compile_gate_stats};
 
 /// Enables the persistent PSO archive for the native host daemon.
 pub fn initialize_binary_archive(transport: &DirectMetalTransport) {
@@ -495,7 +496,7 @@ macro_rules! format_table {
 }
 
 format_table! {
-    93;
+    94;
     0 => Rgba32Float ("DXGI_FORMAT_R32G32B32A32_FLOAT"): dxgi Some(2), mtl 125,
         code 20, wire 12, class Bits128, kind Colour, bpp 16, block 0, srgb false,
         typeless None, view true;
@@ -775,6 +776,15 @@ format_table! {
     92 => Rg8UnormSrgb ("Metal MTLPixelFormatRG8Unorm_sRGB"): dxgi None, mtl 31,
         code 92, wire 92, class Bits16, kind Colour, bpp 2, block 0, srgb true,
         typeless None, view true;
+    // Cycle 52: the console's 16-bit 4-4-4-4 colour target. Metal names packed
+    // formats from the least significant bit, so `MTLPixelFormatABGR4Unorm`
+    // (42) holds the same four channels at rotated bit positions: channels map
+    // by name (render, blend, sample, clear and same-format copies are exact),
+    // and every byte-level path (buffer<->texture copies, reinterpreting views)
+    // is refused by name instead of silently rotating the channels.
+    93 => Bgra4Unorm ("DXGI_FORMAT_B4G4R4A4_UNORM"): dxgi Some(115), mtl 42,
+        code 93, wire 93, class Bits16, kind Colour, bpp 2, block 0, srgb false,
+        typeless None, view false;
 }
 
 impl TextureFormat {

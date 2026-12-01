@@ -511,13 +511,13 @@ fn converted_pipeline_culls_the_back_facing_fullscreen_triangle() {
         "back/ccw keeps the counter-clockwise fullscreen triangle",
     );
 
-    // Case 5 (characterises the current host gap): the same pipeline carries
-    // back/cw in its `VPS2` blob, but with no wire `SetRasterizerState` the
-    // counter-clockwise triangle still writes every pixel. The device render
-    // path does not push the pipeline's carried rasterizer to the encoder, so
-    // the carried state is inert. This case is the direct evidence for Boot
-    // #36's `rasterizer_applied=0`; it must be inverted (all-zero expected) once
-    // the pipeline path applies `PipelineState::rasterizer`.
+    // Case 5: the same pipeline carries back/cw in its `VPS2` blob. The render
+    // path now pushes the pipeline's carried rasterizer to the encoder, so with
+    // no wire `SetRasterizerState` the carried back/cw still decides the draw:
+    // the counter-clockwise fullscreen triangle is culled and the target keeps
+    // its clear colour. Before that path existed this case pinned the opposite
+    // pixels, which was the direct evidence for Boot #36's
+    // `rasterizer_applied=0`; Cycle 52 records the inverted, correct result.
     let status = draw_triangle(&transport, &allocations, 405, 75, BACK_CW_HANDLE, None, 0);
     assert_eq!(status, ReplyStatus::Ok, "no wire rasterizer submission");
     transport
@@ -528,13 +528,13 @@ fn converted_pipeline_culls_the_back_facing_fullscreen_triangle() {
         .expect("no wire rasterizer readback");
     assert_uniform(
         &pixels,
-        EXACT,
-        "without a wire state the pipeline's carried back/cw is not applied",
+        [0, 0, 0, 0],
+        "without a wire state the pipeline's carried back/cw still culls",
     );
 
     eprintln!(
         "rasterizer cover proof on {}: cull-none exact, back/cw culled, \
-         back/cw and back/ccw exact, carried pipeline state inert without wire",
+         back/cw and back/ccw exact, carried pipeline state applied without wire",
         transport
             .device_info()
             .map_or_else(|_| "Metal device".to_string(), |info| info.name_str())
@@ -602,13 +602,21 @@ fn state_trace_reports_the_applied_cull_and_winding_with_their_source() {
         .wait_for_gpu()
         .expect("traced wire pass completes");
 
-    // Second pass: no wire state, so Metal's default (cull none, clockwise)
-    // is in force. A drawn pass must name `default`, never `unset`.
-    let status = draw_triangle(&transport, &allocations, 406, 76, HANDLE, None, 0);
-    assert_eq!(status, ReplyStatus::Ok, "traced default submission");
+    // Second pass: no wire state, so the pipeline's carried back/clockwise
+    // decides the draw and the trace must name `pipeline`, never `unset`.
+    let status = draw_triangle(
+        &transport,
+        &allocations,
+        406,
+        76,
+        HANDLE,
+        None,
+        0,
+    );
+    assert_eq!(status, ReplyStatus::Ok, "traced carried submission");
     transport
         .wait_for_gpu()
-        .expect("traced default pass completes");
+        .expect("traced carried pass completes");
 
     let report = state_trace::report();
     assert!(report.enabled, "the trace is armed: {report:?}");
@@ -616,18 +624,18 @@ fn state_trace_reports_the_applied_cull_and_winding_with_their_source() {
     assert_eq!(report.draws, 2, "{report:?}");
     assert_eq!(report.topology[3], 2, "two triangles: {report:?}");
     assert_eq!(
-        report.rasterizer_applied, 1,
-        "only the wire pass applied a non-default state: {report:?}"
+        report.rasterizer_applied, 2,
+        "a wire pass and a pipeline-carried pass both apply a state: {report:?}"
     );
     assert_eq!(
         report.cull,
-        [1, 0, 1],
-        "one draw ran with cull none (default) and one with cull back: {report:?}"
+        [0, 0, 2],
+        "both draws ran culled back: {report:?}"
     );
     assert_eq!(report.winding, [2, 0], "both draws ran clockwise");
     let line = report.last_pass.expect("the pass summary").line();
-    assert!(line.contains("cull=none/default"), "{line}");
-    assert!(line.contains("winding=clockwise/default"), "{line}");
+    assert!(line.contains("cull=back/pipeline"), "{line}");
+    assert!(line.contains("winding=clockwise/pipeline"), "{line}");
     assert!(!line.contains("cull=unset"), "{line}");
     assert!(
         report.pass_nonzero_after_draw > 0,
@@ -636,7 +644,7 @@ fn state_trace_reports_the_applied_cull_and_winding_with_their_source() {
     state_trace::reset();
 
     eprintln!(
-        "state trace: draws=2 cull=[none:1,back:1] \
-         sources=default+wire (never unset)"
+        "state trace: draws=2 cull=[none:0,back:2] \
+         sources=wire+pipeline (never unset)"
     );
 }

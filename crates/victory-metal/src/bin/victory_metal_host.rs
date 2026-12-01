@@ -200,8 +200,13 @@ const GRAPHICS_PIPELINE_FILE: &str = "victory-metal-host.graphics.id";
 const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded concurrent sessions (ADR-041).
 ///
-/// One render peer, one first-bind peer, and six prewarm workers.
-const MAX_CONCURRENT_SESSIONS: usize = 8;
+/// One render peer, five first-bind sockets and six prewarm workers (Cycle 52).
+/// The guest's socket count is `victory_gpu::native_metal::client::PIPELINE_SOCKETS`
+/// (`FIRST_BIND_SOCKETS + PREWARM_WORKERS`); the host cannot name that constant,
+/// so the number is asserted here and must be raised with it.
+const MAX_CONCURRENT_SESSIONS: usize = 12;
+/// The guest's 11 pipeline sockets plus the render session.
+const _: () = assert!(MAX_CONCURRENT_SESSIONS >= 1 + 5 + 6);
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> ExitCode {

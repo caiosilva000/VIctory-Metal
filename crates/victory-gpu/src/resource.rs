@@ -3406,6 +3406,8 @@ const DXGI_WIRE_CODES: &[(u32, u8)] = &[
     (82, 78), (83, 78), (84, 79),
     (85, 63), (86, 64), (87, 1), (88, 67), (90, 1), (91, 65), (92, 67), (93, 68),
     (94, 80), (95, 80), (96, 81), (97, 82), (98, 82), (99, 83),
+    // Cycle 52: B4G4R4A4 maps by channel name to Metal ABGR4Unorm.
+    (115, 93),
 ];
 
 #[cfg(target_os = "macos")]
@@ -3423,28 +3425,6 @@ fn wire_format_code(dxgi: u32) -> Option<u8> {
         .map(|(_, code)| *code)
 }
 
-/// The named reason a console format this build cannot express is refused.
-///
-/// A format with no host code is the generic "format has no host code"
-/// refusal; a format named here is refused with the console format and why no
-/// host format stands in for it, so a title target is never refused
-/// anonymously. Nothing is ever mapped to an approximate format: a layout this
-/// build cannot prove is a refusal, not a guess.
-#[cfg(any(windows, test))]
-fn console_format_refusal(format: u32) -> Option<&'static str> {
-    Some(match format {
-        // The console's 16-bit 4-4-4-4 colour format (`DXGI_FORMAT_B4G4R4A4_UNORM`,
-        // 2 bytes per texel per [`element`]): a standard DXGI value the host
-        // table has no row for, and no console->PC mapping names an equivalent.
-        // Boot #27's 2560x1440 colour target is this shape.
-        115 => "texture registration: console format 115 (DXGI_FORMAT_B4G4R4A4_UNORM, \
-                16-bit 4-4-4-4 colour) has no PC host format: there is no console->PC \
-                mapping for it and no host TextureFormat row, and its channel order is \
-                not guessed",
-        _ => return None,
-    })
-}
-
 /// Maps a texture description to the kind 8 `(dimension, format, usage)` codes.
 #[cfg(any(windows, test))]
 fn texture_registration_codes(
@@ -3458,9 +3438,6 @@ fn texture_registration_codes(
         4 => 5,                                  // D3
         _ => return Err("texture registration: unknown dimension"),
     };
-    if let Some(reason) = console_format_refusal(desc.format) {
-        return Err(reason);
-    }
     // A console format reaches the host in the PC format the creation path
     // already makes for it: 118 (16-bit depth with an 8-bit stencil plane) and
     // its typeless views 119/120 are the 32-bit float depth-stencil
@@ -5560,39 +5537,19 @@ mod tests {
     }
 
     /// Boot #27's 2560x1440 colour target is console format 115
-    /// (`DXGI_FORMAT_B4G4R4A4_UNORM`, 2 bytes per texel). No console->PC
-    /// mapping names an equivalent and the host table has no row for it, so
-    /// every target usage is refused by name — never sent with a guessed
-    /// 4-bit channel order.
+    /// (`DXGI_FORMAT_B4G4R4A4_UNORM`, 2 bytes per texel). Cycle 52 maps it by
+    /// channel name to the host's ABGR4 row (wire 93) in every target usage;
+    /// the host refuses byte-level uploads into it by name.
     #[test]
-    fn console_format_115_refuses_by_name_in_every_usage() {
+    fn console_format_115_registers_as_the_host_4444_row() {
         let desc = ResourceDesc {
             flags: 0x1,
             ..texture(2560, 1440, 115, 1)
         };
         for usage in [1u8, 2, 3] {
-            let reason = texture_registration_codes(&desc, usage)
-                .expect_err("console format 115 has no PC host format");
-            assert!(reason.contains("115"), "the reason names the format: {reason}");
-            assert!(reason.contains("B4G4R4A4"), "{reason}");
-            assert!(reason.contains("not guessed"), "{reason}");
+            assert_eq!(texture_registration_codes(&desc, usage), Ok((1, 93, usage)));
         }
-        assert_eq!(
-            native_texture_registration(&desc),
-            Some(Err(
-                console_format_refusal(115).expect("115 has a named refusal")
-            ))
-        );
-        // Creation still answers S_OK and counts the named refusal: the
-        // resource exists for its non-attachment uses.
-        let before = texture_registration_refusals();
-        let hr = settle_native_texture_registration(
-            target_texture_shape(0xeeb5_70000, &desc),
-            native_texture_request(0xeeb5_70000, &desc),
-            |_| panic!("a format with no PC host format must not reach register_texture"),
-        );
-        assert_eq!(hr, S_OK);
-        assert_eq!(texture_registration_refusals(), before + 1);
+        assert_eq!(native_texture_registration(&desc), Some(Ok((1, 93, 1))));
     }
 
     /// A console format this build has no mapping for keeps the generic named

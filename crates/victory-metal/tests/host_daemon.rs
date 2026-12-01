@@ -234,10 +234,23 @@ fn wrong_secret_exits_nonzero_with_one_error_line() {
     );
     let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
     let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines.len(), 1, "exactly one error line: {stderr:?}");
+    // The daemon prints its teardown reports (archive, compile, timing, frame
+    // and refusal summaries) on every exit path, so the assertion is about the
+    // error lines, not about the line count: exactly one is an error, and it is
+    // the last thing the host says.
+    let errors: Vec<&&str> = lines
+        .iter()
+        .filter(|line| line.starts_with("victory-metal-host: error "))
+        .collect();
+    assert_eq!(errors.len(), 1, "exactly one error line: {stderr:?}");
+    assert_eq!(
+        lines.last().copied(),
+        Some(*errors[0]),
+        "the error line is last: {stderr:?}"
+    );
     assert!(
-        lines[0].starts_with("victory-metal-host: error "),
-        "unexpected error line: {stderr:?}"
+        errors[0].contains("authentication failed"),
+        "the error names the refusal: {stderr:?}"
     );
 }
 

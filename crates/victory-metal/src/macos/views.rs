@@ -1670,6 +1670,7 @@ mod tests {
             (67, PixelFormat::Rg9b9e5Float, 93),
             (85, PixelFormat::B5g6r5Unorm, 40),
             (86, PixelFormat::Bgr5a1Unorm, 43),
+            (115, PixelFormat::Bgra4Unorm, 42),
             (40, PixelFormat::Depth32Float, 252),
             (45, PixelFormat::Depth24UnormStencil8, 255),
             (55, PixelFormat::Depth16Unorm, 250),
@@ -1723,13 +1724,13 @@ mod tests {
                 Some(format)
             );
         }
-        assert_eq!(PixelFormat::ALL.len(), 93, "mapped format table size");
+        assert_eq!(PixelFormat::ALL.len(), 94, "mapped format table size");
         assert_eq!(
             PixelFormat::ALL
                 .iter()
                 .filter(|format| format.dxgi().is_some())
                 .count(),
-            91,
+            92,
             "DXGI-backed entries"
         );
 

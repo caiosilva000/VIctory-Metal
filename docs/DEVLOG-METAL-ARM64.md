@@ -5505,3 +5505,73 @@ RGBA (32, 32, 44, 255), with no fallback clear. Frame 2,430 was reached and
 its 4,096-pixel probe was black, with no full-surface result. Later requested
 frames were unreached. Loading-screen and 3D rendering after frame 2,400
 remain unverified.
+
+## Cycle 52: Translation identity, compile priority and persistent root state
+
+**ADR-203.** Key the translation cache by the sources that decide a
+translation. The x86_64 converter worker links the whole Metal library, so an
+unrelated render or registry edit changed the key of roughly 20,000
+translations and the next boot paid a full re-translation (1,353-3,305 worker
+dispatches, 109-136 s) for bytes that had not changed. The identity is a BLAKE3
+of the worker front end, the converter bridge, the cache encoding, the pool
+protocol, the ABI structs and the lockfile; the worker reports the same value
+through `--translation-identity` and the host uses it only when the two agree.
+A worker that cannot answer keeps the binary hash. The default disk budget
+rises to 3 GiB because the resident set past the consent frames was 19,962
+entries and 1.4 GB. Misses fell from 3,266 on the first boot of the new scheme
+to 249 on the last warm boot of an identical binary.
+
+**ADR-204.** Six prewarm workers, a four-worker allowance beside an active bind
+and eleven pipeline sockets — five first-bind and six prewarm — with the host's
+session bound raised to twelve. A speculative registration is marked in byte 7
+of the version 3 kind 4 header, and the compile gate admits a waiting first bind
+ahead of speculative work. The gate counted 1,066 urgent and 14,839 speculative
+admissions with 67 yields; total Metal compile time was 26.7 s, with a longest
+single creation of 788 ms.
+
+**ADR-205.** Console format 115 (B4G4R4A4) maps to Metal ABGR4 by channel name.
+Metal names packed formats from the least significant bit, so render, blend,
+sample, clear and same-format copies are exact while a raw upload would rotate
+channels. The host stages a `rotate_left(4)` copy for pitched uploads and never
+rewrites guest memory; reinterpreting views stay refused. GPU readback proves a
+red clear lands in bits 15:12 and that every uploaded texel is rotated, and the
+same two proofs pass under Metal API validation.
+
+**ADR-206.** Texture and sampler descriptor tables wait for a pipeline ABI, and
+a root view whose planned identity the bound pipeline does not declare waits for
+one that does. D3D12 root state persists across `SetPipeline`, so refusing these
+dropped whole submissions against the previous pipeline's layout.
+
+**ADR-207.** A converted pipeline's carried rasterizer decides a draw with no
+wire state. The state trace reports `rasterizer_applied=2` with
+`cull=[none:0,back:2]` from wire and pipeline, and the back/cw pipeline culls the
+counter-clockwise fullscreen triangle. Two hardware proofs that pinned the
+opposite result and the host daemon's one-error-line test were stale — both were
+already failing at the previous tag — and now assert the closed behaviour.
+
+An opt-in diagnostic (`VICTORY_METAL_TRANSLATION_MISS_LOG`) writes one line per
+cache miss and dumps the first 64 modules, so two boots can be diffed without
+retaining anything in the repository.
+
+Eight 240 s bounded boots used recorded host, guest and converter hashes, no
+binary archive and a 300 s guard. None hit the render-thread watchdog; the last
+four presented 2,391, 2,532, 2,555 and 2,520 frames and exited on the guest
+timeout, with zero D3DMetal images and no unsupported opcodes. Submission
+refusals measured 123-149 against 192-208 in the previous cycle at fewer frames,
+so the reduction holds at higher coverage. The host frame p50/p95/p99 was
+0.005/3.99-4.21/4.94-4.98 ms.
+
+Post-consent pixel content is still not a world frame. The full-surface probe
+reports one unique colour at frame 2,400 (32, 32, 44, 255) in both verification
+boots, and one unique colour at 2,460 (32, 32, 44, 255 in the first boot, black
+in the second). The present trace records 2,448 of 2,520 presents with no
+composition copy, every presented surface at `identity_path=never-sampled`, and
+zero surfaces targeted by a pass or a copy. One boot reached frame 2,520 with a
+two-colour surface covering 921,600 pixels, which is a screen transition, not
+drawn geometry. The present path has no bridge from a pass target to the
+presented surface for this composition, and that is the next gate.
+
+The top remaining refusal is rect-list topology without a bound position stream
+(85 invalid-argument, 52 unknown-handle and 8 missing-pipeline refusals per
+boot), followed by copy and dispatch families. Positionless rect-list expansion
+through vertex-shader output remains unimplemented.

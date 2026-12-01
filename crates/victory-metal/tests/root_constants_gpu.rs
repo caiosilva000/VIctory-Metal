@@ -924,10 +924,10 @@ fn two_title_root_constant_slots_feed_one_block_and_draw_exact_pixels() {
         .expect("unregister the test page");
 }
 
-/// With one declared root view, an unknown plan identity is refused even
-/// when the declaration would be unique. The exact identity still draws.
+/// Cycle 52 / D3D12 root state: an undeclared planned identity is held for a
+/// pipeline that declares it, not refused. The exact identity still draws.
 #[test]
-fn an_undeclared_planned_root_view_is_refused_when_any_view_is_declared() {
+fn an_undeclared_planned_root_view_waits_for_a_declaring_pipeline() {
     let watchdog = Watchdog::start();
     let dir = TempDir::new("strict-view-plan");
     let Some(metallib) = compile_metallib(dir.path()) else {
@@ -1045,22 +1045,34 @@ fn an_undeclared_planned_root_view_is_refused_when_any_view_is_declared() {
     let refusals_before = transport.abi_refusal_count();
     let fallbacks_before = transport.plan_fallback_count();
     let counters_before = transport.encode_counters();
+    let replayed_before = victory_metal::macos::device::deferred_root_views_replayed();
     watchdog.stage(STAGE_SUBMIT);
     let mut submission = SubmissionV3 {
         sequence: 1,
         list: None,
         commands,
     };
-    let result = transport.submit_v3_with_stats_and_plan(&submission, &allocations, Some(&plan));
-    assert!(matches!(
-        result,
-        Err(victory_metal::MetalError::InvalidArg(_))
-    ));
-    assert_eq!(transport.abi_refusal_count() - refusals_before, 1);
+    // Cycle 52: a root argument is D3D12 root state that outlives the pipeline
+    // that happens to be bound, so a planned view no stage of this pipeline
+    // declares is held for a later declaring pipeline instead of aborting the
+    // batch. Nothing declares it in this submission, so nothing replays it and
+    // no ABI refusal is counted.
+    let (undeclared, _stats) = transport
+        .submit_v3_with_stats_and_plan(&submission, &allocations, Some(&plan))
+        .expect("an undeclared planned view waits for a declaring pipeline");
+    assert_eq!(undeclared.status, ReplyStatus::Ok);
+    transport.wait_for_gpu().expect("the GPU drains");
+    assert_eq!(transport.abi_refusal_count(), refusals_before);
+    assert_eq!(
+        victory_metal::macos::device::deferred_root_views_replayed(),
+        replayed_before,
+        "a view nothing declares is never replayed"
+    );
     assert_eq!(transport.plan_fallback_count(), fallbacks_before);
     assert_eq!(
-        transport.encode_counters().draws_indexed,
-        counters_before.draws_indexed
+        transport.encode_counters().draws_indexed - counters_before.draws_indexed,
+        1,
+        "the draw still reaches Metal"
     );
 
     let mut entries = entries;
@@ -1075,13 +1087,17 @@ fn an_undeclared_planned_root_view_is_refused_when_any_view_is_declared() {
 
     watchdog.stage(STAGE_ASSERT);
     assert_eq!(reply.status, ReplyStatus::Ok);
-    assert_eq!(transport.abi_refusal_count() - refusals_before, 1);
+    assert_eq!(
+        transport.abi_refusal_count(),
+        refusals_before,
+        "the deferral never counts as an ABI refusal"
+    );
     assert_eq!(transport.plan_fallback_count(), fallbacks_before);
     let counters = transport.encode_counters();
     assert_eq!(
         counters.draws_indexed - counters_before.draws_indexed,
-        1,
-        "the indexed draw reached Metal"
+        2,
+        "both indexed draws reached Metal"
     );
 
     watchdog.stage(STAGE_READBACK);
@@ -1092,7 +1108,7 @@ fn an_undeclared_planned_root_view_is_refused_when_any_view_is_declared() {
     // The exact view shares the argument buffer with the packed constants.
     assert_pixel(&pixels, 12, 28, EXACT_PIXEL, "shifted quad, first triangle");
     assert_pixel(&pixels, 32, 32, CLEAR, "centre is outside the shifted quad");
-    eprintln!("root_constants_gpu: declared view accepted, undeclared view refused, fallbacks=0");
+    eprintln!("root_constants_gpu: declared view accepted, undeclared view deferred, fallbacks=0");
 
     watchdog.stage(STAGE_TEARDOWN);
     transport

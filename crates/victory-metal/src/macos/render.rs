@@ -176,6 +176,9 @@ pub enum PixelFormat {
     Rg8Unorm,
     /// `MTLPixelFormatBGR5A1Unorm`, a packed 16-bit colour target.
     Bgr5a1Unorm,
+    /// `MTLPixelFormatABGR4Unorm`, the packed 4-4-4-4 colour target that
+    /// carries `DXGI_FORMAT_B4G4R4A4_UNORM` channels by name (Cycle 52).
+    Abgr4Unorm,
     /// `MTLPixelFormatR32Uint`, a 32-bit unsigned integer colour target.
     R32Uint,
     /// `MTLPixelFormatR32Sint`, a 32-bit signed integer colour target.
@@ -230,7 +233,7 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Every attachment format, for round-trip lookups and tests.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Bgra8Unorm,
         Self::Bgra8Srgb,
         Self::Rgba8Unorm,
@@ -241,6 +244,7 @@ impl PixelFormat {
         Self::R16Unorm,
         Self::Rg8Unorm,
         Self::Bgr5a1Unorm,
+        Self::Abgr4Unorm,
         Self::R32Uint,
         Self::R32Sint,
         Self::R32Float,
@@ -282,6 +286,7 @@ impl PixelFormat {
             Self::R16Unorm => TextureFormat::R16Unorm,
             Self::Rg8Unorm => TextureFormat::Rg8Unorm,
             Self::Bgr5a1Unorm => TextureFormat::Bgr5a1Unorm,
+            Self::Abgr4Unorm => TextureFormat::Bgra4Unorm,
             Self::R32Uint => TextureFormat::R32Uint,
             Self::R32Sint => TextureFormat::R32Sint,
             Self::R32Float => TextureFormat::R32Float,
@@ -384,6 +389,7 @@ impl PixelFormat {
             Self::R16Unorm => "r16unorm",
             Self::Rg8Unorm => "rg8unorm",
             Self::Bgr5a1Unorm => "bgr5a1unorm",
+            Self::Abgr4Unorm => "abgr4unorm",
             Self::R32Uint => "r32uint",
             Self::R32Sint => "r32sint",
             Self::R32Float => "r32float",
@@ -9129,6 +9135,7 @@ mod tests {
             (PixelFormat::R16Unorm, 20, 2),
             (PixelFormat::Rg8Unorm, 30, 2),
             (PixelFormat::Bgr5a1Unorm, 43, 2),
+            (PixelFormat::Abgr4Unorm, 42, 2),
             (PixelFormat::R32Uint, 53, 4),
             (PixelFormat::R32Sint, 54, 4),
             (PixelFormat::R32Float, 55, 4),

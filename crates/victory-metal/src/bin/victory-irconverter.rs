@@ -219,6 +219,16 @@ root signature <= 1048576 bytes.
     }
 
     pub(super) fn run() -> i32 {
+        let mut raw = env::args_os().skip(1);
+        if let (Some(first), None) = (raw.next(), raw.next())
+            && first == victory_metal::compiler_pool::TRANSLATION_IDENTITY_ARG
+        {
+            println!(
+                "{}",
+                victory_metal::compiler_pool::translation_source_identity()
+            );
+            return 0;
+        }
         match parse_args(env::args_os().skip(1)) {
             Ok(None) => {
                 print!("{USAGE}");

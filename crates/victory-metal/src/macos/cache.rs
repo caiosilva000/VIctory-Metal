@@ -77,7 +77,7 @@
 //!
 //! # Retention policy
 //!
-//! [`DiskCache::open`] bounds the cache at [`DEFAULT_MAX_TOTAL_BYTES`] (1 GiB).
+//! [`DiskCache::open`] bounds the cache at [`DEFAULT_MAX_TOTAL_BYTES`] (3 GiB).
 //! The bound covers *all* retained bytes in the directory: every `.vce` entry
 //! and every reflection sidecar (`<digest>.reflection.json`) written next to
 //! it, so an evicted entry also loses its sidecar and the sidecars cannot grow
@@ -105,7 +105,7 @@ use std::time::SystemTime;
 /// Current on-disk key and entry format version.
 pub const CACHE_FORMAT_VERSION: u16 = 1;
 
-/// Default total-size bound for a [`DiskCache`] directory (1 GiB).
+/// Default total-size bound for a [`DiskCache`] directory (3 GiB).
 ///
 /// Cycle 48 measured the old 256 MiB bound as the cause of a ~2,200-miss
 /// re-translation on every boot: the entry cache filled to exactly the bound
@@ -116,7 +116,11 @@ pub const CACHE_FORMAT_VERSION: u16 = 1;
 /// holds it with headroom and a warm boot of identical content can be served
 /// entirely from disk. The bound now also counts reflection sidecars and is
 /// overridable per host (see the compiler pool's cache bridge).
-pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+///
+/// Cycle 52 measured the resident set past the post-consent loading frames at
+/// 19,962 entries and 1.4 GB, over the 1 GiB bound, so every boot evicted part
+/// of what the next one needed. The default is now 3 GiB.
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
 /// Suffix of the reflection JSON sidecar stored next to a `.vce` entry.
 ///

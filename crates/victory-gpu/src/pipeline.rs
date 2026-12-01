@@ -1107,11 +1107,12 @@ static PREWARM_PROCEEDING: std::sync::atomic::AtomicUsize =
 /// registration landing on the bind path (Cycle 48). With no bind active the
 /// gate is open: every worker may register.
 ///
-/// With `PREWARM_WORKERS == 2` the current pool is not throttled at all; the
-/// bound exists so a larger pool can never starve itself of the guest thread,
-/// and so the limit is explicit rather than an accident of the pool size.
+/// Cycle 52 raised the pool to six workers and this bound to four: a loading
+/// frame binds continuously, so the allowance, not the pool, is what drains
+/// the queue beside it (Boot #157). Two places stay free for the bind path's
+/// own guest CPU.
 #[cfg(any(windows, test))]
-const PREWARM_ALLOWANCE: usize = 2;
+const PREWARM_ALLOWANCE: usize = 4;
 
 #[cfg(any(windows, test))]
 struct FirstBind<'a>(&'a std::sync::atomic::AtomicUsize);

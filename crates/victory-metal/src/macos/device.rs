@@ -4925,6 +4925,9 @@ enum PreparedBlitOp {
     CopyTextureRecast(blit::TextureRecast),
     /// Pitched upload-buffer to texture copy.
     CopyBufferToTexture(blit::BufferTextureCopy),
+    /// Keeps a host-staged source alive until the copies after it are
+    /// encoded; the command buffer retains it from there.
+    Retain(#[allow(dead_code)] ObjcObject),
     /// Multisample resolve into a single-sample subresource.
     ResolveSubresource {
         src: blit::TextureSubresourceRef,
@@ -6820,19 +6823,42 @@ fn resolve_buffer_range(
     length: u64,
 ) -> Option<(objc::Id, usize, u64)> {
     note_unknown_site("buffer");
-    if allocation_id == 0
-        || generation == 0
-        || length == 0
-        || length > wire::MAX_RESOURCE_LEN
-        || !offset.is_multiple_of(MTL_BUFFER_OFFSET_ALIGNMENT)
-    {
-        return None;
+    // Bounded stderr naming why a buffer range missed (Cycle 52): the
+    // UnknownHandle reply alone cannot tell an unregistered allocation from a
+    // misaligned or overlong range.
+    let miss = |why: &str, registered: Option<usize>| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NOTES: AtomicU64 = AtomicU64::new(0);
+        if NOTES.fetch_add(1, Ordering::Relaxed) < 24 {
+            eprintln!(
+                "victory-metal-host: buffer range miss why={why} id={allocation_id:#x} \
+                 generation={generation} offset={offset} length={length} registered_len={registered:?} \
+                 id_known_other_generation={}",
+                allocations.keys().any(|(id, g)| *id == allocation_id && *g != generation),
+            );
+        }
+        None
+    };
+    if allocation_id == 0 || generation == 0 {
+        return miss("zero-reference", None);
     }
-    let registered_id = *allocations.get(&(allocation_id, generation))?;
-    let registered = state.buffers.get(&registered_id.0)?;
-    let end = offset.checked_add(length)?;
+    if length == 0 || length > wire::MAX_RESOURCE_LEN {
+        return miss("length", None);
+    }
+    if !offset.is_multiple_of(MTL_BUFFER_OFFSET_ALIGNMENT) {
+        return miss("offset-alignment", None);
+    }
+    let Some(registered_id) = allocations.get(&(allocation_id, generation)).copied() else {
+        return miss("not-in-session-snapshot", None);
+    };
+    let Some(registered) = state.buffers.get(&registered_id.0) else {
+        return miss("not-a-buffer", None);
+    };
+    let Some(end) = offset.checked_add(length) else {
+        return miss("overflow", Some(registered.len));
+    };
     if end > registered.len as u64 {
-        return None;
+        return miss("past-the-end", Some(registered.len));
     }
     Some((
         registered.buffer.as_raw(),
@@ -12605,6 +12631,260 @@ fn retain_pending_for_layout(
     transport.count_abi_stale_parameters(dropped);
 }
 
+/// Whether a descriptor table must wait for a pipeline ABI.
+///
+/// D3D12 root arguments belong to the root signature, so a command list may set
+/// a table before the pipeline that declares it. The pre-ABI path can only
+/// bind plain buffer entries; a texture or sampler entry (or a sampler table)
+/// is held and replayed through the ABI once a pipeline is selected. Boot #154
+/// refused four whole submissions with "registered texture and sampler entries
+/// need a converted argument buffer" for this ordering.
+fn defer_table_until_abi(table: &crate::wire_v3::DescriptorTableV3) -> bool {
+    table.kind == DescriptorKind::Sampler
+        || table.bindings.iter().any(|entry| entry.as_buffer().is_none())
+}
+
+/// Process-wide count of deferred tables replayed through a pipeline ABI.
+static DEFERRED_TABLES_REPLAYED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Deferred tables replayed through a pipeline ABI so far.
+pub fn deferred_tables_replayed() -> u64 {
+    DEFERRED_TABLES_REPLAYED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Binds one descriptor table through the selected pipeline's ABI.
+///
+/// The plan entry wins; without one the deterministic ordinal rule resolves
+/// the set, then the legacy flattened index. A set that names none of those is
+/// refused by name and counted (see `resolve_descriptor_table_set`); a set the
+/// pipeline does not declare is a named, counted inert acceptance.
+#[allow(clippy::too_many_arguments)]
+fn bind_abi_descriptor_table(
+    transport: &DirectMetalTransport,
+    device: objc::Id,
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    active: &PipelineAbi,
+    root_plan: Option<&RootParameterPlan>,
+    pipeline_id: u64,
+    table: &crate::wire_v3::DescriptorTableV3,
+    pending: &mut AbiPending,
+    graphics: bool,
+) -> Result<(), PrepareAbort> {
+    let Some(slot) =
+        resolve_descriptor_table_set(transport, active, root_plan, pipeline_id, table)?
+    else {
+        pending.note_inert(table.set, crate::macos::trace::DROP_NO_DECLARED_TABLE);
+        // Gate G5/G11: if the fragment stage declares no table parameter at
+        // all, this wire table has no root-parameter path. Name the missing
+        // wire concept (a descriptor-heap command) once per table.
+        if graphics && active.fragment_texture_source_parameter_count() == 0 {
+            crate::macos::trace::note_fragment_source_unreachable();
+        }
+        return Ok(());
+    };
+    pending.clear_inert(table.set);
+    if !matches!(slot.kind(), RootParameterKind::DescriptorTable(_)) {
+        transport.count_abi_refusal();
+        return Err(
+            MetalError::InvalidArg("descriptor table names a non-table root parameter").into(),
+        );
+    }
+    for binding in prepare_descriptor_table_bindings(
+        transport,
+        device,
+        state,
+        allocations,
+        active,
+        table,
+        slot,
+        pipeline_id,
+        pending,
+    )? {
+        pending.set(binding);
+    }
+    Ok(())
+}
+
+/// Whether a root view's planned identity is absent from `abi`'s layouts
+/// (and no kind-matching fallback exists), so no stage of the bound pipeline
+/// can read it.
+fn root_view_undeclared(
+    abi: &PipelineAbi,
+    plan: Option<&RootParameterPlan>,
+    wire_slot: u16,
+) -> bool {
+    plan.and_then(|plan| plan.entry(wire_slot)).is_some_and(|entry| {
+        entry.kind == PlanArgumentKind::RootView
+            && resolve_planned_argument(abi, entry, wire_slot, PlanArgumentKind::RootView)
+                == PlannedArgument::Unresolved
+    })
+}
+
+static DEFERRED_ROOT_VIEWS_REPLAYED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Root views held until a pipeline declared them, then bound (Cycle 52).
+pub fn deferred_root_views_replayed() -> u64 {
+    DEFERRED_ROOT_VIEWS_REPLAYED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Binds one root buffer view through the active pipeline ABI.
+#[allow(clippy::too_many_arguments)]
+fn bind_abi_root_view(
+    transport: &DirectMetalTransport,
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    active: &PipelineAbi,
+    root_plan: Option<&RootParameterPlan>,
+    pipeline_id: u64,
+    view: &crate::wire_v3::RootBufferView,
+    pending: &mut AbiPending,
+    domain: RootDomain,
+) -> Result<(), PrepareAbort> {
+    let (buffer, offset, _length) = resolve_buffer_range(
+        state,
+        allocations,
+        view.allocation_id,
+        view.generation,
+        view.offset,
+        view.length,
+    )
+    .ok_or(PrepareAbort::UnknownHandle)?;
+    let slot = resolve_wire_root_argument(
+        transport,
+        active,
+        root_plan,
+        pipeline_id,
+        view.slot,
+        RootArgumentSite::root_view(domain),
+    )?;
+    if !matches!(
+        slot.kind(),
+        RootParameterKind::ConstantBufferView
+            | RootParameterKind::ShaderResourceView
+            | RootParameterKind::UnorderedAccessView
+    ) {
+        transport.count_abi_refusal();
+        // Bounded stderr: the host installs no subscriber
+        // (ADR-054/Cycle 16 diagnosis).
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NOTES: AtomicU64 = AtomicU64::new(0);
+        if NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
+            eprintln!(
+                "victory-metal-host: root view slot={} space={} register={} kind={:?}",
+                view.slot,
+                slot.space(),
+                slot.register(),
+                slot.kind(),
+            );
+        }
+        let reason = non_buffer_root_refusal(domain);
+        let (space, register) = wire_slot_identity(&slot);
+        root_refusal_census::note(
+            domain,
+            view.slot,
+            space,
+            register,
+            reason,
+        );
+        return Err(MetalError::InvalidArg(reason).into());
+    }
+    let address = buffer_gpu_address(buffer)
+        .checked_add(offset as u64)
+        .ok_or(MetalError::InvalidArg(
+            "root buffer view address overflows u64",
+        ))?;
+    pending.set(PendingAbiBinding::RootView {
+        slot,
+        wire_slot: usize::from(view.slot),
+        address,
+        resource: buffer,
+        usage: MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
+    });
+    Ok(())
+}
+
+/// Binds the held root views the newly bound pipeline declares; the rest stay
+/// held for a later pipeline.
+#[allow(clippy::too_many_arguments)]
+fn replay_deferred_root_views(
+    transport: &DirectMetalTransport,
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    abi: Option<&PipelineAbi>,
+    root_plan: Option<&RootParameterPlan>,
+    pipeline_id: u64,
+    held: &mut Vec<crate::wire_v3::RootBufferView>,
+    pending: &mut AbiPending,
+    graphics: bool,
+) -> Result<(), PrepareAbort> {
+    let Some(active) = abi else {
+        return Ok(());
+    };
+    let domain = if graphics {
+        RootDomain::Graphics
+    } else {
+        RootDomain::Compute
+    };
+    for view in std::mem::take(held) {
+        if root_view_undeclared(active, root_plan, view.slot) {
+            held.push(view);
+            continue;
+        }
+        bind_abi_root_view(
+            transport,
+            state,
+            allocations,
+            active,
+            root_plan,
+            pipeline_id,
+            &view,
+            pending,
+            domain,
+        )?;
+        DEFERRED_ROOT_VIEWS_REPLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Replays the tables [`defer_table_until_abi`] held once a pipeline with an
+/// ABI is selected; without one they stay held, as D3D12 root state does.
+#[allow(clippy::too_many_arguments)]
+fn replay_deferred_tables(
+    transport: &DirectMetalTransport,
+    device: objc::Id,
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    abi: Option<&PipelineAbi>,
+    root_plan: Option<&RootParameterPlan>,
+    pipeline_id: u64,
+    deferred: &mut Vec<crate::wire_v3::DescriptorTableV3>,
+    pending: &mut AbiPending,
+    graphics: bool,
+) -> Result<(), PrepareAbort> {
+    let Some(active) = abi else {
+        return Ok(());
+    };
+    for table in std::mem::take(deferred) {
+        bind_abi_descriptor_table(
+            transport,
+            device,
+            state,
+            allocations,
+            active,
+            root_plan,
+            pipeline_id,
+            &table,
+            pending,
+            graphics,
+        )?;
+        DEFERRED_TABLES_REPLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 /// Queues one translated heap slice, or holds it until a pipeline declares the
 /// heap.
 ///
@@ -12955,6 +13235,10 @@ fn prepare_compute_segment(
     let mut pending = AbiPending::default();
     // Translated heap tables set before the pipeline that declares them.
     let mut pending_heaps: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
+    // Cycle 52: texture and sampler tables set before the pipeline that
+    // declares them, replayed through its ABI when it is selected.
+    let mut pending_tables: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
+    let mut pending_views: Vec<crate::wire_v3::RootBufferView> = Vec::new();
     let mut current_pipeline_id = 0u64;
     for &index in indexes {
         let command = &commands[index];
@@ -12970,6 +13254,29 @@ fn prepare_compute_segment(
                     abi.as_ref(),
                     &mut pending,
                 )?;
+                replay_deferred_tables(
+                    transport,
+                    device,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_tables,
+                    &mut pending,
+                    false,
+                )?;
+                replay_deferred_root_views(
+                    transport,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_views,
+                    &mut pending,
+                    false,
+                )?;
                 current_pipeline_id = pipeline.pipeline_id;
                 ops.push(PreparedComputeOp::Pipeline(pso.raw));
             }
@@ -12983,6 +13290,29 @@ fn prepare_compute_segment(
                     &pending_heaps,
                     abi.as_ref(),
                     &mut pending,
+                )?;
+                replay_deferred_tables(
+                    transport,
+                    device,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_tables,
+                    &mut pending,
+                    false,
+                )?;
+                replay_deferred_root_views(
+                    transport,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_views,
+                    &mut pending,
+                    false,
                 )?;
                 current_pipeline_id = pipeline.pipeline_id;
                 ops.push(PreparedComputeOp::Pipeline(pso.raw));
@@ -13259,53 +13589,23 @@ fn prepare_compute_segment(
                     )?;
                     continue;
                 }
+                pending_tables.retain(|known| known.set != table.set);
                 if let Some(active) = abi.as_ref() {
-                    // The plan entry wins; without one the deterministic
-                    // ordinal rule resolves the set, then the legacy flattened
-                    // index. A set that names none of those is refused by name
-                    // and counted (see `resolve_descriptor_table_set`).
-                    let Some(slot) = resolve_descriptor_table_set(
-                        transport,
-                        active,
-                        root_plan,
-                        current_pipeline_id,
-                        table,
-                    )?
-                    else {
-                        // Named, counted inert acceptance: the bound pipeline
-                        // declares no table, so this set addresses no root
-                        // parameter. The batch still encodes.
-                        pending.note_inert(table.set, crate::macos::trace::DROP_NO_DECLARED_TABLE);
-                        continue;
-                    };
-                    pending.clear_inert(table.set);
-                    if !matches!(slot.kind(), RootParameterKind::DescriptorTable(_)) {
-                        transport.count_abi_refusal();
-                        return Err(MetalError::InvalidArg(
-                            "descriptor table names a non-table root parameter",
-                        )
-                        .into());
-                    }
-                    for binding in prepare_descriptor_table_bindings(
+                    bind_abi_descriptor_table(
                         transport,
                         device,
                         state,
                         allocations,
                         active,
-                        table,
-                        slot,
+                        root_plan,
                         current_pipeline_id,
+                        table,
                         &mut pending,
-                    )? {
-                        pending.set(binding);
-                    }
+                        false,
+                    )?;
+                } else if defer_table_until_abi(table) {
+                    pending_tables.push(table.clone());
                 } else {
-                    if table.kind == DescriptorKind::Sampler {
-                        return Err(MetalError::NotSupported(
-                            "sampler descriptor tables are not bound by the native compute path",
-                        )
-                        .into());
-                    }
                     ops.push(PreparedComputeOp::Bind(resolve_binding_slots(
                         state,
                         allocations,
@@ -13325,68 +13625,37 @@ fn prepare_compute_segment(
                 {
                     continue;
                 }
-                let (buffer, offset, _length) = resolve_buffer_range(
-                    state,
-                    allocations,
-                    view.allocation_id,
-                    view.generation,
-                    view.offset,
-                    view.length,
-                )
-                .ok_or(PrepareAbort::UnknownHandle)?;
+                pending_views.retain(|held| held.slot != view.slot);
                 if let Some(active) = abi.as_ref() {
-                    let slot = resolve_wire_root_argument(
+                    if root_view_undeclared(active, root_plan, view.slot) {
+                        // D3D12 root state persists across pipelines: a view
+                        // set before the pipeline that declares it waits for
+                        // that pipeline (Cycle 52); no draw under the current
+                        // one can read it.
+                        pending_views.push(*view);
+                        continue;
+                    }
+                    bind_abi_root_view(
                         transport,
+                        state,
+                        allocations,
                         active,
                         root_plan,
                         current_pipeline_id,
-                        view.slot,
-                        RootArgumentSite::root_view(RootDomain::Compute),
+                        view,
+                        &mut pending,
+                        RootDomain::Compute,
                     )?;
-                    if !matches!(
-                        slot.kind(),
-                        RootParameterKind::ConstantBufferView
-                            | RootParameterKind::ShaderResourceView
-                            | RootParameterKind::UnorderedAccessView
-                    ) {
-                        transport.count_abi_refusal();
-                        // Bounded stderr: the host installs no subscriber
-                        // (ADR-054/Cycle 16 diagnosis).
-                        use std::sync::atomic::{AtomicU64, Ordering};
-                        static NOTES: AtomicU64 = AtomicU64::new(0);
-                        if NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
-                            eprintln!(
-                                "victory-metal-host: root view slot={} space={} register={} kind={:?}",
-                                view.slot,
-                                slot.space(),
-                                slot.register(),
-                                slot.kind(),
-                            );
-                        }
-                        let reason = non_buffer_root_refusal(RootDomain::Compute);
-                        let (space, register) = wire_slot_identity(&slot);
-                        root_refusal_census::note(
-                            RootDomain::Compute,
-                            view.slot,
-                            space,
-                            register,
-                            reason,
-                        );
-                        return Err(MetalError::InvalidArg(reason).into());
-                    }
-                    let address = buffer_gpu_address(buffer)
-                        .checked_add(offset as u64)
-                        .ok_or(MetalError::InvalidArg(
-                            "root buffer view address overflows u64",
-                        ))?;
-                    pending.set(PendingAbiBinding::RootView {
-                        slot,
-                        wire_slot: usize::from(view.slot),
-                        address,
-                        resource: buffer,
-                        usage: MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
-                    });
                 } else {
+                    let (buffer, offset, _length) = resolve_buffer_range(
+                        state,
+                        allocations,
+                        view.allocation_id,
+                        view.generation,
+                        view.offset,
+                        view.length,
+                    )
+                    .ok_or(PrepareAbort::UnknownHandle)?;
                     ops.push(PreparedComputeOp::Bind(vec![(
                         buffer,
                         offset,
@@ -14261,6 +14530,10 @@ fn build_render_ops(
     let mut pending = AbiPending::default();
     // Translated heap tables set before the pipeline that declares them.
     let mut pending_heaps: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
+    // Cycle 52: texture and sampler tables set before the pipeline that
+    // declares them, replayed through its ABI when it is selected.
+    let mut pending_tables: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
+    let mut pending_views: Vec<crate::wire_v3::RootBufferView> = Vec::new();
     // Last-applied encoder state, so a repeated Set command emits no redundant
     // Metal call inside one sub-pass.
     let mut last_rasterizer: StateDedup<RasterizerState> = StateDedup::default();
@@ -14447,6 +14720,29 @@ fn build_render_ops(
                     abi.as_ref(),
                     &mut pending,
                 )?;
+                replay_deferred_tables(
+                    transport,
+                    device,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_tables,
+                    &mut pending,
+                    true,
+                )?;
+                replay_deferred_root_views(
+                    transport,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_views,
+                    &mut pending,
+                    true,
+                )?;
                 ops.push(pipeline_op(
                     state_raw,
                     depth_state,
@@ -14608,6 +14904,29 @@ fn build_render_ops(
                     abi.as_ref(),
                     &mut pending,
                 )?;
+                replay_deferred_tables(
+                    transport,
+                    device,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_tables,
+                    &mut pending,
+                    true,
+                )?;
+                replay_deferred_root_views(
+                    transport,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_views,
+                    &mut pending,
+                    true,
+                )?;
                 ops.push(pipeline_op(
                     state_raw,
                     depth_state,
@@ -14729,6 +15048,29 @@ fn build_render_ops(
                     &pending_heaps,
                     abi.as_ref(),
                     &mut pending,
+                )?;
+                replay_deferred_tables(
+                    transport,
+                    device,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_tables,
+                    &mut pending,
+                    true,
+                )?;
+                replay_deferred_root_views(
+                    transport,
+                    state,
+                    allocations,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    &mut pending_views,
+                    &mut pending,
+                    true,
                 )?;
                 ops.push(pipeline_op(
                     state_raw,
@@ -15052,61 +15394,23 @@ fn build_render_ops(
                     )?;
                     continue;
                 }
+                pending_tables.retain(|known| known.set != table.set);
                 if let Some(active) = abi.as_ref() {
-                    // The plan entry wins; without one the deterministic
-                    // ordinal rule resolves the set, then the legacy flattened
-                    // index. A set that names none of those is refused by name
-                    // and counted (see `resolve_descriptor_table_set`).
-                    let Some(slot) = resolve_descriptor_table_set(
-                        transport,
-                        active,
-                        root_plan,
-                        current_pipeline_id,
-                        table,
-                    )?
-                    else {
-                        // Named, counted inert acceptance: the bound pipeline
-                        // declares no table, so this set addresses no root
-                        // parameter. The batch still encodes.
-                        pending.note_inert(table.set, crate::macos::trace::DROP_NO_DECLARED_TABLE);
-                        // Gate G5/G11: if the fragment stage declares no table
-                        // parameter at all, this wire table has no
-                        // root-parameter path. Name the missing wire concept (a
-                        // descriptor-heap command) once per table instead of
-                        // attempting a guess.
-                        if active.fragment_texture_source_parameter_count() == 0 {
-                            crate::macos::trace::note_fragment_source_unreachable();
-                        }
-                        continue;
-                    };
-                    pending.clear_inert(table.set);
-                    if !matches!(slot.kind(), RootParameterKind::DescriptorTable(_)) {
-                        transport.count_abi_refusal();
-                        return Err(MetalError::InvalidArg(
-                            "descriptor table names a non-table root parameter",
-                        )
-                        .into());
-                    }
-                    for binding in prepare_descriptor_table_bindings(
+                    bind_abi_descriptor_table(
                         transport,
                         device,
                         state,
                         allocations,
                         active,
-                        table,
-                        slot,
+                        root_plan,
                         current_pipeline_id,
+                        table,
                         &mut pending,
-                    )? {
-                        pending.set(binding);
-                    }
+                        true,
+                    )?;
+                } else if defer_table_until_abi(table) {
+                    pending_tables.push(table.clone());
                 } else {
-                    if table.kind == DescriptorKind::Sampler {
-                        return Err(MetalError::NotSupported(
-                            "sampler descriptor tables are not bound by the native graphics path",
-                        )
-                        .into());
-                    }
                     ops.push(PreparedRenderOp::VertexBuffers(
                         resolve_binding_slots(
                             state,
@@ -15140,68 +15444,37 @@ fn build_render_ops(
                 {
                     continue;
                 }
-                let (buffer, offset, _length) = resolve_buffer_range(
-                    state,
-                    allocations,
-                    view.allocation_id,
-                    view.generation,
-                    view.offset,
-                    view.length,
-                )
-                .ok_or(PrepareAbort::UnknownHandle)?;
+                pending_views.retain(|held| held.slot != view.slot);
                 if let Some(active) = abi.as_ref() {
-                    let slot = resolve_wire_root_argument(
+                    if root_view_undeclared(active, root_plan, view.slot) {
+                        // D3D12 root state persists across pipelines: a view
+                        // set before the pipeline that declares it waits for
+                        // that pipeline (Cycle 52); no draw under the current
+                        // one can read it.
+                        pending_views.push(*view);
+                        continue;
+                    }
+                    bind_abi_root_view(
                         transport,
+                        state,
+                        allocations,
                         active,
                         root_plan,
                         current_pipeline_id,
-                        view.slot,
-                        RootArgumentSite::root_view(RootDomain::Graphics),
+                        view,
+                        &mut pending,
+                        RootDomain::Graphics,
                     )?;
-                    if !matches!(
-                        slot.kind(),
-                        RootParameterKind::ConstantBufferView
-                            | RootParameterKind::ShaderResourceView
-                            | RootParameterKind::UnorderedAccessView
-                    ) {
-                        transport.count_abi_refusal();
-                        // Bounded stderr: the host installs no subscriber
-                        // (ADR-054/Cycle 16 diagnosis).
-                        use std::sync::atomic::{AtomicU64, Ordering};
-                        static NOTES: AtomicU64 = AtomicU64::new(0);
-                        if NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
-                            eprintln!(
-                                "victory-metal-host: root view slot={} space={} register={} kind={:?}",
-                                view.slot,
-                                slot.space(),
-                                slot.register(),
-                                slot.kind(),
-                            );
-                        }
-                        let reason = non_buffer_root_refusal(RootDomain::Graphics);
-                        let (space, register) = wire_slot_identity(&slot);
-                        root_refusal_census::note(
-                            RootDomain::Graphics,
-                            view.slot,
-                            space,
-                            register,
-                            reason,
-                        );
-                        return Err(MetalError::InvalidArg(reason).into());
-                    }
-                    let address = buffer_gpu_address(buffer)
-                        .checked_add(offset as u64)
-                        .ok_or(MetalError::InvalidArg(
-                            "root buffer view address overflows u64",
-                        ))?;
-                    pending.set(PendingAbiBinding::RootView {
-                        slot,
-                        wire_slot: usize::from(view.slot),
-                        address,
-                        resource: buffer,
-                        usage: MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
-                    });
                 } else {
+                    let (buffer, offset, _length) = resolve_buffer_range(
+                        state,
+                        allocations,
+                        view.allocation_id,
+                        view.generation,
+                        view.offset,
+                        view.length,
+                    )
+                    .ok_or(PrepareAbort::UnknownHandle)?;
                     ops.push(PreparedRenderOp::VertexBuffers(vec![BoundVertex {
                         buffer,
                         offset,
@@ -16027,6 +16300,68 @@ fn prepare_indexed_draw(
 }
 
 /// Validates and prepares a blit segment.
+/// Rotates one 16-bit texel from the console's B4G4R4A4 layout (B in bits
+/// 3:0 .. A in 15:12) to Metal ABGR4 (A in 3:0, B 7:4, G 11:8, R 15:12).
+const fn rotate_4444_texel(texel: u16) -> u16 {
+    texel.rotate_left(4)
+}
+
+/// Copies a pitched 4-4-4-4 upload into a shared staging buffer with every
+/// texel rotated to Metal's ABGR4 bit order, keeping the source pitch.
+fn stage_rotated_4444_upload(
+    source: objc::Id,
+    source_offset: usize,
+    pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<ObjcObject, MetalError> {
+    let len = pitch
+        .checked_mul(rows.saturating_sub(1))
+        .and_then(|preceding| preceding.checked_add(row_bytes))
+        .filter(|len| *len > 0)
+        .ok_or(MetalError::InvalidArg("4-4-4-4 staging range overflows"))?;
+    // SAFETY: `source` is a live registered `MTLBuffer`.
+    let device = unsafe { objc::msg_send_ptr_0(source, objc::sel(c"device")) };
+    // SAFETY: `device` is the live device that owns `source`; `len` is nonzero.
+    let raw = unsafe {
+        objc::msg_send_new_buffer(device.cast(), len, MTL_RESOURCE_STORAGE_MODE_SHARED)
+    };
+    let staging = ObjcObject::from_retained(raw).ok_or_else(|| {
+        MetalError::InternalError(format!("newBufferWithLength returned null for {len} bytes"))
+    })?;
+    // SAFETY: both buffers are shared-storage and expose `contents`.
+    let (from, to) = unsafe {
+        (
+            objc::msg_send_ptr_0(source, objc::sel(c"contents")),
+            objc::msg_send_ptr_0(staging.as_raw(), objc::sel(c"contents")),
+        )
+    };
+    if from.is_null() || to.is_null() {
+        return Err(MetalError::InternalError(
+            "4-4-4-4 staging contents returned null".to_string(),
+        ));
+    }
+    for row in 0..rows {
+        // SAFETY: `resolve_buffer_range` proved `source_offset + len` lies in
+        // the source buffer; the staging buffer holds `len` bytes; each row
+        // reads and writes `row_bytes` bytes at `row * pitch`.
+        let (src, dst) = unsafe {
+            (
+                std::slice::from_raw_parts(
+                    from.cast::<u8>().add(source_offset + row * pitch),
+                    row_bytes,
+                ),
+                std::slice::from_raw_parts_mut(to.cast::<u8>().add(row * pitch), row_bytes),
+            )
+        };
+        for (out, texel) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+            let value = rotate_4444_texel(u16::from_le_bytes([texel[0], texel[1]]));
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(staging)
+}
+
 fn prepare_blit_segment(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
@@ -16269,6 +16604,26 @@ fn prepare_blit_segment(
                     needed,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
+                // The console's 4-4-4-4 texels hold the same channels as
+                // Metal's ABGR4 at rotated bit positions: stage a rotated copy
+                // so every channel lands by name (Cycle 52).
+                let rotated = if info.mtl_format == TextureFormat::Bgra4Unorm.mtl_pixel_format() {
+                    Some(stage_rotated_4444_upload(
+                        buffer,
+                        offset,
+                        row_bytes as usize,
+                        destination_row_bytes as usize,
+                        rows as usize,
+                    )?)
+                } else {
+                    None
+                };
+                let (buffer, offset) = rotated
+                    .as_ref()
+                    .map_or((buffer, offset), |staging| (staging.as_raw(), 0));
+                if let Some(staging) = rotated {
+                    ops.push(PreparedBlitOp::Retain(staging));
+                }
                 ops.push(PreparedBlitOp::CopyBufferToTexture(
                     blit::BufferTextureCopy {
                         buffer,
@@ -18169,6 +18524,7 @@ impl DirectMetalTransport {
                             PreparedBlitOp::CopyBufferToTexture(copy) => {
                                 blit::copy_buffer_to_texture(enc, copy)?;
                             }
+                            PreparedBlitOp::Retain(_) => {}
                             PreparedBlitOp::ResolveSubresource { src, dst } => {
                                 // A resolve is a render-pass store action, so
                                 // the blit encoder must close first and a fresh
@@ -22889,11 +23245,40 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
     }
 
     #[test]
+    fn v3_b4g4r4a4_attachment_clears_and_copies() {
+        check_v3_color_attachment_clear_and_copy(PixelFormat::Abgr4Unorm, 115);
+        // Channels map by name: a red clear lands in Metal ABGR4's red nibble
+        // (bits 15:12), not the console's (bits 11:8) — which is why every
+        // byte-level path into this format is refused.
+        check_v3_color_attachment_clear_and_copy_to(
+            PixelFormat::Abgr4Unorm,
+            115,
+            [1.0, 0.0, 0.0, 0.0],
+            [0x00, 0xf0],
+        );
+        check_v3_color_attachment_clear_and_copy_to(
+            PixelFormat::Abgr4Unorm,
+            115,
+            [0.0, 0.0, 0.0, 1.0],
+            [0x0f, 0x00],
+        );
+    }
+
+    #[test]
     fn v3_r16_unorm_attachment_clears_and_copies() {
         check_v3_color_attachment_clear_and_copy(PixelFormat::R16Unorm, 56);
     }
 
     fn check_v3_color_attachment_clear_and_copy(format: PixelFormat, dxgi: u32) {
+        check_v3_color_attachment_clear_and_copy_to(format, dxgi, [1.0; 4], [0xff, 0xff]);
+    }
+
+    fn check_v3_color_attachment_clear_and_copy_to(
+        format: PixelFormat,
+        dxgi: u32,
+        clear_color: [f64; 4],
+        texel: [u8; 2],
+    ) {
         let transport = DirectMetalTransport::new().unwrap();
         let create = || {
             transport
@@ -22909,7 +23294,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             ((2, 1), VmBufferId(destination_id.0)),
         ]);
         let attachment = ColorAttachment {
-            clear_color: [1.0; 4],
+            clear_color,
             view_format: dxgi,
             ..v3_color_attachment(1, LoadOp::Clear)
         };
@@ -22941,8 +23326,95 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
         assert_eq!(reply.status, ReplyStatus::Ok);
         assert_eq!(
             transport.read_render_target_bytes(&destination).unwrap(),
-            vec![0xff; 64 * 4 * 2],
+            texel.repeat(64 * 4),
         );
+    }
+
+    /// Cycle 52: a console 4-4-4-4 upload lands channel by name in Metal's
+    /// ABGR4 texture — each texel rotated, the source pitch honoured.
+    #[test]
+    fn v3_b4g4r4a4_upload_rotates_every_texel_into_abgr4() {
+        use crate::macos::registry::{
+            TextureDesc, TextureDimension, TextureFormat, TextureSubresource, TextureUsage,
+        };
+        use crate::wire_v3::CopyBufferToTexture;
+
+        const PAGE: usize = 16 * 1024;
+        const PITCH: usize = 256;
+        // Console texels: B in 3:0, G 7:4, R 11:8, A 15:12.
+        let rows: [[u16; 4]; 2] = [
+            [0x000f, 0x00f0, 0x0f00, 0xf000],
+            [0x1234, 0xabcd, 0x8421, 0xffff],
+        ];
+        let mut page = V3Page::new(PAGE);
+        for (row, texels) in rows.iter().enumerate() {
+            for (column, texel) in texels.iter().enumerate() {
+                let at = 512 + row * PITCH + column * 2;
+                page.bytes_mut()[at..at + 2].copy_from_slice(&texel.to_le_bytes());
+            }
+        }
+        let transport = DirectMetalTransport::new().unwrap();
+        // SAFETY: The page is aligned and outlives the transport.
+        let source = unsafe { transport.register_zerocopy(page.raw(), PAGE) }.unwrap();
+        let format = TextureFormat::from_dxgi(115).unwrap();
+        assert_eq!(format, TextureFormat::Bgra4Unorm);
+        assert_eq!(format.mtl_pixel_format(), 42);
+        transport
+            .register_registry_texture(
+                2,
+                TextureDesc {
+                    width: 4,
+                    height: 2,
+                    depth: 1,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    array_layers: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsage::sampled(),
+                    label: None,
+                },
+            )
+            .unwrap();
+        let copy = CopyBufferToTexture {
+            allocation_id: 1,
+            generation: 1,
+            destination_allocation_id: 2,
+            destination_generation: 1,
+            offset: 512,
+            bytes_per_row: PITCH as u32,
+            bytes_per_image: 0,
+            extent: [4, 2, 1],
+            mip_level: 0,
+            slice: 0,
+            origin: [0; 3],
+        };
+        let allocations = HashMap::from([((1, 1), source), ((2, 1), VmBufferId(2))]);
+        let reply = transport
+            .submit_v3(
+                &SubmissionV3 {
+                    sequence: 1,
+                    list: None,
+                    commands: vec![CommandV3::CopyBufferToTexture(copy)],
+                },
+                &allocations,
+            )
+            .unwrap();
+        assert_eq!(reply.status, ReplyStatus::Ok);
+        let read = transport
+            .read_registry_texture_region(2, TextureSubresource::single(0, 0), [0; 3], [4, 2, 1])
+            .unwrap();
+        for (row, texels) in rows.iter().enumerate() {
+            for (column, texel) in texels.iter().enumerate() {
+                let at = row * read.bytes_per_row + column * 2;
+                let got = u16::from_le_bytes([read.bytes[at], read.bytes[at + 1]]);
+                // Metal ABGR4: A in 3:0, B 7:4, G 11:8, R 15:12.
+                let (b, g, r, a) = (texel & 0xf, (texel >> 4) & 0xf, (texel >> 8) & 0xf, texel >> 12);
+                assert_eq!(got, a | b << 4 | g << 8 | r << 12, "texel {row},{column}");
+            }
+        }
+        // The guest's own bytes are never rewritten in place.
+        assert_eq!(&page.bytes_mut()[512..514], &0x000fu16.to_le_bytes());
     }
 
     #[test]
@@ -23819,6 +24291,20 @@ mod descriptor_table_kind_tests {
         )
     }
 
+    #[test]
+    fn texture_and_sampler_tables_wait_for_a_pipeline_abi() {
+        // Cycle 52: these used to refuse the whole submission when set before
+        // the pipeline; plain buffer tables keep the pre-ABI slot binding.
+        assert!(super::defer_table_until_abi(&texture_table(DescriptorKind::Srv)));
+        assert!(super::defer_table_until_abi(&sampler_table()));
+        assert!(super::defer_table_until_abi(&table(
+            DescriptorKind::Srv,
+            vec![BUFFER_ENTRY, TEXTURE_ENTRY],
+        )));
+        assert!(!super::defer_table_until_abi(&buffer_table(DescriptorKind::Srv)));
+        assert!(!super::defer_table_until_abi(&buffer_table(DescriptorKind::Cbv)));
+    }
+
     /// Every buffer-entry wire kind fills every address range kind: the
     /// converter writes the same 24-byte address descriptor for a CBV, a buffer
     /// SRV and a buffer UAV range.
@@ -24519,6 +25005,36 @@ mod plan_fallback_tests {
             resolve_planned_argument(&abi, &plan, 7, PlanArgumentKind::RootView),
             PlannedArgument::Unresolved,
         );
+    }
+
+    /// Cycle 52: a root view set while a pipeline that does not declare its
+    /// planned identity is bound waits for one that does, instead of refusing
+    /// the submission (D3D12 root state persists across pipelines).
+    #[test]
+    fn an_undeclared_planned_view_waits_for_a_declaring_pipeline() {
+        let first = PipelineAbi::graphics(
+            Some(layout(ReflectedStage::Vertex, &[constants(48, 0, 0)])),
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[
+                    constants(48, 0, 0),
+                    view(RootParameterKind::ShaderResourceView, 5, 3),
+                ],
+            )),
+        );
+        let second = PipelineAbi::graphics(
+            None,
+            Some(layout(
+                ReflectedStage::Fragment,
+                &[view(RootParameterKind::ConstantBufferView, 3, 1)],
+            )),
+        );
+        let plan = super::RootParameterPlan::from_entries(vec![entry(7, 1, PlanArgumentKind::RootView, 3)])
+            .expect("a legal plan");
+        assert!(super::root_view_undeclared(&first, Some(&plan), 7));
+        assert!(!super::root_view_undeclared(&second, Some(&plan), 7));
+        // Without a plan entry the legacy reflected lookup decides, unchanged.
+        assert!(!super::root_view_undeclared(&first, None, 7));
     }
 
     #[test]

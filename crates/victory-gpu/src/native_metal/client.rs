@@ -167,6 +167,21 @@ pub const MAX_ROOT_SIGNATURE_BYTES: usize = 16 * 1024;
 /// directory instead of carrying metallibs or DXIL bytes on the wire, so a
 /// 16 MiB stage never has to fit the 64 KiB transport frame.
 pub const PIPELINE_FRAME_MAGIC_V3: [u8; 4] = *b"VP3\0";
+
+/// Byte 7 of a version 3 kind 4 header: the registration is a prewarm worker's,
+/// so no guest thread is waiting on it (Cycle 52). The host lets first binds
+/// take the Metal compiler ahead of it. Every other bit stays zero.
+pub const PIPELINE_FLAG_SPECULATIVE: u8 = 1;
+
+/// The header flags for a registration made on the current thread.
+fn pipeline_frame_flags() -> u8 {
+    let slot = PIPELINE_WORKER_SLOT.with(std::cell::Cell::get);
+    if slot != usize::MAX && slot >= FIRST_BIND_SOCKETS {
+        PIPELINE_FLAG_SPECULATIVE
+    } else {
+        0
+    }
+}
 /// Version byte of the version 3 pipeline frame.
 pub const PIPELINE_FRAME_VERSION_V3: u8 = 1;
 /// Fixed header length of a version 3 pipeline frame.
@@ -270,7 +285,7 @@ pub fn encode_pipeline_v3_request(
     payload.push(PIPELINE_FRAME_VERSION_V3);
     payload.push(kind);
     payload.push(u8::try_from(stages.len()).expect("stage count is bounded"));
-    payload.push(0);
+    payload.push(pipeline_frame_flags());
     payload.extend_from_slice(
         &u32::try_from(state.len())
             .expect("state length is bounded")
@@ -364,7 +379,7 @@ pub fn decode_pipeline_v3_request(payload: &[u8]) -> Option<DecodedPipelineV3> {
         || kind > PIPELINE_KIND_MESH
         || stage_count == 0
         || usize::from(stage_count) > PIPELINE_V2_MAX_STAGES
-        || payload[7] != 0
+        || payload[7] & !PIPELINE_FLAG_SPECULATIVE != 0
         || payload[14] != 0
         || payload[15] != 0
         || payload[16..20] != [0u8; 4]
@@ -2088,14 +2103,18 @@ fn authenticate(
 /// translation on a single socket mutex; the speculative prewarm workers keep
 /// their own slots above that range. A transport failure closes only that
 /// socket; the render session stays connected.
-pub(crate) const PREWARM_WORKERS: usize = 2;
+///
+/// Cycle 52: six workers. Boot #157 queued 8,305 pipelines in one loading
+/// burst; two workers had registered 1,679 of them when a frame bound 152 of
+/// the rest on one thread, serially, for 24.4 s of a 30.5 s watchdog frame.
+pub(crate) const PREWARM_WORKERS: usize = 6;
 
 /// Sockets owned by guest threads that bind a pipeline for the first time.
 ///
 /// The Cycle 46 timeline measured five guest threads registering 337 pipelines
 /// in one frame, with 66% of their registration time spent waiting for the one
 /// slot-zero socket mutex. Five sockets match that fan-out; the host serves at
-/// most seven extra sessions beside the render session.
+/// most eleven extra sessions beside the render session.
 pub(crate) const FIRST_BIND_SOCKETS: usize = 5;
 
 /// The socket count: first-bind slots first, then the prewarm workers.
@@ -3643,6 +3662,49 @@ mod tests {
         PIPELINE_WORKER_SLOT.with(|cell| cell.set(slot));
         assert_eq!(pipeline_socket(), slot);
         PIPELINE_WORKER_SLOT.with(|cell| cell.set(usize::MAX));
+    }
+
+    /// Cycle 52: byte 7 bit 0 marks a prewarm worker's registration, so the
+    /// host can let a first bind take the Metal compiler ahead of it. A first
+    /// bind slot (and a thread with no slot) leaves the byte zero, and every
+    /// other bit stays reserved: the host refuses them.
+    #[test]
+    fn only_a_prewarm_slot_marks_a_registration_speculative() {
+        let stage = [Vp3Stage {
+            stage: PIPELINE_STAGE_COMPUTE,
+            file: "stages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin",
+            entry: "main",
+        }];
+        let flags = |slot: usize| {
+            PIPELINE_WORKER_SLOT.with(|cell| cell.set(slot));
+            let payload = encode_pipeline_v3_request(PIPELINE_KIND_COMPUTE, &stage, &[0u8], None)
+                .expect("a legal compute registration encodes");
+            payload[7]
+        };
+        assert_eq!(flags(usize::MAX), 0, "no slot is a first bind");
+        assert_eq!(flags(0), 0, "slot zero is a first bind");
+        assert_eq!(
+            flags(FIRST_BIND_SOCKETS - 1),
+            0,
+            "every first-bind slot is urgent"
+        );
+        assert_eq!(
+            flags(FIRST_BIND_SOCKETS),
+            PIPELINE_FLAG_SPECULATIVE,
+            "the first prewarm slot is speculative"
+        );
+        assert_eq!(
+            flags(PIPELINE_SOCKETS - 1),
+            PIPELINE_FLAG_SPECULATIVE,
+            "the last prewarm slot is speculative"
+        );
+        PIPELINE_WORKER_SLOT.with(|cell| cell.set(usize::MAX));
+        assert_eq!(
+            PIPELINE_SOCKETS,
+            FIRST_BIND_SOCKETS + PREWARM_WORKERS,
+            "the socket count is the two ranges"
+        );
+        assert_eq!(PIPELINE_SOCKETS, 11, "five binds and six prewarm workers");
     }
 
     #[test]

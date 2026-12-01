@@ -212,6 +212,91 @@ pub const POOL_CONVERTER_VERSION: &str = concat!(
     "/shader-pool-2/reflection-json-1"
 );
 
+/// Argument that makes a `victory-irconverter` worker print
+/// [`translation_source_identity`] and exit.
+pub const TRANSLATION_IDENTITY_ARG: &str = "--translation-identity";
+
+/// The sources that decide what a `victory-irconverter` worker emits for a job.
+///
+/// Cycle 52: the cache key used to mix the BLAKE3 of the whole worker binary.
+/// That binary links the entire `victory-metal` library, so an unrelated
+/// render or registry change produced a new key for every one of ~20,000
+/// translations and the next boot re-translated all of them (Boot #153: 3,305
+/// worker dispatches, 135.9 s; #154: 1,353, 109.5 s), which put a 30 s guest
+/// frame over its watchdog. The worker's output depends on its own front end,
+/// the converter bridge, the cache/reflection encoding, the pool protocol, the
+/// ABI structs and the locked dependency set; those bytes are the identity.
+const TRANSLATION_SOURCES: [&[u8]; 6] = [
+    include_bytes!("bin/victory-irconverter.rs"),
+    include_bytes!("macos/irconverter.rs"),
+    include_bytes!("macos/cache.rs"),
+    include_bytes!("compiler_pool.rs"),
+    include_bytes!("abi.rs"),
+    include_bytes!("../../../Cargo.lock"),
+];
+
+/// Source-derived identity of the translation a worker built from this tree
+/// performs, as lowercase hex.
+///
+/// A worker reports the same value through [`TRANSLATION_IDENTITY_ARG`]; the
+/// host only uses it as the cache identity when the two agree, and otherwise
+/// keeps hashing the worker binary.
+pub fn translation_source_identity() -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"victory-metal/translation-sources/v1");
+    for source in TRANSLATION_SOURCES {
+        hasher.update(&(source.len() as u64).to_le_bytes());
+        hasher.update(source);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Asks a worker binary for its translation identity, bounded to `timeout`.
+fn worker_translation_identity(program: &Path, timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .arg(TRANSLATION_IDENTITY_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let mut text = String::new();
+    child.stdout.take()?.take(256).read_to_string(&mut text).ok()?;
+    let text = text.trim();
+    (text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| text.to_string())
+}
+
+/// The identity mixed into the cache key for the worker at `program`.
+///
+/// `src-<hex>` when the worker reports the same source identity as this host,
+/// so a rebuild that does not touch translation keeps every cached entry;
+/// otherwise the BLAKE3 of the worker binary (the pre-Cycle 52 identity), and
+/// `None` when the binary cannot be read.
+pub fn worker_cache_identity(program: &Path) -> Option<String> {
+    let expected = translation_source_identity();
+    if worker_translation_identity(program, Duration::from_secs(20)).as_deref()
+        == Some(expected.as_str())
+    {
+        return Some(format!("src-{expected}"));
+    }
+    std::fs::read(program)
+        .ok()
+        .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
     /// POSIX `kill(2)`; a negative pid targets a process group.
@@ -1174,7 +1259,15 @@ impl CompilerPool {
                 MscBinding::Tool(tool) => Some(tool.path()),
                 _ => None,
             };
-            for path in [program.as_deref(), converter.as_deref(), msc_path] {
+            config.converter_version.push(':');
+            match program.as_deref() {
+                Some(path) => match worker_cache_identity(path) {
+                    Some(identity) => config.converter_version.push_str(&identity),
+                    None => config.cache_dir = None,
+                },
+                None => config.converter_version.push_str("absent"),
+            }
+            for path in [converter.as_deref(), msc_path] {
                 config.converter_version.push(':');
                 match path {
                     Some(path) => match std::fs::read(path) {
@@ -1184,6 +1277,10 @@ impl CompilerPool {
                     None => config.converter_version.push_str("absent"),
                 }
             }
+            eprintln!(
+                "victory-metal-host: translation_cache_identity worker={}",
+                if config.converter_version.contains(":src-") { "source" } else { "binary" }
+            );
             config
         };
         Self::build(config, program, converter, true, msc)
@@ -2699,8 +2796,8 @@ mod cache_bridge {
     /// module's `DEFAULT_MAX_TOTAL_BYTES`.
     ///
     /// Cycle 48 proved the 256 MiB default too small for the measured working
-    /// set (a fixed ~2,200 entries re-translated every boot); the default is now
-    /// 1 GiB and a host can raise it without a rebuild.
+    /// set (a fixed ~2,200 entries re-translated every boot); Cycle 52 raised the
+    /// default to 3 GiB and a host can still change it without a rebuild.
     fn max_total_bytes_from_env() -> u64 {
         for (name, scale) in [(CACHE_BYTES_ENV, 1u64), (CACHE_MIB_ENV, 1024 * 1024)] {
             let Some(raw) = std::env::var_os(name) else {
@@ -2932,6 +3029,54 @@ mod cache_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_source_identity_is_stable_hex() {
+        let first = translation_source_identity();
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(first, translation_source_identity());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_without_identity_falls_back_to_its_binary_hash() {
+        // `/bin/echo` answers the identity argument with text that is not a
+        // 64-digit identity, so the host keys the cache by the binary itself.
+        let program = Path::new("/bin/echo");
+        let expected = blake3::hash(&std::fs::read(program).unwrap())
+            .to_hex()
+            .to_string();
+        assert_eq!(worker_cache_identity(program).as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            worker_cache_identity(Path::new("/nonexistent/victory-irconverter")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_reporting_the_host_identity_is_keyed_by_sources() {
+        let dir = std::env::temp_dir().join(format!("victory-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = \"{TRANSLATION_IDENTITY_ARG}\" ] && echo {}\n",
+                translation_source_identity()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let identity = worker_cache_identity(&script);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            identity,
+            Some(format!("src-{}", translation_source_identity()))
+        );
+    }
 
     #[test]
     fn workers_are_driven_in_persistent_stdio_mode() {

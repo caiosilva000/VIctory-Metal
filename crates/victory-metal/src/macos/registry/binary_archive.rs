@@ -99,14 +99,109 @@ pub(super) fn compile(device: Id, descriptor: Id, kind: Kind, key: Key, error: &
 // archive lookup avoid updating and reserializing the writer on every boot.
 const FAIL_ON_ARCHIVE_MISS: usize = 1 << 2;
 
-/// One Metal pipeline creation at a time.
+/// The Metal compiler entry point, one creation at a time, first binds first.
 ///
 /// Boot #116 measured the same pipeline set with five independent guest
 /// sockets: per-call pipeline creation went from a 2.0 s boot total to 86 calls
 /// over 50 ms and an 86.0 s total, which is no better than the serialized
-/// boot. Guest sockets stay independent for conversion and transport, and only
-/// the compiler entry point is serialized here.
-static COMPILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// boot, so creations stay serialized here.
+///
+/// Cycle 52: with six prewarm workers a plain mutex made first binds queue
+/// behind speculative compilations. Boot #158 spent 39.1 s inside Metal and
+/// 124.7 s waiting for this entry point (2.09 s at worst), in the frames where
+/// one guest thread binds pipelines serially. A speculative creation (a
+/// prewarm registration, `CompilePriority`) now waits while any first bind is
+/// waiting, so a bind waits for at most the one creation already running.
+struct CompileGate {
+    state: std::sync::Mutex<GateState>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    busy: bool,
+    urgent_waiting: usize,
+}
+
+static COMPILE_GATE: CompileGate = CompileGate {
+    state: std::sync::Mutex::new(GateState {
+        busy: false,
+        urgent_waiting: 0,
+    }),
+    ready: std::sync::Condvar::new(),
+};
+
+static GATE_URGENT: AtomicUsize = AtomicUsize::new(0);
+static GATE_SPECULATIVE: AtomicUsize = AtomicUsize::new(0);
+static GATE_YIELDS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread's pipeline creations as speculative (a guest
+/// prewarm registration) until dropped.
+pub struct CompilePriority(bool);
+
+impl CompilePriority {
+    /// Enters the priority `speculative` names for this thread.
+    pub fn enter(speculative: bool) -> Self {
+        Self(SPECULATIVE.with(|cell| cell.replace(speculative)))
+    }
+}
+
+impl Drop for CompilePriority {
+    fn drop(&mut self) {
+        SPECULATIVE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// `(urgent, speculative, yields)`: creations admitted on each path and the
+/// times a speculative creation waited for a first bind.
+pub fn compile_gate_stats() -> (usize, usize, usize) {
+    (
+        GATE_URGENT.load(Ordering::Relaxed),
+        GATE_SPECULATIVE.load(Ordering::Relaxed),
+        GATE_YIELDS.load(Ordering::Relaxed),
+    )
+}
+
+struct GatePass<'a>(&'a CompileGate);
+
+impl CompileGate {
+    fn enter(&self, speculative: bool) -> GatePass<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if speculative {
+            let mut yielded = false;
+            while state.busy || state.urgent_waiting > 0 {
+                yielded |= state.urgent_waiting > 0;
+                state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
+            if yielded {
+                GATE_YIELDS.fetch_add(1, Ordering::Relaxed);
+            }
+            GATE_SPECULATIVE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            state.urgent_waiting += 1;
+            while state.busy {
+                state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
+            state.urgent_waiting -= 1;
+            GATE_URGENT.fetch_add(1, Ordering::Relaxed);
+        }
+        state.busy = true;
+        GatePass(self)
+    }
+}
+
+impl Drop for GatePass<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.busy = false;
+        drop(state);
+        self.0.ready.notify_all();
+    }
+}
 
 fn create_pipeline(
     device: Id,
@@ -118,9 +213,7 @@ fn create_pipeline(
 ) -> Id {
     let _serialized = {
         let _wait = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::CompileWait);
-        COMPILE_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        COMPILE_GATE.enter(SPECULATIVE.with(std::cell::Cell::get))
     };
     let _pso = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Pso);
     let started = elapsed.as_ref().map(|_| std::time::Instant::now());
@@ -595,6 +688,10 @@ impl Recorder {
 }
 
 fn report_compile() {
+    let (urgent, speculative, yields) = compile_gate_stats();
+    eprintln!(
+        "victory-metal-host: compile_gate urgent={urgent} speculative={speculative} yields={yields}"
+    );
     eprintln!(
         "victory-metal-host: binary_archive_compile_ms total={} max={} count={}",
         COMPILE_TOTAL_US.load(Ordering::Relaxed) / 1_000,
@@ -609,6 +706,45 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// Cycle 52: a first bind waiting for the Metal compiler goes before every
+    /// speculative creation that was already waiting.
+    #[test]
+    fn compile_gate_admits_a_waiting_first_bind_before_speculative_work() {
+        let gate = CompileGate {
+            state: std::sync::Mutex::new(GateState::default()),
+            ready: std::sync::Condvar::new(),
+        };
+        let order = std::sync::Mutex::new(Vec::new());
+        let held = gate.enter(true);
+        std::thread::scope(|scope| {
+            for name in ["speculative-a", "speculative-b"] {
+                let (gate, order) = (&gate, &order);
+                scope.spawn(move || {
+                    let _pass = gate.enter(true);
+                    order.lock().unwrap().push(name);
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            {
+                let (gate, order) = (&gate, &order);
+                scope.spawn(move || {
+                    let _pass = gate.enter(false);
+                    order.lock().unwrap().push("bind");
+                });
+            }
+            // The bind is registered as waiting before the holder releases.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while gate.state.lock().unwrap().urgent_waiting == 0 {
+                assert!(Instant::now() < deadline, "the bind never queued");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(held);
+        });
+        let order = order.into_inner().unwrap();
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[0], "bind", "order {order:?}");
+    }
 
     const SOURCE: &str = r#"
 #include <metal_stdlib>

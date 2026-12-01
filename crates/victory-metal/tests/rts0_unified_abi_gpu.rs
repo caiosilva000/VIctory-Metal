@@ -445,11 +445,21 @@ fn embedded_rts0_binds_distinct_stage_constants_root_view_and_fragment_texture()
         size: 16,
     }])
     .unwrap();
-    let error = transport
+    // Cycle 52: an undeclared planned view is D3D12 root state, so the host
+    // holds it for a pipeline that declares it rather than refusing the batch;
+    // no pipeline here declares it, so nothing replays it, no ABI refusal is
+    // counted, and the draw still encodes.
+    let replayed_before = victory_metal::macos::device::deferred_root_views_replayed();
+    let reply = transport
         .submit_v3_with_root_plan(&submission, &allocations, Some(&wrong_view))
-        .expect_err("an undeclared view must be refused while a view is declared");
-    assert!(matches!(error, victory_metal::MetalError::InvalidArg(_)));
-    assert_eq!(transport.abi_refusal_count(), 1);
+        .expect("an undeclared view waits for a declaring pipeline");
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    assert_eq!(transport.abi_refusal_count(), 0);
+    assert_eq!(
+        victory_metal::macos::device::deferred_root_views_replayed(),
+        replayed_before,
+        "a view nothing declares is never replayed"
+    );
     transport.unregister_buffer(view_id).unwrap();
     eprintln!(
         "rts0 unified proof: pixels={} rgba={RGBA:?} offsets={offsets:?} applied=2 refusals=0 negative_pixels=0",

@@ -388,6 +388,11 @@ pub const PIPELINE_ABI_MAGIC: [u8; 4] = *b"VAB1";
 /// bytes, so a 16 MiB stage travels through the share directory, never the
 /// 64 KiB transport frame.
 pub const PIPELINE_FRAME_MAGIC_V3: [u8; 4] = *b"VP3\0";
+
+/// Byte 7 of a version 3 kind 4 header: a speculative (prewarm) registration
+/// that no guest thread is waiting on. It yields the Metal compiler to first
+/// binds (Cycle 52, `binary_archive::CompileGate`).
+pub const PIPELINE_FLAG_SPECULATIVE: u8 = 1;
 /// Version byte of the version 3 pipeline frame.
 pub const PIPELINE_FRAME_VERSION_V3: u8 = 1;
 /// Fixed header length of a version 3 pipeline frame.
@@ -4617,6 +4622,10 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// `VMRES2` reflection, never from a guest claim, and the resulting in-memory
     /// metallibs reuse the existing per-stage registry path.
     fn register_pipeline_v3(&mut self, request: &PipelineRequestV3) -> Vec<u8> {
+        // Cycle 52: a prewarm registration yields the Metal compiler to first
+        // binds for as long as this request runs on this session thread.
+        #[cfg(target_os = "macos")]
+        let _priority = crate::macos::registry::CompilePriority::enter(request.speculative);
         self.last_pipeline_rejection = None;
         let compute = request.kind == PIPELINE_KIND_COMPUTE;
         let mut state = request.state.clone();
@@ -4706,6 +4715,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                 shader.translation, crate::compiler_pool::TranslationPath::Cache
             ))
         }).count() as u64;
+        note_translation_misses(&request.stages, &dxil, &results);
 
         if let Some((index, stage, error)) = request
             .stages
@@ -5687,6 +5697,46 @@ struct PipelineRequestV2 {
     root_signature: Vec<u8>,
 }
 
+/// Environment variable naming a directory that receives one line per host
+/// translation the pool did not serve from its cache (Cycle 52 diagnosis).
+///
+/// Each line is `stage entry dxil_len dxil_blake3`; the first 64 distinct
+/// modules are also written as `<blake3>.dxil` so two boots can be diffed.
+/// Opt-in, bounded, outside the repository; the bytes are derived from title
+/// shaders and must never be committed.
+const MISS_LOG_ENV: &str = "VICTORY_METAL_TRANSLATION_MISS_LOG";
+
+fn note_translation_misses(
+    stages: &[PipelineStageFile],
+    dxil: &[Vec<u8>],
+    results: &[Result<crate::compiler_pool::CompiledShader, PoolError>],
+) {
+    use std::io::Write as _;
+    static DUMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(dir) = std::env::var_os(MISS_LOG_ENV) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    for ((stage, bytes), result) in stages.iter().zip(dxil).zip(results) {
+        let Ok(shader) = result else { continue };
+        if matches!(shader.translation, crate::compiler_pool::TranslationPath::Cache) {
+            continue;
+        }
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let line = format!("{} {} {} {}\n", stage.stage, stage.entry, bytes.len(), hash);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("misses.txt"))
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+        if DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            let _ = std::fs::write(dir.join(format!("{hash}.dxil")), bytes);
+        }
+    }
+}
+
 /// One `(stage, share-relative DXIL file, entry)` of a version 3 request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PipelineStageFile {
@@ -5699,6 +5749,8 @@ struct PipelineStageFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PipelineRequestV3 {
     kind: u8,
+    /// Byte 7 bit 0: a guest prewarm worker's registration (Cycle 52).
+    speculative: bool,
     stages: Vec<PipelineStageFile>,
     state: Vec<u8>,
     root_signature_file: Option<String>,
@@ -5857,7 +5909,7 @@ fn decode_pipeline_request_v3(payload: &[u8]) -> Option<PipelineRequestV3> {
         || kind > PIPELINE_KIND_MESH
         || stage_count == 0
         || usize::from(stage_count) > PIPELINE_V2_MAX_STAGES
-        || payload[7] != 0
+        || payload[7] & !PIPELINE_FLAG_SPECULATIVE != 0
         || read_u16_checked(payload, 14)? != 0
         || read_u32_checked(payload, 16)? != 0
         || read_u32_checked(payload, 20)? != 0
@@ -5914,6 +5966,7 @@ fn decode_pipeline_request_v3(payload: &[u8]) -> Option<PipelineRequestV3> {
 
     Some(PipelineRequestV3 {
         kind,
+        speculative: payload[7] & PIPELINE_FLAG_SPECULATIVE != 0,
         stages,
         state,
         root_signature_file: (root_len != 0).then(|| root.to_string()),
@@ -10380,6 +10433,82 @@ exit 0
             state.color_formats.push(TextureFormat::Rgba8Unorm);
             assert!(validate_pipeline_v3(&request, &state.encode(RegistryPipelineStage::Mesh)).is_err());
         }
+    }
+
+    /// Cycle 52: byte 7 bit 0 marks a prewarm registration; every other bit
+    /// of the byte is still refused.
+    #[test]
+    fn v3_header_byte_seven_carries_only_the_speculative_flag() {
+        let file = stage_name(b"speculative-flag");
+        let mut payload = pipeline_request_v3(
+            PIPELINE_KIND_COMPUTE,
+            &[(PIPELINE_STAGE_COMPUTE, file.as_str(), "main")],
+            &[],
+            None,
+        );
+        let Some(PipelineRequest::V3(plain)) = decode_pipeline_request(&payload) else {
+            panic!("an unflagged frame decodes");
+        };
+        assert!(!plain.speculative);
+        payload[7] = PIPELINE_FLAG_SPECULATIVE;
+        let Some(PipelineRequest::V3(flagged)) = decode_pipeline_request(&payload) else {
+            panic!("a speculative frame decodes");
+        };
+        assert!(flagged.speculative);
+        payload[7] = 2;
+        assert!(decode_pipeline_request(&payload).is_none(), "unknown bits refuse");
+    }
+
+    /// Cycle 52: the opt-in translation-miss log names each non-cache
+    /// translation and dumps its module once, so two boots can be diffed. A
+    /// cache hit and a failed stage write nothing.
+    #[test]
+    fn the_translation_miss_log_names_only_non_cache_translations() {
+        let dir = std::env::temp_dir().join(format!("victory-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch miss-log directory");
+        // SAFETY: the suite runs with --test-threads=1 and no other test reads
+        // or writes this variable.
+        unsafe { std::env::set_var(MISS_LOG_ENV, &dir) };
+        let stage = |stage: u8, entry: &str| PipelineStageFile {
+            stage,
+            file: "stages/x.bin".to_string(),
+            entry: entry.to_string(),
+        };
+        let stages = vec![stage(1, "main"), stage(2, "ps"), stage(8, "cs")];
+        let dxil = vec![b"aaaaaaaa".to_vec(), b"bbbb".to_vec(), b"cccc".to_vec()];
+        let translated = |path| {
+            Ok(crate::compiler_pool::CompiledShader {
+                metallib: vec![1],
+                reflection: vec![2],
+                translation: path,
+            })
+        };
+        let results = vec![
+            translated(crate::compiler_pool::TranslationPath::Legacy),
+            translated(crate::compiler_pool::TranslationPath::Cache),
+            Err(PoolError::InvalidJob("the converter refused this stage")),
+        ];
+        note_translation_misses(&stages, &dxil, &results);
+        unsafe { std::env::remove_var(MISS_LOG_ENV) };
+
+        let log = std::fs::read_to_string(dir.join("misses.txt")).expect("the miss log exists");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "one line per non-cache translation: {log:?}");
+        let fields: Vec<&str> = lines[0].split(' ').collect();
+        assert_eq!(&fields[..3], ["1", "main", "8"], "{}", lines[0]);
+        assert_eq!(fields[3].len(), 64, "the line carries a blake3: {}", lines[0]);
+        let dumped = dir.join(format!(
+            "{}.dxil",
+            blake3::hash(b"aaaaaaaa").to_hex()
+        ));
+        assert!(dumped.is_file(), "the module is dumped for a diff");
+        assert_eq!(std::fs::read(&dumped).unwrap(), b"aaaaaaaa");
+        assert!(
+            !dir.join(format!("{}.dxil", blake3::hash(b"bbbb").to_hex())).exists(),
+            "a cache hit is not a miss"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- ADR-067 regression: compute state is never validated as VPS1 ----
