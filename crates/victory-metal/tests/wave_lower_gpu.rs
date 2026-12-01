@@ -1149,6 +1149,7 @@ fn lowered_wave_fixtures_emit_dxil() {
         ("xor_u32", reduction(V_XOR_B32, 0x80, V_ADD_V3_1_V0), 64, 0),
         ("first_lane_tid", first_lane_of_the_thread_id(), 64, 0),
         ("lane_read_uniform", lane_read_of_a_uniform_value(), 64, 0),
+        ("lds_own_place", lds_own_place_in_a_region(), 64, 512),
     ] {
         let dxil = lowered_dxil(&words, threads, lds, lds > 0);
         assert!(dxil.len() > 4, "{name}: no DXIL");
@@ -1580,4 +1581,107 @@ fn a_lane_tagged_group_exchanges_across_the_halves_on_metal() {
     assert_eq!(tagged, 2016, "lanes 0..63 wrote their own tags");
     assert_eq!(exchanged, 2016, "every lane read the other half's tag");
     assert_eq!(reduced, 2016 * threads, "every lane holds the wave's 2,016");
+}
+
+// ----- cycle 56: a lane's own LDS place, inside a lane region --------------
+
+/// `s_and_saveexec_b64 s[0:1], vcc` / `s_mov_b64 exec, s[0:1]`.
+const SAVE_EXEC: u32 = 0xBE80_246A;
+const RESTORE_EXEC: u32 = 0xBEFE_0400;
+
+/// `s_cbranch_execz +n`.
+const fn skip(n: u32) -> u32 {
+    0xBF88_0000 | n
+}
+
+/// `v_mov_b32 v<n>, 0`.
+const fn mov_zero(vdst: u32) -> u32 {
+    0x7E00_0280 | vdst << 17
+}
+
+/// `ds_read_b32 v3, v2`: the dword this lane wrote.
+const DS_READ_V3_V2: [u32; 2] = [0xD8D8_0000, 0x0300_0002];
+
+/// A one-wave group of 64: each lane of the lanes below 40 writes its
+/// `v_mbcnt` to its own LDS dword and reads it back, inside one lane region
+/// (`v_cmp_gt_u32 vcc, 40, v0`, `s_and_saveexec_b64`, an EXEC-zero skip, EXEC
+/// restored). The write and the read name the same address value (`v2`), the
+/// same offset 0 and the same width, so lane `n` reads the dword lane `n`
+/// wrote: no group barrier can go in the region, and none is needed. The lanes
+/// 40..63 write nothing and store the 0 in `v3`.
+fn lds_own_place_in_a_region() -> Vec<u32> {
+    let region = [
+        0xD834_0000,
+        0x0000_0102, // ds_write_b32 v2, v1
+        S_WAITCNT_LGKM,
+        DS_READ_V3_V2[0],
+        DS_READ_V3_V2[1], // ds_read_b32 v3, v2
+        S_WAITCNT_LGKM,
+    ];
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0: this lane's LDS dword
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1: the console lane
+        mov_zero(3),
+        cmp_below(40),
+        SAVE_EXEC,
+        skip(region.len() as u32),
+    ]);
+    w.extend(region);
+    w.push(RESTORE_EXEC);
+    w.extend(store(0, 0));
+    w.extend(store(1, 4));
+    w.extend(store(3, 8));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The console semantics of [`lds_own_place_in_a_region`], three dwords per
+/// lane: the thread id, the value the lane writes to its own place (the
+/// console lane), and what it reads back — its own value below 40, and the 0
+/// it never overwrote at or above 40.
+fn console_own_place() -> Vec<u32> {
+    (0..64u32)
+        .flat_map(|l| [l, l, if l < 40 { l } else { 0 }])
+        .collect()
+}
+
+/// Cycle 56's LDS admission on the hardware: a read of a lane's own LDS dword
+/// inside a lane region, where no group barrier can go, gives every lane the
+/// console's value — the dword it wrote — in both halves of the console wave,
+/// with no barrier and in one block (the region). Lane-tagged: each lane's
+/// dword is its own value, so a half reading the other half's dword would show
+/// `l ^ 32` in the upper half's lanes, and a read before the write would show
+/// the zero the harness hands the shader.
+#[test]
+#[ignore = "hardware: run once on an exclusive GPU with --ignored --test-threads=1"]
+fn a_lanes_own_lds_place_in_a_region_runs_like_the_console_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+    let threads = 64u32;
+    let want = console_own_place();
+    let got = run(&lds_own_place_in_a_region(), threads, 512, true);
+    assert_lanes("a lane's own LDS place", &got, &want, 3);
+
+    // Lane-tagged: the value each lane reads back is its own, in both halves —
+    // the upper half's lanes 32..39 do not read the lower half's dwords (31
+    // and below), and lanes 40..63 read the 0 they never overwrote.
+    let read_back = |lane: u32| got[lane as usize * 8 + 2];
+    for lane in 0..40u32 {
+        assert_eq!(read_back(lane), lane, "in the region, lane {lane}");
+    }
+    for lane in 40..64u32 {
+        assert_eq!(read_back(lane), 0, "outside the region, lane {lane}");
+    }
+    // The lower half's lanes read their own dwords, and so do the upper
+    // half's (32..39): neither half reads the other's.
+    for lane in 0..32u32 {
+        assert_eq!(read_back(lane), lane, "lower half, lane {lane}");
+    }
+    for lane in 32..40u32 {
+        assert_eq!(read_back(lane), lane, "upper half, lane {lane}");
+    }
 }

@@ -82,7 +82,7 @@
 //! | # | family | admitted | still refused, word unchanged |
 //! |---|--------|----------|-------------------------------|
 //! | 1 | a lane mask read as data | the ballot of both halves in a `step` block, at the block writing the mask or the block the read starts in | a read in a per-lane region or a loop whose count differs between console waves: `MASK_ACROSS` (`lower::halves::MASK_ACROSS`) |
-//! | 2 | LDS one console wave shares without barriers | a group barrier before each read of another lane's write and each overwrite of a read still due, in `step` blocks | a read in a block no proof covers: `LDS_ACROSS` (`halves::LDS_ACROSS`) |
+//! | 2 | LDS one console wave shares without barriers | a group barrier before each read of another lane's write and each overwrite of a read still due, in `step` blocks; a read of the lane's own place (the same address value, offset and width as every write since the last barrier) needs none at all | a read in a block no proof covers, and a read of another lane's dword in such a block: `LDS_ACROSS` (`halves::LDS_ACROSS`) |
 //! | 3 | a whole-wave reduction | each half's own operation, the exchange, the combine (a prefix adds the lower half's total in the upper one) | a reduction in a block no proof covers, and the 16-bit form: `REDUCTION_ACROSS` (`halves::REDUCTION_ACROSS`) |
 //! | 4 | a first-lane read | the lower half's first lane, exchanged, in a `step` block; no exchange for a wave-uniform value | a per-lane value where no such block exists: `FIRST_ACROSS` (`halves::FIRST_ACROSS`) |
 //! | 5 | a lane read that may cross the halves | a constant console lane, or a lane index one value for the group, through the per-half read and exchange | a per-lane lane index (the exchange carries one value per half, not a 64-lane permutation): `LANE_READ_ACROSS` (`halves::LANE_READ_ACROSS`) |
@@ -90,6 +90,19 @@
 //! The staging budget closes family 3's last case as well: a reduction whose
 //! exchange would not fit beside the program's LDS keeps [`NO_STAGE`] rather
 //! than overflowing the host's threadgroup memory.
+//!
+//! # Family 2's own place
+//!
+//! A read whose address value, offset and width are the ones every write since
+//! the last barrier went to, *by the same lanes*, reads *that lane's* dword,
+//! not another lane's: the place is the same in every lane, and a lane's own
+//! LDS accesses are ordered without any barrier.
+//! `barriers::split_wave_barriers` admits it in a `step` block or outside one,
+//! which is what closes a lane's own scratch dword in code no group barrier
+//! can reach; a read of *another* lane's dword in such code keeps
+//! [`LDS_ACROSS`], and so does a broadcast (a write under a narrower EXEC).
+//! Two lanes writing one LDS dword make the console program undefined, so
+//! nothing well-defined changes there.
 //!
 //! # The bound
 //!

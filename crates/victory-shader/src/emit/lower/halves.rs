@@ -373,6 +373,12 @@ pub(super) const MASK_ACROSS: Why = "a lane mask read as data (wave64 on a 32-la
 /// Why LDS a one-console-wave group shares stops in halves: the console's
 /// lockstep ordered the lanes' accesses without barriers, and a host of
 /// 32-lane waves has two waves to order ([`Lower::halves_lds`]).
+///
+/// A read of the one place every write since the last barrier went to is not
+/// ordered by another lane at all: the address value, offset and width are the
+/// same, so the lane reads its own write, which needs no barrier wherever it
+/// is ([`barriers::split_wave_barriers`]). Only a read or write that may reach
+/// another lane's dword, in a block no `step` proof covers, keeps this word.
 pub(super) const LDS_ACROSS: Why =
     "LDS one console wave64 shares without barriers, on a host of 32-lane waves";
 

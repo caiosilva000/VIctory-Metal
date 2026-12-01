@@ -33,27 +33,148 @@ use super::*;
 /// `None`: a read in divergent code may see a write made in divergent code
 /// since the last barrier. A write in divergent code after a read there gets
 /// no barrier, as before.
+///
+/// # A lane's own LDS place
+///
+/// The barriers above order *other* lanes' accesses. A read at the place the
+/// same lanes wrote is that lane's own write read back: the address value, the
+/// offset, the width and the lanes (the block's reach and the instruction's own
+/// EXEC narrowing) are equal, so every lane that reads wrote that same dword
+/// itself, and a lane's own accesses are ordered without any barrier. Such a
+/// read (and the matching write's relation to an earlier read) needs none, in
+/// a `step` block or not. A write by *other* lanes at the same place — a
+/// broadcast under a narrower EXEC — is not discharged and keeps its barrier
+/// or its refusal. Two lanes writing one LDS dword make the console program
+/// undefined, so nothing well-defined changes there either. Only a plain
+/// `ds_read*`/`ds_write*` with a known width and one address has a place: an
+/// atomic, a two-address access or an access at an address the pass cannot
+/// name has none, and is ordered as before.
 pub(crate) fn split_wave_barriers(
     p: &Program,
     st: &Structured,
     wave_unif: &HashSet<Value>,
 ) -> Option<Set<(usize, usize)>> {
+    /// One LDS place: the address each lane computes, the constant offset and
+    /// the bytes touched. Equal places touch the same dword in every lane.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Place {
+        addr: Value,
+        offset: u32,
+        bytes: u32,
+    }
+    /// A place and the lanes that run the access: `lanes` is what holds in
+    /// every lane entering the block, and the EXEC narrowing the instruction
+    /// itself runs under (`None`: no narrowing of its own). Two accesses with
+    /// equal `Own` run in exactly the same lanes, so a read of that place reads
+    /// the reader's own write.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Own {
+        place: Place,
+        lanes: (Bool, Option<Bool>),
+    }
     /// LDS accesses since the last barrier.
     #[derive(Clone, Copy, Default, PartialEq)]
     struct Since {
         read: bool,
         written: bool,
+        /// Where every write since the barrier went, when they all share it.
+        writes: Option<Own>,
+        /// Where every read since the barrier came from, when they all
+        /// share it.
+        reads: Option<Own>,
+    }
+    /// The merge of two reaching paths: `None` unless both are the same own
+    /// dword, or one path reaches with no access of that kind at all.
+    fn merge(any_a: bool, a: Option<Own>, any_b: bool, b: Option<Own>) -> Option<Own> {
+        match (any_a, any_b) {
+            (false, false) => None,
+            (true, false) => a,
+            (false, true) => b,
+            (true, true) if a == b => a,
+            _ => None,
+        }
     }
     impl Since {
         fn or(self, o: Since) -> Since {
             Since {
                 read: self.read || o.read,
                 written: self.written || o.written,
+                writes: merge(self.written, self.writes, o.written, o.writes),
+                reads: merge(self.read, self.reads, o.read, o.reads),
+            }
+        }
+        fn after(self, a: Access) -> Since {
+            Since {
+                read: self.read || a.reads,
+                written: self.written || a.writes,
+                writes: if a.writes {
+                    merge(self.written, self.writes, true, a.own)
+                } else {
+                    self.writes
+                },
+                reads: if a.reads {
+                    merge(self.read, self.reads, true, a.own)
+                } else {
+                    self.reads
+                },
             }
         }
     }
-    // (reads, writes) of an LDS access; an atomic does both.
-    let access = |inst: &Inst| {
+    /// What an LDS access does and, for a plain read or write, whose dword.
+    #[derive(Clone, Copy)]
+    struct Access {
+        reads: bool,
+        writes: bool,
+        own: Option<Own>,
+    }
+    // The own dword of a plain `ds_read*`/`ds_write*`: one address, one
+    // constant offset, a width from the opcode, and the lanes the instruction
+    // runs under. An atomic, a two-address access, a `ds_swizzle`/`ds_bpermute`
+    // and an access without an address have none.
+    let own = |inst: &Inst, lanes: (Bool, Option<Bool>)| -> Option<Own> {
+        let name = inst.name();
+        let plain = match (name.starts_with("ds_read"), name.starts_with("ds_write")) {
+            (true, false) | (false, true) => true,
+            _ => false,
+        };
+        if !plain || name.contains("2addr") {
+            return None;
+        }
+        let bytes = if name.ends_with("b128") {
+            16
+        } else if name.ends_with("b64") {
+            8
+        } else if name.ends_with("b32") {
+            4
+        } else if name.ends_with("u16") || name.ends_with("i16") {
+            2
+        } else if name.ends_with("u8") || name.ends_with("i8") {
+            1
+        } else {
+            return None;
+        };
+        let Fields::Ds {
+            addr: Some(Operand::Vector { reg, .. }),
+            offset0,
+            offset1,
+            ..
+        } = &inst.fields
+        else {
+            return None;
+        };
+        let addr = inst.read(Reg::V(*reg))?;
+        Some(Own {
+            place: Place {
+                addr,
+                offset: u32::from(*offset0) | u32::from(*offset1) << 8,
+                bytes,
+            },
+            lanes,
+        })
+    };
+    // What an LDS access does; an atomic does both, and what the pass cannot
+    // name has no own dword.
+    let access = |inst: &Inst, lanes: (Bool, Option<Bool>)| -> Option<Access> {
         let name = inst.name();
         if !matches!(inst.fields, Fields::Ds { .. })
             || name.starts_with("ds_swizzle")
@@ -61,10 +182,11 @@ pub(crate) fn split_wave_barriers(
         {
             return None;
         }
-        Some((
-            !name.starts_with("ds_write"),
-            !name.starts_with("ds_read"),
-        ))
+        Some(Access {
+            reads: !name.starts_with("ds_write"),
+            writes: !name.starts_with("ds_read"),
+            own: own(inst, lanes),
+        })
     };
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
@@ -74,7 +196,10 @@ pub(crate) fn split_wave_barriers(
             && p.blocks[b]
                 .insts
                 .iter()
-                .any(|i| access(i).is_some_and(|(_, w)| w))
+                .enumerate()
+                .any(|(i, inst)| {
+                    access(inst, (st.reach[b], st.guards[b][i])).is_some_and(|a| a.writes)
+                })
     });
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut out = vec![Since::default(); n];
@@ -90,13 +215,17 @@ pub(crate) fn split_wave_barriers(
                 if inst.name() == "s_barrier" {
                     since = Since::default();
                 }
-                let Some((reads, writes)) = access(inst) else {
+                let Some(a) = access(inst, (st.reach[b], st.guards[b][i])) else {
                     continue;
                 };
                 // A read of what another lane may have written; a write over
-                // what another lane may have yet to read.
-                let stale = reads && since.written;
-                let early = writes && since.read;
+                // what another lane may have yet to read. A read of the dword
+                // the same lanes wrote reads this lane's own write, and a
+                // write over the dword the same lanes read overwrites only
+                // this lane's own read: neither needs another lane, so neither
+                // needs a barrier.
+                let stale = a.reads && since.written && !(a.own.is_some() && since.writes == a.own);
+                let early = a.writes && since.read && !(a.own.is_some() && since.reads == a.own);
                 if stale || early {
                     if step[b] {
                         at.insert((b, i));
@@ -105,10 +234,7 @@ pub(crate) fn split_wave_barriers(
                         return None;
                     }
                 }
-                since = since.or(Since {
-                    read: reads,
-                    written: writes,
-                });
+                since = since.after(a);
             }
             if step[b]
                 && succ(b).iter().any(|&s| !step[s])

@@ -278,3 +278,80 @@
 //! (`emit::emit_pruned_shader`), and falls back to the console's 64-lane wave
 //! only where halves refuse a cross-half read. The runtime's explicit
 //! `host_wave32` path is unchanged.
+
+//! # Cycle 56: boot #179's `compute/translation` bucket, censused
+//!
+//! Source: `.swarm/logs/c55-boot179.stdout` (49,536,380 bytes), the
+//! `victory_gpu::pipeline` lines `shader does not translate ... stage="compute"`.
+//! There are 152 of them with 152 distinct `hash=` values; the session
+//! telemetry stopped at `pipeline_refusal_classes=[compute/translation=132;
+//! graphics/host-cannot-register=20; mesh/host-translation=1]`, so 132 of the
+//! 152 shaders reached a pipeline attempt. The 20-shader gap is not attributed
+//! here: the shader-level lines are the wider set (a shader registered but
+//! never set into a computed PSO is the hypothesis, not a measurement).
+//!
+//! Every one of the 152 carries the same container prefix — "the compute
+//! stage's console container carries no real DXIL module (a bitcode size below
+//! 512 bytes is a stub) and it did not translate; the console lowering refused:
+//! `GFX10 code at 0x…`" — so the stub bitcode is the container shape, not a
+//! class, and **no shader of the bucket failed on a GFX10 instruction word**:
+//! the alternative hypothesis (an unsupported instruction in the console
+//! lowering) is not what this bucket is made of. The split by reason word:
+//!
+//! | class | shaders | site |
+//! |-------|--------:|------|
+//! | `MASK_ACROSS` | 61 | `Lower::mask_dword` |
+//! | `LDS_ACROSS` | 53 | `Lower::halves_lds`, all at offset `0x0` |
+//! | `REDUCTION_ACROSS` | 16 | `Lower::reduce_across`'s guard |
+//! | `FIRST_ACROSS` | 11 | the `v_readfirstlane_b32` arm |
+//! | `LANE_MASK` (`a lane mask read as data`) | 4 | `Lower::mask_dword`'s other table |
+//! | `a lane-mask join of an untracked mask` | 4 | `Lower::fill_phis`' `UNTRACKED` |
+//! | `LANE_READ_ACROSS` | 3 | the `v_readlane_b32` arm |
+//!
+//! The five wave64 words hold 144 (94.7%). `crates/victory-shader/tests/
+//! c56_wave64_expand.rs` keeps these counts and one verdict line per class over
+//! a fixed synthetic corpus, so a later cycle measures movement without a boot.
+//!
+//! ## What that leaves, and why no `in_step` extension closes it
+//!
+//! The corpus pins the reason each of the five refuses: the shape is in a
+//! *per-lane region* (or a loop whose count differs between console waves),
+//! and `barriers::in_step`/`in_step_one_wave` cannot admit a group barrier
+//! there. The placements that a proof *can* reach are already taken: a mask
+//! written in such a region and read after reconvergence is balloted at the
+//! join (the closing shape above), and LDS written in one region and read in a
+//! later block gets its barrier at the reconvergence block. What is left in
+//! each class is a value two host waves must exchange *inside* code they need
+//! not run the same number of times, where no group barrier can go:
+//!
+//! * masks (61): a ballot read inside the region that produced it, or in a
+//!   per-wave loop. Rebuilding the console's 64-bit number needs both halves'
+//!   ballots at one block; without one, the high dword cannot be formed.
+//! * LDS (53): a read of *another lane's* dword in such a region (below).
+//! * reductions, first lanes, lane reads (30): the same, for the wave operation.
+//!
+//! The mechanism that would close the last three groups is not a barrier
+//! placement: it is either (a) an LDS address-disjointness proof strong enough
+//! to show a read and a write in divergent code never touch one dword, or
+//! (b) running a console wave as two lanes per host lane (2× unrolled), so a
+//! console wave never spans two host waves and no exchange is needed at all.
+//! Neither is attempted here; (a) is the smaller next target and (b) is a
+//! rewrite of the wave lowering.
+//!
+//! ## What cycle 56 did close
+//!
+//! `barriers::split_wave_barriers` now names an LDS access's *place* (address
+//! value, constant offset, width) and its *lanes* (the block's reach and the
+//! instruction's EXEC narrowing), and does not order a read at the place the
+//! same lanes wrote: that read is the lane's own write, which a lane's program
+//! order already orders. The shape is the console compiler's per-lane scratch
+//! dword (write it, read it back) in a region no barrier can enter, and it is
+//! admitted wherever it appears. The proof: equal places and lanes touch the
+//! same dword in every lane, a broadcast (the same place, narrower lanes) is
+//! not discharged, and two lanes writing one dword make the source program
+//! undefined. The hardware proof is
+//! `victory-metal/tests/wave_lower_gpu.rs`'s
+//! `a_lanes_own_lds_place_in_a_region_runs_like_the_console_on_metal` (64
+//! lanes, lane-tagged `[tid, value, readback]`, both halves). A read of
+//! another lane's dword in the same block still returns `None` from the pass
+//! and keeps `LDS_ACROSS`, byte for byte.
