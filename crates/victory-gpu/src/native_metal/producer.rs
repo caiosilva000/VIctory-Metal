@@ -50,7 +50,7 @@
 //!   requires an open render pass. A graphics-only command therefore never
 //!   appears before `BeginRenderPass` or in a compute dispatch's preamble.
 //! - `ComputeState` (compute PSO, threadgroup size, compute root
-//!   arguments/tables/views) is emitted only by `flush_compute_state`, which
+//!   arguments/tables/views) is emitted only by `begin_compute_dispatch`, which
 //!   refuses to run while a render pass is open. Every compute segment
 //!   re-emits its full state, because each segment is its own encoder.
 //! - `SetDescriptorHeaps` is list-wide state, not encoder state: it is
@@ -1545,7 +1545,7 @@ enum PendingClear {
 /// Graphics state kept across draws, emitted in a fixed order.
 ///
 /// This block is **graphics-only**. It is never read by
-/// `flush_compute_state` and never emitted unless a render
+/// `begin_compute_dispatch` and never emitted unless a render
 /// pass is open, so no field here can reach a compute dispatch preamble.
 #[derive(Debug, Default)]
 struct GraphicsState {
@@ -1708,7 +1708,7 @@ pub struct MetalProducer {
     dirty: GraphicsDirty,
     graphics_root_signature: Option<u64>,
     compute_root_signature: Option<u64>,
-    /// Compute-only state: emitted by `flush_compute_state` outside a pass.
+    /// Compute-only state: emitted by `begin_compute_dispatch` outside a pass.
     compute: ComputeState,
     mesh_pipeline: Option<u64>,
     emitted_compute_pipeline: Option<u64>,
@@ -1741,6 +1741,10 @@ pub struct MetalProducer {
     /// `SetDescriptorHeaps` with the same heaps emits no second command; the
     /// field is cleared by `flush` so every submission states its heaps once.
     emitted_descriptor_heaps: Option<DescriptorHeapsV3>,
+    /// Submissions sealed by a capacity split, in recording order, waiting for
+    /// [`MetalProducer::flush_all`]. A recording that never reaches
+    /// [`MAX_COMMANDS_V3`] leaves this empty.
+    finished: Vec<SubmissionV3>,
 }
 
 /// The stage whose title PSO the native host refused to register.
@@ -1783,6 +1787,7 @@ impl MetalProducer {
             root_views_logged: BTreeSet::new(),
             descriptor_heaps: None,
             emitted_descriptor_heaps: None,
+            finished: Vec::new(),
         })
     }
 
@@ -2835,6 +2840,7 @@ impl MetalProducer {
     /// it drops on its own and the rest of the list still submits.
     pub fn abandon(&mut self) {
         self.commands.clear();
+        self.finished.clear();
         self.pass_open = false;
         self.pass.colors.clear();
         self.pass.depth_stencil = None;
@@ -2847,11 +2853,127 @@ impl MetalProducer {
         self.root_views_logged.clear();
     }
 
+    /// The pure capacity check: `extra` more commands must fit the current
+    /// submission. It never splits and is the safety net for an accounting
+    /// error inside an atomic group — the refusal stays named and counted.
     fn ensure_room(&self, extra: usize) -> Result<(), ProducerError> {
         let total = self.commands.len().saturating_add(extra);
         if total > MAX_COMMANDS_V3 {
             return Err(ProducerError::TooManyCommands(total));
         }
+        Ok(())
+    }
+
+    /// Ensures room for `extra` more commands, sealing the current submission
+    /// and starting a continuation when they do not fit.
+    ///
+    /// A split is only ever taken at a group boundary: callers build a whole
+    /// atomic unit (a compute dispatch's preamble, a draw's state) and reserve
+    /// for it up front, so a dispatch or draw can never land in a submission
+    /// without the state it needs. An open render pass is closed into the
+    /// sealed submission (its `EndRenderPass` stores the attachments) and
+    /// reopened in the continuation with `LoadOp::Load`, so the split is
+    /// invisible to the device (see [`Self::split_submission`]).
+    ///
+    /// Returns whether a split happened, so a caller that does not otherwise
+    /// re-emit its encoder state (an indirect mesh dispatch) can restore it.
+    ///
+    /// A unit that does not fit even in an empty continuation is refused with
+    /// [`ProducerError::TooManyCommands`], never truncated.
+    fn make_room(&mut self, extra: usize) -> Result<bool, ProducerError> {
+        // While a pass is open the sealed submission must still carry its
+        // `EndRenderPass`; reserve that slot so the split can always close it.
+        let reserve = usize::from(self.pass_open);
+        if self
+            .commands
+            .len()
+            .saturating_add(extra)
+            .saturating_add(reserve)
+            <= MAX_COMMANDS_V3
+        {
+            return Ok(false);
+        }
+        if self.commands.is_empty() {
+            // Nothing to seal: the unit itself is larger than one submission.
+            return Err(ProducerError::TooManyCommands(
+                extra.saturating_add(reserve),
+            ));
+        }
+        self.split_submission()?;
+        let total = self
+            .commands
+            .len()
+            .saturating_add(extra)
+            .saturating_add(usize::from(self.pass_open));
+        if total > MAX_COMMANDS_V3 {
+            return Err(ProducerError::TooManyCommands(total));
+        }
+        Ok(true)
+    }
+
+    /// Seals the current submission and starts a continuation at a group
+    /// boundary.
+    ///
+    /// The sealed submission keeps every command recorded so far, in order.
+    /// The continuation re-emits the state a new command buffer needs so the
+    /// split is invisible to the device:
+    ///
+    /// * the active descriptor heaps (list-wide state, ADR-064);
+    /// * an open render pass is reopened with the same attachments and
+    ///   `LoadOp::Load` — the sealed submission ended it with `EndRenderPass`,
+    ///   whose store already committed the attachments, so loading them is
+    ///   exactly the state a render pass that never split would observe;
+    /// * every encoder-scoped "already emitted" flag is forgotten
+    ///   (`emitted_compute_pipeline`, `emitted_mesh_pipeline`,
+    ///   `emitted_descriptor_heaps`), and the graphics dirty set is set to
+    ///   everything, so the next draw re-emits pipeline, viewport, scissor,
+    ///   topology, vertex/index buffers, blend/stencil, root constants, root
+    ///   views and descriptor tables;
+    /// * the compute state is re-emitted by the next dispatch in full
+    ///   (`begin_compute_dispatch`), because every compute segment is its own
+    ///   encoder.
+    fn split_submission(&mut self) -> Result<(), ProducerError> {
+        debug_assert!(
+            !self.commands.is_empty(),
+            "only a non-empty recording can be split"
+        );
+        let reopen_pass = self.pass_open;
+        // `make_room` reserved the `EndRenderPass` slot before calling here.
+        self.close_pass()?;
+        let commands = std::mem::take(&mut self.commands);
+        self.finished.push(SubmissionV3 {
+            sequence: UNASSIGNED_SEQUENCE,
+            list: Some(self.identity),
+            commands,
+        });
+        // A submission is its own command buffer: encoder-scoped echoes start
+        // empty and the next work re-states them.
+        self.emitted_compute_pipeline = None;
+        self.emitted_mesh_pipeline = None;
+        self.emitted_descriptor_heaps = None;
+        if let Some(heaps) = self.descriptor_heaps {
+            self.commands.push(CommandV3::SetDescriptorHeaps(heaps));
+            self.emitted_descriptor_heaps = Some(heaps);
+        }
+        if reopen_pass {
+            self.commands
+                .push(CommandV3::BeginRenderPass(BeginRenderPass {
+                    colors: self.pass.colors.clone(),
+                    depth_stencil: self.pass.depth_stencil,
+                }));
+            self.pass_open = true;
+            self.dirty = GraphicsDirty::all(&self.graphics);
+            self.emitted_mesh_pipeline = None;
+        }
+        Ok(())
+    }
+
+    /// Records one standalone command, sealing the current submission first
+    /// when it does not fit. Never used for part of a multi-command group:
+    /// those reserve and then push directly.
+    fn emit(&mut self, command: CommandV3) -> Result<(), ProducerError> {
+        self.make_room(1)?;
+        self.commands.push(command);
         Ok(())
     }
 
@@ -2904,7 +3026,7 @@ impl MetalProducer {
                 &self.pass.depth_stencil,
                 &next_depth,
             ) {
-                self.close_pass()?;
+                self.close_pass_split()?;
             } else {
                 // Same render targets: the pass continues. Its load/store
                 // actions were latched when it opened.
@@ -2934,6 +3056,14 @@ impl MetalProducer {
 
     /// Closes the active render pass, if one is open.
     pub fn end_render_pass(&mut self) -> Result<(), ProducerError> {
+        self.close_pass_split()
+    }
+
+    /// Closes the pass for a point that must start a new encoder, reserving the
+    /// `EndRenderPass` slot (and splitting the recording when a pass is open at
+    /// the boundary) instead of refusing the frame.
+    fn close_pass_split(&mut self) -> Result<(), ProducerError> {
+        self.make_room(0)?;
         self.close_pass()
     }
 
@@ -2997,7 +3127,7 @@ impl MetalProducer {
                 // recording: close it, encode the clear, and let the next draw
                 // reopen the same attachments with `LoadOp::Load`.
                 let format = self.pass.colors[index].view_format;
-                self.close_pass()?;
+                self.close_pass_split()?;
                 self.push_color_clear_pass(target, format, clear_color)
             }
             Some(index) => {
@@ -3009,7 +3139,7 @@ impl MetalProducer {
             }
             None => {
                 if self.pass_open {
-                    self.close_pass()?;
+                    self.close_pass_split()?;
                 }
                 self.materialize_latent_clear()?;
                 self.record_pending_color(target, view_format, clear_color);
@@ -3062,7 +3192,7 @@ impl MetalProducer {
             return Ok(());
         }
         if bound {
-            self.close_pass()?;
+            self.close_pass_split()?;
             return self.push_depth_clear_pass(
                 target,
                 clear_depth.then_some(depth),
@@ -3070,7 +3200,7 @@ impl MetalProducer {
             );
         }
         if self.pass_open {
-            self.close_pass()?;
+            self.close_pass_split()?;
         }
         self.record_pending_depth(
             target,
@@ -3670,7 +3800,7 @@ impl MetalProducer {
             return Ok(());
         }
         self.flush_pending_clears()?;
-        self.close_pass()?;
+        self.close_pass_split()?;
         // Cycle 39C heap audit: the guest GPU handle base each bound heap
         // indexes from. Off by default, bounded, geometry only.
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -3698,9 +3828,10 @@ impl MetalProducer {
                 );
             }
         }
+        self.emit(CommandV3::SetDescriptorHeaps(heaps))?;
         self.descriptor_heaps = Some(heaps);
         self.emitted_descriptor_heaps = Some(heaps);
-        self.push(CommandV3::SetDescriptorHeaps(heaps))
+        Ok(())
     }
 
     /// The active descriptor heaps, once this list has bound any.
@@ -3887,6 +4018,33 @@ impl MetalProducer {
 
     // ------------------------------------------------------------ draws
 
+    /// Reserves room for one graphics work command and every command that will
+    /// be recorded with it, so a split can only happen *before* the group and
+    /// the work never lands in a continuation without its state.
+    ///
+    /// The bound is exact for the common case: a closed pass contributes its
+    /// `BeginRenderPass` (and the slot `make_room` keeps for its
+    /// `EndRenderPass`), and only a dirty pass or a pass that is about to open
+    /// contributes the graphics state that `flush_graphics_state` re-emits.
+    fn reserve_graphics_work(&mut self, work: usize) -> Result<(), ProducerError> {
+        let needs_state = !self.pass_open || self.dirty.any();
+        let mut total = work;
+        if !self.pass_open {
+            // BeginRenderPass plus the matching EndRenderPass slot.
+            total = total.saturating_add(2);
+        }
+        if needs_state {
+            total = total
+                .saturating_add(graphics_state_count(
+                    &self.graphics,
+                    &self.root_constant_blocks,
+                ))
+                .saturating_add(self.staged_tables(RootSignatureStage::Graphics)?.len());
+        }
+        self.make_room(total)?;
+        Ok(())
+    }
+
     /// `DrawInstanced`.
     pub fn draw(
         &mut self,
@@ -3900,8 +4058,9 @@ impl MetalProducer {
             return Ok(());
         }
         self.require_graphics_pipeline()?;
+        self.reserve_graphics_work(1)?;
         self.open_pass("draw")?;
-        self.flush_graphics_state()?;
+        self.flush_graphics_state(1)?;
         self.push(CommandV3::DrawInstanced(DrawInstanced {
             vertex_count_per_instance: vertex_count,
             instance_count,
@@ -3956,8 +4115,9 @@ impl MetalProducer {
             ));
         }
         self.require_graphics_pipeline()?;
+        self.reserve_graphics_work(1)?;
         self.open_pass("draw")?;
-        self.flush_graphics_state()?;
+        self.flush_graphics_state(1)?;
         self.push(CommandV3::DrawIndexedInstanced(DrawIndexedInstanced {
             index_count_per_instance: index_count,
             instance_count,
@@ -4016,8 +4176,9 @@ impl MetalProducer {
     ) -> Result<(), ProducerError> {
         Self::checked_indirect(&arguments, 16, OP_EXECUTE_INDIRECT_DRAW)?;
         self.require_graphics_pipeline()?;
+        self.reserve_graphics_work(1)?;
         self.open_pass("draw")?;
-        self.flush_graphics_state()?;
+        self.flush_graphics_state(1)?;
         self.push(CommandV3::ExecuteIndirectDraw(ExecuteIndirectDraw {
             arguments,
         }))
@@ -4030,8 +4191,9 @@ impl MetalProducer {
     ) -> Result<(), ProducerError> {
         Self::checked_indirect(&arguments, 20, OP_EXECUTE_INDIRECT_DRAW_INDEXED)?;
         self.require_graphics_pipeline()?;
+        self.reserve_graphics_work(1)?;
         self.open_pass("draw")?;
-        self.flush_graphics_state()?;
+        self.flush_graphics_state(1)?;
         self.push(CommandV3::ExecuteIndirectDrawIndexed(
             ExecuteIndirectDrawIndexed { arguments },
         ))
@@ -4062,6 +4224,13 @@ impl MetalProducer {
             });
         }
         self.open_pass("ExecuteIndirect(mesh)")?;
+        // Reserve the whole mesh group. A split reopens the pass and re-dirties
+        // it, so the continuation first restores the encoder state an earlier
+        // draw in the sealed submission had emitted.
+        let split = self.make_room(2)?;
+        if split && self.dirty.any() {
+            self.flush_graphics_state(2)?;
+        }
         if self.emitted_mesh_pipeline != Some(pipeline_id) {
             self.push(CommandV3::SetMeshPipeline(PipelineRef { pipeline_id }))?;
             self.emitted_mesh_pipeline = Some(pipeline_id);
@@ -4099,12 +4268,8 @@ impl MetalProducer {
             return Err(ProducerError::MissingPipeline { stage: "compute" });
         };
         self.flush_pending_clears()?;
-        self.close_pass()?;
-        if self.emitted_compute_pipeline != Some(pipeline_id) {
-            self.push(CommandV3::SetComputePipeline(PipelineRef { pipeline_id }))?;
-            self.emitted_compute_pipeline = Some(pipeline_id);
-        }
-        self.flush_compute_state()?;
+        self.close_pass_split()?;
+        self.begin_compute_dispatch(pipeline_id)?;
         self.note_unbound_dispatch();
         self.push(CommandV3::ExecuteIndirectDispatch(ExecuteIndirectDispatch {
             pipeline_id,
@@ -4185,12 +4350,8 @@ impl MetalProducer {
             ));
         }
         self.flush_pending_clears()?;
-        self.close_pass()?;
-        if self.emitted_compute_pipeline != Some(pipeline_id) {
-            self.push(CommandV3::SetComputePipeline(PipelineRef { pipeline_id }))?;
-            self.emitted_compute_pipeline = Some(pipeline_id);
-        }
-        self.flush_compute_state()?;
+        self.close_pass_split()?;
+        self.begin_compute_dispatch(pipeline_id)?;
         let bindings = self.compute_bindings();
         self.note_unbound_dispatch();
         self.push(CommandV3::Dispatch3d(Dispatch3d {
@@ -4251,16 +4412,30 @@ impl MetalProducer {
             return Err(ProducerError::MissingPipeline { stage: "mesh" });
         };
         self.open_pass("DispatchMesh")?;
+        // Build the whole mesh group first and reserve it, so a split can only
+        // happen before the group: the continuation reopens the pass and
+        // restores its encoder state (drawn earlier in the sealed submission)
+        // before the mesh pipeline/constants and the dispatch are emitted.
+        let constants = self
+            .staged_constants_commands(RootSignatureStage::Graphics)?
+            .unwrap_or_default();
+        let tables = self.staged_tables(RootSignatureStage::Graphics)?;
+        let needed = constants
+            .len()
+            .saturating_add(tables.len())
+            .saturating_add(2); // mesh pipeline (restated after a split) + dispatch
+        let split = self.make_room(needed)?;
+        if split && self.dirty.any() {
+            self.flush_graphics_state(needed)?;
+        }
         if self.emitted_mesh_pipeline != Some(pipeline_id) {
             self.push(CommandV3::SetMeshPipeline(PipelineRef { pipeline_id }))?;
             self.emitted_mesh_pipeline = Some(pipeline_id);
         }
-        if let Some(commands) = self.staged_constants_commands(RootSignatureStage::Graphics)? {
-            for command in commands {
-                self.push(CommandV3::SetRootConstants(command))?;
-            }
+        for command in constants {
+            self.push(CommandV3::SetRootConstants(command))?;
         }
-        for table in self.staged_tables(RootSignatureStage::Graphics)? {
+        for table in tables {
             self.push(CommandV3::SetDescriptorTable(table))?;
         }
         // The host drops its graphics pipeline selection at `SetMeshPipeline`:
@@ -4512,8 +4687,8 @@ impl MetalProducer {
             ));
         }
         self.flush_pending_clears()?;
-        self.close_pass()?;
-        self.push(CommandV3::CopyBuffer(CopyBuffer {
+        self.close_pass_split()?;
+        self.emit(CommandV3::CopyBuffer(CopyBuffer {
             src_allocation_id: src.allocation_id,
             src_generation: src.generation,
             src_offset,
@@ -4547,11 +4722,11 @@ impl MetalProducer {
             ));
         }
         self.flush_pending_clears()?;
-        self.close_pass()?;
+        self.close_pass_split()?;
         Self::register_copy_textures(
             &[("source", src), ("destination", dst)],
         )?;
-        self.push(CommandV3::CopyTexture(CopyTexture {
+        self.emit(CommandV3::CopyTexture(CopyTexture {
             src_allocation_id: src.allocation_id,
             src_generation: src.generation,
             src_mip,
@@ -4607,13 +4782,13 @@ impl MetalProducer {
         // re-aligns an unaligned source through staging when it encodes the
         // blit (Cycle 53), so refusing here would drop a copy the title asked
         // for.
-        self.close_pass()?;
+        self.close_pass_split()?;
         // The destination is a texture the copy may be the only use of; the
         // source is a registered buffer range and needs no kind 8 request.
         Self::register_copy_textures(
             &[("destination", destination_id)],
         )?;
-        self.push(CommandV3::CopyBufferToTexture(CopyBufferToTexture {
+        self.emit(CommandV3::CopyBufferToTexture(CopyBufferToTexture {
             allocation_id: source.allocation_id,
             generation: source.generation,
             destination_allocation_id: destination.allocation_id,
@@ -4651,11 +4826,11 @@ impl MetalProducer {
             ));
         }
         self.flush_pending_clears()?;
-        self.close_pass()?;
+        self.close_pass_split()?;
         Self::register_copy_textures(
             &[("source", src_id), ("destination", dst_id)],
         )?;
-        self.push(CommandV3::CopyTextureRegion(WireCopyTextureRegion {
+        self.emit(CommandV3::CopyTextureRegion(WireCopyTextureRegion {
             src,
             dst,
             src_origin,
@@ -4674,11 +4849,11 @@ impl MetalProducer {
         let src_id = ResourceId::new(src.allocation_id, src.generation)?;
         let dst_id = ResourceId::new(dst.allocation_id, dst.generation)?;
         self.flush_pending_clears()?;
-        self.close_pass()?;
+        self.close_pass_split()?;
         Self::register_copy_textures(
             &[("source", src_id), ("destination", dst_id)],
         )?;
-        self.push(CommandV3::ResolveSubresource(WireResolveSubresource {
+        self.emit(CommandV3::ResolveSubresource(WireResolveSubresource {
             src,
             dst,
         }))
@@ -4702,8 +4877,8 @@ impl MetalProducer {
             }
         }
         self.flush_pending_clears()?;
-        self.close_pass()?;
-        self.push(CommandV3::ResourceBarrier(ResourceBarrier {
+        self.close_pass_split()?;
+        self.emit(CommandV3::ResourceBarrier(ResourceBarrier {
             entries: entries.to_vec(),
         }))
     }
@@ -4722,8 +4897,8 @@ impl MetalProducer {
             ));
         }
         self.flush_pending_clears()?;
-        self.close_pass()?;
-        self.push(CommandV3::Present(Present {
+        self.close_pass_split()?;
+        self.emit(CommandV3::Present(Present {
             surface_id,
             sync_interval,
         }))
@@ -4745,24 +4920,34 @@ impl MetalProducer {
 
     // ------------------------------------------------------------- flush
 
-    /// Closes the pass and returns the submission recorded so far.
+    /// Finalizes the recording (closing the pass and encoding owed clears) and
+    /// returns **every** submission it produced, in order.
     ///
-    /// The submission carries no sequence yet ([`UNASSIGNED_SEQUENCE`]):
-    /// the transport assigns the next session-wide sequence when it enqueues
-    /// the frame, exactly once, so an empty stream or a submission a list
-    /// drops before execution consumes nothing and the host's ledger stays
-    /// dense. Everything else about the flush (closing pass, latent clears,
-    /// pending clears) is unchanged.
+    /// A recording longer than [`MAX_COMMANDS_V3`] was streamed: each
+    /// continuation was sealed by [`Self::split_submission`] and is returned
+    /// here before the final submission. A recording that never split yields
+    /// exactly one submission, which may be empty.
+    ///
+    /// Every submission carries no sequence yet ([`UNASSIGNED_SEQUENCE`]): the
+    /// transport assigns the next session-wide sequence when it enqueues the
+    /// frame, exactly once, so an empty stream or a submission a list drops
+    /// before execution consumes nothing and the host's ledger stays dense.
+    /// Everything else about the flush (closing pass, latent clears, pending
+    /// clears) is unchanged.
     ///
     /// Clears that no draw or bind consumed are encoded here too: a recorded
     /// pass whose clear never ran is materialised, and a clear of a target that
     /// was never bound becomes its own pass.
-    pub fn flush(&mut self) -> Result<SubmissionV3, ProducerError> {
-        self.ensure_room(0)?;
-        self.close_pass()?;
+    pub fn flush_all(&mut self) -> Result<Vec<SubmissionV3>, ProducerError> {
+        self.close_pass_split()?;
         self.materialize_latent_clear()?;
         self.flush_pending_clears()?;
         let commands = std::mem::take(&mut self.commands);
+        self.finished.push(SubmissionV3 {
+            sequence: UNASSIGNED_SEQUENCE,
+            list: Some(self.identity),
+            commands,
+        });
         self.emitted_compute_pipeline = None;
         self.emitted_mesh_pipeline = None;
         // A submission is its own command buffer: it states its descriptor
@@ -4770,11 +4955,22 @@ impl MetalProducer {
         // one, so no submission depends on an earlier submission's list state.
         self.emitted_descriptor_heaps = None;
         self.dirty = GraphicsDirty::all(&self.graphics);
-        Ok(SubmissionV3 {
-            sequence: UNASSIGNED_SEQUENCE,
-            list: Some(self.identity),
-            commands,
-        })
+        Ok(std::mem::take(&mut self.finished))
+    }
+
+    /// Finalizes the recording and returns the single submission it produced.
+    ///
+    /// A recording that split its command list produces more than one
+    /// submission and must be drained with [`Self::flush_all`]; this convenience
+    /// is for the single-submission callers (the present path and tests).
+    pub fn flush(&mut self) -> Result<SubmissionV3, ProducerError> {
+        let mut submissions = self.flush_all()?;
+        debug_assert_eq!(
+            submissions.len(),
+            1,
+            "a recording that split its command list must be drained with flush_all"
+        );
+        Ok(submissions.remove(0))
     }
 
     /// Encodes a submission with the canonical version 3 codec.
@@ -4967,11 +5163,16 @@ impl MetalProducer {
             store: StoreOp::Store,
             clear_color,
         };
-        self.push(CommandV3::BeginRenderPass(BeginRenderPass {
-            colors: vec![attachment],
-            depth_stencil: None,
-        }))?;
-        self.push(CommandV3::EndRenderPass)
+        // A clear pass is an atomic Begin/End pair: reserve both so a split can
+        // never land between them, and split before the pair when it must.
+        self.make_room(2)?;
+        self.commands
+            .push(CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![attachment],
+                depth_stencil: None,
+            }));
+        self.commands.push(CommandV3::EndRenderPass);
+        Ok(())
     }
 
     /// Encodes one standalone depth/stencil clear pass.
@@ -5016,11 +5217,16 @@ impl MetalProducer {
             }],
             None => Vec::new(),
         };
-        self.push(CommandV3::BeginRenderPass(BeginRenderPass {
-            colors,
-            depth_stencil: Some(depth),
-        }))?;
-        self.push(CommandV3::EndRenderPass)
+        // A clear pass is an atomic Begin/End pair: reserve both so a split can
+        // never land between them, and split before the pair when it must.
+        self.make_room(2)?;
+        self.commands
+            .push(CommandV3::BeginRenderPass(BeginRenderPass {
+                colors,
+                depth_stencil: Some(depth),
+            }));
+        self.commands.push(CommandV3::EndRenderPass);
+        Ok(())
     }
 
     /// Encodes every clear that no bind consumed, in recording order.
@@ -5033,8 +5239,10 @@ impl MetalProducer {
         if self.pending_clears.is_empty() {
             return Ok(());
         }
+        // Reserve the open pass's EndRenderPass, then close it: a clear is
+        // outside any pass, encoded as its own atomic Begin/End pair.
+        self.make_room(0)?;
         self.close_pass()?;
-        self.ensure_room(self.pending_clears.len().saturating_mul(2))?;
         let pending = std::mem::take(&mut self.pending_clears);
         for clear in pending {
             match clear {
@@ -5077,7 +5285,7 @@ impl MetalProducer {
             return Ok(());
         }
         self.open_pass("Clear (no following draw)")?;
-        self.close_pass()
+        self.close_pass_split()
     }
 
     fn open_pass(&mut self, operation: &'static str) -> Result<(), ProducerError> {
@@ -5089,10 +5297,12 @@ impl MetalProducer {
         if self.pass.colors.is_empty() && self.pass.depth_stencil.is_none() {
             return Err(ProducerError::NoRenderTargets { operation });
         }
-        self.ensure_room(1 + graphics_state_count(&self.graphics, &self.root_constant_blocks))?;
         // A clear that no attachment consumed must execute before this pass's
-        // work, never after it.
+        // work, never after it. This is self-reserving and may split.
         self.flush_pending_clears()?;
+        // Reserve the BeginRenderPass plus the slot the matching EndRenderPass
+        // will need, so a pass always has room to close.
+        self.make_room(2)?;
         self.commands
             .push(CommandV3::BeginRenderPass(BeginRenderPass {
                 colors: self.pass.colors.clone(),
@@ -5115,7 +5325,7 @@ impl MetalProducer {
     /// `SetRootBufferView` and `SetDescriptorTable` are shared with compute on
     /// the wire; here they are the *graphics* root arguments, and only a
     /// dispatch's own preamble carries the compute ones.
-    fn flush_graphics_state(&mut self) -> Result<(), ProducerError> {
+    fn flush_graphics_state(&mut self, work: usize) -> Result<(), ProducerError> {
         if !self.pass_open {
             // Unreachable from the recording entry points: they open the pass
             // before lowering. Refuse instead of emitting encoder state that
@@ -5129,15 +5339,23 @@ impl MetalProducer {
         if !self.dirty.any() {
             return Ok(());
         }
+        // Reserve an upper bound for the whole state batch and for the `work`
+        // commands the caller records after it. `make_room` also reserves the
+        // open pass's `EndRenderPass`, so the push loop below never splits and
+        // never separates state from the work command that needs it.
+        let reserve_tables = self.staged_tables(RootSignatureStage::Graphics)?.len();
+        let count = graphics_state_count(&self.graphics, &self.root_constant_blocks)
+            .saturating_add(reserve_tables)
+            .saturating_add(work);
+        self.make_room(count)?;
+        // A split re-dirties every state field; take the dirty set only after
+        // the reservation so the continuation re-emits what it needs.
         let dirty = std::mem::take(&mut self.dirty);
         let heap_tables = if dirty.pipeline || dirty.user_data {
             self.staged_tables(RootSignatureStage::Graphics)?
         } else {
             Vec::new()
         };
-        self.ensure_room(
-            graphics_state_count(&self.graphics, &self.root_constant_blocks) + heap_tables.len(),
-        )?;
         if dirty.viewport
             && let Some(viewport) = self.graphics.viewport
         {
@@ -5219,36 +5437,20 @@ impl MetalProducer {
         Ok(())
     }
 
-    /// Emits the compute state a dispatch still owes, **outside** any pass.
+    /// The wire commands that re-state the whole compute block for one
+    /// dispatch, **outside** any pass.
     ///
     /// Every dispatch re-emits the whole compute block: each compute segment
     /// is its own encoder, so a view, constant or table bound for an earlier
     /// segment is not visible to this one. Nothing here is graphics state and
     /// nothing here may run while a render pass is open — a dispatch closes
     /// the pass before it calls this.
-    fn flush_compute_state(&mut self) -> Result<(), ProducerError> {
-        if self.pass_open {
-            // Unreachable: every compute entry point closes the pass first.
-            // A compute bind inside a render pass would be encoded by the
-            // render encoder and silently mis-bound.
-            return Err(ProducerError::unsupported_opcode(
-                "compute state inside an open render pass",
-                OP_DISPATCH_3D,
-            ));
-        }
-        // Every compute segment is its own encoder, so the dispatch carries
-        // the whole packed block again, in one command where it fits.
+    fn compute_state_commands(&self) -> Result<Vec<CommandV3>, ProducerError> {
         let constants = match self.staged_constants_commands(RootSignatureStage::Compute)? {
             Some(commands) => commands,
             None => self.constants_commands(RootSignatureStage::Compute),
         };
-        for command in constants {
-            self.push(CommandV3::SetRootConstants(command))?;
-        }
         let views: Vec<RootBufferView> = self.compute.views.values().copied().collect();
-        for view in views {
-            self.push(CommandV3::SetRootBufferView(view))?;
-        }
         let mut tables = self.staged_tables(RootSignatureStage::Compute)?;
         for table in self.compute.tables.values() {
             if !tables.iter().any(|slice| {
@@ -5258,9 +5460,43 @@ impl MetalProducer {
                 tables.push(table.clone());
             }
         }
-        for table in tables {
-            self.push(CommandV3::SetDescriptorTable(table))?;
+        let mut commands = Vec::with_capacity(constants.len() + views.len() + tables.len());
+        commands.extend(constants.into_iter().map(CommandV3::SetRootConstants));
+        commands.extend(views.into_iter().map(CommandV3::SetRootBufferView));
+        commands.extend(tables.into_iter().map(CommandV3::SetDescriptorTable));
+        Ok(commands)
+    }
+
+    /// Emits the compute pipeline (when it is not already current) and the full
+    /// compute block for one dispatch, reserving the whole dispatch group so a
+    /// split never separates the preamble from its dispatch.
+    ///
+    /// After a split `emitted_compute_pipeline` is cleared, so the pipeline is
+    /// re-emitted into the continuation exactly as the sealed submission's
+    /// dispatch had it. The caller then pushes the dispatch command itself,
+    /// which fits in the one slot this reservation leaves free.
+    fn begin_compute_dispatch(&mut self, pipeline_id: u64) -> Result<(), ProducerError> {
+        if self.pass_open {
+            // Unreachable: every compute entry point closes the pass first.
+            // A compute bind inside a render pass would be encoded by the
+            // render encoder and silently mis-bound.
+            return Err(ProducerError::unsupported_opcode(
+                "compute state inside an open render pass",
+                OP_DISPATCH_3D,
+            ));
         }
+        // Build the whole preamble before reserving: a fallible build must not
+        // leave a half-emitted state behind.
+        let state = self.compute_state_commands()?;
+        // Room for the state, the pipeline (restated after a split), and the
+        // dispatch command the caller pushes next.
+        self.make_room(state.len().saturating_add(2))?;
+        if self.emitted_compute_pipeline != Some(pipeline_id) {
+            self.commands
+                .push(CommandV3::SetComputePipeline(PipelineRef { pipeline_id }));
+            self.emitted_compute_pipeline = Some(pipeline_id);
+        }
+        self.commands.extend(state);
         Ok(())
     }
 
@@ -5631,10 +5867,14 @@ impl MetalList {
     ///
     /// An empty stream is not kept: it carries no commands and holds no
     /// sequence, so dropping it cannot open a hole in the host's ledger.
+    ///
+    /// A list longer than the wire bound is streamed into several submissions
+    /// (see [`MetalProducer::split_submission`]); every one is kept, in order,
+    /// each with the root-argument plan that describes its bindings.
     pub fn close(&mut self) -> Result<(), ProducerError> {
         let refusal = self.failed.take();
-        let submission = match self.producer.flush() {
-            Ok(submission) => submission,
+        let submissions = match self.producer.flush_all() {
+            Ok(submissions) => submissions,
             Err(error) => {
                 // The flush itself could not finish, so the recorded stream
                 // cannot become a submission: count what it loses, drop it and
@@ -5650,19 +5890,26 @@ impl MetalList {
                 return Err(refusal.unwrap_or(error));
             }
         };
-        let submitted = submission.commands.len();
-        if submitted != 0 {
+        // The plan the list recorded (plus the signature declarations it can
+        // prove) travels with each submission it describes; it is encoded by
+        // the bridge, not here. Every continuation re-states the same list-wide
+        // root bindings, so the plan is the same for all of them.
+        let root_arguments = self.producer.plan_for_submission();
+        let mut submitted = 0usize;
+        for submission in submissions {
+            let count = submission.commands.len();
+            if count == 0 {
+                // An empty stream is not a frame: it holds no sequence.
+                continue;
+            }
             debug_assert_eq!(
                 submission.sequence, UNASSIGNED_SEQUENCE,
                 "a list closes a submission before the transport assigns its sequence"
             );
-            // The plan the list recorded (plus the signature declarations it
-            // can prove) travels with the submission it describes; it is
-            // encoded by the bridge, not here.
-            let root_arguments = self.producer.plan_for_submission();
+            submitted += count;
             self.pending.push(RecordedSubmission {
                 submission,
-                root_arguments,
+                root_arguments: root_arguments.clone(),
             });
         }
         if self.dropped != 0 && self.dropped.is_power_of_two() {
@@ -5756,11 +6003,12 @@ mod tests {
     use super::*;
     use crate::backend::GpuBackend;
     use victory_metal::wire_v3::{
-        decode_submission_v3, DescriptorKind, IndirectCountBuffer, OP_DESCRIPTOR_TABLE,
-        OP_DRAW_INDEXED_INSTANCED, OP_END_RENDER_PASS, OP_EXECUTE_INDIRECT_DISPATCH,
-        OP_EXECUTE_INDIRECT_DISPATCH_MESH, OP_EXECUTE_INDIRECT_DRAW,
-        OP_EXECUTE_INDIRECT_DRAW_INDEXED, OP_ROOT_CONSTANTS, OP_SET_COMPUTE_PIPELINE,
-        OP_SET_GRAPHICS_PIPELINE, OP_SET_MESH_PIPELINE, OP_SET_ROOT_BUFFER_VIEW,
+        decode_submission_v3, DescriptorKind, IndirectCountBuffer, RootBufferView,
+        OP_DESCRIPTOR_TABLE, OP_DRAW_INDEXED_INSTANCED, OP_END_RENDER_PASS,
+        OP_EXECUTE_INDIRECT_DISPATCH, OP_EXECUTE_INDIRECT_DISPATCH_MESH,
+        OP_EXECUTE_INDIRECT_DRAW, OP_EXECUTE_INDIRECT_DRAW_INDEXED, OP_ROOT_CONSTANTS,
+        OP_SET_COMPUTE_PIPELINE, OP_SET_GRAPHICS_PIPELINE, OP_SET_MESH_PIPELINE,
+        OP_SET_ROOT_BUFFER_VIEW,
     };
 
     fn resource(allocation_id: u64) -> ResourceId {
@@ -7369,6 +7617,93 @@ mod tests {
         assert_eq!(
             ensure_sequence(&mut first).expect("an assigned frame is not renumbered"),
             assigned
+        );
+    }
+
+    /// A single dispatch whose preamble alone exceeds the wire bound cannot be
+    /// split (it is one unit): it keeps its named capacity refusal, is counted
+    /// as capacity, and leaves no half preamble behind.
+    #[test]
+    fn a_dispatch_preamble_larger_than_one_submission_is_refused_by_name() {
+        let mut producer = MetalProducer::new(77, 1).expect("producer");
+        producer.set_compute_pipeline(0x700).expect("pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 1, 1])
+            .expect("threadgroup");
+        // One `SetRootBufferView` per slot: the single dispatch's state alone is
+        // larger than one submission, so no split boundary can hold it.
+        for slot in 0..=MAX_COMMANDS_V3 as u16 {
+            producer.compute.views.insert(
+                slot,
+                RootBufferView {
+                    slot,
+                    allocation_id: 0x4000 + u64::from(slot),
+                    generation: 1,
+                    offset: 0,
+                    length: 16,
+                },
+            );
+        }
+        let before = crate::native_metal::telemetry::compute_dispatch_refusal_reasons()
+            .get(crate::native_metal::telemetry::dispatch_refusals::CAPACITY)
+            .copied()
+            .unwrap_or(0);
+        let error = producer
+            .dispatch(1, 1, 1)
+            .expect_err("an oversized dispatch preamble is refused");
+        assert!(
+            matches!(error, ProducerError::TooManyCommands(_)),
+            "the refusal keeps its named variant: {error:?}"
+        );
+        assert!(
+            producer.commands().is_empty(),
+            "a refused dispatch leaves no partial preamble"
+        );
+        let after = crate::native_metal::telemetry::compute_dispatch_refusal_reasons()
+            .get(crate::native_metal::telemetry::dispatch_refusals::CAPACITY)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "counted as a capacity refusal");
+    }
+
+    /// `Close` keeps every submission a streamed list produced, in order, with
+    /// no dispatch lost across the split.
+    #[test]
+    fn a_metal_list_close_keeps_every_streamed_submission() {
+        const DISPATCHES: usize = MAX_COMMANDS_V3 + 10;
+        let mut list = MetalList::new(78).expect("list");
+        {
+            let producer = list.producer_mut();
+            producer.set_compute_pipeline(0x700).expect("pipeline");
+            producer
+                .set_compute_threadgroup_size([8, 1, 1])
+                .expect("threadgroup");
+            for _ in 0..DISPATCHES {
+                producer.dispatch(1, 1, 1).expect("dispatch");
+            }
+        }
+        list.close().expect("close");
+
+        let pending = list.take();
+        assert!(
+            pending.len() > 1,
+            "a list over the wire bound closes into several submissions"
+        );
+        let dispatches: usize = pending
+            .iter()
+            .flat_map(|submission| &submission.commands)
+            .filter(|command| matches!(command, CommandV3::Dispatch3d(_)))
+            .count();
+        assert_eq!(dispatches, DISPATCHES, "no dispatch is lost across the split");
+        assert!(
+            pending
+                .iter()
+                .all(|submission| !submission.commands.is_empty())
+        );
+        assert!(
+            pending
+                .iter()
+                .all(|submission| submission.commands.len() <= MAX_COMMANDS_V3)
         );
     }
 
