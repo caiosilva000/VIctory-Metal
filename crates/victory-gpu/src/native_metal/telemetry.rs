@@ -111,6 +111,55 @@ static COMPUTE_DISPATCH_ATTEMPTED: AtomicU64 = AtomicU64::new(0);
 static COMPUTE_DISPATCH_ENCODED: AtomicU64 = AtomicU64::new(0);
 /// `Dispatch` calls the producer refused (unknown size, zero count, no pipeline).
 static COMPUTE_DISPATCH_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// `Dispatch` calls the producer encoded as *nothing* because a group count was
+/// zero.
+///
+/// `D3D12` performs no work for a dispatch with a zero dimension, so a no-op is
+/// the correct encoding and not a refusal. It is counted here (never silently)
+/// so a boot can tell "the title dispatched no work" from "the guest refused
+/// dispatch work".
+static COMPUTE_DISPATCH_EMPTY: AtomicU64 = AtomicU64::new(0);
+
+/// Fixed words for the per-reason compute-dispatch refusal census.
+///
+/// Every refusal a `Dispatch` call produces is counted under exactly one of
+/// these, so a boot can never report a bare `compute_dispatch_refused` number
+/// again. They are static strings so the published line has a bounded key set.
+pub mod dispatch_refusals {
+    /// The bound compute PSO was refused by the host, so the stage holds a
+    /// named fail-safe instead of a pipeline.
+    pub const PSO_REFUSED: &str = "pso-refused";
+    /// No compute pipeline has been selected at all.
+    pub const MISSING_PSO: &str = "missing-pso";
+    /// The `[numthreads]` of the bound pipeline could not be discovered and the
+    /// title set no explicit size.
+    pub const THREADGROUP_UNSET: &str = "threadgroup-unset";
+    /// The recorded threadgroup size has a zero dimension.
+    pub const ZERO_THREADGROUP: &str = "zero-threadgroup";
+    /// The dispatch needed a command that did not fit the submission budget.
+    pub const CAPACITY: &str = "capacity";
+    /// The flush or the push of the dispatch command itself failed.
+    pub const WIRE: &str = "wire";
+
+    /// Every reason word, for a reader that wants the fixed set.
+    pub const NAMES: [&str; 6] = [
+        PSO_REFUSED,
+        MISSING_PSO,
+        THREADGROUP_UNSET,
+        ZERO_THREADGROUP,
+        CAPACITY,
+        WIRE,
+    ];
+}
+
+/// Per-reason `Dispatch` refusals for this session (session totals).
+static COMPUTE_DISPATCH_REFUSAL_REASONS: OnceLock<
+    Mutex<BTreeMap<&'static str, u64>>,
+> = OnceLock::new();
+
+fn compute_dispatch_refusal_map() -> &'static Mutex<BTreeMap<&'static str, u64>> {
+    COMPUTE_DISPATCH_REFUSAL_REASONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
 
 /// Records one attempted `Dispatch` (before its validation).
 pub fn note_compute_dispatch_attempted() {
@@ -122,9 +171,40 @@ pub fn note_compute_dispatch_encoded() {
     COMPUTE_DISPATCH_ENCODED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Records one `Dispatch` the producer refused under a named class.
-pub fn note_compute_dispatch_refused() {
+/// Records one `Dispatch` that encoded nothing because a group count was zero.
+pub fn note_compute_dispatch_empty() {
+    COMPUTE_DISPATCH_EMPTY.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records one `Dispatch` the producer refused under `reason`, one of
+/// [`dispatch_refusals::NAMES`].
+///
+/// The total and the named reason move together in one call, so a refusal can
+/// never be counted without one — the anonymity Boot #168 showed (132,330
+/// refusals with no reason census at all) cannot recur.
+pub fn note_compute_dispatch_refused(reason: &'static str) {
     COMPUTE_DISPATCH_REFUSED.fetch_add(1, Ordering::Relaxed);
+    let mut reasons = compute_dispatch_refusal_map()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *reasons.entry(reason).or_insert(0) += 1;
+}
+
+/// Per-reason `Dispatch` refusals recorded so far.
+pub fn compute_dispatch_refusal_reasons() -> BTreeMap<&'static str, u64> {
+    compute_dispatch_refusal_map()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Clears the per-reason `Dispatch` refusal census (test-only).
+#[doc(hidden)]
+pub fn reset_compute_dispatch_refusals() {
+    compute_dispatch_refusal_map()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
 }
 
 /// `(attempted, encoded, refused)` compute dispatch counts for this session.
@@ -134,6 +214,11 @@ pub fn compute_dispatch_counts() -> (u64, u64, u64) {
         COMPUTE_DISPATCH_ENCODED.load(Ordering::Relaxed),
         COMPUTE_DISPATCH_REFUSED.load(Ordering::Relaxed),
     )
+}
+
+/// `Dispatch` calls that encoded nothing because a group count was zero.
+pub fn compute_dispatch_empty_count() -> u64 {
+    COMPUTE_DISPATCH_EMPTY.load(Ordering::Relaxed)
 }
 
 /// `Draw*` calls the producer refused because no graphics (or mesh) pipeline
@@ -1743,8 +1828,17 @@ impl std::fmt::Display for TelemetrySnapshot {
         write!(
             f,
             ", compute_dispatch_attempted={attempted} compute_dispatch_encoded={encoded} \
-             compute_dispatch_refused={refused} draws_refused={}",
+             compute_dispatch_refused={refused} compute_dispatch_empty={} draws_refused={}",
+            compute_dispatch_empty_count(),
             draws_refused_count()
+        )?;
+        write!(
+            f,
+            "{}",
+            name_count_list(
+                &compute_dispatch_refusal_reasons(),
+                "compute_dispatch_refused_by_reason"
+            )
         )?;
         write!(f, ", {}", self.heaps.fields())?;
         write!(f, "{}", opcode_list(&self.opcodes, "opcodes"))?;
@@ -2380,6 +2474,42 @@ mod tests {
             2,
             "the count is a session total, like the submit counters"
         );
+    }
+
+    /// A refused `Dispatch` is named by its reason on the frame line: Boot #168
+    /// reported 132,330 refusals with no reason census at all.
+    #[test]
+    fn refused_compute_dispatches_publish_a_per_reason_census() {
+        reset_compute_dispatch_refusals();
+        note_compute_dispatch_attempted();
+        note_compute_dispatch_refused(dispatch_refusals::PSO_REFUSED);
+        note_compute_dispatch_refused(dispatch_refusals::PSO_REFUSED);
+        note_compute_dispatch_refused(dispatch_refusals::THREADGROUP_UNSET);
+        note_compute_dispatch_attempted();
+        note_compute_dispatch_empty();
+
+        let reasons = compute_dispatch_refusal_reasons();
+        assert_eq!(
+            reasons,
+            BTreeMap::from([
+                (dispatch_refusals::PSO_REFUSED, 2),
+                (dispatch_refusals::THREADGROUP_UNSET, 1),
+            ])
+        );
+        assert!(
+            reasons
+                .keys()
+                .all(|reason| dispatch_refusals::NAMES.contains(reason)),
+            "every published key is one of the fixed words"
+        );
+        let line = telemetry().snapshot().to_string();
+        assert!(
+            line.contains("compute_dispatch_refused_by_reason=["),
+            "{line}"
+        );
+        assert!(line.contains("pso-refused=2"), "{line}");
+        assert!(line.contains("threadgroup-unset=1"), "{line}");
+        reset_compute_dispatch_refusals();
     }
 
     /// The snapshot names the pipeline-attempt census: how many attempts the

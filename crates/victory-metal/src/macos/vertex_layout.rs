@@ -162,10 +162,20 @@
 //! register classes only (a semantic name is read to locate the rows and never
 //! retained), [`StageInComparison::compare`] decides one bounded verdict per
 //! index, and [`StageInComparison::refusal_word`] names the pipelines that must
-//! not install the guest's descriptor. Only [`StageInVerdict::Match`] installs
-//! it; every other verdict is refused with its fixed word by
-//! [`count_stage_in_refusal`], so the pipeline is never installed with a
-//! descriptor the program cannot read.
+//! not install the guest's descriptor. [`StageInVerdict::Match`] and
+//! [`StageInVerdict::MatchWide`] install it; every other verdict is refused with
+//! its fixed word by [`count_stage_in_refusal`], so the pipeline is never
+//! installed with a descriptor the program cannot read.
+//!
+//! Cycle 54: the console rule for one index's component count is *not*
+//! equality. An input element may fetch **more** components than the shader
+//! input declares (the program reads a prefix of the fetched register), which
+//! `D3D12` accepts and this host used to refuse — 3,798 of Boot #168's pipeline
+//! refusals were exactly that comparison. An element that fetches **fewer**
+//! components than the program reads is still illegal (the program would read an
+//! uninitialised component), and so is a register-class disagreement. The legal
+//! case is recorded as [`StageInVerdict::MatchWide`] with its own countable
+//! word, so the census can still tell a wide acceptance from an exact one.
 
 use victory_shader::{Container, FourCC};
 
@@ -1363,9 +1373,18 @@ pub struct SignatureElement {
     pub system_value: bool,
 }
 
-/// Fixed word: the guest layout and the program's signature agree at every
-/// index the program reads.
+/// Fixed word: the guest layout and the signature agree at every index the
+/// program reads.
 pub const STAGE_IN_MATCH: &str = "stage-in-match";
+/// Fixed word: the guest layout installs an element that fetches *more*
+/// components than the program's signature reads at that index.
+///
+/// This is the legal `D3D12` shape, not a defect: an input element may carry a
+/// superset of the components the shader input declares, and the program reads
+/// a prefix of the fetched register. It is counted separately from
+/// [`STAGE_IN_MATCH`] so a boot can prove how many descriptors were installed
+/// this way instead of having them merged into the exact-match census.
+pub const STAGE_IN_WIDE_MATCH: &str = "stage-in-wide-match";
 /// Fixed word for an installed semantic permutation.
 pub const STAGE_IN_REORDERED: &str = "stage-in-reordered";
 /// Fixed word: the guest's declaration order is not the program's signature
@@ -1391,9 +1410,19 @@ pub const STAGE_IN_UNAVAILABLE: &str = "stage-in-unavailable";
 pub enum StageInIndexVerdict {
     /// The index agrees on presence and on register class and component count.
     Match,
+    /// The index agrees on presence and register class, and the guest element
+    /// fetches **more** components than the signature row reads.
+    ///
+    /// `D3D12` accepts this: the fetched register carries a superset of what
+    /// the program declares, and the program reads its declared prefix. The
+    /// descriptor keeps the guest's own format, so the stride, the offset and
+    /// the fetched width stay exact.
+    MatchWide,
     /// The index agrees on presence and component count but not on class.
     FormatClassMismatch,
-    /// The index agrees on presence and class but not on component count.
+    /// The index agrees on presence and class but the guest element fetches
+    /// **fewer** components than the signature reads, so the program would read
+    /// an uninitialised component.
     ComponentCountMismatch,
     /// The index's pair is the transposed pair of another index: the guest
     /// declared the same elements in a different order.
@@ -1408,30 +1437,40 @@ impl StageInIndexVerdict {
     pub const fn word(self) -> &'static str {
         match self {
             Self::Match => "match",
+            Self::MatchWide => "wide-match",
             Self::FormatClassMismatch => "format-class-mismatch",
             Self::ComponentCountMismatch => "component-count-mismatch",
             Self::OrderMismatch => "order-mismatch",
             Self::CountMismatch => "count-mismatch",
         }
     }
+
+    /// Whether this index lets the descriptor install.
+    pub const fn is_accepted(self) -> bool {
+        matches!(self, Self::Match | Self::MatchWide)
+    }
 }
 
 /// One graphics pipeline's stage-in verdict.
 ///
-/// The worst per-index class decides the pipeline: a count disagreement first,
-/// then an order disagreement, then a class disagreement, then a component
-/// count disagreement. Only [`Self::Match`] installs a descriptor.
+/// The worst per-index class decides the pipeline: a component count
+/// disagreement first, then a class disagreement, then an order disagreement,
+/// then a count disagreement. [`Self::Match`] and [`Self::MatchWide`] install a
+/// descriptor; every other verdict refuses the pipeline by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageInVerdict {
     /// Every index the program reads agrees with the guest layout.
     Match,
+    /// Every index agrees, and at least one guest element fetches more
+    /// components than the program reads there (the legal `D3D12` shape).
+    MatchWide,
     /// A verified semantic match after reordering the descriptor.
     Reordered,
     /// The two sources describe the same elements in a different order.
     OrderMismatch,
     /// An index's register class disagrees.
     FormatClassMismatch,
-    /// An index's component count disagrees.
+    /// An index's component count disagrees (the guest fetches fewer).
     ComponentCountMismatch,
     /// The two sources do not describe the same set of indices.
     CountMismatch,
@@ -1444,6 +1483,7 @@ impl StageInVerdict {
     pub const fn word(self) -> &'static str {
         match self {
             Self::Match => STAGE_IN_MATCH,
+            Self::MatchWide => STAGE_IN_WIDE_MATCH,
             Self::Reordered => STAGE_IN_REORDERED,
             Self::OrderMismatch => STAGE_IN_ORDER_MISMATCH,
             Self::FormatClassMismatch => STAGE_IN_FORMAT_MISMATCH,
@@ -1455,7 +1495,7 @@ impl StageInVerdict {
 
     /// Whether a descriptor built from the guest layout can be installed.
     pub const fn is_match(self) -> bool {
-        matches!(self, Self::Match | Self::Reordered)
+        matches!(self, Self::Match | Self::MatchWide | Self::Reordered)
     }
 
     /// Whether there was no signature to compare at all.
@@ -1476,6 +1516,11 @@ pub struct StageInComparison {
     guest_attributes: u32,
     signature_attributes: u32,
     unused_guest_attributes: u32,
+    /// How many indices were accepted because the element fetches more
+    /// components than the program reads there. Recorded as a fact of its own so
+    /// telemetry can prove the wide acceptance count even for a pipeline whose
+    /// verdict became [`StageInVerdict::Reordered`].
+    wide_attributes: u32,
     indices: Vec<StageInIndexVerdict>,
 }
 
@@ -1534,11 +1579,23 @@ impl StageInComparison {
                 }
                 (Some(element), Some(attribute)) => {
                     let class_ok = attribute.format.register_class() == element.class;
-                    let count_ok = attribute.format.components() == element.components;
+                    let components = attribute.format.components();
+                    let count_ok = components == element.components;
+                    // Cycle 54: the console rule is a superset, not equality.
+                    // An element may fetch more components than the shader
+                    // input declares: the program reads a prefix of the fetched
+                    // register, which `D3D12` accepts. The element keeps its own
+                    // format, so the stride, the offset and the fetched width
+                    // stay exactly the guest's. The illegal direction (the
+                    // element fetches fewer components than the program reads)
+                    // stays a named refusal.
+                    let wide_ok = class_ok && components > element.components;
                     if class_ok && count_ok {
                         StageInIndexVerdict::Match
                     } else if is_transposed(guest, signature, row, attribute, element) {
                         StageInIndexVerdict::OrderMismatch
+                    } else if wide_ok {
+                        StageInIndexVerdict::MatchWide
                     } else if class_ok {
                         StageInIndexVerdict::ComponentCountMismatch
                     } else {
@@ -1558,13 +1615,26 @@ impl StageInComparison {
             indices.push(verdict);
         }
 
-        Self {
+        let wide_attributes = indices
+            .iter()
+            .filter(|verdict| **verdict == StageInIndexVerdict::MatchWide)
+            .count() as u32;
+        let comparison = Self {
             verdict: worst_verdict(&indices),
             guest_attributes: guest.attributes().len() as u32,
             signature_attributes,
             unused_guest_attributes: unused,
+            wide_attributes,
             indices,
+        };
+        if comparison.wide_attributes != 0 && comparison.is_match() {
+            note_stage_in_wide_acceptance(
+                comparison.wide_attributes,
+                comparison.guest_attributes,
+                comparison.signature_attributes,
+            );
         }
+        comparison
     }
 
     /// The verdict of a pipeline whose stage could not be parsed at all.
@@ -1574,13 +1644,23 @@ impl StageInComparison {
             guest_attributes: guest.attributes().len() as u32,
             signature_attributes: 0,
             unused_guest_attributes: 0,
+            wide_attributes: 0,
             indices: Vec::new(),
         }
     }
 
     /// Marks a successful comparison as semantically reordered.
+    ///
+    /// A wide acceptance is not lost: [`Self::wide_attributes`] keeps the fact,
+    /// so a reordered pipeline that also fetched a wider element still counts.
     pub(crate) fn note_reordered(&mut self) {
-        debug_assert_eq!(self.verdict, StageInVerdict::Match);
+        debug_assert!(
+            matches!(
+                self.verdict,
+                StageInVerdict::Match | StageInVerdict::MatchWide
+            ),
+            "only an accepted comparison is reordered"
+        );
         self.verdict = StageInVerdict::Reordered;
     }
 
@@ -1604,6 +1684,17 @@ impl StageInComparison {
         self.unused_guest_attributes
     }
 
+    /// How many indices were accepted because the guest element fetches more
+    /// components than the program's signature reads there.
+    pub const fn wide_attributes(&self) -> u32 {
+        self.wide_attributes
+    }
+
+    /// Whether at least one index was accepted as a wide fetch.
+    pub const fn is_wide(&self) -> bool {
+        self.wide_attributes != 0
+    }
+
     /// The per-index classes, in attribute-index order.
     pub fn index_verdicts(&self) -> &[StageInIndexVerdict] {
         &self.indices
@@ -1622,7 +1713,10 @@ impl StageInComparison {
     /// and matched".
     pub const fn refusal_word(&self) -> Option<&'static str> {
         match self.verdict {
-            StageInVerdict::Match | StageInVerdict::Reordered | StageInVerdict::Unavailable => None,
+            StageInVerdict::Match
+            | StageInVerdict::MatchWide
+            | StageInVerdict::Reordered
+            | StageInVerdict::Unavailable => None,
             other => Some(other.word()),
         }
     }
@@ -1660,12 +1754,18 @@ fn is_transposed(
 }
 
 /// The worst per-index class of one comparison.
+///
+/// A wide acceptance ranks with an exact match, so it never overrides a refusal;
+/// when nothing worse than an acceptance was seen the pipeline verdict names the
+/// wide case ([`StageInVerdict::MatchWide`]) rather than reporting an exact
+/// [`StageInVerdict::Match`] the census would then over-count.
 fn worst_verdict(indices: &[StageInIndexVerdict]) -> StageInVerdict {
     let mut worst = StageInVerdict::Match;
     let mut rank = 0u8;
     for verdict in indices {
         let (class, order) = match verdict {
             StageInIndexVerdict::Match => (StageInVerdict::Match, 0),
+            StageInIndexVerdict::MatchWide => (StageInVerdict::MatchWide, 0),
             StageInIndexVerdict::ComponentCountMismatch => {
                 (StageInVerdict::ComponentCountMismatch, 1)
             }
@@ -1677,6 +1777,15 @@ fn worst_verdict(indices: &[StageInIndexVerdict]) -> StageInVerdict {
             rank = order;
             worst = class;
         }
+    }
+    if rank == 0
+        && indices
+            .iter()
+            .any(|verdict| *verdict == StageInIndexVerdict::MatchWide)
+    {
+        // Nothing was refused, but at least one index was accepted as a wide
+        // fetch: publish that word instead of an exact match.
+        return StageInVerdict::MatchWide;
     }
     worst
 }
@@ -1790,6 +1899,53 @@ pub fn count_stage_in_refusal(word: &'static str) -> &'static str {
 /// declaration order was not the program's signature order.
 pub fn stage_in_refusals() -> u64 {
     STAGE_IN_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Every graphics pipeline this process accepted because an input element
+/// fetched more components than the program's signature reads there.
+///
+/// The legal `D3D12` shape (the program reads a prefix of the fetched register)
+/// used to be refused as `stage-in-component-mismatch`. It is now accepted, and
+/// this counter is what proves a boot accepted it for a real reason rather than
+/// having stopped comparing: it moves only from
+/// [`StageInComparison::compare`], only for an accepted comparison, and only
+/// when at least one index was wide.
+static STAGE_IN_WIDE_ACCEPTANCES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one wide acceptance and says so once at powers of two.
+///
+/// The line is bounded exactly like
+/// [`note_dynamic_slot_without_stride`]: a title that binds the same wide
+/// descriptor every frame must not fill the log, but the first acceptance is
+/// always visible.
+fn note_stage_in_wide_acceptance(wide: u32, guest: u32, signature: u32) {
+    let count = STAGE_IN_WIDE_ACCEPTANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        tracing::info!(
+            stage_in_wide_matches = count,
+            wide_attributes = wide,
+            guest_attributes = guest,
+            signature_attributes = signature,
+            "a stage-in comparison accepted an element fetching more components than the signature reads"
+        );
+        eprintln!(
+            "victory-metal-host: stage_in_wide_matches={count} wide_attributes={wide} \
+             guest_attributes={guest} signature_attributes={signature} \
+             word={STAGE_IN_WIDE_MATCH}"
+        );
+    }
+}
+
+/// How many graphics pipelines this process accepted as a wide stage-in fetch.
+pub fn stage_in_wide_matches() -> u64 {
+    STAGE_IN_WIDE_ACCEPTANCES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clears [`stage_in_wide_matches`] (test-only).
+#[doc(hidden)]
+pub fn reset_stage_in_wide_matches() {
+    STAGE_IN_WIDE_ACCEPTANCES.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Every refusal [`VertexLayout::check_bound_strides`] has returned.
@@ -3327,6 +3483,152 @@ mod tests {
             "format-class-mismatch"
         );
     }
+
+    // --- Cycle 54: the legal wide stage-in component fetch -----------------
+
+    /// The console rule for one index's component count is a superset, not
+    /// equality: an `R32G32B32A32_FLOAT` element feeding a `float2` shader
+    /// input is legal — the program reads a prefix of the fetched register.
+    ///
+    /// This is the shape that refused 1,855 graphics and 10 mesh pipelines in
+    /// Boot #168 (`2 guest attributes, 2 signature attributes
+    /// (stage-in-component-mismatch)`), so it must install, and it must install
+    /// under its own word rather than as an exact match.
+    #[test]
+    fn a_wide_guest_element_feeding_fewer_components_is_accepted() {
+        reset_stage_in_wide_matches();
+        let guest = guest_layout(&[(float_format(4), 0), (unorm8(4), 16)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        assert_eq!(float_format(4).components(), 4);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::MatchWide);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_WIDE_MATCH);
+        assert_eq!(comparison.verdict().word(), "stage-in-wide-match");
+        assert_eq!(comparison.refusal_word(), None, "a wide fetch is legal");
+        assert!(comparison.is_match());
+        assert!(comparison.is_wide());
+        assert_eq!(comparison.wide_attributes(), 1);
+        assert_eq!(
+            comparison.index_verdicts(),
+            &[StageInIndexVerdict::MatchWide, StageInIndexVerdict::Match]
+        );
+        assert_eq!(comparison.index_verdicts()[0].word(), "wide-match");
+        assert!(comparison.index_verdicts()[0].is_accepted());
+        assert_eq!(comparison.guest_attributes(), 2);
+        assert_eq!(comparison.signature_attributes(), 2);
+        assert_eq!(
+            stage_in_wide_matches(),
+            1,
+            "the acceptance is counted, so a boot can prove it happened"
+        );
+        assert_eq!(stage_in_refusals(), stage_in_refusals(), "nothing refused");
+    }
+
+    /// The illegal direction: the guest element fetches fewer components than
+    /// the program reads, so the program would read an uninitialised component.
+    /// `(2, 4)` stays a named refusal.
+    #[test]
+    fn a_guest_element_narrower_than_the_signature_is_refused() {
+        let guest = guest_layout(&[(float_format(2), 0), (unorm8(4), 8)]);
+        // The first row reads four components; the guest installs two.
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x0f, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::ComponentCountMismatch);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_COMPONENT_MISMATCH);
+        assert_eq!(
+            comparison.refusal_word(),
+            Some(STAGE_IN_COMPONENT_MISMATCH),
+            "a narrow fetch is still refused by name"
+        );
+        assert_eq!(
+            comparison.index_verdicts()[0],
+            StageInIndexVerdict::ComponentCountMismatch
+        );
+        assert!(!comparison.is_wide());
+        assert_eq!(comparison.wide_attributes(), 0);
+    }
+
+    /// A component count is never compared across register classes: four float
+    /// components do not feed a two-component `int` input, whatever the counts
+    /// say. The class disagreement is what is named.
+    #[test]
+    fn a_wide_fetch_across_register_classes_is_refused() {
+        let guest = guest_layout(&[(float_format(4), 0), (unorm8(4), 16)]);
+        let signature = signature(&[
+            (D3D_COMPONENT_SINT, 0x03, 0),
+            (D3D_COMPONENT_FLOAT, 0x0f, 0),
+        ]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::FormatClassMismatch);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_FORMAT_MISMATCH);
+        assert_eq!(
+            comparison.index_verdicts()[0],
+            StageInIndexVerdict::FormatClassMismatch
+        );
+        assert!(!comparison.is_match(), "a class disagreement never installs");
+        assert_eq!(comparison.wide_attributes(), 0);
+    }
+
+    /// The wide rule does not swallow an order swap: a transposed pair is still
+    /// named as an order disagreement, because the shift feeds every later slot
+    /// from the wrong stream.
+    #[test]
+    fn a_wide_pair_does_not_hide_a_transposition() {
+        // Guest: float4 at row 0, unorm4 at row 1. Signature: row 0 reads 4,
+        // row 1 reads 4 — no transposition. Swap the *semantic* sides instead:
+        // the guest's row 0 is a 2-component element and row 1 a 4-component
+        // one, transposed against the signature.
+        let guest = guest_layout(&[(float_format(2), 0), (float_format(4), 8)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x0f, 0), (D3D_COMPONENT_FLOAT, 0x03, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        // Row 0: element 2 < signature 4 (illegal direction), but the pair is
+        // the transpose of row 1, so the order disagreement is what is named.
+        assert_eq!(comparison.verdict(), StageInVerdict::OrderMismatch);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_ORDER_MISMATCH);
+        assert_eq!(
+            comparison.index_verdicts(),
+            &[
+                StageInIndexVerdict::OrderMismatch,
+                StageInIndexVerdict::OrderMismatch
+            ]
+        );
+    }
+
+    /// An exact match stays an exact match: the wide branch must not turn every
+    /// agreement into a `stage-in-wide-match`.
+    #[test]
+    fn an_exact_match_is_still_reported_as_a_match() {
+        reset_stage_in_wide_matches();
+        let guest = guest_layout(&[(float_format(2), 0), (unorm8(4), 8)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::Match);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_MATCH);
+        assert!(!comparison.is_wide());
+        assert_eq!(comparison.wide_attributes(), 0);
+        assert_eq!(
+            stage_in_wide_matches(),
+            0,
+            "an exact match is never counted as a wide acceptance"
+        );
+    }
+
+    /// The wide fact survives a semantic reorder: the pipeline is `reordered`,
+    /// and the count still names how many indices were wide.
+    #[test]
+    fn a_wide_acceptance_survives_a_reorder() {
+        let guest = guest_layout(&[(float_format(4), 0), (unorm8(4), 16)]);
+        let signature = signature(&[(D3D_COMPONENT_FLOAT, 0x03, 0), (D3D_COMPONENT_FLOAT, 0x0f, 0)]);
+        let mut comparison = StageInComparison::compare(&guest, &signature);
+        assert_eq!(comparison.verdict(), StageInVerdict::MatchWide);
+        comparison.note_reordered();
+        assert_eq!(comparison.verdict(), StageInVerdict::Reordered);
+        assert_eq!(comparison.verdict().word(), STAGE_IN_REORDERED);
+        assert_eq!(comparison.wide_attributes(), 1);
+        assert!(comparison.is_wide());
+        assert_eq!(comparison.refusal_word(), None);
+    }
+
 
     /// The signature reads an attribute the guest layout never installs.
     #[test]

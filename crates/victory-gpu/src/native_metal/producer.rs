@@ -1064,6 +1064,23 @@ pub mod command_drop_census {
     }
 }
 
+/// The fixed census word a refused `Dispatch` is counted under.
+///
+/// `named` is the reason the validation itself set; it is only overridden for a
+/// class the validation cannot see (a submission-budget refusal, which surfaces
+/// from a later `push`).
+fn compute_dispatch_refusal(error: &ProducerError, named: &'static str) -> &'static str {
+    match error {
+        ProducerError::TooManyCommands(_) | ProducerError::TooManyBarriers(_) => {
+            crate::native_metal::telemetry::dispatch_refusals::CAPACITY
+        }
+        ProducerError::MissingPipeline { .. }
+        | ProducerError::Unsupported { .. }
+        | ProducerError::InvalidResource { .. } => named,
+        _ => crate::native_metal::telemetry::dispatch_refusals::WIRE,
+    }
+}
+
 /// A DXGI index format number as a version 3 element width.
 pub(crate) fn index_format(format: u32) -> Result<IndexFormat, ProducerError> {
     match format {
@@ -1579,6 +1596,16 @@ struct GraphicsState {
 struct ComputeState {
     /// Compute PSO selected by `SetPipelineState` of a compute-only PSO.
     pipeline: Option<u64>,
+    /// Whether the last compute `SetPipelineState` named a PSO the native host
+    /// refused to register.
+    ///
+    /// This is a *named fail-safe state*, not a missing pipeline: the title did
+    /// bind a PSO and the host could not register it, so every following
+    /// dispatch is refused under
+    /// [`dispatch_refusals::PSO_REFUSED`](crate::native_metal::telemetry::dispatch_refusals::PSO_REFUSED)
+    /// rather than anonymously. The host is the only place that decides whether
+    /// such work executes; the guest never substitutes a different pipeline.
+    pipeline_refused: bool,
     /// Local threads per threadgroup, from the registered pipeline or an
     /// explicit `set_compute_threadgroup_size`.
     local_size: Option<[u32; 3]>,
@@ -2647,14 +2674,50 @@ impl MetalProducer {
     }
 
     fn record_root_argument(&mut self, argument: RootArgument) -> Result<(), ProducerError> {
+        // A root argument is *state*, not an event: D3D12 has one binding per
+        // `(root parameter, space, kind)` and a later `Set*Root*` call replaces
+        // the earlier one. The plan used to append every call, so a title that
+        // rebinds the same root parameter each draw filled the 256-entry plan
+        // within a frame and every later bind was refused ("a root-argument plan
+        // is already at its capacity": 6,632 refusals in Boot #168). Those
+        // refusals then starved the compute root views and descriptor tables,
+        // which is one of the reasons dispatches were refused downstream.
+        //
+        // The plan is therefore keyed by identity, not by call count:
+        //
+        // * a root view or a table is replaced in place (last write wins, which
+        //   is the value the title expects);
+        // * a constants block widens to the union of the ranges written, because
+        //   a title that writes dwords `0..4` and then `4..8` describes `0..8`.
+        //
+        // Either way the plan is bounded by the root signature's real size
+        // instead of by how often the title rebinds it.
+        if let Err(error) = argument.validate() {
+            return Err(refuse_root_argument(error));
+        }
+        if let Some(existing) = self.root_arguments.iter_mut().find(|existing| {
+            existing.root_parameter == argument.root_parameter
+                && existing.space == argument.space
+                && existing.kind == argument.kind
+        }) {
+            if argument.kind == RootArgumentKind::Constants {
+                let start = existing.offset.min(argument.offset);
+                let end = existing
+                    .offset
+                    .saturating_add(existing.size)
+                    .max(argument.offset.saturating_add(argument.size));
+                existing.offset = start;
+                existing.size = end.saturating_sub(start);
+            } else {
+                *existing = argument;
+            }
+            return Ok(());
+        }
         if self.root_arguments.len() >= MAX_ROOT_ARGUMENTS {
             root_argument_census::note(root_argument_census::PLAN_FULL);
             return Err(ProducerError::unsupported(
                 "a root-argument plan is already at its capacity",
             ));
-        }
-        if let Err(error) = argument.validate() {
-            return Err(refuse_root_argument(error));
         }
         self.root_arguments.push(argument);
         Ok(())
@@ -3181,10 +3244,16 @@ impl MetalProducer {
     /// does not have. An explicitly chosen compute threadgroup size survives
     /// (the title set it independently of the PSO); a size this producer
     /// applied automatically for the previous PSO does not.
+    ///
+    /// The compute stage keeps a distinct, countable fail-safe
+    /// ([`ComputeState::pipeline_refused`]) instead of collapsing into the same
+    /// state as "the title never bound a compute PSO": Boot #168 could not tell
+    /// those apart, and 132,330 dispatches were refused without a reason.
     pub fn set_pipeline_refused(&mut self, stage: RefusedStage) {
         match stage {
             RefusedStage::Compute => {
                 self.compute.pipeline = None;
+                self.compute.pipeline_refused = true;
                 if self.compute.local_size_auto {
                     self.compute.local_size = None;
                     self.compute.local_size_auto = false;
@@ -3207,6 +3276,7 @@ impl MetalProducer {
         self.graphics.pipeline = None;
         self.mesh_pipeline = None;
         self.compute.pipeline = None;
+        self.compute.pipeline_refused = false;
         if self.compute.local_size_auto {
             self.compute.local_size = None;
             self.compute.local_size_auto = false;
@@ -4052,37 +4122,63 @@ impl MetalProducer {
     /// Every call is counted as an attempt before validation, so the guest
     /// telemetry line separates "the title never dispatched" (`attempted == 0`)
     /// from "a dispatch was refused" (`attempted > 0`, `encoded` short of it).
+    /// Every refusal is additionally counted under exactly one fixed reason
+    /// word ([`compute_dispatch_refusal`]), so a boot can never again read
+    /// 132,330 refusals with no reason census (Boot #168).
+    ///
+    /// `D3D12` performs no work for a dispatch whose group count has a zero
+    /// dimension, so a zero count is encoded as nothing and counted as
+    /// `compute_dispatch_empty` — the correct encoding of that call, not a
+    /// refusal and not a silent drop.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), ProducerError> {
-        crate::native_metal::telemetry::note_compute_dispatch_attempted();
-        let result = self.dispatch_validated(x, y, z);
+        use crate::native_metal::telemetry as telemetry;
+        telemetry::note_compute_dispatch_attempted();
+        if x == 0 || y == 0 || z == 0 {
+            // No work: `D3D12` defines this as a no-op, and encoding nothing is
+            // exactly the operation the title asked for. Counted, never silent.
+            telemetry::note_compute_dispatch_empty();
+            return Ok(());
+        }
+        // Anything that can fail after the named checks is a wire/capacity
+        // refusal, so the default reason is set before the first fallible call.
+        let mut reason = telemetry::dispatch_refusals::WIRE;
+        let result = self.dispatch_validated(x, y, z, &mut reason);
         match &result {
-            Ok(()) => crate::native_metal::telemetry::note_compute_dispatch_encoded(),
-            Err(_) => crate::native_metal::telemetry::note_compute_dispatch_refused(),
+            Ok(()) => telemetry::note_compute_dispatch_encoded(),
+            Err(error) => {
+                let reason = compute_dispatch_refusal(error, reason);
+                telemetry::note_compute_dispatch_refused(reason);
+            }
         }
         result
     }
 
-    /// [`Self::dispatch`] without the attempt census; the refusal reasons are
-    /// unchanged and always name their class.
-    fn dispatch_validated(&mut self, x: u32, y: u32, z: u32) -> Result<(), ProducerError> {
-        if x == 0 || y == 0 || z == 0 {
-            // A zero group count is refused explicitly: it must never encode a
-            // dispatch the host would silently drop.
-            return Err(ProducerError::unsupported_opcode(
-                "Dispatch: zero group count",
-                OP_DISPATCH_3D,
-            ));
-        }
+    /// [`Self::dispatch`] without the attempt census; `reason` is filled with
+    /// the fixed census word for whichever check refuses.
+    fn dispatch_validated(
+        &mut self,
+        x: u32,
+        y: u32,
+        z: u32,
+        reason: &mut &'static str,
+    ) -> Result<(), ProducerError> {
         let Some(pipeline_id) = self.compute.pipeline else {
+            *reason = if self.compute.pipeline_refused {
+                crate::native_metal::telemetry::dispatch_refusals::PSO_REFUSED
+            } else {
+                crate::native_metal::telemetry::dispatch_refusals::MISSING_PSO
+            };
             return Err(ProducerError::MissingPipeline { stage: "compute" });
         };
         let Some(threads_per_group) = self.compute.local_size else {
+            *reason = crate::native_metal::telemetry::dispatch_refusals::THREADGROUP_UNSET;
             return Err(ProducerError::unsupported_opcode(
                 "Dispatch: compute threadgroup size not set",
                 OP_DISPATCH_3D,
             ));
         };
         if threads_per_group.iter().any(|&dimension| dimension == 0) {
+            *reason = crate::native_metal::telemetry::dispatch_refusals::ZERO_THREADGROUP;
             return Err(ProducerError::unsupported_opcode(
                 "Dispatch: zero threadgroup size",
                 OP_DISPATCH_3D,
@@ -4210,6 +4306,7 @@ impl MetalProducer {
             });
         }
         self.compute.pipeline = Some(pipeline_id);
+        self.compute.pipeline_refused = false;
         match crate::native_metal::pso::compute_threadgroup_for(pipeline_id) {
             Some(size) => {
                 self.compute.local_size = Some(size);
@@ -7059,10 +7156,10 @@ mod tests {
         }
     }
 
-    /// A pipeline with no discoverable record is refused by name, and a zero
-    /// group count is refused rather than silently dropped.
+    /// A pipeline with no discoverable record is refused by name; a zero group
+    /// count is a counted no-op, exactly as `D3D12` defines it.
     #[test]
-    fn a_missing_threadgroup_record_and_a_zero_group_count_are_named_refusals() {
+    fn a_missing_threadgroup_record_is_named_and_a_zero_group_count_is_empty() {
         let unknown = 0xC20_00FF;
         assert_eq!(
             crate::native_metal::pso::compute_threadgroup_for(unknown),
@@ -7091,12 +7188,22 @@ mod tests {
         producer
             .set_compute_pipeline(pipeline_id)
             .expect("compute pipeline");
-        let error = producer
+        // `D3D12` performs no work when any group count is zero, so the call
+        // succeeds and encodes nothing. It is counted, never silently dropped.
+        let empty_before = crate::native_metal::telemetry::compute_dispatch_empty_count();
+        let commands_before = producer.commands().len();
+        producer
             .dispatch(0, 1, 1)
-            .expect_err("a zero group count is refused");
-        assert!(
-            error.to_string().contains("zero group count"),
-            "the refusal names the zero group count: {error}"
+            .expect("a zero group count is a no-op, not a refusal");
+        assert_eq!(
+            producer.commands().len(),
+            commands_before,
+            "an empty dispatch encodes no command"
+        );
+        assert_eq!(
+            crate::native_metal::telemetry::compute_dispatch_empty_count() - empty_before,
+            1,
+            "the empty dispatch is counted"
         );
     }
 
@@ -7123,6 +7230,121 @@ mod tests {
         assert_eq!(after.0 - before.0, 1, "one attempt");
         assert_eq!(after.1 - before.1, 0, "nothing encoded");
         assert_eq!(after.2 - before.2, 1, "one named refusal");
+    }
+
+    /// Every refused `Dispatch` is counted under exactly one fixed reason
+    /// word, and a refused compute PSO keeps a named fail-safe state instead of
+    /// collapsing into "no pipeline was ever bound" (Boot #168 refused 132,330
+    /// dispatches with no reason census at all).
+    #[test]
+    fn every_dispatch_refusal_names_the_compute_pso_fail_safe() {
+        use crate::native_metal::telemetry::dispatch_refusals;
+        crate::native_metal::telemetry::reset_compute_dispatch_refusals();
+
+        // A compute PSO the host refused to register.
+        let mut producer = MetalProducer::new(0xC23, 1).expect("producer");
+        producer.set_pipeline_refused(RefusedStage::Compute);
+        let error = producer
+            .dispatch(1, 1, 1)
+            .expect_err("a refused PSO refuses the dispatch");
+        assert_eq!(error, ProducerError::MissingPipeline { stage: "compute" });
+        let reasons = crate::native_metal::telemetry::compute_dispatch_refusal_reasons();
+        assert_eq!(
+            reasons.get(dispatch_refusals::PSO_REFUSED).copied(),
+            Some(1),
+            "the refused-PSO fail-safe is a distinct, countable state: {reasons:?}"
+        );
+        assert!(
+            !reasons.contains_key(dispatch_refusals::MISSING_PSO),
+            "a refused PSO is not an unbound pipeline: {reasons:?}"
+        );
+
+        // A later successful bind clears the fail-safe state again.
+        let pipeline_id = 0xC20_0003;
+        crate::native_metal::pso::record_compute_threadgroup(pipeline_id, [8, 8, 1]);
+        producer
+            .set_compute_pipeline(pipeline_id)
+            .expect("compute pipeline");
+        producer.dispatch(1, 1, 1).expect("a valid dispatch encodes");
+
+        // No pipeline at all is the other reason.
+        let mut bare = MetalProducer::new(0xC24, 1).expect("producer");
+        bare.dispatch(1, 1, 1)
+            .expect_err("no compute pipeline is refused");
+        let reasons = crate::native_metal::telemetry::compute_dispatch_refusal_reasons();
+        assert_eq!(
+            reasons.get(dispatch_refusals::MISSING_PSO).copied(),
+            Some(1),
+            "an unbound compute stage keeps its own reason: {reasons:?}"
+        );
+
+        // `SetPipelineState(NULL)` clears the fail-safe state as well.
+        producer.clear_pipeline_state();
+        producer
+            .dispatch(1, 1, 1)
+            .expect_err("a cleared compute stage is refused");
+        let reasons = crate::native_metal::telemetry::compute_dispatch_refusal_reasons();
+        assert_eq!(
+            reasons.get(dispatch_refusals::MISSING_PSO).copied(),
+            Some(2),
+            "a cleared stage is missing, not refused: {reasons:?}"
+        );
+        // Every reason word is one of the fixed set.
+        assert!(
+            reasons
+                .keys()
+                .all(|reason| dispatch_refusals::NAMES.contains(reason)),
+            "the census has a bounded key set: {reasons:?}"
+        );
+    }
+
+    /// The root-argument plan is keyed by `(root parameter, space, kind)`, so a
+    /// title that rebinds the same root view every draw cannot fill it. Boot #168
+    /// refused 6,632 binds with "a root-argument plan is already at its
+    /// capacity".
+    #[test]
+    fn rebinding_one_root_view_does_not_fill_the_plan() {
+        let mut producer = MetalProducer::new(0xC25, 1).expect("producer");
+        let view = |slot: u16, length: u64| RootBufferView {
+            slot,
+            allocation_id: 9,
+            generation: 1,
+            offset: 0,
+            length,
+        };
+        // The same slot, rebound `MAX_ROOT_ARGUMENTS * 4` times with different
+        // lengths: every call must be accepted and the plan must stay at one.
+        for repetition in 0..(MAX_ROOT_ARGUMENTS as u64 * 4) {
+            producer
+                .set_compute_root_buffer_view(view(0, 16 + repetition))
+                .expect("a repeated root view bind is not a capacity refusal");
+        }
+        assert_eq!(
+            producer.root_arguments().len(),
+            1,
+            "one identity, one plan entry"
+        );
+        assert_eq!(
+            producer.root_arguments()[0].size,
+            16 + MAX_ROOT_ARGUMENTS as u32 * 4 - 1,
+            "the last write wins for a root view"
+        );
+
+        // Distinct identities still fill the plan, and the cap still refuses.
+        let mut distinct = MetalProducer::new(0xC26, 1).expect("producer");
+        for slot in 0..MAX_ROOT_ARGUMENTS as u16 {
+            distinct
+                .set_compute_root_buffer_view(view(slot, 16))
+                .expect("a distinct root view fits");
+        }
+        assert_eq!(distinct.root_arguments().len(), MAX_ROOT_ARGUMENTS);
+        assert_eq!(
+            distinct.set_compute_root_buffer_view(view(u16::MAX, 16)),
+            Err(ProducerError::unsupported(
+                "a root-argument plan is already at its capacity"
+            )),
+            "the cap still refuses a plan that is genuinely full"
+        );
     }
 
     /// `flush` is sequence-free: the transport (the native queue at enqueue,

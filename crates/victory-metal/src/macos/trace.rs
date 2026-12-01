@@ -5302,6 +5302,7 @@ impl PipelineCensus {
         let mut keep = rows.len();
         loop {
             let mut matched = 0u64;
+            let mut wide = 0u64;
             let mut reordered = 0u64;
             let mut order = 0u64;
             let mut format = 0u64;
@@ -5312,10 +5313,15 @@ impl PipelineCensus {
                 use crate::macos::vertex_layout::{
                     STAGE_IN_COMPONENT_MISMATCH, STAGE_IN_COUNT_MISMATCH,
                     STAGE_IN_FORMAT_MISMATCH, STAGE_IN_MATCH, STAGE_IN_ORDER_MISMATCH,
-                    STAGE_IN_REORDERED, STAGE_IN_UNAVAILABLE,
+                    STAGE_IN_REORDERED, STAGE_IN_UNAVAILABLE, STAGE_IN_WIDE_MATCH,
                 };
                 match row.verdict {
                     STAGE_IN_MATCH => matched = matched.saturating_add(1),
+                    // Cycle 54: an element fetching more components than the
+                    // signature reads is legal and installs. It keeps its own
+                    // word and its own tally, so `match` still means an exact
+                    // agreement and no acceptance is silently merged away.
+                    STAGE_IN_WIDE_MATCH => wide = wide.saturating_add(1),
                     STAGE_IN_REORDERED => reordered = reordered.saturating_add(1),
                     STAGE_IN_ORDER_MISMATCH => order = order.saturating_add(1),
                     STAGE_IN_FORMAT_MISMATCH => format = format.saturating_add(1),
@@ -5332,7 +5338,7 @@ impl PipelineCensus {
                 .join(", ");
             let json = format!(
                 "{{\"registered\": {registered}, \"refused\": {}, \"rows\": {keep}, \
-                 \"omitted\": {}, \"match\": {matched}, \"reordered\": {reordered}, \"order_mismatch\": {order}, \
+                 \"omitted\": {}, \"match\": {matched}, \"wide_match\": {wide}, \"reordered\": {reordered}, \"order_mismatch\": {order}, \
                  \"format_mismatch\": {format}, \"component_mismatch\": {component}, \
                  \"count_mismatch\": {count}, \"unavailable\": {unavailable}, \
                  \"pipelines\": [{body}]}}",
