@@ -11801,6 +11801,8 @@ pub(crate) mod pipeline_pass_census {
     pub(crate) const COLOR_FORMAT_MISMATCH: &str = "color-format-mismatch";
     /// The pipeline's depth attachment format does not match the pass.
     pub(crate) const DEPTH_FORMAT_MISMATCH: &str = "depth-format-mismatch";
+    /// A depth-only pipeline was selected into a pass with no depth attachment.
+    pub(crate) const DEPTH_ATTACHMENT_MISSING: &str = "depth-attachment-missing";
     /// The facts could not be read; never treated as compatible.
     pub(crate) const UNKNOWN: &str = "unknown";
 
@@ -11815,6 +11817,8 @@ pub(crate) mod pipeline_pass_census {
     pub(crate) const REFUSAL_SAMPLE_COUNT: &str = "pipeline/pass sample-count-mismatch";
     pub(crate) const REFUSAL_COLOR_FORMAT: &str = "pipeline/pass color-format-mismatch";
     pub(crate) const REFUSAL_DEPTH_FORMAT: &str = "pipeline/pass depth-format-mismatch";
+    pub(crate) const REFUSAL_DEPTH_ATTACHMENT_MISSING: &str =
+        "pipeline/pass depth-attachment-missing";
     pub(crate) const REFUSAL_UNKNOWN: &str = "pipeline/pass compatibility-unknown";
     /// Distinct rows whose first observation is logged to stderr.
     const NOTES: usize = 8;
@@ -11830,6 +11834,8 @@ pub(crate) mod pipeline_pass_census {
         ColorFormatMismatch,
         /// The depth attachment formats differ.
         DepthFormatMismatch,
+        /// A depth-only pipeline draws into a pass with no depth attachment.
+        DepthAttachmentMissing,
         /// A fact was missing or unreadable.
         Unknown,
     }
@@ -11842,6 +11848,7 @@ pub(crate) mod pipeline_pass_census {
                 Class::SampleCountMismatch => SAMPLE_COUNT_MISMATCH,
                 Class::ColorFormatMismatch => COLOR_FORMAT_MISMATCH,
                 Class::DepthFormatMismatch => DEPTH_FORMAT_MISMATCH,
+                Class::DepthAttachmentMissing => DEPTH_ATTACHMENT_MISSING,
                 Class::Unknown => UNKNOWN,
             }
         }
@@ -11853,6 +11860,7 @@ pub(crate) mod pipeline_pass_census {
                 Class::SampleCountMismatch => Some(REFUSAL_SAMPLE_COUNT),
                 Class::ColorFormatMismatch => Some(REFUSAL_COLOR_FORMAT),
                 Class::DepthFormatMismatch => Some(REFUSAL_DEPTH_FORMAT),
+                Class::DepthAttachmentMissing => Some(REFUSAL_DEPTH_ATTACHMENT_MISSING),
                 Class::Unknown => Some(REFUSAL_UNKNOWN),
             }
         }
@@ -11934,6 +11942,17 @@ pub(crate) mod pipeline_pass_census {
         if pipeline_sample_count == 0 || pass_sample_count == 0 {
             return Class::Unknown;
         }
+        // Sample count is checked first: no attachment format can compensate
+        // for a pipeline that rasterizes a different number of samples.
+        if pipeline_sample_count != pass_sample_count {
+            return Class::SampleCountMismatch;
+        }
+        // A depth-only pipeline has nothing else to draw into: a pass with no
+        // depth attachment would discard every fragment it produced, so it is
+        // refused by name before the encoder exists.
+        if pipeline_colors.is_empty() && pipeline_depth != 0 && pass_depth == 0 {
+            return Class::DepthAttachmentMissing;
+        }
         // A depth-only pass (shadow map, Z pre-pass) has no colour slots on
         // either side and is compatible when the depth formats agree. A pair
         // with no colour and no depth attachment at all is not a render pass
@@ -11942,9 +11961,6 @@ pub(crate) mod pipeline_pass_census {
         let colourless = pipeline_colors.is_empty() && pass_colors.is_empty();
         if colourless && (pipeline_depth == 0 || pass_depth == 0) {
             return Class::Unknown;
-        }
-        if pipeline_sample_count != pass_sample_count {
-            return Class::SampleCountMismatch;
         }
         // Empty means "no colour attachment". The two sides must agree: a
         // depth-only pipeline cannot render into a colour pass and a colour
@@ -29222,7 +29238,8 @@ mod fragment_vertex_probe_tests {
 #[cfg(test)]
 mod pipeline_pass_compatibility_tests {
     use super::pipeline_pass_census::{
-        COLOR_FORMAT_MISMATCH, COMPATIBLE, Class, DEPTH_FORMAT_MISMATCH, REFUSAL_COLOR_FORMAT,
+        COLOR_FORMAT_MISMATCH, COMPATIBLE, Class, DEPTH_ATTACHMENT_MISSING,
+        DEPTH_FORMAT_MISMATCH, REFUSAL_COLOR_FORMAT, REFUSAL_DEPTH_ATTACHMENT_MISSING,
         REFUSAL_DEPTH_FORMAT, REFUSAL_SAMPLE_COUNT, SAMPLE_COUNT_MISMATCH, UNKNOWN, classify,
         json_value, note, note_draw, note_rasterizer, note_rect_list, reset, snapshot,
     };
@@ -29320,11 +29337,18 @@ mod pipeline_pass_compatibility_tests {
             classify(1, &[], 250, 1, &[], 252),
             Class::DepthFormatMismatch
         );
-        // A colour pipeline cannot draw into a depth-only pass, and a
-        // depth-only pipeline cannot draw into a colour pass: a named colour
-        // mismatch in both directions.
+        // A colour pipeline cannot draw into a depth-only pass: a named colour
+        // mismatch. A depth-only pipeline in any pass with no depth attachment
+        // is refused by its own name.
         assert_eq!(classify(1, &[RGBA8], 0, 1, &[], 250), Class::ColorFormatMismatch);
-        assert_eq!(classify(1, &[], 250, 1, &[RGBA8], 0), Class::ColorFormatMismatch);
+        assert_eq!(
+            classify(1, &[], 250, 1, &[RGBA8], 0),
+            Class::DepthAttachmentMissing
+        );
+        assert_eq!(
+            classify(1, &[], 250, 1, &[], 0),
+            Class::DepthAttachmentMissing
+        );
         // Neither colour nor depth is no render target at all.
         assert_eq!(classify(1, &[], 0, 1, &[], 0), Class::Unknown);
         // A zero sample count is still not a fact.
@@ -29345,10 +29369,19 @@ mod pipeline_pass_compatibility_tests {
         assert_eq!(classify(1, &[], 252, 1, &[], 250), Class::DepthFormatMismatch);
         // 0 colours on both sides with no depth at all is not a render pass.
         assert_eq!(classify(1, &[], 0, 1, &[], 0), Class::Unknown);
-        // One side colourless and the other not is a format mismatch.
+        // One side colourless and the other not is a format mismatch when the
+        // pass still carries depth.
         assert_eq!(
             classify(1, &[], 252, 1, &[RGBA8], 252),
             Class::ColorFormatMismatch
+        );
+        assert_eq!(
+            Class::DepthAttachmentMissing.word(),
+            DEPTH_ATTACHMENT_MISSING
+        );
+        assert_eq!(
+            Class::DepthAttachmentMissing.refusal(),
+            Some(REFUSAL_DEPTH_ATTACHMENT_MISSING)
         );
         assert_eq!(Class::Unknown.word(), UNKNOWN);
         assert!(Class::Unknown.refusal().is_some());
@@ -29379,6 +29412,32 @@ mod pipeline_pass_compatibility_tests {
             .find(|row| row.pipeline_id == 7)
             .expect("row");
         assert_eq!(row.compatibility, SAMPLE_COUNT_MISMATCH);
+        assert_eq!(row.refused_selections, 1);
+        reset();
+    }
+
+    /// A depth-only pipeline selected into a pass with no depth attachment is
+    /// refused by name before any draw is prepared.
+    #[test]
+    fn a_depth_only_pipeline_into_a_pass_without_depth_is_refused_by_name() {
+        use super::{PrepareAbort, check_pipeline_pass};
+        use crate::transport::MetalError;
+
+        reset();
+        let error = check_pipeline_pass(9, 1, &[], 250, 1, &[RGBA8], 0)
+            .expect_err("a depth-only pipeline needs a depth attachment in the pass");
+        match error {
+            PrepareAbort::Error(MetalError::InvalidArg(word)) => {
+                assert_eq!(word, REFUSAL_DEPTH_ATTACHMENT_MISSING);
+            }
+            _other => panic!("expected a named InvalidArg refusal, got another abort"),
+        }
+        let (rows, _) = snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row.pipeline_id == 9)
+            .expect("row");
+        assert_eq!(row.compatibility, DEPTH_ATTACHMENT_MISSING);
         assert_eq!(row.refused_selections, 1);
         reset();
     }

@@ -1906,6 +1906,11 @@ const _: () = assert!(WIRE_STAGE_OBJECT == crate::native_metal::client::PIPELINE
 /// The mesh threadgroup encoded when a caller supplies no explicit `VPS1`
 /// state. This is the historical default (one 32-thread mesh threadgroup).
 pub const DEFAULT_MESH_THREADGROUP: [u16; 3] = [32, 1, 1];
+/// The depth attachment format encoded for a *depth-only* graphics pipeline
+/// (one vertex stage and no pixel stage). It is the same `D32_FLOAT` code the
+/// depth-only mesh default uses; a graphics Z-prepass writes exactly that.
+pub const DEFAULT_GRAPHICS_DEPTH_FORMAT: u8 = DEFAULT_MESH_DEPTH_FORMAT;
+
 /// The depth attachment format encoded for a *depth-only* mesh pipeline (one
 /// with no pixel stage and no colour attachment) when the caller supplies no
 /// explicit `VPS1` state.
@@ -4579,7 +4584,20 @@ fn host_pipeline_state(    programs: &[StageProgram],
                 .find(|program| program.stage == PipelineStage::Pixel)
                 .map(|program| program.entry.as_str())
                 .unwrap_or_default();
-            encode_graphics_state(&[DEFAULT_COLOR_FORMAT], pixel_entry)
+            if pixel_entry.is_empty() {
+                // A vertex-only set is the depth-only graphics pipeline: no
+                // colour attachment, no fragment entry, a depth format.
+                encode_graphics_state_with_render(
+                    &[],
+                    "",
+                    Some(DEFAULT_GRAPHICS_DEPTH_FORMAT),
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                encode_graphics_state(&[DEFAULT_COLOR_FORMAT], pixel_entry)
+            }
         }
         PipelineKind::Mesh => {
             let stages: Vec<(PipelineStage, &[u8], &str)> = programs
@@ -5083,6 +5101,17 @@ fn register_translated_inner(
     } else {
         state_storage = if kind == PipelineKind::Mesh {
             default_mesh_state(stages, &[DEFAULT_COLOR_FORMAT])
+        } else if pixel_entry.is_empty() {
+            // A vertex-only graphics set is depth-only: no colour attachment,
+            // no fragment entry, one depth attachment.
+            encode_graphics_state_with_render(
+                &[],
+                "",
+                Some(DEFAULT_GRAPHICS_DEPTH_FORMAT),
+                None,
+                None,
+                None,
+            )
         } else {
             encode_graphics_state(&[DEFAULT_COLOR_FORMAT], pixel_entry)
         };
@@ -5168,6 +5197,14 @@ fn pipeline_kind(stages: &[PipelineStage]) -> Result<PipelineKind, PipelineError
         [PipelineStage::Compute] => Ok(PipelineKind::Compute),
         [PipelineStage::Vertex, PipelineStage::Pixel]
         | [PipelineStage::Pixel, PipelineStage::Vertex] => Ok(PipelineKind::Graphics),
+        // A lone vertex stage is a depth-only graphics pipeline: a shadow map
+        // or Z-prepass has no fragment stage. Its `PipelineState` carries no
+        // colour attachment, no fragment entry and a depth format, so the host
+        // creates the `MTLRenderPipelineState` with `fragmentFunction = nil`
+        // and only the depth attachment. A set that keeps colour formats stays
+        // a named refusal (the state carries a colour the pipeline cannot
+        // write), never a silent depth-only conversion.
+        [PipelineStage::Vertex] => Ok(PipelineKind::Graphics),
         [PipelineStage::Mesh, PipelineStage::Pixel]
         | [PipelineStage::Pixel, PipelineStage::Mesh] => Ok(PipelineKind::Mesh),
         // A mesh-only stage set is a depth-only pipeline: shadow maps and
@@ -5197,10 +5234,10 @@ fn pipeline_kind(stages: &[PipelineStage]) -> Result<PipelineKind, PipelineError
         [stage] => Err(PipelineError::HostCannotRegister {
             stage: *stage,
             missing: match stage {
+                // `[Vertex]` is accepted above as the depth-only graphics
+                // pipeline, so this arm is only a total-match fallback.
                 PipelineStage::Vertex => {
-                    "the host has no depth-only graphics pipeline path, so a vertex stage with \
-                     no pixel stage cannot be registered yet; a colour pass needs \
-                     vertex+pixel"
+                    "a vertex stage with no pixel stage is the depth-only graphics pipeline"
                 }
                 PipelineStage::Pixel => "a render pipeline also needs a vertex or mesh stage",
                 PipelineStage::Mesh => "a mesh pipeline also needs a pixel stage",
@@ -5370,11 +5407,11 @@ mod tests {
 
     #[test]
     fn an_incomplete_stage_set_names_the_failing_stage() {
-        let error = pipeline_kind(&[PipelineStage::Vertex])
-            .expect_err("a vertex-only graphics pipeline is refused");
+        let error = pipeline_kind(&[PipelineStage::Pixel])
+            .expect_err("a pixel-only stage set is not a render pipeline");
         let text = error.to_string();
         assert!(text.contains("graphics"), "{text}");
-        assert!(text.contains("Vertex"), "{text}");
+        assert!(text.contains("Pixel"), "{text}");
     }
 
     #[test]
@@ -5919,6 +5956,64 @@ mod tests {
         );
     }
 
+    /// A lone vertex stage is the depth-only graphics pipeline: the default
+    /// state it registers carries no colour attachment, no fragment entry and
+    /// one depth format. Every other single-stage or unsupported set stays a
+    /// named refusal with its existing words.
+    #[test]
+    fn a_vertex_only_stage_set_is_the_depth_only_graphics_pipeline() {
+        assert_eq!(
+            pipeline_kind(&[PipelineStage::Vertex]),
+            Ok(PipelineKind::Graphics),
+            "a lone vertex stage is a depth-only graphics pipeline"
+        );
+        let programs = [StageProgram {
+            stage: PipelineStage::Vertex,
+            dxil: Vec::new(),
+            entry: "vs_main".to_string(),
+        }];
+        let state = host_pipeline_state(&programs, &PipelineDetails::default(), PipelineKind::Graphics)
+            .expect("the default depth-only graphics state encodes");
+        let decoded = decode_state(&state);
+        assert_eq!(decoded.stage, 0, "graphics VPS1 stage code");
+        assert!(
+            decoded.colors.is_empty(),
+            "a depth-only graphics pipeline declares no colour attachment: {:?}",
+            decoded.colors
+        );
+        assert_eq!(
+            decoded.depth,
+            Some(DEFAULT_GRAPHICS_DEPTH_FORMAT),
+            "a depth-only graphics pipeline declares a depth attachment"
+        );
+        assert_eq!(decoded.fragment, "", "no fragment entry point");
+        assert_eq!(decoded.object, None);
+
+        // A lone pixel or object stage is not a pipeline, and neither is a
+        // vertex+object set without a mesh stage.
+        for stages in [
+            vec![PipelineStage::Pixel],
+            vec![PipelineStage::Object],
+            vec![PipelineStage::Vertex, PipelineStage::Object],
+        ] {
+            assert!(
+                pipeline_kind(&stages).is_err(),
+                "{stages:?} must not describe a native pipeline"
+            );
+        }
+        // The unsupported multi-stage refusal keeps its fixed word and names
+        // the stage that cannot be placed.
+        match pipeline_kind(&[PipelineStage::Vertex, PipelineStage::Object])
+            .expect_err("vertex+object is not a native family")
+        {
+            PipelineError::HostCannotRegister { stage, missing } => {
+                assert_eq!(stage, PipelineStage::Object);
+                assert!(missing.contains("vertex+pixel"), "{missing}");
+            }
+            other => panic!("expected a named refusal, saw {other:?}"),
+        }
+    }
+
     /// Every stage set that cannot describe one pipeline keeps its named
     /// refusal; accepting the depth-only mesh family weakens none of them.
     #[test]
@@ -5936,20 +6031,8 @@ mod tests {
             }
             other => panic!("expected a named refusal, saw {other:?}"),
         }
-        // A lone vertex stage is a depth-only graphics pipeline (no fragment
-        // stage, no colour attachment). It stays refused, and the reason names
-        // exactly that missing host path instead of calling the set incomplete.
-        match pipeline_kind(&[PipelineStage::Vertex]).expect_err("vertex-only is refused") {
-            PipelineError::HostCannotRegister { stage, missing } => {
-                assert_eq!(stage, PipelineStage::Vertex);
-                assert!(missing.contains("pixel stage"), "{missing}");
-                assert!(
-                    missing.contains("depth-only graphics"),
-                    "the refusal names the depth-only graphics path: {missing}"
-                );
-            }
-            other => panic!("expected a named refusal, saw {other:?}"),
-        }
+        // A lone vertex stage is the depth-only graphics pipeline and is
+        // accepted by its own test below; every other single stage stays here.
         // A lone object/amplification stage is not a pipeline.
         assert!(pipeline_kind(&[PipelineStage::Object]).is_err());
         // Object before mesh stays refused, with and without a pixel stage.

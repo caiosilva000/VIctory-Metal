@@ -301,10 +301,18 @@ impl GraphicsState {
         // which no depth-only pass can bind. Every other pipeline (and a
         // legacy description with no state) keeps the default blob exactly.
         let depth_only_mesh = mesh && fragment_entry.is_empty() && depth.is_some();
-        if colors.is_empty() && !depth_only_mesh {
+        // A graphics pipeline with no pixel stage is the same depth-only shape:
+        // a Z-prepass or shadow map. It keeps whatever colour formats the
+        // guest declared, so a state that names a colour target and no pixel
+        // stage is still refused by the registry instead of silently becoming
+        // depth-only. Blending is meaningless without a colour attachment, so
+        // the depth-only shape carries none.
+        let depth_only_graphics = !mesh && fragment_entry.is_empty();
+        let depth_only = depth_only_mesh || depth_only_graphics;
+        if colors.is_empty() && !depth_only {
             colors.push(pso::DEFAULT_COLOR_FORMAT);
         }
-        let blend = if depth_only_mesh {
+        let blend = if depth_only {
             None
         } else {
             Some(native_state::blend_state(&self.blend_desc())?)

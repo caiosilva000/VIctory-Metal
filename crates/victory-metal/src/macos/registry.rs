@@ -4204,6 +4204,13 @@ impl StagedPipelineLayout {
             }
         };
         let roles: &[FunctionRole] = match stage {
+            // A graphics state whose fragment entry is empty is the depth-only
+            // pipeline: the frame carries the vertex stage and no fragment.
+            PipelineStage::Graphics
+                if parsed.fragment_entry.as_deref().is_none_or(str::is_empty) =>
+            {
+                &[FunctionRole::Vertex]
+            }
             PipelineStage::Graphics => &[FunctionRole::Vertex, FunctionRole::Fragment],
             PipelineStage::Compute => &[FunctionRole::Kernel],
             PipelineStage::Mesh => match (parsed.object_entry.is_some(), parsed.fragment_entry.is_some()) {
@@ -4258,28 +4265,37 @@ impl StagedPipelineLayout {
 }
 
 fn require_entries(state: &PipelineState, stage: PipelineStage) -> Result<(), RegistryError> {
-    // A mesh pipeline with no fragment stage is depth-only: it needs a depth
-    // attachment instead of colour ones. Shadow maps and Z-prepasses are
-    // legitimate, and Metal's descriptor for them has no fragment function and
-    // no colour attachment.
-    let depth_only = matches!(stage, PipelineStage::Mesh)
-        && state.fragment_entry.as_deref().is_none_or(str::is_empty);
+    // A graphics or mesh pipeline with no fragment stage is depth-only: it
+    // needs a depth attachment instead of colour ones. Shadow maps and
+    // Z-prepasses are legitimate, and Metal's descriptor for them has no
+    // fragment function and no colour attachment. A set that still declares a
+    // colour format is refused: it would need a fragment function to write it.
+    let fragment_missing = state.fragment_entry.as_deref().is_none_or(str::is_empty);
+    let depth_only =
+        fragment_missing && matches!(stage, PipelineStage::Graphics | PipelineStage::Mesh);
     if depth_only {
-        if !state.color_formats.is_empty() {
-            return Err(RegistryError::InvalidState(
+        let (colour_why, depth_why, blend_why) = match stage {
+            PipelineStage::Graphics => (
+                "a depth-only graphics pipeline has no fragment stage, so it cannot write a \
+                 colour attachment",
+                "a depth-only graphics pipeline needs a depth attachment format",
+                "a depth-only graphics pipeline has no colour attachment to blend",
+            ),
+            _ => (
                 "a depth-only mesh pipeline has no fragment stage, so it cannot write a colour \
                  attachment",
-            ));
+                "a depth-only mesh pipeline needs a depth attachment format",
+                "a depth-only mesh pipeline has no colour attachment to blend",
+            ),
+        };
+        if !state.color_formats.is_empty() {
+            return Err(RegistryError::InvalidState(colour_why));
         }
         if state.depth_format.is_none() {
-            return Err(RegistryError::InvalidState(
-                "a depth-only mesh pipeline needs a depth attachment format",
-            ));
+            return Err(RegistryError::InvalidState(depth_why));
         }
         if state.blend.is_some() {
-            return Err(RegistryError::InvalidState(
-                "a depth-only mesh pipeline has no colour attachment to blend",
-            ));
+            return Err(RegistryError::InvalidState(blend_why));
         }
     } else if state.color_formats.is_empty() || state.color_formats.len() > 8 {
         return Err(RegistryError::InvalidState(
@@ -4454,18 +4470,23 @@ fn create_graphics_pso(
 ) -> Result<CreatedPipeline, RegistryError> {
     let library = load_library(device, metallib, "graphics")?;
     let vertex = new_function(&library, vertex_entry, MTL_FUNCTION_TYPE_VERTEX)?;
-    let fragment_entry = state
-        .fragment_entry
-        .as_deref()
-        .ok_or(RegistryError::InvalidState("missing fragment entry point"))?;
-    let fragment = new_function(&library, fragment_entry, MTL_FUNCTION_TYPE_FRAGMENT)?;
+    // A depth-only graphics pipeline names no fragment entry: no function is
+    // resolved and the descriptor's `fragmentFunction` stays nil.
+    let fragment = match state.fragment_entry.as_deref() {
+        Some(entry) => Some(new_function(
+            &library,
+            entry,
+            MTL_FUNCTION_TYPE_FRAGMENT,
+        )?),
+        None => None,
+    };
     build_graphics_pso(
         device,
         key,
         vertex.as_raw(),
-        fragment.as_raw(),
+        fragment.as_ref().map(ObjcObject::as_raw),
         vertex_entry,
-        fragment_entry,
+        state.fragment_entry.as_deref().unwrap_or(""),
         state,
     )
 }
@@ -4482,19 +4503,31 @@ fn create_graphics_pso_stages(
     state: &PipelineState,
 ) -> Result<CreatedPipeline, RegistryError> {
     let vertex_stage = stage_with_role(stages, FunctionRole::Vertex)?;
-    let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
-    // Both libraries are held across the creation, on success and failure.
+    // Both libraries stay held until the creation returns, on success and
+    // failure. A depth-only pipeline has no fragment stage, so its library is
+    // never loaded.
     let (_vertex_library, vertex) = stage_function(device, vertex_stage)?;
-    let (_fragment_library, fragment) = stage_function(device, fragment_stage)?;
-    build_graphics_pso(
+    let fragment = match state.fragment_entry.as_deref() {
+        Some(_) => {
+            let fragment_stage = stage_with_role(stages, FunctionRole::Fragment)?;
+            let (fragment_library, fragment) = stage_function(device, fragment_stage)?;
+            Some((fragment_library, fragment, fragment_stage.entry))
+        }
+        None => None,
+    };
+    let built = build_graphics_pso(
         device,
         key,
         vertex.as_raw(),
-        fragment.as_raw(),
+        fragment.as_ref().map(|(_library, function, _entry)| function.as_raw()),
         vertex_stage.entry,
-        fragment_stage.entry,
+        fragment.as_ref().map_or("", |(_library, _function, entry)| *entry),
         state,
-    )
+    );
+    // The fragment library is released exactly once, after the creation and
+    // its failure path.
+    drop(fragment);
+    built
 }
 
 /// Creates one `MTLRenderPipelineState` from already-resolved functions.
@@ -4502,7 +4535,7 @@ fn build_graphics_pso(
     device: objc::Id,
     key: [u8; 32],
     vertex: objc::Id,
-    fragment: objc::Id,
+    fragment: Option<objc::Id>,
     vertex_entry: &str,
     fragment_entry: &str,
     state: &PipelineState,
@@ -4525,11 +4558,15 @@ fn build_graphics_pso(
             objc::sel(c"setVertexFunction:"),
             vertex,
         );
-        objc::msg_send_void_1(
-            descriptor.as_raw(),
-            objc::sel(c"setFragmentFunction:"),
-            fragment,
-        );
+        // A depth-only graphics pipeline sets no fragment function: Metal
+        // renders it into the depth attachment alone (no colour attachment).
+        if let Some(fragment) = fragment {
+            objc::msg_send_void_1(
+                descriptor.as_raw(),
+                objc::sel(c"setFragmentFunction:"),
+                fragment,
+            );
+        }
     }
     set_attachment_formats(descriptor.as_raw(), state)?;
     if let Some(layout) = state.vertex_layout.as_ref()
@@ -4578,9 +4615,15 @@ fn build_graphics_pso(
     }
     let object = ObjcObject::from_retained(raw).ok_or_else(|| {
         let message = unsafe { objc::nserror_message(err) };
-        RegistryError::Metal(MetalError::CompileFailed(format!(
-            "graphics `{vertex_entry}` / `{fragment_entry}` pipeline: {message}"
-        )))
+        if fragment_entry.is_empty() {
+            RegistryError::Metal(MetalError::CompileFailed(format!(
+                "graphics `{vertex_entry}` depth-only pipeline: {message}"
+            )))
+        } else {
+            RegistryError::Metal(MetalError::CompileFailed(format!(
+                "graphics `{vertex_entry}` / `{fragment_entry}` pipeline: {message}"
+            )))
+        }
     })?;
     Ok(CreatedPipeline {
         object,
@@ -5655,7 +5698,19 @@ mod tests {
             Err(RegistryError::InvalidState(why)) if why.contains("cannot write a colour")
         ));
 
-        // A graphics pipeline still needs its fragment entry and colour.
+        // A graphics state with no fragment stage is accepted only when it is
+        // a depth-only shape: no colour attachment and one depth format.
+        let depth_only_graphics = PipelineState {
+            color_formats: Vec::new(),
+            depth_format: Some(TextureFormat::Depth32Float),
+            fragment_entry: None,
+            ..PipelineState::default()
+        };
+        require_entries(&depth_only_graphics, PipelineStage::Graphics)
+            .expect("a depth-only graphics pipeline is valid");
+
+        // A graphics set that declares a colour format but no pixel stage is
+        // still refused by name: it can never silently become depth-only.
         let graphics = PipelineState {
             color_formats: vec![TextureFormat::Rgba8Unorm],
             fragment_entry: None,
@@ -5663,7 +5718,21 @@ mod tests {
         };
         assert!(matches!(
             require_entries(&graphics, PipelineStage::Graphics),
-            Err(RegistryError::InvalidState(why)) if why.contains("fragment entry")
+            Err(RegistryError::InvalidState(why)) if why.contains("cannot write a colour")
+        ));
+        // A depth-only graphics pipeline needs its depth attachment.
+        let mut no_depth = depth_only_graphics.clone();
+        no_depth.depth_format = None;
+        assert!(matches!(
+            require_entries(&no_depth, PipelineStage::Graphics),
+            Err(RegistryError::InvalidState(why)) if why.contains("depth attachment")
+        ));
+        // No colour attachment means nothing to blend either.
+        let mut blended = depth_only_graphics.clone();
+        blended.blend = Some(test_blend(true, BlendFactor::One, BlendFactor::Zero));
+        assert!(matches!(
+            require_entries(&blended, PipelineStage::Graphics),
+            Err(RegistryError::InvalidState(why)) if why.contains("blend")
         ));
         let no_colour = PipelineState {
             color_formats: Vec::new(),
@@ -5710,6 +5779,53 @@ mod tests {
             ),
             Err(RegistryError::InvalidState(_))
         ));
+    }
+
+    /// The graphics role list is `[vertex]` for a depth-only state and
+    /// `[vertex, fragment]` when the state names a fragment entry.
+    #[test]
+    fn the_graphics_stage_roles_follow_the_depth_only_state() {
+        let depth_only = PipelineState {
+            color_formats: Vec::new(),
+            depth_format: Some(TextureFormat::Depth32Float),
+            fragment_entry: None,
+            ..PipelineState::default()
+        };
+        let vertex = StageLibrary {
+            role: FunctionRole::Vertex,
+            metallib: &[],
+            entry: "vs_main",
+        };
+        validate_stage_set(
+            &[vertex],
+            &[FunctionRole::Vertex],
+            PipelineStage::Graphics,
+            &depth_only,
+        )
+        .expect("a lone vertex stage is a depth-only graphics pipeline");
+
+        let with_fragment = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("ps_main".to_string()),
+            ..PipelineState::default()
+        };
+        let vertex = StageLibrary {
+            role: FunctionRole::Vertex,
+            metallib: &[],
+            entry: "vs_main",
+        };
+        let fragment = StageLibrary {
+            role: FunctionRole::Fragment,
+            metallib: &[],
+            entry: "ps_main",
+        };
+        validate_stage_set(
+            &[vertex, fragment],
+            &[FunctionRole::Vertex, FunctionRole::Fragment],
+            PipelineStage::Graphics,
+            &with_fragment,
+        )
+        .expect("a colour graphics pipeline still carries both stages");
     }
 
     #[test]

@@ -6030,24 +6030,51 @@ fn validate_pipeline_v3(request: &PipelineRequestV3, state: &[u8]) -> Result<(),
             validate_compute_state(state)?;
         }
         PIPELINE_KIND_GRAPHICS => {
-            if stage_count != 2
-                || !request.stages.iter().all(|stage| {
-                    matches!(stage.stage, PIPELINE_STAGE_VERTEX | PIPELINE_STAGE_PIXEL)
-                })
-            {
-                return Err("a graphics pipeline needs vertex and pixel stages");
-            }
             index_of(PIPELINE_STAGE_VERTEX).ok_or("a graphics pipeline needs a vertex stage")?;
-            let pixel =
-                index_of(PIPELINE_STAGE_PIXEL).ok_or("a graphics pipeline needs a pixel stage")?;
-            let state = PipelineState::decode_for(state, RegistryPipelineStage::Graphics)
-                .map_err(|_| "the graphics pipeline state is not a valid VPS1 blob")?;
-            if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str())
-                || state.object_entry.is_some()
-                || state.color_formats.is_empty()
-                || state.color_formats.len() > 8
-            {
-                return Err("the graphics pipeline state does not match the pixel stage");
+            let pixel = index_of(PIPELINE_STAGE_PIXEL);
+            if stage_count == 1 && pixel.is_none() {
+                // A lone vertex stage is the depth-only graphics pipeline: no
+                // pixel stage, no colour attachment, no fragment entry and one
+                // depth attachment. Any other shape stays a named refusal.
+                if !request
+                    .stages
+                    .iter()
+                    .all(|stage| stage.stage == PIPELINE_STAGE_VERTEX)
+                {
+                    return Err("a depth-only graphics pipeline carries only a vertex stage");
+                }
+                let state = PipelineState::decode_for(state, RegistryPipelineStage::Graphics)
+                    .map_err(|_| "the graphics pipeline state is not a valid VPS1 blob")?;
+                if state
+                    .fragment_entry
+                    .as_deref()
+                    .is_some_and(|entry| !entry.is_empty())
+                    || !state.color_formats.is_empty()
+                    || state.depth_format.is_none()
+                    || state.object_entry.is_some()
+                {
+                    return Err(
+                        "the depth-only graphics pipeline state does not match the vertex stage",
+                    );
+                }
+            } else {
+                if stage_count != 2
+                    || !request.stages.iter().all(|stage| {
+                        matches!(stage.stage, PIPELINE_STAGE_VERTEX | PIPELINE_STAGE_PIXEL)
+                    })
+                {
+                    return Err("a graphics pipeline needs vertex and pixel stages");
+                }
+                let pixel = pixel.ok_or("a graphics pipeline needs a pixel stage")?;
+                let state = PipelineState::decode_for(state, RegistryPipelineStage::Graphics)
+                    .map_err(|_| "the graphics pipeline state is not a valid VPS1 blob")?;
+                if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str())
+                    || state.object_entry.is_some()
+                    || state.color_formats.is_empty()
+                    || state.color_formats.len() > 8
+                {
+                    return Err("the graphics pipeline state does not match the pixel stage");
+                }
             }
         }
         PIPELINE_KIND_MESH => {
@@ -6136,23 +6163,48 @@ fn validate_pipeline_v2(request: &PipelineRequestV2) -> Result<PipelineAbi, ()> 
             validate_compute_state(&request.state).map_err(|_| ())?;
         }
         PIPELINE_KIND_GRAPHICS => {
-            if stage_count != 2
-                || !request.stages.iter().all(|stage| {
-                    matches!(stage.stage, PIPELINE_STAGE_VERTEX | PIPELINE_STAGE_PIXEL)
-                })
-            {
-                return Err(());
-            }
             index_of(PIPELINE_STAGE_VERTEX).ok_or(())?;
-            let pixel = index_of(PIPELINE_STAGE_PIXEL).ok_or(())?;
-            let state = PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
-                .map_err(|_| ())?;
-            if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str())
-                || state.object_entry.is_some()
-                || state.color_formats.is_empty()
-                || state.color_formats.len() > 8
-            {
-                return Err(());
+            let pixel = index_of(PIPELINE_STAGE_PIXEL);
+            if stage_count == 1 && pixel.is_none() {
+                if !request
+                    .stages
+                    .iter()
+                    .all(|stage| stage.stage == PIPELINE_STAGE_VERTEX)
+                {
+                    return Err(());
+                }
+                let state =
+                    PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
+                        .map_err(|_| ())?;
+                if state
+                    .fragment_entry
+                    .as_deref()
+                    .is_some_and(|entry| !entry.is_empty())
+                    || !state.color_formats.is_empty()
+                    || state.depth_format.is_none()
+                    || state.object_entry.is_some()
+                {
+                    return Err(());
+                }
+            } else {
+                if stage_count != 2
+                    || !request.stages.iter().all(|stage| {
+                        matches!(stage.stage, PIPELINE_STAGE_VERTEX | PIPELINE_STAGE_PIXEL)
+                    })
+                {
+                    return Err(());
+                }
+                let pixel = pixel.ok_or(())?;
+                let state =
+                    PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
+                        .map_err(|_| ())?;
+                if state.fragment_entry.as_deref() != Some(request.stages[pixel].entry.as_str())
+                    || state.object_entry.is_some()
+                    || state.color_formats.is_empty()
+                    || state.color_formats.len() > 8
+                {
+                    return Err(());
+                }
             }
         }
         PIPELINE_KIND_MESH => {
@@ -10549,6 +10601,48 @@ exit 0
         let error = validate_pipeline_v3(&request(&malformed), &malformed)
             .expect_err("a truncated VCTG record is a named refusal");
         assert!(error.contains("threadgroup record is malformed"), "{error}");
+    }
+
+    /// A lone vertex stage with a depth format and no colour attachment is the
+    /// legal depth-only graphics shape; a colour format or a missing depth
+    /// format keeps the version 3 frame refused by name.
+    #[test]
+    fn validate_pipeline_v3_accepts_a_depth_only_graphics_state() {
+        let file = stage_name(b"vertex-depth-only");
+        let request = |state: &[u8]| {
+            let payload = pipeline_request_v3(
+                PIPELINE_KIND_GRAPHICS,
+                &[(PIPELINE_STAGE_VERTEX, file.as_str(), "vs_main")],
+                state,
+                None,
+            );
+            match decode_pipeline_request(&payload) {
+                Some(PipelineRequest::V3(request)) => request,
+                _ => panic!("the frame does not decode as a version 3 request"),
+            }
+        };
+        let mut state = PipelineState::default();
+        state.depth_format = Some(TextureFormat::Depth32Float);
+        let encoded = state.encode(RegistryPipelineStage::Graphics);
+        assert!(
+            validate_pipeline_v3(&request(&encoded), &encoded).is_ok(),
+            "a lone vertex stage with a depth format is a depth-only graphics pipeline"
+        );
+
+        // A colour format with no pixel stage is never silently depth-only.
+        let mut colour = state.clone();
+        colour.color_formats = vec![TextureFormat::Rgba8Unorm];
+        let colour_state = colour.encode(RegistryPipelineStage::Graphics);
+        let error = validate_pipeline_v3(&request(&colour_state), &colour_state)
+            .expect_err("a colour format with no pixel stage stays refused");
+        assert!(error.contains("depth-only graphics pipeline"), "{error}");
+
+        // A lone vertex with no depth format has no attachment at all.
+        let no_depth = PipelineState::default().encode(RegistryPipelineStage::Graphics);
+        assert!(
+            validate_pipeline_v3(&request(&no_depth), &no_depth).is_err(),
+            "a vertex-only state with no depth attachment is refused"
+        );
     }
 
     /// A rejected reply always carries a non-empty bounded reason, even when the

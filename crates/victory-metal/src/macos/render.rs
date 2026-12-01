@@ -1629,9 +1629,19 @@ impl GraphicsPipeline {
         blend: Option<&BlendState>,
         depth_params: Option<&DepthStencilState>,
     ) -> Result<Self, MetalError> {
-        if source.is_empty() || vertex_entry.is_empty() || fragment_entry.is_empty() {
+        if source.is_empty() || vertex_entry.is_empty() {
             return Err(MetalError::InvalidArg(
-                "MSL source and both entry point names must be non-empty",
+                "MSL source and the vertex entry point name must be non-empty",
+            ));
+        }
+        // An empty fragment entry is legal only for the depth-only shape: no
+        // colour attachment and one depth attachment. Any other empty-fragment
+        // pipeline still needs a fragment function to write its colour.
+        let depth_only = fragment_entry.is_empty();
+        if depth_only && (!color_formats.is_empty() || depth_format.is_none()) {
+            return Err(MetalError::InvalidArg(
+                "an empty fragment entry is only legal for a depth-only pipeline (no colour \
+                 attachment and a depth format)",
             ));
         }
         // A depth-only pipeline (shadow map, Z pre-pass) declares no colour
@@ -1696,7 +1706,13 @@ impl GraphicsPipeline {
         })?;
 
         let vertex = new_library_function(&library, vertex_entry)?;
-        let fragment = new_library_function(&library, fragment_entry)?;
+        // A depth-only pipeline resolves no fragment function; the descriptor's
+        // `fragmentFunction` stays nil.
+        let fragment = if depth_only {
+            None
+        } else {
+            Some(new_library_function(&library, fragment_entry)?)
+        };
 
         let descriptor_class = objc::class(c"MTLRenderPipelineDescriptor");
         if descriptor_class.is_null() {
@@ -1721,11 +1737,13 @@ impl GraphicsPipeline {
                 objc::sel(c"setVertexFunction:"),
                 vertex.as_raw(),
             );
-            objc::msg_send_void_1(
-                descriptor.as_raw(),
-                objc::sel(c"setFragmentFunction:"),
-                fragment.as_raw(),
-            );
+            if let Some(fragment) = fragment.as_ref() {
+                objc::msg_send_void_1(
+                    descriptor.as_raw(),
+                    objc::sel(c"setFragmentFunction:"),
+                    fragment.as_raw(),
+                );
+            }
             let attachments =
                 objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"colorAttachments"));
             if attachments.is_null() {
