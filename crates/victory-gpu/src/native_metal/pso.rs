@@ -3300,10 +3300,14 @@ pub fn carries_usable_dxil(container: &[u8]) -> bool {
 /// pixel shader never reads are pruned.
 pub fn mesh_outputs_over_budget(mesh: &[u8]) -> bool {
     let packed = victory_shader::emit::mesh_outputs(mesh).map(|outputs| outputs.bytes());
-    let aligned = victory_shader::emit::mesh_output_layout(mesh)
+    // The aligned layout comes from the same proof the linked translation
+    // applies, not from the emitter's stricter signature reader: a system value
+    // that reader cannot name must still have its declared bytes counted, or a
+    // real over-budget pair reaches the host unmeasured.
+    let aligned = victory_shader::emit::mesh_pack_proof(mesh, None)
         .ok()
         .flatten()
-        .map(|layout| layout.aligned_before);
+        .map(|proof| proof.declared_aligned);
     packed
         .max(aligned)
         .is_some_and(|bytes| bytes > victory_shader::emit::METAL_MESH_OUTPUT_BYTES)
@@ -4718,12 +4722,110 @@ fn register_with_host_translation(
     Ok((id, PoolServing { warm: false }, AttemptOutcome::HostTranslated))
 }
 
+/// The lowering options a guest-side re-link uses.
+///
+/// The Win64 guest's runtime options pair wave size with the host it runs
+/// under; a macOS build (the in-process tests) has no such pairing and uses the
+/// documented defaults. Either way the link step sees the same mesh/pixel
+/// inputs.
+#[cfg(windows)]
+fn mesh_link_options() -> victory_shader::emit::Options {
+    crate::shader_cache::runtime_options()
+}
+
+/// The lowering options a guest-side re-link uses (see the Windows form).
+#[cfg(not(windows))]
+fn mesh_link_options() -> victory_shader::emit::Options {
+    victory_shader::emit::Options::default()
+}
+
+/// Re-packs an over-budget mesh program against its pixel consumer, or refuses
+/// it with the link step's existing named reason.
+///
+/// A mesh container the pipeline layer lowered itself has already gone through
+/// `translate_linked`, so this is a no-op for it. A container passed through
+/// untouched (the title supplied a real DXIL module) never took that step; its
+/// declared outputs can be over Metal's 32 KiB budget and the host's converter
+/// then refuses the whole pipeline after an upload. Running the same link step
+/// here keeps the decision on the guest: the rows the pixel stage provably
+/// never reads are pruned and wide rows are split across the signature's
+/// existing register rows, never truncated. A pair that still cannot be
+/// expressed under the budget is refused with the link step's own reason.
+///
+/// A failure that is *not* the budget (the container cannot be re-lowered at
+/// all, a malformed reflection, ...) leaves the original programs in place: the
+/// host still names the refusal it was going to name, and this pre-flight never
+/// invents a new one.
+#[cfg(any(windows, test))]
+fn fit_mesh_programs_to_budget(
+    programs: &[StageProgram],
+) -> Result<Option<Vec<StageProgram>>, PipelineError> {
+    let stages: Vec<PipelineStage> = programs.iter().map(|program| program.stage).collect();
+    if !matches!(pipeline_kind(&stages), Ok(PipelineKind::Mesh)) {
+        return Ok(None);
+    }
+    let Some(mesh) = programs
+        .iter()
+        .find(|program| program.stage == PipelineStage::Mesh)
+    else {
+        return Ok(None);
+    };
+    if !mesh_outputs_over_budget(&mesh.dxil) {
+        return Ok(None);
+    }
+    let pixel = programs
+        .iter()
+        .find(|program| program.stage == PipelineStage::Pixel);
+    let linked = victory_shader::emit::translate_linked(
+        &mesh.dxil,
+        pixel.map(|program| program.dxil.as_slice()),
+        mesh_link_options(),
+    );
+    match linked {
+        Ok((linked_mesh, linked_pixel)) => {
+            let mut fitted = Vec::with_capacity(programs.len());
+            for program in programs {
+                let dxil = match program.stage {
+                    PipelineStage::Mesh => linked_mesh.dxil.clone(),
+                    PipelineStage::Pixel => linked_pixel
+                        .as_ref()
+                        .map_or_else(|| program.dxil.clone(), |pixel| pixel.dxil.clone()),
+                    _ => program.dxil.clone(),
+                };
+                fitted.push(StageProgram {
+                    stage: program.stage,
+                    dxil,
+                    entry: program.entry.clone(),
+                });
+            }
+            Ok(Some(fitted))
+        }
+        Err(victory_shader::ShaderError::Unsupported { what, .. })
+            if what.contains("exceed 32 KiB") =>
+        {
+            // The link step's existing named refusal: the payload cannot be
+            // expressed inside the budget after pruning, so it is refused
+            // whole rather than truncated.
+            Err(PipelineError::Translation(what.to_string()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(any(windows, test))]
 fn register_with_details_inner(
     programs: &[StageProgram],
     details: &PipelineDetails<'_>,
     stage_signatures: &[Vec<u8>],
 ) -> Result<(u64, PoolServing, AttemptOutcome), PipelineError> {
+    // A mesh program whose declared outputs exceed Metal's 32 KiB budget is
+    // re-translated together with its pixel consumer before anything is
+    // translated, uploaded or hashed. The pipeline layer already does this for
+    // a console container it lowers itself; this is the same decision for a
+    // mesh container passed through untouched (a title-supplied DXIL module),
+    // which otherwise reaches the host and is refused there after a round trip.
+    let fitted = fit_mesh_programs_to_budget(programs)?;
+    let programs: &[StageProgram] = fitted.as_deref().unwrap_or(programs);
     // The Wine guest cannot launch the macOS converter.
     #[cfg(windows)]
     if share_dir().is_some() {
@@ -5095,7 +5197,11 @@ fn pipeline_kind(stages: &[PipelineStage]) -> Result<PipelineKind, PipelineError
         [stage] => Err(PipelineError::HostCannotRegister {
             stage: *stage,
             missing: match stage {
-                PipelineStage::Vertex => "a graphics pipeline also needs a pixel stage",
+                PipelineStage::Vertex => {
+                    "the host has no depth-only graphics pipeline path, so a vertex stage with \
+                     no pixel stage cannot be registered yet; a colour pass needs \
+                     vertex+pixel"
+                }
                 PipelineStage::Pixel => "a render pipeline also needs a vertex or mesh stage",
                 PipelineStage::Mesh => "a mesh pipeline also needs a pixel stage",
                 PipelineStage::Object => {
@@ -5830,11 +5936,17 @@ mod tests {
             }
             other => panic!("expected a named refusal, saw {other:?}"),
         }
-        // A lone vertex stage still needs its pixel stage.
+        // A lone vertex stage is a depth-only graphics pipeline (no fragment
+        // stage, no colour attachment). It stays refused, and the reason names
+        // exactly that missing host path instead of calling the set incomplete.
         match pipeline_kind(&[PipelineStage::Vertex]).expect_err("vertex-only is refused") {
             PipelineError::HostCannotRegister { stage, missing } => {
                 assert_eq!(stage, PipelineStage::Vertex);
                 assert!(missing.contains("pixel stage"), "{missing}");
+                assert!(
+                    missing.contains("depth-only graphics"),
+                    "the refusal names the depth-only graphics path: {missing}"
+                );
             }
             other => panic!("expected a named refusal, saw {other:?}"),
         }
@@ -7292,6 +7404,102 @@ mod tests {
             (FourCC::PSG1, &mesh_signature(0)),
             (FourCC::PSV0, &mesh_psv0(vertices, 0)),
         ])
+    }
+
+    /// A mesh `OSG1` part from `(raw semantic kind, channel mask)` rows, with
+    /// one register per row in emitted order.
+    fn mesh_rows_part(rows: &[(u32, u8)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        for (register, &(kind, mask)) in rows.iter().enumerate() {
+            let mut row = [0u8; 32];
+            row[12..16].copy_from_slice(&kind.to_le_bytes());
+            row[20..24].copy_from_slice(&(register as u32).to_le_bytes());
+            row[24] = mask;
+            out.extend_from_slice(&row);
+        }
+        out
+    }
+
+    /// The 38,400-byte class: 64 declared vertices of position, 36 full rows
+    /// and one two-component system value no mapping table names. Its aligned
+    /// layout is `64 * 600 = 38,400`, 5,632 bytes over the budget.
+    fn mesh_container_38_400() -> Vec<u8> {
+        use victory_shader::FourCC;
+        let mut rows: Vec<(u32, u8)> = vec![(1, 0xF)]; // SV_Position
+        rows.extend(std::iter::repeat_n((0u32, 0xFu8), 36));
+        rows.push((24, 0x3)); // an unnamed system value, two components
+        dxbc_container(&[
+            (FourCC::OSG1, &mesh_rows_part(&rows)),
+            (FourCC::PSG1, &mesh_rows_part(&[])),
+            (FourCC::PSV0, &mesh_psv0(64, 0)),
+        ])
+    }
+
+    /// The 38,400-byte class is measured: the proof counts an unnamed system
+    /// value's declared bytes instead of giving up, so the guest selects the
+    /// linked translation instead of uploading the mesh for the host to refuse.
+    #[test]
+    fn the_38400_class_is_measured_even_with_an_unmapped_system_value() {
+        let mesh = mesh_container_38_400();
+        // The emitter's stricter signature reader cannot name this row, which
+        // is exactly why the old estimator silently reported "under budget".
+        assert!(
+            victory_shader::emit::mesh_output_layout(&mesh).is_err(),
+            "the stricter reader rejects the unnamed system value"
+        );
+        let proof = victory_shader::emit::mesh_pack_proof(&mesh, None)
+            .expect("the proof parses the container")
+            .expect("a mesh output declaration");
+        assert_eq!(proof.declared_aligned, 38_400, "{proof:?}");
+        assert_eq!(proof.declared_packed, 38_400);
+        assert!(proof.declared_aligned > victory_shader::emit::METAL_MESH_OUTPUT_BYTES);
+        assert!(
+            mesh_outputs_over_budget(&mesh),
+            "the 38,400-byte class must select the linked translation"
+        );
+    }
+
+    /// The pre-flight is a no-op for a set that is not a mesh, for an
+    /// under-budget mesh, and for a container it cannot re-lower: in that last
+    /// case the host still names its own refusal and no new reason is invented.
+    #[test]
+    fn the_mesh_budget_preflight_keeps_what_it_cannot_improve() {
+        let vertex = [StageProgram {
+            stage: PipelineStage::Vertex,
+            dxil: mesh_container_38_400(),
+            entry: "main".to_string(),
+        }];
+        assert!(
+            fit_mesh_programs_to_budget(&vertex)
+                .expect("a non-mesh set passes through")
+                .is_none()
+        );
+
+        let under = [StageProgram {
+            stage: PipelineStage::Mesh,
+            dxil: mesh_outputs_container(8, 1),
+            entry: "main".to_string(),
+        }];
+        assert!(
+            fit_mesh_programs_to_budget(&under)
+                .expect("an under-budget mesh passes through")
+                .is_none()
+        );
+
+        // The synthetic container carries no console program, so the link step
+        // cannot re-lower it: the original bytes stay and the host decides.
+        let opaque = [StageProgram {
+            stage: PipelineStage::Mesh,
+            dxil: mesh_container_38_400(),
+            entry: "main".to_string(),
+        }];
+        assert!(
+            fit_mesh_programs_to_budget(&opaque)
+                .expect("an opaque over-budget mesh stays with the host")
+                .is_none()
+        );
     }
 
     /// A `[mesh, pixel]` pair whose mesh outputs exceed Metal's 32 KiB budget

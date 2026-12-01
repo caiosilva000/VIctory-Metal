@@ -289,8 +289,24 @@ struct SpanRow {
     mask: u8,
 }
 
-/// The semantic-kind mapping the emitter's signature reader uses; a row the
-/// proof cannot classify is reported rather than guessed at.
+/// The semantic kind the proof gives a system value it has no special layout
+/// rule for.
+///
+/// A row of this kind is still a system value (`kind != 0`), so the proof never
+/// prunes it and never treats it as an arbitrary export. It occupies the bytes
+/// its declared mask names, in emitted order, exactly like any other
+/// non-position element. The sentinel is distinct from every mapped kind below
+/// so it can never be mistaken for the position (3) or a clip/cull distance
+/// (6, 7).
+const UNMAPPED_SYSTEM_VALUE: u8 = 31;
+
+/// The semantic-kind mapping the emitter's signature reader uses.
+///
+/// A system value this table does not name keeps its place in the footprint as
+/// [`UNMAPPED_SYSTEM_VALUE`] instead of failing the whole proof. Metal still
+/// counts the bytes a row declares, so refusing to account for an unfamiliar
+/// system value would let a real over-budget signature pass the bound
+/// unmeasured (the 38,400-byte class reached the host this way).
 fn mapped_kind(raw: u32) -> Result<u8, ShaderError> {
     Ok(match raw {
         0 => 0,
@@ -313,6 +329,8 @@ fn mapped_kind(raw: u32) -> Result<u8, ShaderError> {
         68 => 18,
         69 => 20,
         70 => 15,
+        // Any other system value is a system value, never an arbitrary export.
+        other if other <= u32::from(u8::MAX) => UNMAPPED_SYSTEM_VALUE,
         _ => {
             return Err(ShaderError::Unsupported {
                 offset: 0,
@@ -1189,6 +1207,28 @@ mod tests {
         assert_eq!(aligned_mesh_bytes(&dxil).unwrap(), None);
         assert_eq!(mesh_output_bytes(&dxil).unwrap(), None);
         assert!(fits_mesh_output_budget(&dxil).unwrap());
+    }
+
+    /// A system value no mapping table names keeps its declared bytes in the
+    /// footprint instead of failing the proof: Metal counts them, so giving up
+    /// would let an over-budget signature pass unmeasured.
+    #[test]
+    fn an_unmapped_system_value_is_counted_not_refused() {
+        assert_eq!(mapped_kind(24), Ok(UNMAPPED_SYSTEM_VALUE));
+        assert_eq!(mapped_kind(1), Ok(3), "the position keeps its own kind");
+        assert_eq!(mapped_kind(2), Ok(6), "a clip distance keeps its own kind");
+
+        let osg = vec![row(POSITION, 0, 0xF), row(24, 1, 0x3)];
+        let dxil = container(&osg, &[], 64, 0);
+        assert_eq!(aligned_mesh_bytes(&dxil).unwrap(), Some(64 * (16 + 8)));
+        let proof = mesh_pack_proof(&dxil, None)
+            .expect("the container parses")
+            .expect("a mesh output declaration");
+        assert_eq!(proof.declared_aligned, 64 * 24);
+        assert!(
+            proof.retained.iter().any(|r| r.kind == UNMAPPED_SYSTEM_VALUE),
+            "an unnamed system value is never pruned: {proof:?}"
+        );
     }
 
     // -----------------------------------------------------------------
