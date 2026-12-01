@@ -226,13 +226,19 @@ pub fn gate_timeout_ms() -> u64 {
 /// The named default for how many compile sessions may be inside the gate at
 /// once.
 ///
-/// One was ADR-217's answer to a nine-thread compiler crash; two halves the
-/// world-load admission wall time measured on boot #179 without approaching
-/// that shape. A measurement can raise or lower it with
-/// [`COMPILE_SESSIONS_ENV`]; the value is clamped to
+/// One was ADR-217's answer to a nine-thread compiler crash. Cycle 56 measured
+/// what the remaining serialization costs the title: with one session the
+/// world-load burst spent 30.26 s of wall time inside the admission (boot
+/// #179); with two the longest single pipeline first bind was still 3,923 ms
+/// (boot #180) and the title's own fatal path ran; with four the gate's total
+/// wait fell to 223-248 ms, `peak_active` was 4 with `violations=0`, and one of
+/// two identical-binary boots showed no slow first bind at all and presented
+/// 6,411 frames (boots #181/#182). Four is therefore the default, still below
+/// the nine-thread shape ADR-217 was written for. A measurement can raise or
+/// lower it with [`COMPILE_SESSIONS_ENV`]; the value is clamped to
 /// [`MAX_CONCURRENT_COMPILE_SESSIONS`] so no configuration can re-create the
 /// nine-thread burst.
-pub const DEFAULT_CONCURRENT_COMPILE_SESSIONS: usize = 2;
+pub const DEFAULT_CONCURRENT_COMPILE_SESSIONS: usize = 4;
 
 /// The hard ceiling [`compile_session_cap`] clamps to.
 pub const MAX_CONCURRENT_COMPILE_SESSIONS: usize = 4;
@@ -1187,7 +1193,7 @@ mod tests {
     /// peak it reports is the measured concurrency.
     ///
     /// A gate with the serial cap would leave `peak` at one and fail; the
-    /// configured cap (default two) lets the second session in immediately.
+    /// configured cap (default four) lets the second session in immediately.
     #[test]
     fn compile_gate_admits_every_session_under_its_cap() {
         let gate = CompileGate {
