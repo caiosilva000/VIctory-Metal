@@ -18,13 +18,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{
     HostShader, PositionRow, PositionSource, StaticSampler, StatsSource, StatsUnavailable,
     TranslatedShader, TranslationStats, UserData, ZeroStubClass, ZeroStubCounts,
 };
-use victory_shader::{HwStage, RootType};
+use victory_shader::{FourCC, HwStage, RootType, UsedResource};
 
 /// A cached translation: the host shader, the clip position's provenance the
 /// same lowering produced beside it (ADR-111) and the translation's own
@@ -316,32 +317,108 @@ pub fn host_shader(container: &[u8]) -> (Result<CachedShader, String>, bool) {
 /// whether a slow conversion was a first sight (`miss-key`), an unreadable
 /// entry (`miss-unreadable`), or no cache at all (`disabled`).
 pub fn host_shader_probed(container: &[u8]) -> (Result<CachedShader, String>, CacheProbe) {
+    let (made, probe, _) = translate_probed(container, false);
+    (made.map(|(shader, _)| shader), probe)
+}
+
+/// [`host_shader_probed`] beside the console resources the translated program
+/// declares — the list the pipeline's bind metadata needs — and where a cold
+/// translation's wall time went.
+///
+/// The translation already reads the container and decodes its program; the
+/// `used` list comes out of that same read ([`translate_with_used`]), so a
+/// cold translation parses the container once instead of twice (Cycle 59).
+/// A cache entry cannot carry the list without changing the key, so a hit
+/// parses the container once for it; that is the one parse a hit always cost.
+pub(crate) fn host_shader_with_used(
+    container: &[u8],
+) -> (Made, CacheProbe, TranslationTimings) {
+    translate_probed(container, true)
+}
+
+/// A translation beside the console resources its program declares.
+type Made = Result<(CachedShader, Vec<UsedResource>), String>;
+
+/// Where a translation's wall time went, in microseconds, for the appended
+/// `shader translated` fields (Cycle 59). A cache hit records no translation
+/// and no write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TranslationTimings {
+    /// The parse, decode, lowering and emission (`emit`'s stages).
+    pub(crate) translate_us: u64,
+    /// Encoding and publishing the entry into the shader cache (a miss only).
+    pub(crate) cache_write_us: u64,
+}
+
+/// [`host_shader_with_used`] for an ordinary lookup, and the shared body of
+/// both entry points: `used` selects whether a cache hit parses the container
+/// for the resource list (a miss always has it from the conversion).
+fn translate_probed(container: &[u8], used: bool) -> (Made, CacheProbe, TranslationTimings) {
     let options = runtime_options();
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_shader(c, options).map_err(|e| e.to_string());
-    let build = translation_build(options);
-    let (translated, probe) = match CACHE.get() {
-        Some(cache) => cached_probe(cache, build, container, translate),
-        None => (translate(container), CacheProbe::Disabled),
+    let translate_us = AtomicU64::new(0);
+    let translate = |c: &[u8]| {
+        let started = Instant::now();
+        let made =
+            crate::pipeline::translate_with_used(c, options).map_err(|e| e.to_string());
+        let us: u64 = started
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        translate_us.fetch_add(us, Ordering::Relaxed);
+        made
     };
-    if let Ok(shader) = &translated {
+    let build = translation_build(options);
+    let (made, probe, cache_write_us) = match CACHE.get() {
+        Some(cache) => cached_probe(cache, build, container, translate, used),
+        None => (translate(container), CacheProbe::Disabled, 0),
+    };
+    if let Ok((shader, _)) = &made {
         crate::pipeline::census::remember_translation(shader);
     }
-    (translated, probe)
+    let timings = TranslationTimings {
+        translate_us: translate_us.load(Ordering::Relaxed),
+        cache_write_us,
+    };
+    (made, probe, timings)
+}
+
+/// The console resources the program in `container` declares: one parse and
+/// one decode, for a cache hit whose entry predates the used list.
+fn used_resources(container: &[u8]) -> Result<Vec<UsedResource>, String> {
+    let c = victory_shader::Container::parse(container).map_err(|e| e.to_string())?;
+    let used = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+        Some(part) => victory_shader::native_programs(part.data)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|p| {
+                matches!(
+                    p.stage,
+                    HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+                )
+            })
+            .map(|p| p.used)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(used)
 }
 
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation (or refusal) out. `ran` tells a miss from a hit;
-/// `made` keeps a miss's translation, so the entry just written is not read
-/// back (the first read of a new file costs about as much as a small
-/// translation where a virus scanner looks at it: 0.5-3 ms here).
+/// `made` keeps a miss's translation beside the program's used resources, so
+/// the entry just written is not read back (the first read of a new file costs
+/// about as much as a small translation where a virus scanner looks at it:
+/// 0.5-3 ms here). `write_us` accumulates how long encoding and publishing the
+/// entry took.
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
-    made: Mutex<Option<Result<CachedShader, String>>>,
+    made: Mutex<Option<Made>>,
+    write_us: AtomicU64,
 }
 
-impl<F: Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Made + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
@@ -356,9 +433,21 @@ impl<F: Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync> Converter for T
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let made = (self.translate)(&input[32..]);
-        let bytes = encode(&made);
+        // Encoding the entry is cache-side work: price it with the write.
+        let encode = Instant::now();
+        let bytes = encode_made(&made);
+        let us: u64 = encode
+            .elapsed()
+            .as_micros()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        self.write_us.fetch_add(us, Ordering::Relaxed);
         *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
         Ok(bytes)
+    }
+    fn published(&self, elapsed: Duration) {
+        let us: u64 = elapsed.as_micros().try_into().unwrap_or(u64::MAX);
+        self.write_us.fetch_add(us, Ordering::Relaxed);
     }
 }
 
@@ -369,21 +458,26 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync,
 ) -> (Result<CachedShader, String>, bool) {
-    let (result, probe) = cached_probe(cache, build, container, translate);
-    (result, probe.is_hit())
+    // The tests here hold the entry and the probe, not the used list: a
+    // conversion in this test makes no resources.
+    let translate = move |c: &[u8]| translate(c).map(|shader| (shader, Vec::new()));
+    let (result, probe, _) = cached_probe(cache, build, container, translate, false);
+    (result.map(|(shader, _)| shader), probe.is_hit())
 }
 
 fn cached_probe(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync,
-) -> (Result<CachedShader, String>, CacheProbe) {
+    translate: impl Fn(&[u8]) -> Made + Send + Sync,
+    used: bool,
+) -> (Made, CacheProbe, u64) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
         made: Mutex::new(None),
+        write_us: AtomicU64::new(0),
     };
     let made = || {
         converter
@@ -392,6 +486,7 @@ fn cached_probe(
             .unwrap_or_else(|e| e.into_inner())
             .take()
     };
+    let write_us = || converter.write_us.load(Ordering::Relaxed);
     let mut probe = CacheProbe::MissKey;
     for _ in 0..2 {
         let path = match cache.get_or_convert(&converter, &input) {
@@ -401,10 +496,10 @@ fn cached_probe(
                 break;
             }
         };
-        if let Some(shader) = made() {
+        if let Some(made) = made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader translated and cached");
-            return (shader, CacheProbe::MissKey);
+            return (made, CacheProbe::MissKey, write_us());
         }
         if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
@@ -415,13 +510,18 @@ fn cached_probe(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
+            let made = match shader {
+                Ok(shader) => used_on_hit(container, used).map(|used| (shader, used)),
+                Err(reason) => Err(reason),
+            };
             return (
-                shader,
+                made,
                 if hit {
                     CacheProbe::Hit
                 } else {
                     CacheProbe::MissKey
                 },
+                write_us(),
             );
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
@@ -433,7 +533,20 @@ fn cached_probe(
     (
         made().unwrap_or_else(|| (converter.translate)(container)),
         probe,
+        write_us(),
     )
+}
+
+/// The used-resource list a cache hit did not store: the entry cannot carry
+/// it without changing the cache key, so it costs one parse. A lookup that
+/// does not need it (the draw path's own [`host_shader_probed`]) pays
+/// nothing.
+fn used_on_hit(container: &[u8], used: bool) -> Result<Vec<UsedResource>, String> {
+    if used {
+        used_resources(container)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH3";
@@ -539,17 +652,26 @@ fn source_from(code: u32) -> Option<StatsSource> {
 /// Little-endian words and length-prefixed lists; a refusal is its
 /// reason's text.
 fn encode(translation: &Result<CachedShader, String>) -> Vec<u8> {
-    encode_record(translation, true)
+    encode_record(translation.as_ref().map_err(|e| e.as_str()), true)
+}
+
+/// A conversion's made artifact and the used-resource list beside it: the
+/// entry stores only the artifact, so the list is not part of the key.
+fn encode_made(made: &Made) -> Vec<u8> {
+    match made {
+        Ok((shader, _)) => encode_record(Ok(shader), true),
+        Err(reason) => encode_record(Err(reason.as_str()), true),
+    }
 }
 
 /// The version 3 record: the same bytes without the zero-stub class section.
 /// Test-only, so the decode of an entry written before task C37 is exercised.
 #[cfg(test)]
 fn encode_version_3(translation: &Result<CachedShader, String>) -> Vec<u8> {
-    encode_record(translation, false)
+    encode_record(translation.as_ref().map_err(|e| e.as_str()), false)
 }
 
-fn encode_record(translation: &Result<CachedShader, String>, classes: bool) -> Vec<u8> {
+fn encode_record(translation: Result<&CachedShader, &str>, classes: bool) -> Vec<u8> {
     let shader = match translation {
         Ok(shader) => shader,
         Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
@@ -1489,6 +1611,7 @@ mod tests {
                 translate: |_: &[u8]| Err("unused".to_string()),
                 ran: AtomicBool::new(false),
                 made: Mutex::new(None),
+                write_us: AtomicU64::new(0),
             }
             .version(),
             4,

@@ -13,6 +13,8 @@ mod cache;
 
 pub use cache::{Cache, make_dir};
 
+use std::time::Duration;
+
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {
     /// Stable identifier, e.g. `"texture.detile"`. Part of the cache key.
@@ -20,4 +22,8 @@ pub trait Converter: Send + Sync {
     /// Bump whenever the output for a given input changes.
     fn version(&self) -> u32;
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
+    /// Called with how long publishing a miss's output took (the write and
+    /// the rename). A converter that prices its own work records it; the
+    /// default does nothing.
+    fn published(&self, _elapsed: Duration) {}
 }

@@ -61,6 +61,7 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let publish = std::time::Instant::now();
         let dir = path.parent().expect("hashed path has a parent");
         make_dir(dir)?;
         // Write-then-rename so readers never see partial output.
@@ -77,6 +78,7 @@ impl Cache {
                 return Err(err.into());
             }
         }
+        converter.published(publish.elapsed());
         Ok(path)
     }
 }

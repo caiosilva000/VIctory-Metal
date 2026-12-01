@@ -30,6 +30,7 @@ static LAZY_WAITED: AtomicU64 = AtomicU64::new(0);
 static LAZY_OWNED_US: AtomicU64 = AtomicU64::new(0);
 static FRAME_LAZY_MAX: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static EVICTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
@@ -49,6 +50,12 @@ pub fn note_queued() {
 /// bind translates it (Cycle 59).
 pub fn note_overflow() {
     add(&OVERFLOW);
+}
+
+/// A heavy pipeline arrived at the bound and displaced the oldest queued
+/// light job, whose first bind now translates it (Cycle 59).
+pub fn note_evicted() {
+    add(&EVICTED);
 }
 
 /// A prewarm worker took the job off the queue.
@@ -98,7 +105,7 @@ pub fn note_frame_lazy(count: u64) {
 /// The session totals as `key=value` fields for the frame telemetry line.
 pub fn fields() -> String {
     format!(
-        "prewarm_queued={} prewarm_started={} prewarm_completed={} prewarm_allowance_used={} prewarm_paused={} prewarm_paused_ms={} prewarm_pause_max_ms={} lazy_first_binds={} lazy_waited={} lazy_first_bind_ms={} lazy_frame_max={} prewarm_overflow={}",
+        "prewarm_queued={} prewarm_started={} prewarm_completed={} prewarm_allowance_used={} prewarm_paused={} prewarm_paused_ms={} prewarm_pause_max_ms={} lazy_first_binds={} lazy_waited={} lazy_first_bind_ms={} lazy_frame_max={} prewarm_overflow={} prewarm_evicted={}",
         QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         COMPLETED.load(Ordering::Relaxed),
@@ -111,6 +118,7 @@ pub fn fields() -> String {
         LAZY_OWNED_US.load(Ordering::Relaxed) / 1_000,
         FRAME_LAZY_MAX.load(Ordering::Relaxed),
         OVERFLOW.load(Ordering::Relaxed),
+        EVICTED.load(Ordering::Relaxed),
     )
 }
 
@@ -140,13 +148,24 @@ mod tests {
     }
 
     #[test]
-    fn counts_overflow_as_the_last_field() {
+    fn counts_overflow_and_eviction_as_the_last_fields() {
         let before = OVERFLOW.load(Ordering::Relaxed);
         note_overflow();
         assert_eq!(OVERFLOW.load(Ordering::Relaxed), before + 1);
+        let evicted = EVICTED.load(Ordering::Relaxed);
+        note_evicted();
+        assert_eq!(EVICTED.load(Ordering::Relaxed), evicted + 1);
         let line = fields();
-        // Appended last so earlier field parsers keep their positions.
-        let last = line.split(' ').next_back().expect("a field");
-        assert!(last.starts_with("prewarm_overflow="), "{line}");
+        // Appended last, in this order, so earlier field parsers keep their
+        // positions.
+        let expected = format!("prewarm_evicted={}", evicted + 1);
+        let mut fields = line.split(' ');
+        assert_eq!(fields.next_back(), Some(expected.as_str()));
+        assert!(
+            fields
+                .next_back()
+                .is_some_and(|field| field.starts_with("prewarm_overflow=")),
+            "{line}"
+        );
     }
 }

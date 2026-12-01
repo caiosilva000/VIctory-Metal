@@ -462,17 +462,20 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
-                let (done, probe) = {
+                let (done, probe, cost) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                    let spill = std::time::Instant::now();
                     if container.is_empty()
                         && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
                     {
                         *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
                     }
-                    let done = translate(&container);
+                    let spill_ms = spill.elapsed().as_millis() as u64;
+                    let (done, probe, mut cost) = translate(&container);
+                    cost.spill_ms = spill_ms;
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
-                    let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
+                    let keep = link_mesh_outputs() && done.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
                                 && host::mesh_output_bytes(&t.host.dxil).is_some_and(|bytes| {
@@ -482,12 +485,17 @@ impl Shader {
                     if !keep {
                         *container = Vec::new();
                     }
-                    done
+                    (done, probe, cost)
                 };
                 let ms = started.elapsed().as_millis() as u64;
                 let (user_ms, kernel_ms) = thread_cpu_since(cpu);
                 match &done {
                     Ok(t) => {
+                        // Cycle 59: the four appended fields price what one
+                        // cold translation does besides the emitter, so a boot
+                        // can say whether the 0.7-3.4 s walls are the
+                        // translation, the spill read, the cache write or the
+                        // second container parse this cycle removed.
                         tracing::info!(
                             stage = self.stage,
                             hash = %self.hash,
@@ -498,6 +506,10 @@ impl Shader {
                             ms,
                             user_ms,
                             kernel_ms,
+                            spill_ms = cost.spill_ms,
+                            translate_ms = cost.translate_ms,
+                            cache_write_ms = cost.cache_write_ms,
+                            resources_ms = cost.resources_ms,
                             "shader translated"
                         );
                         // D3DMetal makes such a pipeline and marks it a no-op:
@@ -528,6 +540,10 @@ impl Shader {
                         ms,
                         user_ms,
                         kernel_ms,
+                        spill_ms = cost.spill_ms,
+                        translate_ms = cost.translate_ms,
+                        cache_write_ms = cost.cache_write_ms,
+                        resources_ms = cost.resources_ms,
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
@@ -580,52 +596,149 @@ fn idle_without_rays(container: &[u8], bvh_no_hit: bool) -> bool {
     bvh_no_hit && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
+/// Where a translation's wall time went, in milliseconds: the fields
+/// appended to the `shader translated` line (Cycle 59). `spill_ms` is
+/// measured by the caller, which owns the container.
+#[cfg(windows)]
+#[derive(Clone, Copy, Default)]
+struct TranslationCost {
+    spill_ms: u64,
+    translate_ms: u64,
+    cache_write_ms: u64,
+    resources_ms: u64,
+}
+
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
-fn translate(container: &[u8]) -> (Result<Translated, String>, crate::shader_cache::CacheProbe) {
+fn translate(
+    container: &[u8],
+) -> (Result<Translated, String>, crate::shader_cache::CacheProbe, TranslationCost) {
     let _translate = crate::guest_timing::guard(crate::guest_timing::Bucket::Translate);
     if idle_without_rays(container, crate::shader_cache::bvh_no_hit()) {
         return (
             Err("screen-probe ray activation skipped without rays (VICTORY_BVH_NO_HIT=1)".to_owned()),
             crate::shader_cache::CacheProbe::Disabled,
+            TranslationCost::default(),
         );
     }
-    let (translated, probe) = crate::shader_cache::host_shader_probed(container);
+    // One parse: the translation returns the program's used resources beside
+    // the artifact (Cycle 59), so nothing here parses the container again.
+    let (made, probe, timings) = crate::shader_cache::host_shader_with_used(container);
+    let resources = std::time::Instant::now();
+    let done = made.map(|(shader, used)| with_resources(shader, used));
+    let cost = TranslationCost {
+        translate_ms: timings.translate_us / 1_000,
+        cache_write_ms: timings.cache_write_us / 1_000,
+        resources_ms: resources.elapsed().as_millis() as u64,
+        spill_ms: 0,
+    };
+    (done, probe, cost)
+}
+
+/// One translation and the console resources its program declares, from one
+/// parse of `container` and one decode of its program.
+///
+/// This runs the same stages as `victory_shader::emit::translate_shader`
+/// ([`victory_shader::emit`]'s private `prepare`, then its emitter) so the
+/// used-resource list comes out of the parse the translation already made.
+/// `with_resources` used to parse the container and run `native_programs` a
+/// second time only for that list (Cycle 59). The stages are kept in step
+/// with the emitter by
+/// `c59_cold_translation::one_parse_and_one_decode_carry_the_used_resources`,
+/// which holds both entry points equal on a translating and on a refusing
+/// container. Not Windows-only, so its tests run here.
+#[cfg(any(windows, test))]
+pub(crate) fn translate_with_used(
+    container: &[u8],
+    options: victory_shader::emit::Options,
+) -> Result<
+    (victory_shader::emit::TranslatedShader, Vec<victory_shader::UsedResource>),
+    victory_shader::ShaderError,
+> {
+    use victory_shader::{FourCC, HwStage, emit};
+    let c = parse_container(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(victory_shader::ShaderError::Malformed("no DXIL part"))?;
+    let native = decode_programs(dxil.data)?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
+            )
+        })
+        .ok_or(victory_shader::ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a vertex, pixel, compute, mesh or amplification program",
+        })?;
+    // Structurisation first: tracing per-lane descriptors needs it (its
+    // failure is reported after the earlier stages').
+    let (p, st) = victory_shader::range::build(
+        &native.patched_code(),
+        native.wave64,
+        native.vgprs,
+    )?;
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = victory_shader::io::raise(&p, &native)?;
+    let st = st?;
+    let translated = emit::emit_shader(&c, &native, &p, &st, &io, &res, options)?;
+    Ok((translated, native.used))
+}
+
+/// [`victory_shader::Container::parse`], counted in test builds so
+/// `one_parse_and_one_decode_carry_the_used_resources` can hold the cold path
+/// to one parse.
+#[cfg(any(windows, test))]
+fn parse_container(
+    container: &[u8],
+) -> Result<victory_shader::Container<'_>, victory_shader::ShaderError> {
+    #[cfg(test)]
+    PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    victory_shader::Container::parse(container)
+}
+
+/// [`victory_shader::native_programs`], counted in test builds.
+#[cfg(any(windows, test))]
+fn decode_programs(
+    part: &[u8],
+) -> Result<Vec<victory_shader::NativeProgram>, victory_shader::ShaderError> {
+    #[cfg(test)]
+    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    victory_shader::native_programs(part)
+}
+
+#[cfg(test)]
+static PARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Container parses and program decodes since the start of the process, for
+/// the cold-path test: a translation must do one of each.
+#[cfg(test)]
+pub(crate) fn translation_parses() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
     (
-        translated.and_then(|shader| with_resources(container, shader)),
-        probe,
+        PARSES.load(Ordering::Relaxed),
+        DECODES.load(Ordering::Relaxed),
     )
 }
 
+/// The translated stage beside the used resources the same parse declared.
 #[cfg(windows)]
 fn with_resources(
-    container: &[u8],
     translated: victory_shader::emit::TranslatedShader,
-) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let used = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => victory_shader::native_programs(part.data)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|p| {
-                matches!(
-                    p.stage,
-                    HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-                )
-            })
-            .map(|p| p.used)
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
+    used: Vec<victory_shader::UsedResource>,
+) -> Translated {
     // The statistics and the bind metadata were recorded beside the artifact by
     // `shader_cache::host_shader`, keyed by this DXIL (task C32); nothing here
     // re-parses the console payload for them.
-    Ok(Translated {
+    Translated {
         host: translated.host,
         used,
         position_row: translated.position_row,
-    })
+    }
 }
 
 #[cfg(windows)]
@@ -2041,105 +2154,119 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
 /// Cycle 57: the queue used to be a plain `mpsc` channel, so a 56-68 KB
 /// compute container that needs ~0.5-1.1 s to translate could sit behind
 /// dozens of millisecond-sized ones and be claimed by the bind path instead.
-/// Two properties are kept: only the heavy class is reordered, and within a
-/// class the order is still creation order.
+/// Only the heavy class is reordered, and within a class the order is still
+/// creation order.
+///
+/// Cycle 59: the queue was a bounded binary heap that refused every job past
+/// `CAPACITY`. A cold boot filled all 8192 places with light pipelines while
+/// the heavy ones kept arriving (`heavy pipeline created queued=false
+/// backlog=8192`), so every heavy translation then ran on the title's own
+/// thread, one after another: 26 translations took 24.77 s of wall time with
+/// a peak concurrency of one. A heavy job that arrives at capacity now
+/// displaces the oldest queued light job: that job's first bind handles it as
+/// the overflow it always was (it is milliseconds), the heavy class keeps a
+/// place, and the caller still never waits. A heavy job never displaces
+/// another heavy one: when every place holds heavy work the queue is
+/// genuinely full.
+///
+/// Two FIFO queues express exactly the order the heap did (heavy class first,
+/// creation order inside each class) and make both the push and the
+/// displacement O(1); the heap needed a full rebuild to drop one light job.
 #[cfg(any(windows, test))]
 mod prewarm_queue {
-    use std::cmp::Ordering;
-    use std::collections::BinaryHeap;
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::collections::VecDeque;
     use std::sync::{Condvar, Mutex};
 
-    /// The queue bound; beyond it creation latency wins and first bind takes
-    /// the job itself, exactly as before.
+    /// The queue bound; beyond it creation latency wins for light work, and
+    /// first bind takes the job itself, exactly as before. A heavy job may
+    /// displace a light one at the bound instead.
     pub(super) const CAPACITY: usize = 8192;
     /// A container at least this large takes the heavy class. It covers the
     /// 56-68 KB compute containers that dominated the measured stall.
     pub(super) const HEAVY_BYTES: usize = 48 * 1024;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Key {
-        heavy: bool,
-        seq: u64,
+    /// What [`PrewarmQueue::push`] did with a job.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Pushed {
+        /// The job waits for a worker.
+        Queued,
+        /// The job waits for a worker and displaced the oldest light job.
+        QueuedEvicting,
+        /// The bound refused it; its first bind translates it.
+        Refused,
     }
 
-    impl Ord for Key {
-        fn cmp(&self, other: &Self) -> Ordering {
-            // `BinaryHeap` is a max-heap: heavy sorts greater; among equals
-            // the smaller sequence number (created first) sorts greater.
-            self.heavy
-                .cmp(&other.heavy)
-                .then_with(|| other.seq.cmp(&self.seq))
+    struct Queues<J> {
+        /// Heavy jobs, oldest first.
+        heavy: VecDeque<J>,
+        /// Light jobs, oldest first.
+        light: VecDeque<J>,
+    }
+
+    impl<J> Queues<J> {
+        fn len(&self) -> usize {
+            self.heavy.len() + self.light.len()
         }
-    }
 
-    impl PartialOrd for Key {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
-    struct Queued<J> {
-        key: Key,
-        job: J,
-    }
-
-    impl<J> PartialEq for Queued<J> {
-        fn eq(&self, other: &Self) -> bool {
-            self.key == other.key
-        }
-    }
-
-    impl<J> Eq for Queued<J> {}
-
-    impl<J> PartialOrd for Queued<J> {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
-    impl<J> Ord for Queued<J> {
-        fn cmp(&self, other: &Self) -> Ordering {
-            self.key.cmp(&other.key)
+        /// The next job: every heavy one before any light one.
+        fn pop(&mut self) -> Option<J> {
+            self.heavy.pop_front().or_else(|| self.light.pop_front())
         }
     }
 
     pub(super) struct PrewarmQueue<J> {
-        jobs: Mutex<BinaryHeap<Queued<J>>>,
+        jobs: Mutex<Queues<J>>,
         ready: Condvar,
-        next_seq: AtomicU64,
     }
 
     impl<J> PrewarmQueue<J> {
         pub(super) fn new() -> Self {
             Self {
-                jobs: Mutex::new(BinaryHeap::new()),
+                jobs: Mutex::new(Queues {
+                    heavy: VecDeque::new(),
+                    light: VecDeque::new(),
+                }),
                 ready: Condvar::new(),
-                next_seq: AtomicU64::new(0),
             }
         }
 
-        /// Queues `job`, or returns false when the bound is reached.
-        pub(super) fn push(&self, heavy: bool, job: J) -> bool {
+        /// Queues `job`. At capacity a heavy job displaces the oldest light
+        /// job ([`Pushed::QueuedEvicting`]) so the heavy class always has a
+        /// place; a light job, or a heavy job with no light one to displace,
+        /// is refused ([`Pushed::Refused`]).
+        pub(super) fn push(&self, heavy: bool, job: J) -> Pushed {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut evicted = false;
             if jobs.len() >= CAPACITY {
-                return false;
+                if !heavy {
+                    return Pushed::Refused;
+                }
+                // Keep the heavy class a place: the oldest light job gives up
+                // its own. Never displace a heavy job.
+                if jobs.light.pop_front().is_none() {
+                    return Pushed::Refused;
+                }
+                evicted = true;
             }
-            let seq = self.next_seq.fetch_add(1, AtomicOrdering::Relaxed);
-            jobs.push(Queued {
-                key: Key { heavy, seq },
-                job,
-            });
+            if heavy {
+                jobs.heavy.push_back(job);
+            } else {
+                jobs.light.push_back(job);
+            }
             self.ready.notify_one();
-            true
+            if evicted {
+                Pushed::QueuedEvicting
+            } else {
+                Pushed::Queued
+            }
         }
 
         /// The next job, waiting while the queue is empty.
         pub(super) fn pop(&self) -> J {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(queued) = jobs.pop() {
-                    return queued.job;
+                if let Some(job) = jobs.pop() {
+                    return job;
                 }
                 jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
             }
@@ -2157,7 +2284,6 @@ mod prewarm_queue {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop()
-                .map(|queued| queued.job)
         }
     }
 
@@ -2171,7 +2297,9 @@ mod prewarm_queue {
 /// bind can claim queued work directly or join an in-flight registration.
 ///
 /// Returns whether the job was queued (`false` when the bound was reached and
-/// first bind will translate it itself).
+/// first bind will translate it itself). A heavy job refused nothing but a
+/// light one's place: it is queued, and the displaced light job's first bind
+/// takes it as overflow.
 #[cfg(windows)]
 fn prewarm_native(pipeline: &Pipeline) -> bool {
     use std::sync::{Mutex, OnceLock};
@@ -2214,9 +2342,10 @@ fn prewarm_native(pipeline: &Pipeline) -> bool {
         }
         queue
     });
-    // A full queue preserves creation latency. First bind handles overflow.
+    // A full queue preserves creation latency. A heavy job displaces the
+    // oldest light job instead of being refused; first bind handles the rest.
     let heavy = prewarm_queue::is_heavy(&pipeline.shaders);
-    let queued = queue.push(
+    let pushed = queue.push(
         heavy,
         (
             Arc::clone(&pipeline.native),
@@ -2224,10 +2353,14 @@ fn prewarm_native(pipeline: &Pipeline) -> bool {
             pipeline.shaders.clone(),
         ),
     );
+    let queued = pushed != prewarm_queue::Pushed::Refused;
     if queued {
         crate::prewarm::note_queued();
     } else {
         crate::prewarm::note_overflow();
+    }
+    if pushed == prewarm_queue::Pushed::QueuedEvicting {
+        crate::prewarm::note_evicted();
     }
     if heavy {
         // Cycle 59: one line per heavy creation, so a boot can say whether a
@@ -2239,6 +2372,7 @@ fn prewarm_native(pipeline: &Pipeline) -> bool {
                 size = shader.size,
                 hash = %shader.hash,
                 queued,
+                evicted = pushed == prewarm_queue::Pushed::QueuedEvicting,
                 backlog = queue.len(),
                 "heavy pipeline created"
             );
@@ -2252,11 +2386,12 @@ fn prewarm_native(pipeline: &Pipeline) -> bool {
 #[cfg(any(windows, test))]
 #[test]
 fn heavy_containers_are_converted_before_lighter_ones() {
+    use prewarm_queue::Pushed;
     let queue = prewarm_queue::PrewarmQueue::<u32>::new();
-    assert!(queue.push(false, 1));
-    assert!(queue.push(true, 2));
-    assert!(queue.push(false, 3));
-    assert!(queue.push(true, 4));
+    assert_eq!(queue.push(false, 1), Pushed::Queued);
+    assert_eq!(queue.push(true, 2), Pushed::Queued);
+    assert_eq!(queue.push(false, 3), Pushed::Queued);
+    assert_eq!(queue.push(true, 4), Pushed::Queued);
     // Heavies first, each class still in creation order.
     assert_eq!(queue.try_pop(), Some(2));
     assert_eq!(queue.try_pop(), Some(4));
@@ -2268,6 +2403,88 @@ fn heavy_containers_are_converted_before_lighter_ones() {
     let light = Arc::new(Shader::new("pixel", &vec![0u8; 4 * 1024]));
     assert!(prewarm_queue::is_heavy(&[heavy]));
     assert!(!prewarm_queue::is_heavy(&[light]));
+}
+
+/// Cycle 59: the cold boot filled the queue with light pipelines and every
+/// heavy one after that was refused (`heavy pipeline created queued=false
+/// backlog=8192`), so its translation landed on the title's own thread. A
+/// heavy job at capacity must now displace the oldest light job and be
+/// queued itself.
+#[cfg(any(windows, test))]
+#[test]
+fn a_heavy_job_at_capacity_displaces_a_light_one() {
+    use prewarm_queue::{CAPACITY, Pushed};
+    let queue = prewarm_queue::PrewarmQueue::<u32>::new();
+    for n in 0..CAPACITY as u32 {
+        assert_eq!(queue.push(false, n), Pushed::Queued);
+    }
+    assert_eq!(queue.len(), CAPACITY);
+    // The heavy job is queued, not dropped to first bind, and one light job
+    // is gone: the oldest, 0.
+    assert_eq!(queue.push(true, u32::MAX), Pushed::QueuedEvicting);
+    assert_eq!(queue.len(), CAPACITY);
+    // Heavies still pop first; the surviving lights keep creation order.
+    assert_eq!(queue.try_pop(), Some(u32::MAX));
+    let mut lights = Vec::new();
+    while let Some(job) = queue.try_pop() {
+        lights.push(job);
+    }
+    assert_eq!(lights.len(), CAPACITY - 1);
+    assert_eq!(lights.first(), Some(&1), "the oldest light job gave up its place");
+    assert_eq!(lights.last(), Some(&(CAPACITY as u32 - 1)));
+}
+
+/// A heavy job may not displace another heavy job: when every place holds
+/// heavy work the queue is genuinely full and first bind takes the job.
+#[cfg(any(windows, test))]
+#[test]
+fn a_heavy_job_never_displaces_another_heavy_job() {
+    use prewarm_queue::{CAPACITY, Pushed};
+    let queue = prewarm_queue::PrewarmQueue::<u32>::new();
+    for n in 0..CAPACITY as u32 {
+        assert_eq!(queue.push(true, n), Pushed::Queued);
+    }
+    assert_eq!(queue.len(), CAPACITY);
+    assert_eq!(queue.push(true, u32::MAX), Pushed::Refused);
+    assert_eq!(queue.push(false, u32::MAX), Pushed::Refused);
+    assert_eq!(queue.len(), CAPACITY);
+    // The refused job was not queued; the oldest heavy is still first.
+    assert_eq!(queue.try_pop(), Some(0));
+}
+
+/// Light-only overflow is unchanged: a light job at capacity is refused, not
+/// queued, and never displaces anything.
+#[cfg(any(windows, test))]
+#[test]
+fn light_only_overflow_is_unchanged() {
+    use prewarm_queue::{CAPACITY, Pushed};
+    let queue = prewarm_queue::PrewarmQueue::<u32>::new();
+    for n in 0..CAPACITY as u32 {
+        assert_eq!(queue.push(false, n), Pushed::Queued);
+    }
+    assert_eq!(queue.push(false, u32::MAX), Pushed::Refused);
+    assert_eq!(queue.len(), CAPACITY);
+    assert_eq!(queue.try_pop(), Some(0));
+}
+
+/// A mixed full queue gives the heavy class the oldest light job's place and
+/// keeps the heavy jobs in creation order.
+#[cfg(any(windows, test))]
+#[test]
+fn a_heavy_job_displaces_the_oldest_light_job_in_a_mixed_queue() {
+    use prewarm_queue::{CAPACITY, Pushed};
+    let queue = prewarm_queue::PrewarmQueue::<u32>::new();
+    assert_eq!(queue.push(true, 1_000_000), Pushed::Queued);
+    for n in 0..CAPACITY as u32 - 1 {
+        assert_eq!(queue.push(false, n), Pushed::Queued);
+    }
+    assert_eq!(queue.len(), CAPACITY);
+    assert_eq!(queue.push(true, 2_000_000), Pushed::QueuedEvicting);
+    assert_eq!(queue.len(), CAPACITY);
+    // Both heavies first, in creation order; then the lights from 1 on.
+    assert_eq!(queue.try_pop(), Some(1_000_000));
+    assert_eq!(queue.try_pop(), Some(2_000_000));
+    assert_eq!(queue.try_pop(), Some(1));
 }
 
 fn hand_out(
@@ -2668,7 +2885,7 @@ mod tests {
 
         /// The refused shape: a write and a read of LDS both inside a per-lane
         /// branch, so no group barrier can go between them.
-        fn divergent_lds() -> Vec<u32> {
+        pub(super) fn divergent_lds() -> Vec<u32> {
             let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(4)];
             w.extend(DS_WRITE_V1_V0);
             w.extend(DS_READ_V2_V1_4);
@@ -2679,7 +2896,7 @@ mod tests {
 
         /// The same accesses straight-line: the one barrier both host halves
         /// need can be placed, so the lowering admits it.
-        fn synced_lds() -> Vec<u32> {
+        pub(super) fn synced_lds() -> Vec<u32> {
             let mut w = vec![V_LSHLREV_V1_2_V0];
             w.extend(DS_WRITE_V1_V0);
             w.extend(DS_READ_V2_V1_4);
@@ -2689,7 +2906,7 @@ mod tests {
 
         /// A console `DXBC` container of the family the refusals name: stub
         /// `DXIL` bitcode beside the `XDAT`-indexed native compute program.
-        fn console_compute(code: &[u32]) -> Vec<u8> {
+        pub(super) fn console_compute(code: &[u32]) -> Vec<u8> {
             const RECORD: usize = 0x54;
             const STAGE_DATA: usize = 0x40;
             const SLOT_CS: usize = 0x60;
@@ -2787,7 +3004,7 @@ mod tests {
 
         /// The halves the Windows build translates with under Wine (Boot
         /// #168: `host_wave32` and `narrow_waves` both set, D3DMetal).
-        fn wine_options() -> Options {
+        pub(super) fn wine_options() -> Options {
             Options {
                 narrow_waves: true,
                 host_wave32: true,
@@ -2926,6 +3143,63 @@ mod tests {
                 UNTRANSLATED_COMPUTE,
                 "c54dxil: the pipeline's named refusal, never a stub upload"
             );
+        }
+    }
+
+    /// Cycle 59: the cold translation parses the container and decodes its
+    /// program once. `Shader::translated` used to translate (one parse) and
+    /// then `with_resources` parsed the same bytes and ran `native_programs`
+    /// a second time only for the used descriptors; the fused entry point
+    /// returns that list from the translation's own parse.
+    mod c59_cold_translation {
+        use super::c54_compute_dxil::{console_compute, divergent_lds, synced_lds, wine_options};
+        use victory_shader::emit::translate_shader;
+        use victory_shader::{Container, FourCC, native_programs};
+
+        /// The used list the program states, read from its own payload.
+        fn used_of(container: &[u8]) -> Vec<victory_shader::UsedResource> {
+            let c = Container::parse(container).expect("the container parses");
+            native_programs(c.part(FourCC::DXIL).expect("a DXIL part").data)
+                .expect("the program decodes")
+                .into_iter()
+                .next()
+                .expect("one program")
+                .used
+        }
+
+        #[test]
+        fn one_parse_and_one_decode_carry_the_used_resources() {
+            let container = console_compute(&synced_lds());
+            let (parses, decodes) = super::super::translation_parses();
+            let (translated, used) =
+                super::super::translate_with_used(&container, wine_options())
+                    .expect("the constructed compute program translates");
+            let (parses_after, decodes_after) = super::super::translation_parses();
+            assert_eq!(parses_after - parses, 1, "one container parse");
+            assert_eq!(decodes_after - decodes, 1, "one program decode");
+            assert_eq!(
+                used,
+                used_of(&container),
+                "the used list is the translated program's own"
+            );
+            // The fused stages produce exactly the emitter's artifact, so the
+            // one parse did not change what is translated.
+            let expected =
+                translate_shader(&container, wine_options()).expect("the emitter translates it");
+            assert_eq!(translated, expected);
+        }
+
+        #[test]
+        fn a_refusal_is_the_emitters_own() {
+            let container = console_compute(&divergent_lds());
+            let (parses, _) = super::super::translation_parses();
+            let fused = super::super::translate_with_used(&container, wine_options())
+                .expect_err("divergent one-wave LDS has no barrier to place");
+            let (parses_after, _) = super::super::translation_parses();
+            assert_eq!(parses_after - parses, 1, "one container parse");
+            let emitter =
+                translate_shader(&container, wine_options()).expect_err("the emitter refuses it");
+            assert_eq!(fused.to_string(), emitter.to_string());
         }
     }
 
