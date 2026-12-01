@@ -19741,8 +19741,10 @@ impl DirectMetalTransport {
         let layout = StagedPipelineLayout::validate(stages, state_bytes, stage)
             .map_err(registry_error)?;
         let key = PipelineKey::from_stages(stages, stage, state_bytes);
-        // Same-key registrations share one compilation. Metal pipeline
-        // construction runs outside the submission/resource-state lock.
+        // Same-key registrations share one compilation. A different raw key
+        // whose Metal-visible content is the same shares the compiled object
+        // instead of entering the compiler again. Metal pipeline construction
+        // runs outside the submission/resource-state lock.
         static COMPILE: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
         let shard = usize::from(key.digest()[0]) % COMPILE.len();
         let _compiling = {
@@ -19753,15 +19755,36 @@ impl DirectMetalTransport {
             let _lock = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::StateLock);
             self.lock_state()?
         };
-        let pipeline = match content_pipeline_registry(self, &mut state)?.reuse(&key) {
+        let pipeline = match content_pipeline_registry(self, &mut state)?.reuse_by_key(&key) {
             Some(id) => id,
             None => {
-                drop(state);
-                let entry = layout.compile(self.device_raw(), key.clone(), stages, state_bytes)
-                    .map_err(registry_error)?;
-                state = self.lock_state()?;
-                let registry = content_pipeline_registry(self, &mut state)?;
-                registry.reuse(&key).unwrap_or_else(|| registry.insert_entry(entry))
+                // Only a miss pays for the canonical (metallib-hashing)
+                // digest; an exact raw-key hit already carries its own.
+                let canonical = layout.canonical_digest(stages);
+                let canonical_hit = {
+                    let registry = content_pipeline_registry(self, &mut state)?;
+                    registry.reuse_canonical_staged(&canonical, key.clone(), &layout, state_bytes)
+                };
+                match canonical_hit {
+                    Some(id) => id,
+                    None => {
+                        drop(state);
+                        let entry = layout
+                            .compile(
+                                self.device_raw(),
+                                key.clone(),
+                                stages,
+                                state_bytes,
+                                canonical,
+                            )
+                            .map_err(registry_error)?;
+                        state = self.lock_state()?;
+                        let registry = content_pipeline_registry(self, &mut state)?;
+                        registry
+                            .reuse_with(&key, canonical)
+                            .unwrap_or_else(|| registry.insert_entry(entry))
+                    }
+                }
             }
         };
         state.content_pipelines.insert(handle, pipeline);

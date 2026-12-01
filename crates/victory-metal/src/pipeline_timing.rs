@@ -14,6 +14,8 @@
 //! emitted once, so a boot log keeps its shape. This is measurement only; it
 //! never changes what the host does with a pipeline.
 
+use std::cell::RefCell;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -54,6 +56,14 @@ pub enum Bucket {
 
 const BUCKETS: usize = 15;
 
+/// Number of buckets in a per-request breakdown (`[u64; BUCKET_COUNT]`).
+pub const BUCKET_COUNT: usize = BUCKETS;
+
+/// Stable bucket name for a breakdown index.
+pub fn bucket_name(index: usize) -> &'static str {
+    NAMES.get(index).copied().unwrap_or("unknown")
+}
+
 const NAMES: [&str; BUCKETS] = [
     "request",
     "read",
@@ -80,6 +90,13 @@ fn index(bucket: Bucket) -> usize {
     bucket as usize
 }
 
+thread_local! {
+    /// Per-request bucket totals while one pipeline request is being served on
+    /// this thread. `None` outside a request, so ordinary scopes only feed the
+    /// process-wide counters.
+    static TRACE: RefCell<Option<[u64; BUCKETS]>> = const { RefCell::new(None) };
+}
+
 /// Adds one observation to `bucket`.
 pub fn record(bucket: Bucket, elapsed: Duration) {
     let index = index(bucket);
@@ -87,6 +104,99 @@ pub fn record(bucket: Bucket, elapsed: Duration) {
     TOTAL_US[index].fetch_add(us, Ordering::Relaxed);
     MAX_US[index].fetch_max(us, Ordering::Relaxed);
     COUNT[index].fetch_add(1, Ordering::Relaxed);
+    TRACE.with(|trace| {
+        if let Some(totals) = trace.borrow_mut().as_mut() {
+            totals[index] = totals[index].saturating_add(us);
+        }
+    });
+}
+
+/// Starts a per-request breakdown on this thread.
+pub struct RequestTrace;
+
+/// Begins collecting bucket totals for one pipeline request.
+pub fn begin_request() -> RequestTrace {
+    TRACE.with(|trace| *trace.borrow_mut() = Some([0; BUCKETS]));
+    RequestTrace
+}
+
+impl RequestTrace {
+    /// Ends the collection and returns the per-bucket totals in microseconds.
+    pub fn finish(self) -> [u64; BUCKETS] {
+        TRACE.with(|trace| trace.borrow_mut().take().unwrap_or([0; BUCKETS]))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SlowestRequest {
+    elapsed_us: u64,
+    sequence: u64,
+    inflight: u64,
+    buckets: [u64; BUCKETS],
+}
+
+static SLOWEST: Mutex<Option<SlowestRequest>> = Mutex::new(None);
+
+/// Records one completed pipeline request for the slowest-bind attribution.
+///
+/// `sequence` is the request's arrival ordinal on this host and `inflight` is
+/// how many other requests were already being served when it entered, so the
+/// line carries the host-side queue position, not only the handler time.
+pub fn note_request(elapsed: Duration, sequence: u64, inflight: u64, buckets: [u64; BUCKETS]) {
+    let elapsed_us: u64 = elapsed.as_micros().try_into().unwrap_or(u64::MAX);
+    let mut guard = SLOWEST.lock().unwrap_or_else(|poison| poison.into_inner());
+    if guard
+        .as_ref()
+        .is_none_or(|slowest| elapsed_us > slowest.elapsed_us)
+    {
+        *guard = Some(SlowestRequest {
+            elapsed_us,
+            sequence,
+            inflight,
+            buckets,
+        });
+    }
+}
+
+/// Attributes the slowest host pipeline request of the boot.
+///
+/// The line names every bucket the requirement asks for and the single largest
+/// waiting term. `pso` is only dominant when it actually is; otherwise the
+/// line says which term beat it and by how many milliseconds.
+pub fn slowest_report() -> Option<String> {
+    let slowest = (*SLOWEST.lock().unwrap_or_else(|poison| poison.into_inner()))?;
+    let ms = |index: usize| slowest.buckets[index] / 1_000;
+    // `request` is the enclosing total and always dominates, so the dominant
+    // *waiting* term excludes it and the nested bookkeeping buckets.
+    let waiting = [
+        Bucket::ShardWait,
+        Bucket::StateLock,
+        Bucket::Translate,
+        Bucket::CompileWait,
+        Bucket::Pso,
+        Bucket::Reply,
+    ];
+    let (dominant, dominant_us) = waiting
+        .iter()
+        .map(|bucket| (bucket_name(index(*bucket)), slowest.buckets[index(*bucket)]))
+        .max_by_key(|(_, us)| *us)
+        .unwrap_or(("none", 0));
+    Some(format!(
+        "pipeline_slowest_bind sequence={} inflight_at_enter={} total_ms={} \
+         request_ms={} shard_wait_ms={} state_lock_ms={} translate_ms={} \
+         compile_wait_ms={} pso_ms={} reply_ms={} dominant={dominant} dominant_ms={}",
+        slowest.sequence,
+        slowest.inflight,
+        slowest.elapsed_us / 1_000,
+        slowest.elapsed_us / 1_000,
+        ms(index(Bucket::ShardWait)),
+        ms(index(Bucket::StateLock)),
+        ms(index(Bucket::Translate)),
+        ms(index(Bucket::CompileWait)),
+        ms(index(Bucket::Pso)),
+        ms(index(Bucket::Reply)),
+        dominant_us / 1_000,
+    ))
 }
 
 /// Times a scope and records it against `bucket` when dropped.
@@ -149,5 +259,23 @@ mod tests {
         assert!(COUNT[slot].load(Ordering::Relaxed) >= 2);
         assert!(report().contains("pipeline_timing"));
         assert!(report().contains("library="));
+    }
+
+    #[test]
+    fn the_slowest_request_names_its_dominant_waiting_bucket() {
+        let trace = begin_request();
+        record(Bucket::ShardWait, Duration::from_millis(900));
+        record(Bucket::Pso, Duration::from_millis(40));
+        record(Bucket::Reply, Duration::from_millis(1));
+        let buckets = trace.finish();
+        note_request(Duration::from_millis(1_000), 7, 3, buckets);
+        let line = slowest_report().expect("one slowest request");
+        assert!(line.contains("inflight_at_enter=3"), "{line}");
+        assert!(line.contains("shard_wait_ms=900"), "{line}");
+        assert!(line.contains("pso_ms=40"), "{line}");
+        assert!(
+            line.contains("dominant=shard_wait"),
+            "the dominant term must be named, not assumed to be pso: {line}"
+        );
     }
 }

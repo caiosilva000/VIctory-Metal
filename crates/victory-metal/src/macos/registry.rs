@@ -77,9 +77,29 @@ pub fn flush_binary_archive() {
     binary_archive::flush();
     // Cycle 48: one summary line for the whole host registration path.
     eprintln!("victory-metal-host: {}", crate::pipeline_timing::report());
+    // Cycle 58: raw versus Metal-visible registration content, with the
+    // archive's own hit/miss accounting on the same line.
+    eprintln!(
+        "victory-metal-host: {} {}",
+        crate::pipeline_census::report(),
+        binary_archive::census_summary(),
+    );
+    // Cycle 58: the slowest host pipeline request, with its queue position and
+    // the bucket it actually waited in.
+    if let Some(line) = crate::pipeline_timing::slowest_report() {
+        eprintln!("victory-metal-host: {line}");
+    }
 }
 
-use std::sync::{Mutex, OnceLock};
+/// Archive state as it would appear in the shutdown census.
+///
+/// Exposed so a test can assert the default boot did not silently start
+/// recording; it never mutates the archive.
+pub fn binary_archive_census() -> String {
+    binary_archive::census_summary()
+}
+
+use std::sync::{Arc, Mutex, OnceLock};
 use std::collections::HashMap;
 use std::mem;
 
@@ -3692,8 +3712,12 @@ pub struct PipelineEntry {
     id: PipelineId,
     key: PipelineKey,
     stage: PipelineStage,
-    object: ObjcObject,
-    depth_only: Option<DepthOnlyPipeline>,
+    /// The Metal-visible (canonical) content identity. Two entries may share
+    /// this object while keeping distinct raw keys, so the guest identity is
+    /// the raw [`PipelineKey`] and the compile identity is this digest.
+    canonical: [u8; 32],
+    object: Arc<ObjcObject>,
+    depth_only: Option<Arc<DepthOnlyPipeline>>,
     state: PipelineState,
     raw_state: Vec<u8>,
     reuse_count: u64,
@@ -3716,6 +3740,12 @@ impl PipelineEntry {
     /// Content key this object was created for.
     pub fn key(&self) -> &PipelineKey {
         &self.key
+    }
+
+    /// Metal-visible (compile) identity shared with an entry registered under a
+    /// different raw key.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        self.canonical
     }
 
     /// Pipeline stage.
@@ -3787,9 +3817,13 @@ pub struct PipelineRegistry {
     queue: ObjcObject,
     pipelines: HashMap<PipelineKey, PipelineEntry>,
     by_id: HashMap<u64, PipelineKey>,
+    /// Canonical digest -> one representative raw key. Every entry under the
+    /// same canonical digest shares the representative's Metal object.
+    canonical_entries: HashMap<[u8; 32], PipelineKey>,
     next_id: u64,
     created: u64,
     reused: u64,
+    canonical_reused: u64,
 }
 
 impl PipelineRegistry {
@@ -3800,9 +3834,11 @@ impl PipelineRegistry {
             queue: retain(transport.queue_raw())?,
             pipelines: HashMap::new(),
             by_id: HashMap::new(),
+            canonical_entries: HashMap::new(),
             next_id: 1,
             created: 0,
             reused: 0,
+            canonical_reused: 0,
         })
     }
 
@@ -3924,18 +3960,114 @@ impl PipelineRegistry {
         if key != PipelineKey::from_stages(stages, stage, state) {
             return Err(RegistryError::KeyMismatch);
         }
-        if let Some(id) = self.reuse(&key) {
+        // An exact raw-key hit already carries its canonical digest, so the
+        // (metallib-hashing) canonical digest is only built on a miss.
+        if let Some(id) = self.reuse_by_key(&key) {
             return Ok(id);
         }
-        let compiled = layout.compile(self.device.as_raw(), key, stages, state)?;
+        let canonical = layout.canonical_digest(stages);
+        if let Some(id) = self.reuse_canonical_staged(&canonical, key.clone(), &layout, state) {
+            return Ok(id);
+        }
+        let compiled = layout.compile(self.device.as_raw(), key, stages, state, canonical)?;
         Ok(self.insert_entry(compiled))
     }
 
-    pub(crate) fn reuse(&mut self, key: &PipelineKey) -> Option<PipelineId> {
+    /// Reuses an exact raw key without recomputing its canonical digest.
+    pub(crate) fn reuse_by_key(&mut self, key: &PipelineKey) -> Option<PipelineId> {
+        let canonical = self.pipelines.get(key)?.canonical;
+        self.reuse_with(key, canonical)
+    }
+
+    /// Reuses the exact raw key, counting the registration in the census.
+    pub(crate) fn reuse_with(
+        &mut self,
+        key: &PipelineKey,
+        canonical: [u8; 32],
+    ) -> Option<PipelineId> {
         let existing = self.pipelines.get_mut(key)?;
         existing.reuse_count += 1;
         self.reused += 1;
-        Some(existing.id)
+        let id = existing.id;
+        let stage = existing.stage;
+        crate::pipeline_census::note(
+            stage.code(),
+            key.digest(),
+            canonical,
+            crate::pipeline_census::Outcome::ReusedByKey,
+            false,
+        );
+        Some(id)
+    }
+
+    /// Reuses an already-compiled object when the *Metal-visible* content
+    /// matches even though the raw key differs. The new raw key still gets its
+    /// own id and entry; only the `MTL*PipelineState` object is shared.
+    pub(crate) fn reuse_canonical_staged(
+        &mut self,
+        canonical: &[u8; 32],
+        key: PipelineKey,
+        layout: &StagedPipelineLayout,
+        state: &[u8],
+    ) -> Option<PipelineId> {
+        self.reuse_canonical_common(
+            canonical,
+            key,
+            layout.stage,
+            layout.parsed.clone(),
+            state,
+            layout.compute_threadgroup,
+        )
+    }
+
+    fn reuse_canonical_common(
+        &mut self,
+        canonical: &[u8; 32],
+        key: PipelineKey,
+        stage: PipelineStage,
+        parsed: PipelineState,
+        state: &[u8],
+        compute_threadgroup: Option<[u32; 3]>,
+    ) -> Option<PipelineId> {
+        let representative = self.canonical_entries.get(canonical)?.clone();
+        let (object, depth_only, raster_sample_count, state_matches) = {
+            let entry = self.pipelines.get(&representative)?;
+            (
+                entry.object.clone(),
+                entry.depth_only.clone(),
+                entry.raster_sample_count,
+                entry.raw_state == state,
+            )
+        };
+        let id = PipelineId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.canonical_reused += 1;
+        let raw_digest = key.digest();
+        self.by_id.insert(id.0, key.clone());
+        self.pipelines.insert(
+            key.clone(),
+            PipelineEntry {
+                id,
+                key,
+                stage,
+                canonical: *canonical,
+                object,
+                depth_only,
+                state: parsed,
+                raw_state: state.to_vec(),
+                reuse_count: 0,
+                compute_threadgroup,
+                raster_sample_count,
+            },
+        );
+        crate::pipeline_census::note(
+            stage.code(),
+            raw_digest,
+            *canonical,
+            crate::pipeline_census::Outcome::CanonicalReuse,
+            stage == PipelineStage::Compute && !state_matches,
+        );
+        Some(id)
     }
 
     fn register(
@@ -3955,10 +4087,19 @@ impl PipelineRegistry {
         if key != expected {
             return Err(RegistryError::KeyMismatch);
         }
-        if let Some(existing) = self.pipelines.get_mut(&key) {
-            existing.reuse_count += 1;
-            self.reused += 1;
-            return Ok(existing.id);
+        if let Some(id) = self.reuse_by_key(&key) {
+            return Ok(id);
+        }
+        let canonical = canonical_single(stage, metallib, entry, &parsed_state);
+        if let Some(id) = self.reuse_canonical_common(
+            &canonical,
+            key.clone(),
+            stage,
+            parsed_state.clone(),
+            state,
+            compute_threadgroup,
+        ) {
+            return Ok(id);
         }
 
         let _pool = AutoreleasePool::new();
@@ -3967,17 +4108,23 @@ impl PipelineRegistry {
         let _compile = admit_compile(stage.as_str())?;
         let (object, depth_only, raster_sample_count) = match stage {
             PipelineStage::Compute => (
-                create_compute_pso(self.device.as_raw(), key.digest(), metallib, entry)?,
+                create_compute_pso(self.device.as_raw(), canonical, metallib, entry)?,
                 None,
                 0,
             ),
             PipelineStage::Graphics => {
-                let built =
-                    create_graphics_pso(self.device.as_raw(), key.digest(), metallib, entry, &parsed_state)?;
+                let built = create_graphics_pso(
+                    self.device.as_raw(),
+                    canonical,
+                    metallib,
+                    entry,
+                    &parsed_state,
+                )?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
-                let built = create_mesh_pso(self.device.as_raw(), key.digest(), metallib, entry, &parsed_state)?;
+                let built =
+                    create_mesh_pso(self.device.as_raw(), canonical, metallib, entry, &parsed_state)?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
         };
@@ -3985,6 +4132,7 @@ impl PipelineRegistry {
         Ok(self.insert_pipeline(
             key,
             stage,
+            canonical,
             object,
             depth_only,
             parsed_state,
@@ -3995,12 +4143,14 @@ impl PipelineRegistry {
     }
 
     /// Records one created object under its content key.
+    #[allow(clippy::too_many_arguments)]
     fn insert_pipeline(
         &mut self,
         key: PipelineKey,
         stage: PipelineStage,
+        canonical: [u8; 32],
         object: ObjcObject,
-        depth_only: Option<DepthOnlyPipeline>,
+        depth_only: Option<Arc<DepthOnlyPipeline>>,
         parsed_state: PipelineState,
         state: &[u8],
         compute_threadgroup: Option<[u32; 3]>,
@@ -4010,7 +4160,8 @@ impl PipelineRegistry {
             id: PipelineId(0),
             key,
             stage,
-            object,
+            canonical,
+            object: Arc::new(object),
             depth_only,
             state: parsed_state,
             raw_state: state.to_vec(),
@@ -4025,8 +4176,21 @@ impl PipelineRegistry {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.created += 1;
         entry.id = id;
+        self.canonical_entries
+            .entry(entry.canonical)
+            .or_insert_with(|| entry.key.clone());
+        let raw_digest = entry.key.digest();
+        let stage = entry.stage;
+        let canonical = entry.canonical;
         self.by_id.insert(id.0, entry.key.clone());
         self.pipelines.insert(entry.key.clone(), entry);
+        crate::pipeline_census::note(
+            stage.code(),
+            raw_digest,
+            canonical,
+            crate::pipeline_census::Outcome::Created,
+            false,
+        );
         id
     }
 
@@ -4043,14 +4207,35 @@ impl PipelineRegistry {
     }
 
     /// Releases the pipeline registered under `id`.
+    ///
+    /// An entry whose object is shared with a canonical duplicate keeps the
+    /// object alive through the other entries; only the last entry under a
+    /// canonical digest removes it from the compile-identity table, so a
+    /// destroyed pipeline never leaks a `MTL*PipelineState`.
     pub fn destroy(&mut self, id: PipelineId) -> Result<(), RegistryError> {
         let key = self
             .by_id
             .remove(&id.0)
             .ok_or(RegistryError::UnknownPipeline(id.0))?;
-        self.pipelines
+        let removed = self
+            .pipelines
             .remove(&key)
             .ok_or(RegistryError::UnknownPipeline(id.0))?;
+        if self.canonical_entries.get(&removed.canonical) == Some(&key) {
+            let replacement = self
+                .pipelines
+                .values()
+                .find(|entry| entry.canonical == removed.canonical)
+                .map(|entry| entry.key.clone());
+            match replacement {
+                Some(next) => {
+                    self.canonical_entries.insert(removed.canonical, next);
+                }
+                None => {
+                    self.canonical_entries.remove(&removed.canonical);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4072,6 +4257,12 @@ impl PipelineRegistry {
     /// Number of registrations that reused an existing object.
     pub fn reuse_count(&self) -> u64 {
         self.reused
+    }
+
+    /// Number of registrations that reused an object by canonical (Metal
+    /// visible) identity while carrying a different raw key.
+    pub fn canonical_reuse_count(&self) -> u64 {
+        self.canonical_reused
     }
 
     /// Encodes one 1D compute dispatch with a pipeline owned by this registry.
@@ -4227,12 +4418,35 @@ impl StagedPipelineLayout {
         Ok(Self { stage, parsed, compute_threadgroup })
     }
 
+    /// Canonical (Metal-visible) compile identity for this validated layout.
+    pub(crate) fn canonical_digest(&self, stages: &[StageLibrary<'_>]) -> [u8; 32] {
+        let functions: Vec<(FunctionRole, [u8; 32], &str)> = stages
+            .iter()
+            .map(|stage| {
+                (
+                    stage.role,
+                    *blake3::hash(stage.metallib).as_bytes(),
+                    stage.entry,
+                )
+            })
+            .collect();
+        canonical_digest(
+            self.stage,
+            functions,
+            matches!(self.stage, PipelineStage::Graphics | PipelineStage::Mesh)
+                .then_some(&self.parsed),
+        )
+    }
+
+    /// Compiles one pipeline. `canonical` is the archive key: it is stable
+    /// across raw keys that share Metal-visible content.
     pub(crate) fn compile(
         self,
         device: objc::Id,
         key: PipelineKey,
         stages: &[StageLibrary<'_>],
         state: &[u8],
+        canonical: [u8; 32],
     ) -> Result<PipelineEntry, RegistryError> {
         let _pool = AutoreleasePool::new();
         // One admission before the first metallib byte is read: the library
@@ -4240,20 +4454,23 @@ impl StagedPipelineLayout {
         let _compile = admit_compile(self.stage.as_str())?;
         let (object, depth_only, raster_sample_count) = match self.stage {
             PipelineStage::Graphics => {
-                let built = create_graphics_pso_stages(device, key.digest(), stages, &self.parsed)?;
+                let built = create_graphics_pso_stages(device, canonical, stages, &self.parsed)?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
             PipelineStage::Mesh => {
-                let built = create_mesh_pso_stages(device, key.digest(), stages, &self.parsed)?;
+                let built = create_mesh_pso_stages(device, canonical, stages, &self.parsed)?;
                 (built.object, built.depth_only, built.raster_sample_count)
             }
-            PipelineStage::Compute => (create_compute_pso_stages(device, key.digest(), stages)?, None, 0),
+            PipelineStage::Compute => {
+                (create_compute_pso_stages(device, canonical, stages)?, None, 0)
+            }
         };
         Ok(PipelineEntry {
             id: PipelineId(0),
             key,
             stage: self.stage,
-            object,
+            canonical,
+            object: Arc::new(object),
             depth_only,
             state: self.parsed,
             raw_state: state.to_vec(),
@@ -4262,6 +4479,92 @@ impl StagedPipelineLayout {
             raster_sample_count,
         })
     }
+}
+
+/// The canonical (compile) identity of a pipeline.
+///
+/// It is built from the stage, the sorted `(function role, function content
+/// digest, entry)` set and the decoded [`PipelineState`] re-encoded through
+/// [`PipelineState::encode`]. Re-encoding normalises the raw state framing: a
+/// `VPS1` blob and a `VPS2` blob that decode to the same state produce the same
+/// canonical bytes. `state` is `None` for compute, whose Metal descriptor never
+/// reads the state blob.
+fn canonical_digest(
+    stage: PipelineStage,
+    mut functions: Vec<(FunctionRole, [u8; 32], &str)>,
+    state: Option<&PipelineState>,
+) -> [u8; 32] {
+    functions.sort_by_key(|(role, _, _)| role.code());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"VPC1");
+    hasher.update(&[stage.code()]);
+    hasher.update(&[u8::try_from(functions.len()).unwrap_or(u8::MAX)]);
+    for (role, digest, entry) in functions {
+        hasher.update(&[role.code()]);
+        hasher.update(&digest);
+        hasher.update(&u32::try_from(entry.len()).unwrap_or(u32::MAX).to_le_bytes());
+        hasher.update(entry.as_bytes());
+    }
+    match state {
+        Some(state) => {
+            let bytes = state.encode(stage);
+            hasher.update(&[1]);
+            hasher.update(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Canonical identity for a one-library registration.
+fn canonical_single(
+    stage: PipelineStage,
+    metallib: &[u8],
+    entry: &str,
+    parsed: &PipelineState,
+) -> [u8; 32] {
+    let digest = *blake3::hash(metallib).as_bytes();
+    let mut functions = vec![(
+        match stage {
+            PipelineStage::Graphics => FunctionRole::Vertex,
+            PipelineStage::Mesh => FunctionRole::Mesh,
+            PipelineStage::Compute => FunctionRole::Kernel,
+        },
+        digest,
+        entry,
+    )];
+    let fragment = parsed
+        .fragment_entry
+        .as_deref()
+        .filter(|entry| !entry.is_empty());
+    match stage {
+        PipelineStage::Graphics => {
+            if let Some(fragment) = fragment {
+                functions.push((FunctionRole::Fragment, digest, fragment));
+            }
+        }
+        PipelineStage::Mesh => {
+            if let Some(object) = parsed
+                .object_entry
+                .as_deref()
+                .filter(|entry| !entry.is_empty())
+            {
+                functions.push((FunctionRole::Object, digest, object));
+            }
+            if let Some(fragment) = fragment {
+                functions.push((FunctionRole::Fragment, digest, fragment));
+            }
+        }
+        PipelineStage::Compute => {}
+    }
+    canonical_digest(
+        stage,
+        functions,
+        matches!(stage, PipelineStage::Graphics | PipelineStage::Mesh).then_some(parsed),
+    )
 }
 
 fn require_entries(state: &PipelineState, stage: PipelineStage) -> Result<(), RegistryError> {
@@ -4398,7 +4701,7 @@ fn build_compute_pso(
 /// the registry assumes.
 struct CreatedPipeline {
     object: ObjcObject,
-    depth_only: Option<DepthOnlyPipeline>,
+    depth_only: Option<Arc<DepthOnlyPipeline>>,
     raster_sample_count: u32,
 }
 
@@ -4414,7 +4717,7 @@ fn depth_only_pipeline(
     state: &PipelineState,
     kind: binary_archive::Kind,
     key: binary_archive::Key,
-) -> Option<DepthOnlyPipeline> {
+) -> Option<Arc<DepthOnlyPipeline>> {
     if state.depth_format.is_none() || state.color_formats.is_empty() {
         return None;
     }
@@ -4431,12 +4734,12 @@ fn depth_only_pipeline(
             objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), 0);
         }
     }
-    Some(DepthOnlyPipeline {
+    Some(Arc::new(DepthOnlyPipeline {
         object: OnceLock::new(),
         descriptor: Mutex::new(Some(descriptor)),
         kind,
         key,
-    })
+    }))
 }
 
 /// Reads `rasterSampleCount` from a live render pipeline descriptor.
@@ -7654,6 +7957,132 @@ fragment float4 fs_main() { return float4(1.0, 0.0, 0.0, 1.0); }
         );
         assert_eq!(registry.created_count(), 2);
         assert_eq!(registry.reuse_count(), 1);
+    }
+
+    /// Cycle 58: two raw keys that decode to the same `PipelineState` must
+    /// compile exactly once, while a different decoded descriptor or entry
+    /// must never share the object.
+    #[test]
+    fn canonical_dedup_compiles_identical_decoded_state_once() {
+        let Some(library) = compile_graphics_library() else {
+            eprintln!("SKIP: Apple Metal toolchain not installed");
+            return;
+        };
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let mut registry = PipelineRegistry::new(&transport).expect("registry");
+        let state = PipelineState {
+            color_formats: vec![TextureFormat::Rgba8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            ..PipelineState::default()
+        }
+        .encode(PipelineStage::Graphics);
+        // The same decoded state in a different raw framing: `VPS2` with an
+        // empty render-state section. Both decode to the same PipelineState,
+        // so the Metal descriptor is byte-for-byte the same.
+        let mut vps2 = state.clone();
+        vps2[..4].copy_from_slice(b"VPS2");
+        vps2.push(0);
+        assert_eq!(
+            PipelineState::decode_for(&state, PipelineStage::Graphics).unwrap(),
+            PipelineState::decode_for(&vps2, PipelineStage::Graphics).unwrap(),
+            "the two raw framings decode to one state"
+        );
+        let key_a =
+            PipelineKey::from_parts(&library, "vs_main", PipelineStage::Graphics, &state);
+        let key_b = PipelineKey::from_parts(&library, "vs_main", PipelineStage::Graphics, &vps2);
+        assert_ne!(key_a.digest(), key_b.digest(), "raw keys differ");
+
+        let created_before = registry.created_count();
+        let first = registry
+            .register_graphics(key_a, &library, "vs_main", &state)
+            .expect("the first registration compiles");
+        let second = registry
+            .register_graphics(key_b, &library, "vs_main", &vps2)
+            .expect("the canonical duplicate reuses the object");
+        assert_eq!(
+            registry.created_count() - created_before,
+            1,
+            "identical Metal-visible content compiles exactly once"
+        );
+        assert_eq!(
+            registry.canonical_reuse_count(),
+            1,
+            "the second registration is a canonical reuse"
+        );
+        assert_ne!(
+            first, second,
+            "the guest keeps a distinct PipelineId per raw key"
+        );
+        assert_eq!(
+            registry.get(first).expect("first").raw(),
+            registry.get(second).expect("second").raw(),
+            "both entries name the same MTLRenderPipelineState object"
+        );
+
+        // A different decoded descriptor is a different compile identity and
+        // must never share the object.
+        let other = PipelineState {
+            color_formats: vec![TextureFormat::Bgra8Unorm],
+            fragment_entry: Some("fs_main".to_string()),
+            ..PipelineState::default()
+        }
+        .encode(PipelineStage::Graphics);
+        let key_other =
+            PipelineKey::from_parts(&library, "vs_main", PipelineStage::Graphics, &other);
+        let third = registry
+            .register_graphics(key_other, &library, "vs_main", &other)
+            .expect("the different descriptor compiles again");
+        assert_eq!(
+            registry.created_count() - created_before,
+            2,
+            "a different descriptor never dedups"
+        );
+        assert_ne!(
+            registry.get(first).expect("first").canonical_digest(),
+            registry.get(third).expect("third").canonical_digest(),
+            "different decoded state is a different canonical key"
+        );
+        assert_ne!(
+            registry.get(first).expect("first").raw(),
+            registry.get(third).expect("third").raw(),
+            "different content does not share a Metal object"
+        );
+    }
+
+    /// Cycle 58: the canonical identity ignores compute state bytes because
+    /// `MTLComputePipelineDescriptor` never reads them.
+    #[test]
+    fn canonical_compute_identity_ignores_state_bytes() {
+        let library = b"same-metallib";
+        let empty =
+            canonical_single(PipelineStage::Compute, library, "main", &PipelineState::default());
+        let mut decorated = PipelineState::default();
+        decorated.color_formats = vec![TextureFormat::Rgba8Unorm];
+        assert_eq!(
+            empty,
+            canonical_single(PipelineStage::Compute, library, "main", &decorated),
+            "compute state bytes do not change the Metal-visible content"
+        );
+        assert_ne!(
+            empty,
+            canonical_single(PipelineStage::Graphics, library, "main", &decorated),
+            "a different stage is a different canonical key"
+        );
+        assert_ne!(
+            empty,
+            canonical_single(PipelineStage::Compute, library, "other", &PipelineState::default()),
+            "a different function entry is a different canonical key"
+        );
+        assert_ne!(
+            empty,
+            canonical_single(
+                PipelineStage::Compute,
+                b"other-metallib",
+                "main",
+                &PipelineState::default()
+            ),
+            "a different function library is a different canonical key"
+        );
     }
     /// ADR-033: one canonical table covers the standard D3D12 / Xbox Series
     /// set, the BC formats and every `*_TYPELESS` family. Every row has a

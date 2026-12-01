@@ -4403,6 +4403,10 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// connection close: the file contents never reach the error path and the
     /// peer may retry the failed ticket or a later one.
     fn register_pipeline(&mut self, payload: &[u8]) -> Vec<u8> {
+        // Cycle 58: collect this request's own bucket totals so the slowest
+        // bind of the boot can be attributed end to end instead of inferred
+        // from the process-wide maxima.
+        let trace = crate::pipeline_timing::begin_request();
         // Cycle 48: one scope for the whole request, so the other buckets are
         // read against a measured total instead of a guess.
         let _whole = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Request);
@@ -4430,7 +4434,9 @@ impl<E: BatchExecutor> IpcHost<E> {
                 }
             }
         };
-        pipeline_concurrency::leave(slot, started.elapsed());
+        let elapsed = started.elapsed();
+        let breakdown = trace.finish();
+        pipeline_concurrency::leave(slot, elapsed, breakdown);
         reply
     }
 
@@ -11669,20 +11675,39 @@ mod pipeline_concurrency {
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     static TOTAL_US: AtomicUsize = AtomicUsize::new(0);
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
-    pub(super) struct Slot;
-
-    pub(super) fn enter() -> Slot {
-        let now = INFLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
-        PEAK.fetch_max(now, Ordering::Relaxed);
-        Slot
+    pub(super) struct Slot {
+        /// Arrival ordinal of this request on the host.
+        sequence: u64,
+        /// Requests already in flight when this one entered.
+        inflight_at_enter: u64,
     }
 
-    pub(super) fn leave(slot: Slot, elapsed: Duration) {
-        drop(slot);
+    pub(super) fn enter() -> Slot {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) as u64 + 1;
+        let now = INFLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(now, Ordering::Relaxed);
+        Slot {
+            sequence,
+            inflight_at_enter: now.saturating_sub(1) as u64,
+        }
+    }
+
+    pub(super) fn leave(
+        slot: Slot,
+        elapsed: Duration,
+        breakdown: [u64; crate::pipeline_timing::BUCKET_COUNT],
+    ) {
         INFLIGHT.fetch_sub(1, Ordering::Relaxed);
         let us: usize = elapsed.as_micros().try_into().unwrap_or(usize::MAX);
         TOTAL_US.fetch_add(us, Ordering::Relaxed);
+        crate::pipeline_timing::note_request(
+            elapsed,
+            slot.sequence,
+            slot.inflight_at_enter,
+            breakdown,
+        );
         let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         let peak = PEAK.load(Ordering::Relaxed);
         if us >= 200_000 || count % 512 == 0 {

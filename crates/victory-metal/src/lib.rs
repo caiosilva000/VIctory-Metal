@@ -27,6 +27,7 @@ pub mod fence_page;
 mod frame_e2e;
 pub mod guest_ipc;
 pub mod input_semantics;
+pub mod pipeline_census;
 pub mod pipeline_timing;
 #[cfg(target_os = "macos")]
 pub mod ipc_host;

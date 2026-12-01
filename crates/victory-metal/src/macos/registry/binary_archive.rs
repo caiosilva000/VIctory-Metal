@@ -711,11 +711,24 @@ struct BinaryArchive {
     loaded: Option<ObjcObject>,
     index: HashSet<Key>,
     recorder: Option<Recorder>,
+    /// Recording threshold in milliseconds (`u64::MAX` when recording is off).
+    threshold_ms: u64,
     hits: [AtomicUsize; 3],
     misses: [AtomicUsize; 3],
     bypassed: AtomicUsize,
 }
 
+/// Whether the recorder is enabled. Recording stays opt-in.
+///
+/// Cycle 58 re-examined the default boot (`#190`): `binary_archive_loaded=false
+/// record=false indexed=0`. The cause is this switch, not a missing feature:
+/// there is no archive index at the default path and `record` defaults false.
+/// It stays off by default for the two measured reasons recorded in
+/// ADR-186/ADR-196: a loaded archive crashed the host during serialization
+/// (Boot #120, exit 139), and consecutive indexed warm runs did not establish
+/// an archive speedup. When the switch *is* set, only the bounded heavy class
+/// is recorded — creations at or above `slow_compile_threshold()` (default
+/// 15 ms), deduplicated by canonical key, capped at 1,024 entries and 32 MiB.
 fn record_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| value == "1")
 }
@@ -775,6 +788,11 @@ impl BinaryArchive {
             env_flag("MTL_SHADER_CACHE_DISABLE"),
             env_flag("MTL_DISABLE_PSO_CACHE"),
         );
+        let threshold_ms = if record {
+            u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        };
         Some(Self {
             device: ObjcObject::from_retained(unsafe {
                 objc::msg_send_id_0(device, objc::sel(c"retain"))
@@ -782,6 +800,7 @@ impl BinaryArchive {
             loaded,
             index,
             recorder,
+            threshold_ms,
             hits: Default::default(),
             misses: Default::default(),
             bypassed: Default::default(),
@@ -869,6 +888,44 @@ impl BinaryArchive {
             self.bypassed.load(Ordering::Relaxed),
         );
         report_compile();
+    }
+
+    /// One-line archive census appended to the `pipeline_census` line.
+    fn census_fragment(&self) -> String {
+        let hits = self.hits.iter().map(|n| n.load(Ordering::Relaxed)).sum::<usize>();
+        let misses = self
+            .misses
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .sum::<usize>();
+        let threshold = if self.recorder.is_some() {
+            self.threshold_ms.to_string()
+        } else {
+            "off".to_string()
+        };
+        format!(
+            "archive_loaded={} archive_record={} archive_indexed={} archive_hits={} \
+             archive_misses={} archive_bypassed={} archive_threshold_ms={threshold}",
+            self.loaded.is_some(),
+            self.recorder.is_some(),
+            self.index.len(),
+            hits,
+            misses,
+            self.bypassed.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Archive state as it appears in the shutdown census.
+///
+/// An uninitialised archive reports `false`/`0` rather than pretending a
+/// default boot recorded anything.
+pub(super) fn census_summary() -> String {
+    match ARCHIVE.get() {
+        Some(Some(archive)) => archive.census_fragment(),
+        _ => "archive_loaded=false archive_record=false archive_indexed=0 archive_hits=0 \
+              archive_misses=0 archive_bypassed=0 archive_threshold_ms=off"
+            .to_string(),
     }
 }
 
