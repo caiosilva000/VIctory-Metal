@@ -109,6 +109,22 @@ pub const SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX: usize = 1;
 /// Size of one encoded GPU device address (`MTLGPUAddress`).
 pub const DEVICE_ADDRESS_BYTES: usize = 8;
 
+/// Smallest alignment the console guarantees for a descriptor's device address.
+///
+/// A D3D12 CBV/SRV/UAV names a GPU virtual address the guest computed from a
+/// buffer base plus the view's byte offset. That offset is aligned to the
+/// view's *component* size, and typed formats include 1-byte and 2-byte
+/// components (`R8_UINT`, `R16_UINT`): a legal console descriptor address is
+/// therefore a byte address, not an 8-byte or 4-byte one.
+///
+/// The *argument-buffer entry* that stores the value is still 24 bytes with its
+/// address in the first 8 bytes ([`DEVICE_ADDRESS_BYTES`]), so the entry slot
+/// itself must be 8-byte aligned (see [`DescriptorTableBinding::extent`]). The
+/// stored value only has to satisfy the pointee type the converted shader
+/// declares, which the converter emitted from the same D3D12 format. The host
+/// must never round such a value, because rounding reads a neighbouring range.
+pub const DESCRIPTOR_ADDRESS_ALIGN_BYTES: u64 = 1;
+
 /// Stride of one texture descriptor in a converted descriptor table.
 ///
 /// Observed AIR: `_Desc { texture*, texture*, i64 }`; the sampler reads element
@@ -1481,6 +1497,32 @@ impl DescriptorTableBinding {
     }
 }
 
+/// Bounded stderr evidence for the descriptor address rule.
+///
+/// One line per occurrence for the first eight *not 8-byte-aligned* values, so
+/// a boot names the exact console address, its table kind, its converted entry
+/// index, its residue and its declared byte length without ever reproducing
+/// descriptor contents. The value is the guest's `buffer base + view byte
+/// offset`: residues `1..=7` are legal byte addresses (typed 1- and 2-byte
+/// component views), and only `0` is the refused null address.
+fn note_descriptor_address(
+    kind: DescriptorTableKind,
+    entry: u32,
+    address: u64,
+    length: u32,
+    outcome: &'static str,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: descriptor address entry={entry} kind={} address=0x{address:x} residue={} length={length} outcome={outcome}",
+            kind.name(),
+            address % DEVICE_ADDRESS_BYTES as u64,
+        );
+    }
+}
+
 /// CPU builder for the descriptor-array memory a converted table points at.
 ///
 /// Encodes the three descriptor shapes observed in converted AIR. The caller
@@ -1523,11 +1565,24 @@ impl DescriptorTableBuilder {
     /// The converted AIR names this type `%struct__desc = { i8*, texture*, i64 }`
     /// and indexes entry `i` at byte offset `i * 24`; the address goes in the
     /// first pointer slot and both other fields are zero.
+    ///
+    /// `address` is the console's own `base + view byte offset` and must be
+    /// nonzero; see [`DESCRIPTOR_ADDRESS_ALIGN_BYTES`] for why it is a byte
+    /// address and never rounded.
     pub fn push_address(&mut self, address: u64) -> Result<(), MetalError> {
         self.push_buffer_range(address, 0)
     }
 
     /// Writes an untyped buffer descriptor with its valid byte length in metadata.
+    ///
+    /// The value is the guest's resolved GPU virtual address (`buffer base +
+    /// view byte offset`) and is stored byte-exactly. Its provenance is the
+    /// caller's: the address is a registered `MTLBuffer`'s base plus an offset
+    /// whose range was already validated against that buffer's length, so any
+    /// nonzero value inside the buffer is an address the guest could legally
+    /// name. No alignment is required of the value beyond what the shader's
+    /// own load width needs, which the converter's declared pointee type
+    /// already states. Rounding or refusing it here binds the wrong bytes.
     pub(crate) fn push_buffer_range(
         &mut self,
         address: u64,
@@ -1538,10 +1593,20 @@ impl DescriptorTableBuilder {
                 "descriptor table kind does not hold device addresses",
             ));
         }
-        if address == 0 || !address.is_multiple_of(DEVICE_ADDRESS_BYTES as u64) {
+        if address == 0 {
+            note_descriptor_address(self.kind, self.count, address, length, "refused-zero");
             return Err(MetalError::InvalidArg(
-                "descriptor address must be nonzero and 8-byte aligned",
+                "descriptor address must be nonzero",
             ));
+        }
+        if !address.is_multiple_of(DEVICE_ADDRESS_BYTES as u64) {
+            note_descriptor_address(
+                self.kind,
+                self.count,
+                address,
+                length,
+                "accepted-byte-address",
+            );
         }
         self.bytes.extend_from_slice(&address.to_le_bytes());
         self.bytes.extend_from_slice(&0u64.to_le_bytes());
@@ -2403,7 +2468,8 @@ mod tests {
         DescriptorTableBuilder, DescriptorTableKind, EncoderKind, MAX_ARGUMENT_BUFFER_BYTES,
         MAX_ROOT_CONSTANT_BYTES, ReflectedStage, ReflectionLayoutError, ResourceUsage,
         RootParameterKind, RootParameterSpec, RootSignatureLayout, SAMPLER_DESCRIPTOR_BYTES,
-        TEXTURE_DESCRIPTOR_BYTES, TOP_LEVEL_ARGUMENT_BUFFER_INDEX,
+        TEXTURE_DESCRIPTOR_BYTES, TOP_LEVEL_ARGUMENT_BUFFER_INDEX, DESCRIPTOR_ADDRESS_ALIGN_BYTES,
+        DEVICE_ADDRESS_BYTES,
     };
     use crate::macos::device::DirectMetalTransport;
     use crate::macos::objc;
@@ -3189,6 +3255,108 @@ mod tests {
             DescriptorTableBuilder::new(DescriptorTableKind::Sampler).binding(0x1000),
             Err(MetalError::InvalidArg(_))
         ));
+    }
+
+    /// The console's descriptor value is `buffer base + view byte offset`, and
+    /// typed views include 1- and 2-byte components, so every non-zero byte
+    /// address is legal and must be stored byte-exactly. Zero keeps its own
+    /// named refusal, and the table's own array address stays 8-byte aligned.
+    #[test]
+    fn descriptor_address_accepts_a_legal_byte_view_offset() {
+        // The rule is pinned by its constant: a legal console descriptor
+        // address is a byte address (1- and 2-byte typed components), never an
+        // 8-byte one.
+        assert_eq!(DESCRIPTOR_ADDRESS_ALIGN_BYTES, 1);
+        // An `MTLBuffer`'s `gpuAddress` is page aligned, so the resolved
+        // address's residue is exactly the guest's view-offset residue.
+        let base: u64 = 0x1_0000;
+        let length: u32 = 0x40;
+        // `(base, offset) -> address` is exact addition: no stride is applied
+        // to a view address and nothing is rounded. The root-view form asserts
+        // it for its own 4-byte offsets; the descriptor-table path performs the
+        // same addition in `device.rs` and validates the range, not the
+        // alignment.
+        for offset in [0u64, 4, 8, 12] {
+            let resolved = BufferBinding {
+                buffer: VmBufferId(7),
+                generation: 1,
+                address: base,
+                offset,
+                length: u64::from(length),
+                registered_length: 0x1_0000,
+            }
+            .resolved_address()
+            .expect("a 4-byte view offset resolves");
+            assert_eq!(resolved, base + offset, "offset {offset} is not rounded");
+        }
+
+        // Residues a D3D12 typed view can produce: 4 (32-bit components),
+        // 2 (16-bit), 1 (8-bit).
+        for offset in [4u64, 2, 1] {
+            let resolved = base + offset;
+
+            // Every address-table shape accepts it and stores the value.
+            for kind in [
+                DescriptorTableKind::ConstantBufferView,
+                DescriptorTableKind::ShaderResourceView,
+                DescriptorTableKind::UnorderedAccessView,
+                DescriptorTableKind::Unspecified,
+            ] {
+                let mut table = DescriptorTableBuilder::new(kind);
+                table
+                    .push_buffer_range(resolved, length)
+                    .expect("a legal console byte address is accepted");
+                assert_eq!(table.count(), 1, "{kind:?} counts the entry");
+                assert_eq!(
+                    &table.bytes()[0..8],
+                    &resolved.to_le_bytes(),
+                    "{kind:?} stores the exact address for offset {offset}"
+                );
+                assert_eq!(&table.bytes()[8..16], &0u64.to_le_bytes(), "{kind:?}");
+                assert_eq!(
+                    &table.bytes()[16..24],
+                    &u64::from(length).to_le_bytes(),
+                    "{kind:?} keeps the declared byte length"
+                );
+            }
+        }
+
+        // Negative control: the null address keeps its own word.
+        let mut zero = DescriptorTableBuilder::new(DescriptorTableKind::ShaderResourceView);
+        let error = zero
+            .push_address(0)
+            .expect_err("a zero descriptor address is still refused");
+        assert!(
+            error.to_string().contains("descriptor address must be nonzero"),
+            "zero is named as the null address: {error}"
+        );
+        assert_eq!(zero.count(), 0, "a refused entry writes nothing");
+
+        // The table's *own* address (the argument-buffer slot that holds the
+        // array) is still 8-byte aligned: the relaxed rule is the stored value.
+        let encoded = {
+            let mut table = DescriptorTableBuilder::new(DescriptorTableKind::ShaderResourceView);
+            table
+                .push_buffer_range(base + 1, length)
+                .expect("the entry");
+            table.binding(base + 1).expect("binding")
+        };
+        assert!(
+            matches!(encoded.extent(), Err(MetalError::InvalidArg(_))),
+            "a table bound at an unaligned array address is still refused"
+        );
+        let encoded = {
+            let mut table = DescriptorTableBuilder::new(DescriptorTableKind::ShaderResourceView);
+            table
+                .push_buffer_range(base + 1, length)
+                .expect("the entry");
+            table.binding(base).expect("binding")
+        };
+        assert_eq!(
+            encoded.extent().expect("an 8-byte-aligned array address"),
+            24,
+            "one 24-byte descriptor"
+        );
     }
 
     /// `gpuResourceID` is an opaque 64-bit id, not a device address: its low
