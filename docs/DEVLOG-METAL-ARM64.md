@@ -5575,3 +5575,74 @@ The top remaining refusal is rect-list topology without a bound position stream
 (85 invalid-argument, 52 unknown-handle and 8 missing-pipeline refusals per
 boot), followed by copy and dispatch families. Positionless rect-list expansion
 through vertex-shader output remains unimplemented.
+
+## Cycle 53: Vertexless rect lists, and what the composition census really said
+
+**ADR-208.** The present-composition census is read only when the bounded draw
+tracer is armed. `present.rs` asks the tracer for the final pass target, and
+with `VICTORY_METAL_DRAW_TRACE` unset that answer is `None` — so
+`composition_source=never-sampled`, `surface_targeted_by_pass=0` and
+`identity_path=never-sampled` describe an unarmed channel, not an empty one.
+Cycle 52's verdict ("the pass target is never bridged to the presented surface")
+was read from that counter. The always-available frame audit answers the same
+question with identity: at frame 2,100 it prints a pass target of `rt=1`
+aliasing registered surface `0x127330000`, the composite's three-vertex draw
+sampling `rt=2`, and a present naming that same texture. The bridge was never
+broken; the two unmeasured channels were.
+
+**ADR-209.** A `RectList` draw that binds no position stream is the console
+fullscreen shape: three vertices per rectangle and a vertex function that
+derives its position from `[[vertex_id]]`. The host refused it and dropped the
+whole submission — 70 of 97 invalid-argument refusals, all in the scene window
+of a boot. It is now encoded: per rectangle the shader must see ids `4r+0`,
+`4r+1`, `4r+2` and the synthesized `4r+3` (`p3 = p1 + p2 - p0`), and the two
+triangles `(0,1,2)` and `(1,3,2)` are one index sequence
+`4r+0,4r+1,4r+2,4r+1,4r+3,4r+2`. Metal's `[[vertex_id]]` for an indexed draw is
+the fetched index value, so that buffer gives the shader exactly the ids the
+guest rect list would have; `start_vertex` offsets every id, `u16` is used until
+an id passes 65,535, and a list past the rect bound is split into several
+encoded draws instead of refused. GPU readback proves the exact pixels: one
+rectangle covers its 512 pixels only when the synthesized corner exists, and a
+second rectangle proves ids `4..7`. A rect list with a *position stream* keeps
+its older expansion and its `p3 = p0 + p2 - p1` corner convention.
+
+**ADR-210.** A GPU-driven rect list stays a named, counted refusal until a
+compute pre-pass can rewrite the GPU-resident argument record: the expansion
+needs `indexCount = 2 * vertexCount` and the count must not be read back on the
+CPU, and the rewrite cannot be interleaved inside an open render pass. The two
+identical-binary boots that took the direct path reached 6,794 and 6,801
+presents with zero refusals; the boot that took the indirect path stopped at
+2,422 with 89 indirect rect-list refusals. That one class is the next gate.
+
+**ADR-211.** Buffer ranges are resolved per consumer, not under one global
+four-byte rule. An index range aligns to its element width, a descriptor or root
+view is a byte address, and a vertex, indirect or blit range keeps the four-byte
+rule it needs. Every miss lands in a bounded `(site, why, allocation,
+generation)` census with its exact range, submission sequence and command or
+probe opcode, printed once with its total and published as
+`buffer_range_miss_census`; the old single 24-line budget hid one whole family
+behind another. A buffer-to-texture copy with an unaligned source row is
+re-aligned through a host-owned shared staging buffer — host memory only, never
+a GPU readback — and the guest no longer rejects those legal offsets. An
+unaligned `Uint16` index range at byte six paints 4,096 of 4,096 pixels, a copy
+at offset 1,026 lands the exact texels, and a copy that really names a missing
+allocation still answers `UnknownHandle` naming
+`site=copy-buffer-to-texture why=not-in-session-snapshot`.
+
+The two final identical-binary boots (SHA-256 recorded before and after: guest
+`5b4190bf`, host `dc7de777`, converter `d6984b75`) present 6,794 and 6,801
+frames in 240 s with zero refused submissions, no watchdog fault, no host exit
+and no D3DMetal image. Frames 2,400 through 6,000 carry the same drawn surface:
+326 distinct RGBA values, 32 luma buckets, mode `(32,32,44,255)`, 49,100 pixels
+outside the mode inside bounds `2461,2044–3839,2104`, min `(0,0,0,255)` max
+`(249,249,249,255)`, no fallback clear. That is a real user-interface region on
+the presented surface — the first time this path has shown drawn pixels after
+frame 2,400 — but it is one static screen: the surface is identical at every
+sampled frame, so the title's own load makes no further progress inside the
+240 s cap and no world geometry is claimed.
+
+The remaining refusals are, in order of size: indirect rect lists (89 in the
+one boot that took that path), then any fall-out from that path. Compute
+dispatches are the other standing gap: the guest reports 208,410 attempted and
+135,711 refused dispatches over a boot, and 1,856 graphics pipelines refused at
+translation with `stage-in-component-mismatch`.
