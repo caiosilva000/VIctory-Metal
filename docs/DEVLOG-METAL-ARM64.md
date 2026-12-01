@@ -6128,3 +6128,114 @@ gate at four sessions, and test request concurrency independently at that cap.
 The frame audit stays off for acceptance boots; the acceptance target is zero
 watchdog firings and zero measured first binds >= 300 ms, which no Cycle 58 boot
 met.
+
+---
+
+## Cycle 59 — the cold-boot stall is allocator traffic, and the prewarm queue was refusing every heavy pipeline
+
+**Verdict.** A cold boot no longer takes the `+0x23cf683` watchdog in two
+consecutive identical-binary boots (`0/2` on boots #203/#204; `3/4` over all
+four boots of the final binary, with #202 still dying). It now presents
+6,632-6,732 frames in a 240 s window against 2,287-2,362 for every earlier
+boot, and first binds ≥1 s fell from 11 to 0-1. The frame after the transition
+is still a **loading screen**, not the world: the surface probe at frames 180
+and 600 returns identical statistics (same 3,383 or 8,172 distinct colours, the
+same progress-bar bounds), so nothing is claimed about 3D rendering.
+
+**The host was never the stall, and the timer said so wrongly.** The
+`translate` bucket held its scope to the end of the pipeline-creation handler,
+so it also counted the ABI build, the shard wait, the state lock, the library,
+the function and PSO creation: a boot reported 33.8 s of `translate` while the
+per-stage translations inside it took 5.2 s. The scope now closes at the join,
+and registration has its own appended `register` bucket. On the last cold boot
+the host translates 3.3 s over 13,774 requests, maximum 6 ms.
+
+**Measured attribution of a heavy translation** (committed harness
+`crates/victory-shader/tests/c59_translate_profile.rs`, 120 containers of
+56-78 KB, `--profile diag`):
+
+| stage | native aarch64 | share | x86_64 (Rosetta) |
+|---|---:|---:|---:|
+| total p50 | 166 ms | — | 256 ms (1.55x) |
+| `structure::structure` | 151 ms | 78% | 227 ms |
+| emission (lower + bitcode + assemble) | 34 ms | 17% | 54 ms |
+| `ir::build` | 6.7 ms | 3% | 11 ms |
+
+Two things followed. First, Rosetta costs 1.55x, not the 6-10x a host-side
+translation offload would need to pay for itself, so the offload stays out.
+Second, a 56-79 KB compute container costs 2.2-2.7 s inside the guest against
+0.15-0.22 s for the same work in a native process, and the difference is
+**allocator traffic**: one translation makes 3.8 million allocations (285 MB)
+where the sixteen worst containers were measured. Six concurrent processes
+inflate p50 by 1.25x, so contention is not it; Wine's heap under Rosetta is.
+
+**The prewarm queue was refusing the heavy class.** A cold boot created 690
+heavy pipelines and the bounded queue refused **689** of them
+(`queued=false backlog=8192`, `prewarm_overflow` ≈ 45,000-50,000, while the
+allowance gate paused 22 times for 438 ms). Every heavy container was therefore
+translated on the title's own thread, one after another: 26 translations ≥500 ms
+forming a serial chain of 24.77 s union and 37.9 s of walls, at peak
+concurrency one. The queue is now two bounded FIFO classes: a heavy job at the
+bound displaces the oldest light job (never another heavy one), light-only
+overflow is unchanged, and the displacement is counted as `prewarm_evicted`.
+The next boots report `heavy_queue_refused=0`.
+
+**What changed** (four commits on `integrate/metal-arm64`):
+`structure`'s `and`/`or`/`not` use their own tables with `and_above`/`or_above`
+leaf substitution, `paths` is seeded from the forward sweep so a later round
+only adds back-edge contributions, and a disjointness guard skips the walk;
+`lower` gains a `def_site` index, Fx hashing, a shared lazily copied value map
+and a bit-set register key; `Source::each_leaf`/`find_leaf`/`any_leaf` replace
+the `Vec`-per-node walks that held 91% of a translation's allocations, and
+`Bools` reserves its tables. Output is byte-identical: corpus digest
+`0xcb8b836f755fb1e0` over 631 containers and `0xb43729f5901a671a` over 629 with
+the guest's options, before and after, same refusals at the same offsets; and
+`0xf5ab73ea0e5b2d1b` over all 8,386 translatable corpus containers.
+
+**Throughput.** Allocations per heavy translation 2,154,839 → 361,899 (5.95x);
+isolation 1.5x (total) to 3.6x (`structure`) to 4.9x (the largest container's
+emission). In the guest, over the 382 containers translated in both the base
+boot and the final cold boot: mean 48.4 → 18.7 ms (2.58x), and the 14 containers
+that had taken ≥500 ms 16,064 → 4,891 ms (3.28x), median 994 → 318 ms (3.13x),
+worst 3,414 → 696 ms (4.9x).
+
+**Boots.** 240 s each, identical binary in each pair
+(`victory.exe` `10b60ae8`, host `89c2120b`, converter `6f4cb8e5`), cold boots
+on a fresh `VICTORY_SHADER_CACHE_DIR`:
+
+| boot | cache | presents | watchdog | slow binds | ≥1 s binds | worst bind | heavy refused |
+|---|---|---:|---|---:|---:|---:|---:|
+| #197a base | cold | 2,287 | yes | 222 | 11 | 4,838 ms | 689 |
+| #198 wave 1 | cold | 2,362 | yes | 141 | 17 | 2,139 ms | 0 |
+| #199 wave 1 | warm | 2,294 | yes | 167 | 1 | 2,164 ms | 0 |
+| #201 final | cold | 6,698 | no | 1 | 1 | 1,530 ms | 0 |
+| #202 final | warm | 2,466 | yes | 211 | 0 | 597 ms | 0 |
+| #203 final | cold | 6,732 | no | 0 | 0 | — | 0 |
+| #204 final | warm | 6,632 | no | 0 | 0 | — | 0 |
+
+0 host refusals and 0 D3DMetal fallbacks in every boot; host p50/p95/p99
+0.008/3.0-4.7/4.9-5.2 ms. #203/#204 are the required consecutive
+identical-binary pair and are `0/2`; #201/#202 are the first pair of the same
+binary and are `1/2`, which is reported rather than dropped.
+
+**Instrumentation caveat.** `user_ms`/`kernel_ms` on the `shader translated`
+line are unusable here: rows report 19,710 ms of thread CPU for a 4,662 ms wall
+in a single-threaded call, so `GetThreadTimes` under Wine on Rosetta is not
+per-thread CPU. Wall time, the isolated harness and the digest are the evidence.
+
+**Regression.** `c59-regression.sh`: **257 steps, 0 failures, 0 PARTIAL**,
+including `aaa-preboot-gate.sh --runs 2` and `git diff --check`. One failure in
+the first sweep was a genuine consequence of this cycle's disk cleanup:
+`c42_converter_class` reads `~/Library/Caches/victory-macos/cache/shaders` as a
+fixture, and the 3.9 GB of an older cache layout that Cycle 59 pruned was that
+fixture. The test's own documentation says the cache is not required, so the
+persisted-cache half now states `status=skip (no VSH1 module in <dir>)` instead
+of failing, and the synthetic control still runs everywhere.
+
+**Next.** The remaining isolated cost is BDD apply in `structure` (2.7 M `and`
+and 2.8 M `mk` calls per heavy translation at only 35 k allocations), which
+wants the representation change rather than another constant factor: keep reach
+conditions as a conjunction chain until a guard needs the diagram. In the
+guest, the cold boot now spends its whole window presenting a static loading
+screen, so the next question is what the title waits on after the pipelines are
+made — a streamer or fence wait, not translation.
