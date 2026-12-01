@@ -273,6 +273,267 @@ pub(crate) fn encode_dispatch_mesh(
     Ok(())
 }
 
+/// Bytes of one rewritten `MTLDrawIndexedPrimitivesIndirectArguments` record.
+///
+/// The pre-pass turns one 16-byte `MTLDrawPrimitivesIndirectArguments` into one
+/// 20-byte indexed record, so this is Metal's indexed stride unchanged.
+pub(crate) const RECT_LIST_ARGUMENT_STRIDE: u64 = DRAW_INDEXED_ARGUMENT_STRIDE;
+
+/// Widest rectangle list the pre-pass rewrites in one draw.
+///
+/// The synthesized id buffer is universal (its ids do not depend on the guest's
+/// `vertexStart`, which the rewritten record carries as `baseVertex`), so one
+/// device-cached buffer serves every indirect rect list. Its capacity bounds
+/// the records the pre-pass accepts; a wider record is refused by name on the
+/// GPU instead of reading past the buffer.
+pub(crate) const MAX_INDIRECT_RECTS: u32 = 16_384;
+
+/// Triangle indices that buffer holds (`6` per rectangle).
+pub(crate) const RECT_LIST_INDEX_CAPACITY: usize = MAX_INDIRECT_RECTS as usize * 6;
+
+/// Bytes of the synthesized rect-list index buffer.
+pub(crate) const RECT_LIST_INDEX_BYTES: usize = RECT_LIST_INDEX_CAPACITY * 4;
+
+/// Entry point of the ADR-210 argument rewrite kernel.
+pub(crate) const RECT_LIST_REWRITE_ENTRY: &str = "c54_rectlist_rewrite";
+
+/// MSL source of the indirect rect-list argument rewrite.
+///
+/// The kernel is the only reader of the guest's GPU-resident argument record:
+/// it copies the instance count and base instance through unchanged, turns
+/// `vertexCount` into `indexCount = 2 * vertexCount` (six indices per three
+/// guest vertices), and carries `vertexStart` into `baseVertex` so the
+/// synthesized ids (`4r+0..4r+3`) are never renumbered.
+pub(crate) const RECT_LIST_REWRITE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// One thread rewrites one MTLDrawPrimitivesIndirectArguments record:
+//   in  = { vertexCount, instanceCount, vertexStart, baseInstance }
+// into one MTLDrawIndexedPrimitivesIndirectArguments record:
+//   out = { indexCount, instanceCount, indexStart, baseVertex, baseInstance }
+// and publishes one status word so the host can count a refusal it could not
+// see on the CPU.
+kernel void c54_rectlist_rewrite(
+    device const uint *in_args [[buffer(0)]],
+    device uint *out_args [[buffer(1)]],
+    device uint *status [[buffer(2)]],
+    constant uint &rect_capacity [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint vertex_count = in_args[gid * 4u + 0u];
+    const uint instance_count = in_args[gid * 4u + 1u];
+    const uint vertex_start = in_args[gid * 4u + 2u];
+    const uint base_instance = in_args[gid * 4u + 3u];
+
+    uint index_count = 0u;
+    uint code = 0u;
+    if (vertex_count < 3u || (vertex_count % 3u) != 0u) {
+        code = 1u;
+    } else if ((vertex_start % 3u) != 0u) {
+        code = 3u;
+    } else {
+        const uint rects = vertex_count / 3u;
+        if (rects > rect_capacity) {
+            code = 2u;
+        } else {
+            const ulong last_id =
+                (ulong)vertex_start + (ulong)rects * 4ul - 1ul;
+            if (last_id > 0x7FFFFFFFul) {
+                code = 4u;
+            } else {
+                index_count = rects * 6u;
+            }
+        }
+    }
+
+    device uint *out = out_args + gid * 5u;
+    out[0] = index_count;
+    out[1] = instance_count;
+    out[2] = 0u;
+    out[3] = vertex_start;
+    out[4] = base_instance;
+    status[gid] = code;
+}
+"#;
+
+/// Named reasons the pre-pass itself can refuse one record.
+///
+/// The guest's argument values live only on the GPU, so these are decided by
+/// the kernel and published as one status word per record. The host counts them
+/// after the command buffer completes; a refused record writes
+/// `indexCount = 0`, so nothing is drawn for it and nothing is dropped in
+/// silence.
+pub const RECT_LIST_REWRITE_REFUSALS: [&str; 4] = [
+    "indirect rect-list vertex count is not a multiple of three",
+    "indirect rect-list rectangle count exceeds the pre-pass index capacity",
+    "indirect rect-list start vertex is not on a rectangle boundary",
+    "indirect rect-list id range exceeds the signed base-vertex range",
+];
+
+/// `MTLResourceUsageRead`.
+const MTL_RESOURCE_USAGE_READ: usize = 1;
+/// `MTLResourceUsageWrite`.
+const MTL_RESOURCE_USAGE_WRITE: usize = 2;
+/// Threads per threadgroup the rewrite kernel asks for.
+const REWRITE_THREADS_PER_GROUP: usize = 32;
+
+/// The synthesized index ids one rect list feeds its vertex shader.
+///
+/// For rectangle `r` the ids are `4r+0, 4r+1, 4r+2, 4r+1, 4r+3, 4r+2` — the
+/// same sequence the direct vertexless path encodes (ADR-065): triangles
+/// `(0,1,2)` and `(1,3,2)` with the synthesized fourth corner `p3 = p1 + p2 -
+/// p0`. The ids start at zero, so one buffer serves every draw: the guest's
+/// `vertexStart` reaches the shader as the record's `baseVertex`.
+pub(crate) fn rect_list_index_ids() -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(RECT_LIST_INDEX_BYTES);
+    for rect in 0..MAX_INDIRECT_RECTS as usize {
+        let base = rect * 4;
+        for offset in [0usize, 1, 2, 1, 3, 2] {
+            bytes.extend_from_slice(&((base + offset) as u32).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Process-wide counters of the GPU-driven rect-list path (ADR-210).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RectListIndirectStats {
+    /// Draws whose records a pre-pass rewrote and that encoded an indexed draw.
+    pub rewritten_draws: u64,
+    /// Input records those pre-passes rewrote.
+    pub rewritten_records: u64,
+    /// Records the GPU refused, per [`RECT_LIST_REWRITE_REFUSALS`] index.
+    pub refusals: [u64; 4],
+}
+
+static REWRITTEN_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REWRITTEN_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REWRITE_REFUSALS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Reads the indirect rect-list counters without clearing them.
+pub fn rect_list_indirect_stats() -> RectListIndirectStats {
+    let mut refusals = [0u64; 4];
+    for (slot, counter) in refusals.iter_mut().zip(REWRITE_REFUSALS.iter()) {
+        *slot = counter.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    RectListIndirectStats {
+        rewritten_draws: REWRITTEN_DRAWS.load(std::sync::atomic::Ordering::Relaxed),
+        rewritten_records: REWRITTEN_RECORDS.load(std::sync::atomic::Ordering::Relaxed),
+        refusals,
+    }
+}
+
+/// Clears the indirect rect-list counters (test/diagnostic only).
+pub fn reset_rect_list_indirect_stats() {
+    REWRITTEN_DRAWS.store(0, std::sync::atomic::Ordering::Relaxed);
+    REWRITTEN_RECORDS.store(0, std::sync::atomic::Ordering::Relaxed);
+    for counter in &REWRITE_REFUSALS {
+        counter.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Counts one draw whose records the pre-pass rewrote and that encoded.
+pub(crate) fn note_rewrite_drawn(records: u32) {
+    REWRITTEN_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    REWRITTEN_RECORDS.fetch_add(u64::from(records), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts the status words one completed pre-pass published.
+///
+/// Word `0` is "rewrote this record"; every other value names a refusal under
+/// [`RECT_LIST_REWRITE_REFUSALS`]. Called only after the command buffer that
+/// wrote the words completed.
+pub(crate) fn note_rewrite_status(words: &[u32]) -> usize {
+    let mut refused = 0usize;
+    for word in words {
+        if *word == 0 {
+            // The pre-pass rewrote this record; nothing to count.
+            continue;
+        }
+        let index = *word as usize;
+        if let Some(counter) = REWRITE_REFUSALS.get(index.saturating_sub(1)) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            refused += 1;
+        }
+    }
+    refused
+}
+
+/// Encodes the ADR-210 compute pre-pass for one rect-list indirect draw.
+///
+/// `enc` is a live `MTLComputeCommandEncoder` on the same command buffer that
+/// will later open the render pass, so the rewritten records are complete
+/// before the render encoder reads them. The guest's argument buffer is only
+/// ever bound here, as a compute input; it is never mapped by the host.
+///
+/// `index_buffer` must be [`rect_list_index_ids`] uploaded once; it is bound as
+/// a readable resource so the draw that consumes it cannot fault on an
+/// untracked dependency.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_rect_list_rewrite(
+    enc: objc::Id,
+    pipeline: objc::Id,
+    index_buffer: objc::Id,
+    input: &IndirectArguments,
+    output: objc::Id,
+    status: objc::Id,
+) -> Result<(), MetalError> {
+    validate(input)?;
+    if enc.is_null() {
+        return Err(MetalError::InternalError(
+            "compute encoder is nil".to_string(),
+        ));
+    }
+    if pipeline.is_null() || index_buffer.is_null() {
+        return Err(MetalError::InvalidArg(
+            "indirect rect-list pre-pass is missing its pipeline or index buffer",
+        ));
+    }
+    if output.is_null() || status.is_null() {
+        return Err(MetalError::InternalError(
+            "indirect rect-list pre-pass output buffer is nil".to_string(),
+        ));
+    }
+    let records = input.max_count as usize;
+    let threads_per_group = records.min(REWRITE_THREADS_PER_GROUP).max(1);
+    let capacity = MAX_INDIRECT_RECTS;
+    // SAFETY: `enc` is a live compute encoder, both host buffers are owned by
+    // the caller for the encoder's lifetime, and the guest argument buffer was
+    // range-validated against the registry when it was resolved.
+    unsafe {
+        objc::msg_send_void_1(enc, objc::sel(c"setComputePipelineState:"), pipeline);
+        objc::msg_send_set_buffer(enc, input.argument_buffer, input.argument_offset, 0);
+        objc::msg_send_set_buffer(enc, output, 0, 1);
+        objc::msg_send_set_buffer(enc, status, 0, 2);
+        set_bytes(
+            enc,
+            std::ptr::from_ref(&capacity).cast::<u8>(),
+            std::mem::size_of::<u32>(),
+            3,
+        );
+        objc::msg_send_use_resource(enc, input.argument_buffer, MTL_RESOURCE_USAGE_READ);
+        objc::msg_send_use_resource(enc, output, MTL_RESOURCE_USAGE_WRITE);
+        objc::msg_send_use_resource(enc, status, MTL_RESOURCE_USAGE_WRITE);
+        objc::msg_send_use_resource(enc, index_buffer, MTL_RESOURCE_USAGE_READ);
+        objc::msg_send_dispatch_threads(
+            enc,
+            MTLSize {
+                width: records,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: threads_per_group,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Byte offsets of every argument record, checked for `usize` overflow.
 fn record_offsets(
     arguments: &IndirectArguments,
@@ -290,6 +551,27 @@ fn record_offsets(
             "indirect argument range overflows usize",
         ))?;
     Ok((base..end).step_by(stride))
+}
+
+/// `-[MTLComputeCommandEncoder setBytes:length:atIndex:]`.
+///
+/// # Safety
+///
+/// `enc` must be a live compute encoder and `bytes` must be valid for `len`
+/// bytes for the duration of the call; Metal copies the payload immediately.
+unsafe fn set_bytes(enc: objc::Id, bytes: *const u8, len: usize, index: usize) {
+    // SAFETY: the caller supplies the live encoder and a readable payload.
+    unsafe {
+        type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, *const std::ffi::c_void, usize, usize);
+        let send: Fn = std::mem::transmute(objc::msg_send_entry());
+        send(
+            enc,
+            objc::sel(c"setBytes:length:atIndex:"),
+            bytes.cast(),
+            len,
+            index,
+        );
+    }
 }
 
 const fn primitive_code(primitive: PrimitiveType) -> usize {
@@ -389,6 +671,57 @@ mod tests {
             .expect("offsets")
             .collect();
         assert_eq!(offsets, vec![8, 24, 40]);
+    }
+
+    #[test]
+    fn macos_indirect_rect_list_ids_follow_the_direct_convention() {
+        let bytes = rect_list_index_ids();
+        assert_eq!(bytes.len(), RECT_LIST_INDEX_BYTES);
+        assert_eq!(RECT_LIST_INDEX_CAPACITY, MAX_INDIRECT_RECTS as usize * 6);
+        let ids: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
+            .collect();
+        assert_eq!(ids.len(), RECT_LIST_INDEX_CAPACITY);
+        // Rectangle `r` is `4r+0, 4r+1, 4r+2, 4r+1, 4r+3, 4r+2`, exactly the
+        // sequence the integrated direct vertexless path encodes (ADR-065).
+        for rect in [0usize, 1, 2, 4095, MAX_INDIRECT_RECTS as usize - 1] {
+            let at = rect * 6;
+            let base = (rect * 4) as u32;
+            assert_eq!(
+                &ids[at..at + 6],
+                &[base, base + 1, base + 2, base + 1, base + 3, base + 2],
+                "rectangle {rect} id sequence"
+            );
+        }
+        // The last triangle closes on the synthesized `p3` of the last
+        // rectangle; no id is ever renumbered past `4r+3`.
+        assert_eq!(
+            ids[RECT_LIST_INDEX_CAPACITY - 1],
+            MAX_INDIRECT_RECTS * 4 - 2
+        );
+        assert_eq!(*ids.iter().max().expect("ids"), MAX_INDIRECT_RECTS * 4 - 1);
+    }
+
+    #[test]
+    fn macos_indirect_rect_list_refusal_words_are_distinct_and_counted() {
+        let mut seen: Vec<&str> = Vec::new();
+        for word in RECT_LIST_REWRITE_REFUSALS {
+            assert!(!seen.contains(&word), "duplicate refusal word {word:?}");
+            seen.push(word);
+        }
+        reset_rect_list_indirect_stats();
+        // Word 0 is "rewrote", 1..=4 name [RECT_LIST_REWRITE_REFUSALS].
+        assert_eq!(note_rewrite_status(&[0, 0, 1, 2, 3, 4]), 4);
+        let stats = rect_list_indirect_stats();
+        assert_eq!(stats.refusals, [1, 1, 1, 1]);
+        assert_eq!(
+            note_rewrite_status(&[0, 7]),
+            0,
+            "an unknown word is ignored"
+        );
+        reset_rect_list_indirect_stats();
+        assert_eq!(rect_list_indirect_stats(), RectListIndirectStats::default());
     }
 
     #[test]

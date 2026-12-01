@@ -67,6 +67,11 @@ const MAX_PASS_TARGET_SNAPSHOT_SCRATCH: usize = 8;
 const MAX_PASS_TARGET_SNAPSHOT_SCRATCH_BYTES: u64 = 256 * 1024 * 1024;
 /// `MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared | MTLResourceHazardTrackingModeDefault`.
 const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
+/// `MTLResourceStorageModePrivate` of `MTLResourceOptions` (`1 << 5`, not the
+/// `MTLStorageMode` texture enum value `2`): GPU-only storage, so the host
+/// cannot read the buffer even by accident. ADR-210 uses it for the rewritten
+/// indirect arguments.
+const MTL_RESOURCE_STORAGE_MODE_PRIVATE: usize = 1 << 5;
 /// `MTLStorageModePrivate`, read by the ADR-069 texture-sample diagnostic.
 const MTL_TEXTURE_STORAGE_MODE_PRIVATE: usize = 2;
 /// `MTLTextureUsageShaderRead`: the only usage a snapshot scratch needs.
@@ -772,7 +777,7 @@ fn publish_completion(
     status: usize,
     detail: Option<String>,
 ) {
-    let (failure, counters) = {
+    let (failure, counters, rect_list) = {
         let Ok(mut state) = state.lock() else {
             return;
         };
@@ -780,6 +785,7 @@ fn publish_completion(
             return;
         }
         let counters = state.visibility.remove(&fence);
+        let rect_list = state.rect_list_rewrites.remove(&fence);
         let failure = if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
             let (kind, index) = state
                 .contexts
@@ -794,12 +800,17 @@ fn publish_completion(
             None
         };
         state.note_completion(fence, status == MTL_COMMAND_BUFFER_STATUS_COMPLETED);
-        (failure, counters)
+        (failure, counters, rect_list)
     };
     // The counters are read here, after the GPU finished this command buffer, so
     // no submission pays a synchronous wait for them (ADR-103).
     if let Some(counters) = counters {
         counters.publish();
+    }
+    // ADR-210: the pre-pass status words are read here, on the completion
+    // thread, and never the guest's argument buffer.
+    for pending in rect_list.into_iter().flatten() {
+        pending.publish();
     }
     // Log outside the state lock: a tracing subscriber must never be able to
     // re-enter the completion bookkeeping.
@@ -941,6 +952,9 @@ struct AsyncSubmitState {
     /// Visibility counters a submission armed, keyed by fence, read and
     /// released by the completion handler once that command buffer completes.
     visibility: HashMap<u64, PendingVisibility>,
+    /// ADR-210: indirect rect-list pre-pass status words a submission has to
+    /// count, keyed by fence and read by the completion handler.
+    rect_list_rewrites: HashMap<u64, Vec<PendingRectListRewrite>>,
     /// Command family and first command index of every committed buffer.
     ///
     /// Metal reports a fault for the whole command buffer, so this is the only
@@ -974,6 +988,7 @@ impl AsyncSubmitState {
             held: HashMap::new(),
             contexts: HashMap::new(),
             visibility: HashMap::new(),
+            rect_list_rewrites: HashMap::new(),
             last_failure: None,
             retire: RetireQueue::with_capacity(retire_capacity),
             staged: HashMap::new(),
@@ -1005,6 +1020,11 @@ impl AsyncSubmitState {
     /// Keeps a submission's armed counters until its completion handler runs.
     fn attach_visibility(&mut self, fence: u64, pending: PendingVisibility) {
         self.visibility.insert(fence, pending);
+    }
+
+    /// Keeps one submission's pre-pass status words until it completes.
+    fn attach_rect_list_rewrites(&mut self, fence: u64, pending: Vec<PendingRectListRewrite>) {
+        self.rect_list_rewrites.insert(fence, pending);
     }
 
     fn note_commit(&mut self, fence: u64, command_buffer: ObjcObject, site: (&'static str, usize)) {
@@ -1367,6 +1387,9 @@ pub struct DirectMetalTransport {
     pass_target_scratch_allocations: std::sync::atomic::AtomicU64,
     /// Reuses of a cached scratch texture.
     pass_target_scratch_reuses: std::sync::atomic::AtomicU64,
+    /// ADR-210: the compute pre-pass pipeline and synthesized rect-list index
+    /// buffer every indirect rect-list draw shares, built once per device.
+    rect_list_indirect: Mutex<RectListIndirectCache>,
 }
 
 impl DirectMetalTransport {
@@ -1457,6 +1480,7 @@ impl DirectMetalTransport {
             pass_target_scratch: Mutex::new(PassTargetScratchCache::new()),
             pass_target_scratch_allocations: std::sync::atomic::AtomicU64::new(0),
             pass_target_scratch_reuses: std::sync::atomic::AtomicU64::new(0),
+            rect_list_indirect: Mutex::new(RectListIndirectCache::default()),
         })
     }
 
@@ -2091,7 +2115,7 @@ impl DirectMetalTransport {
         // SAFETY: `command_buffer` completed above, so `status` is final.
         let status =
             unsafe { objc::msg_send_usize_0(command_buffer.as_raw(), objc::sel(c"status")) };
-        if let Ok(mut state) = self.async_submit.lock() {
+        let late = if let Ok(mut state) = self.async_submit.lock() {
             state.counters.backpressure_waits += 1;
             state.counters.retire_wait_micros_max =
                 state.counters.retire_wait_micros_max.max(micros);
@@ -2101,6 +2125,15 @@ impl DirectMetalTransport {
             if state.watermark.is_pending(fence) {
                 state.note_completion(fence, status == MTL_COMMAND_BUFFER_STATUS_COMPLETED);
             }
+            // A completion handler that is never delivered must not leak the
+            // pre-pass status words either: this buffer completed, so they can
+            // be counted here.
+            state.rect_list_rewrites.remove(&fence)
+        } else {
+            None
+        };
+        for pending in late.into_iter().flatten() {
+            pending.publish();
         }
     }
 
@@ -2179,6 +2212,7 @@ impl DirectMetalTransport {
         site: (&'static str, usize),
         trace_wait: bool,
         visibility: Option<PendingVisibility>,
+        rect_list_rewrites: Vec<PendingRectListRewrite>,
     ) -> Result<(), MetalError> {
         self.await_slot()?;
         let state_ptr = Arc::as_ptr(&self.async_submit);
@@ -2208,6 +2242,9 @@ impl DirectMetalTransport {
             state.note_commit(fence, command_buffer, site);
             if let Some(visibility) = visibility {
                 state.attach_visibility(fence, visibility);
+            }
+            if !rect_list_rewrites.is_empty() {
+                state.attach_rect_list_rewrites(fence, rect_list_rewrites);
             }
         }
         let block = CompletionBlock {
@@ -2419,6 +2456,258 @@ impl DirectMetalTransport {
         let id = state.alloc_id();
         state.pipelines.insert(id, pso);
         Ok(VmPipelineId(id))
+    }
+
+    /// ADR-210: the rect-list argument rewrite pipeline, compiled once.
+    ///
+    /// The returned id is owned by the transport's pre-pass cache for its whole
+    /// lifetime, so a prepared op and the submission encoder may hold the raw
+    /// pointer without keeping their own reference.
+    fn rect_list_rewrite_pipeline(&self) -> Result<objc::Id, MetalError> {
+        let mut cache = self.rect_list_indirect.lock().map_err(|_| {
+            MetalError::InternalError("Metal state mutex poisoned".to_string())
+        })?;
+        if let Some(pipeline) = cache.pipeline.as_ref() {
+            return Ok(pipeline.as_raw());
+        }
+        let _pool = AutoreleasePool::new();
+        let source = objc::nsstring(indirect::RECT_LIST_REWRITE_MSL).ok_or(
+            MetalError::InvalidArg("MSL source string allocation failed"),
+        )?;
+        let mut ns_err = objc::empty_id();
+        // SAFETY: `device` is a live `MTLDevice`, `source` is an immutable
+        // `NSString`, `options` is nil and `ns_err` receives an `NSError *`.
+        let lib_raw = unsafe {
+            objc::msg_send_id_3_err(
+                self.device.as_raw(),
+                objc::sel(c"newLibraryWithSource:options:error:"),
+                source.as_raw(),
+                objc::empty_id(),
+                &mut ns_err,
+            )
+        };
+        let library = ObjcObject::from_retained(lib_raw).ok_or_else(|| {
+            // SAFETY: Metal populated `ns_err` when compilation failed.
+            let message = unsafe { objc::nserror_message(ns_err) };
+            MetalError::CompileFailed(format!("rect-list pre-pass MSL: {message}"))
+        })?;
+        let entry = objc::nsstring(indirect::RECT_LIST_REWRITE_ENTRY).ok_or(
+            MetalError::InvalidArg("pre-pass entry name allocation failed"),
+        )?;
+        // SAFETY: `library` is a live `MTLLibrary` and `entry` an `NSString`.
+        let function_raw = unsafe {
+            objc::msg_send_id_1(
+                library.as_raw(),
+                objc::sel(c"newFunctionWithName:"),
+                entry.as_raw(),
+            )
+        };
+        let function = ObjcObject::from_retained(function_raw).ok_or_else(|| {
+            MetalError::NotFound(format!(
+                "rect-list pre-pass entry `{}` is not in the compiled library",
+                indirect::RECT_LIST_REWRITE_ENTRY
+            ))
+        })?;
+        let mut ns_err = objc::empty_id();
+        // SAFETY: `device` and `function` are live Metal objects and `ns_err`
+        // receives an autoreleased `NSError *`.
+        let pso_raw = unsafe {
+            objc::msg_send_id_err(
+                self.device.as_raw(),
+                objc::sel(c"newComputePipelineStateWithFunction:error:"),
+                function.as_raw(),
+                &mut ns_err,
+            )
+        };
+        let pipeline = ObjcObject::from_retained(pso_raw).ok_or_else(|| {
+            // SAFETY: Metal populated `ns_err` when pipeline creation failed.
+            let message = unsafe { objc::nserror_message(ns_err) };
+            MetalError::CompileFailed(format!("rect-list pre-pass pipeline: {message}"))
+        })?;
+        let raw = pipeline.as_raw();
+        cache.pipeline = Some(pipeline);
+        cache.pipeline_compiles += 1;
+        Ok(raw)
+    }
+
+    /// ADR-210: the synthesized rect-list ids, uploaded once.
+    ///
+    /// The ids (`4r+0..4r+3` per rectangle) start at zero, so this one buffer
+    /// serves every indirect rect list; the guest's `vertexStart` reaches the
+    /// shader as the rewritten record's `baseVertex` instead of renumbering.
+    fn rect_list_index_buffer(&self) -> Result<objc::Id, MetalError> {
+        let mut cache = self.rect_list_indirect.lock().map_err(|_| {
+            MetalError::InternalError("Metal state mutex poisoned".to_string())
+        })?;
+        if let Some(buffer) = cache.index_buffer.as_ref() {
+            return Ok(buffer.as_raw());
+        }
+        let ids = indirect::rect_list_index_ids();
+        // SAFETY: `device` is a live `MTLDevice`; storage mode 0 is shared and
+        // the length is nonzero, so the returned object is retained (+1).
+        let raw = unsafe {
+            objc::msg_send_new_buffer(
+                self.device.as_raw(),
+                ids.len(),
+                MTL_RESOURCE_STORAGE_MODE_SHARED,
+            )
+        };
+        let buffer = ObjcObject::from_retained(raw).ok_or_else(|| {
+            MetalError::InternalError("rect-list id buffer allocation returned null".to_string())
+        })?;
+        // SAFETY: `buffer` is a live shared-storage `MTLBuffer` with exactly
+        // `ids.len()` bytes and the copy is that length.
+        unsafe {
+            let contents = objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents"));
+            if contents.is_null() {
+                return Err(MetalError::InternalError(
+                    "rect-list id buffer has no CPU-visible contents".to_string(),
+                ));
+            }
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), contents.cast::<u8>(), ids.len());
+        }
+        let raw = buffer.as_raw();
+        cache.index_bytes = ids.len();
+        cache.index_buffer = Some(buffer);
+        cache.index_buffer_builds += 1;
+        Ok(raw)
+    }
+
+    /// ADR-210: rewrites every indirect rect-list record this pass draws.
+    ///
+    /// Runs on the submission's command buffer **before** the render encoder
+    /// exists, so the draw it will encode reads finished records. The guest's
+    /// argument buffer is only ever bound as a compute input here.
+    fn encode_rect_list_prepass(
+        &self,
+        cb: objc::Id,
+        ops: &mut [PreparedRenderOp],
+        stats: &mut EncoderStats,
+        residency: Option<&ResidencySet>,
+        pending: &mut Vec<PendingRectListRewrite>,
+    ) -> Result<(), MetalError> {
+        if !ops.iter().any(|op| {
+            matches!(op, PreparedRenderOp::DrawRectListIndirect { .. })
+        }) {
+            return Ok(());
+        }
+        let pipeline = self.rect_list_rewrite_pipeline()?;
+        let index_buffer = self.rect_list_index_buffer()?;
+        // SAFETY: `cb` is a live uncommitted command buffer.
+        let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+        if enc.is_null() {
+            return Err(MetalError::InternalError(
+                "MTLCommandBuffer.computeCommandEncoder returned null".to_string(),
+            ));
+        }
+        stats.compute_encoders += 1;
+        if let Some(residency) = residency {
+            residency.use_resources(enc);
+        }
+        let mut failure: Option<MetalError> = None;
+        for op in ops.iter_mut() {
+            let PreparedRenderOp::DrawRectListIndirect {
+                input,
+                records,
+                rewrite,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            match self.rewrite_rect_list_records(enc, pipeline, index_buffer, input, *records) {
+                Ok((output, status)) => {
+                    let words = *records as usize;
+                    // The submission keeps its own reference to both buffers:
+                    // the op is dropped when this pass ends, but the command
+                    // buffer's pre-pass output has to outlive the GPU read.
+                    match (
+                        retain_object(output.as_raw()),
+                        retain_object(status.as_raw()),
+                    ) {
+                        (Some(output_keep), Some(status_keep)) => {
+                            pending.push(PendingRectListRewrite {
+                                status: status_keep,
+                                output: output_keep,
+                                words,
+                            });
+                            *rewrite = Some(RectListRewriteTarget { output, status });
+                        }
+                        _ => {
+                            failure = Some(MetalError::InternalError(
+                                "rect-list pre-pass buffer retain returned null".to_string(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        // SAFETY: `enc` is a live compute encoder awaiting its end.
+        unsafe { objc::msg_send_void_0(enc, objc::sel(c"endEncoding")) };
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Allocates one draw's rewrite buffers and encodes its pre-pass dispatch.
+    fn rewrite_rect_list_records(
+        &self,
+        enc: objc::Id,
+        pipeline: objc::Id,
+        index_buffer: objc::Id,
+        input: &indirect::IndirectArguments,
+        records: u32,
+    ) -> Result<(ObjcObject, ObjcObject), MetalError> {
+        let record_words = usize::try_from(indirect::RECT_LIST_ARGUMENT_STRIDE)
+            .map_err(|_| MetalError::InvalidArg("rect-list stride exceeds usize"))?;
+        let output_len = (records as usize)
+            .checked_mul(record_words)
+            .ok_or(MetalError::InvalidArg(
+                "indirect rect-list output range overflows usize",
+            ))?;
+        let status_len = (records as usize)
+            .checked_mul(4)
+            .ok_or(MetalError::InvalidArg(
+                "indirect rect-list status range overflows usize",
+            ))?;
+        // SAFETY: `device` is a live `MTLDevice` and both lengths are nonzero.
+        let output = unsafe {
+            objc::msg_send_new_buffer(
+                self.device.as_raw(),
+                output_len,
+                MTL_RESOURCE_STORAGE_MODE_PRIVATE,
+            )
+        };
+        let output = ObjcObject::from_retained(output).ok_or_else(|| {
+            MetalError::InternalError("rect-list output allocation returned null".to_string())
+        })?;
+        // SAFETY: same device, nonzero length, shared storage so the status
+        // words are readable by the host after the submission completes.
+        let status = unsafe {
+            objc::msg_send_new_buffer(
+                self.device.as_raw(),
+                status_len,
+                MTL_RESOURCE_STORAGE_MODE_SHARED,
+            )
+        };
+        let status = ObjcObject::from_retained(status).ok_or_else(|| {
+            MetalError::InternalError("rect-list status allocation returned null".to_string())
+        })?;
+        indirect::encode_rect_list_rewrite(
+            enc,
+            pipeline,
+            index_buffer,
+            input,
+            output.as_raw(),
+            status.as_raw(),
+        )?;
+        Ok((output, status))
     }
 
     /// Registers one MSL vertex/fragment pair as a graphics pipeline.
@@ -4847,6 +5136,26 @@ enum PreparedRenderOp {
         /// The guest's own topology word (`triangle_list`, …).
         guest_topology: &'static str,
     },
+    /// ADR-210: an Xbox rect-list `ExecuteIndirectDraw` whose GPU-resident
+    /// `MTLDrawPrimitivesIndirectArguments` record is rewritten by a compute
+    /// pre-pass before the render encoder opens.
+    ///
+    /// The guest's argument bytes are read by that pre-pass only. The rewritten
+    /// record names the synthesized rect-list index buffer and carries the
+    /// guest's `vertexStart` as `baseVertex`, so no id is renumbered.
+    DrawRectListIndirect {
+        /// The guest's 16-byte argument range.
+        input: indirect::IndirectArguments,
+        /// Records the guest's `MaxCommandCount` names.
+        records: u32,
+        /// The synthesized rect-list id buffer, owned by the transport's
+        /// per-device pre-pass cache for its whole lifetime.
+        index_buffer: objc::Id,
+        /// Wire pipeline handle, for the per-pipeline rect-list census.
+        pipeline_id: u64,
+        /// What the pre-pass wrote for this draw; `None` until it ran.
+        rewrite: Option<RectListRewriteTarget>,
+    },
     /// One mesh draw with the per-stage threadgroup sizes recorded on the
     /// registered mesh pipeline.
     DispatchMesh {
@@ -4883,6 +5192,7 @@ impl PreparedRenderOp {
             self,
             Self::DrawIndirect { .. }
                 | Self::DrawIndexedIndirect { .. }
+                | Self::DrawRectListIndirect { .. }
                 | Self::DispatchMeshIndirect { .. }
         )
     }
@@ -4902,6 +5212,91 @@ impl PreparedRenderOp {
                 | Self::DrawIndexed { .. }
         )
     }
+}
+
+/// ADR-210: the two buffers one rect-list indirect pre-pass writes.
+///
+/// Both are host-allocated for this submission only: `output` holds the
+/// rewritten `MTLDrawIndexedPrimitivesIndirectArguments` records the render
+/// encoder reads, and `status` holds one word per record saying whether the
+/// pre-pass could rewrite it. `output` is private storage, so the host cannot
+/// read the rewritten arguments even by accident; `status` is shared storage
+/// because the host counts its words after the command buffer completes.
+struct RectListRewriteTarget {
+    /// Rewritten 20-byte indexed records.
+    output: ObjcObject,
+    /// One outcome word per input record. Held only so the buffer outlives the
+    /// GPU work: the words are counted from [`PendingRectListRewrite`], which
+    /// owns the reference that lives until the command buffer completes.
+    #[allow(dead_code)]
+    status: ObjcObject,
+}
+
+/// ADR-210: one completed submission's pre-pass status words.
+///
+/// The status buffer is the pre-pass's own output — one word per rewritten
+/// record — not the guest's argument buffer, which the host never reads.
+/// Both it and the rewritten records are held here so they outlive the command
+/// buffer's GPU work, then read once the completion handler runs.
+struct PendingRectListRewrite {
+    /// Shared-storage `MTLBuffer` holding one outcome word per record.
+    status: ObjcObject,
+    /// Rewritten records; held only so they outlive the GPU read, never read
+    /// by the host.
+    #[allow(dead_code)]
+    output: ObjcObject,
+    /// Words to read from `status`.
+    words: usize,
+}
+
+impl PendingRectListRewrite {
+    /// Counts the words of one completed pre-pass and logs a refusal.
+    ///
+    /// Runs on Metal's completion thread, after the command buffer that wrote
+    /// these words finished. The guest's argument bytes are not involved: this
+    /// reads only the host-allocated status array.
+    fn publish(self) {
+        // SAFETY: the command buffer that wrote `status` completed before this
+        // call, the buffer is shared storage and retained here, and `words`
+        // words were written by the dispatch that named it.
+        let refused = unsafe {
+            let ptr = objc::msg_send_ptr_0(self.status.as_raw(), objc::sel(c"contents"));
+            if ptr.is_null() {
+                0
+            } else {
+                let words = std::slice::from_raw_parts(ptr.cast::<u32>(), self.words);
+                indirect::note_rewrite_status(words)
+            }
+        };
+        if refused > 0 {
+            tracing::warn!(
+                refused,
+                records = self.words,
+                "indirect rect-list records the GPU pre-pass refused"
+            );
+        }
+        // `self.status` and `self.output` release their +1 retain here.
+    }
+}
+
+/// ADR-210: per-device compute pre-pass pipeline and id buffer.
+///
+/// Both are built once and reused by every indirect rect-list draw, so the MSL
+/// compiles and the 6-per-rectangle id buffer is filled once per process. The
+/// ids do not depend on the guest's `vertexStart` (the rewritten record carries
+/// it as `baseVertex`), which is what makes one buffer serve every draw.
+#[derive(Default)]
+struct RectListIndirectCache {
+    /// `MTLComputePipelineState` of [`indirect::RECT_LIST_REWRITE_ENTRY`].
+    pipeline: Option<ObjcObject>,
+    /// The synthesized rect-list index ids, `u32` little-endian.
+    index_buffer: Option<ObjcObject>,
+    /// Bytes the cached index buffer holds.
+    index_bytes: usize,
+    /// MSL compilations that succeeded (0 or 1 in practice).
+    pipeline_compiles: u64,
+    /// Index buffers built (0 or 1 in practice).
+    index_buffer_builds: u64,
 }
 
 /// One validated blit-segment command.
@@ -4997,6 +5392,7 @@ fn draw_op_count(ops: &[PreparedRenderOp]) -> u32 {
                 PreparedRenderOp::Draw { .. }
                     | PreparedRenderOp::DrawRectList { .. }
                     | PreparedRenderOp::DrawRectListVertexless { .. }
+                    | PreparedRenderOp::DrawRectListIndirect { .. }
                     | PreparedRenderOp::DrawIndexed { .. }
                     | PreparedRenderOp::DispatchMesh { .. }
                     | PreparedRenderOp::DrawIndirect { .. }
@@ -6537,10 +6933,22 @@ mod rect_list_census {
     pub(super) const INSTANCED: usize = 1;
     /// The draw was indexed; the expansion path takes vertex data only.
     pub(super) const INDEXED: usize = 2;
-    /// The draw was GPU-driven (`ExecuteIndirect*`).
+    /// A GPU-driven rect list the compute pre-pass could not be built for
+    /// (ADR-210). This is the class Cycle 54 closed; it must stay at zero.
     pub(super) const INDIRECT: usize = 3;
     /// A vertexless rect list named a `start_vertex` off a rectangle boundary.
     pub(super) const START_VERTEX: usize = 4;
+    /// A rect list with a bound position stream inside a pass that also
+    /// encodes an indirect command; that executor has no CPU expansion.
+    pub(super) const INDIRECT_POSITION: usize = 5;
+    /// A rect list submitted as an indexed GPU-driven draw, whose record
+    /// already names its own index range (ADR-210 rewrites the primitive
+    /// record only).
+    pub(super) const INDIRECT_INDEXED: usize = 6;
+    /// ADR-210: indirect rect-list draws the compute pre-pass rewrote and the
+    /// host then drew. This is an encoded class, not a refusal, and is reported
+    /// beside the refusals so the two can never be confused.
+    pub(super) const INDIRECT_ENCODED: usize = 7;
 
     /// Named refusal: a rect list with a bound position stream that is neither
     /// one instance at base instance 0.
@@ -6549,15 +6957,24 @@ mod rect_list_census {
     /// Named refusal: a rect list submitted as an indexed draw.
     pub(super) const REFUSAL_INDEXED: &str =
         "rect-list topology is not honoured for an indexed draw";
-    /// Named refusal: a rect list submitted as a GPU-driven draw.
+    /// Named refusal: a rect list submitted as a GPU-driven draw whose pre-pass
+    /// could not be built.
     pub(super) const REFUSAL_INDIRECT: &str =
         "rect-list topology is not honoured for an indirect draw";
     /// Named refusal: a vertexless rect list whose `start_vertex` is not on a
     /// three-vertex rectangle boundary.
     pub(super) const REFUSAL_START_VERTEX: &str =
         "rect-list start vertex is not on a rectangle boundary";
+    /// Named refusal: a position-stream rect list inside a pass that encodes an
+    /// indirect command.
+    pub(super) const REFUSAL_INDIRECT_POSITION: &str =
+        "rect-list with a bound position stream is not honoured for an indirect draw";
+    /// Named refusal: a rect list submitted as a GPU-driven *indexed* draw.
+    pub(super) const REFUSAL_INDIRECT_INDEXED: &str =
+        "rect-list topology is not honoured for an indirect indexed draw";
 
-    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    /// Bounded histogram of every class above.
+    static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
     pub(super) fn note(outcome: usize) {
         let count = COUNTS[outcome].fetch_add(1, Relaxed) + 1;
@@ -6568,10 +6985,57 @@ mod rect_list_census {
                 rect_list_indexed = COUNTS[INDEXED].load(Relaxed),
                 rect_list_indirect = COUNTS[INDIRECT].load(Relaxed),
                 rect_list_start_vertex = COUNTS[START_VERTEX].load(Relaxed),
+                rect_list_indirect_position = COUNTS[INDIRECT_POSITION].load(Relaxed),
+                rect_list_indirect_indexed = COUNTS[INDIRECT_INDEXED].load(Relaxed),
                 "rect-list draws the host could not expand"
             );
         }
     }
+
+    /// Snapshot of every class, for diagnostics and the hardware proof.
+    pub(super) fn snapshot() -> super::RectListCensus {
+        super::RectListCensus {
+            unbound_position: COUNTS[UNBOUND_POSITION].load(Relaxed),
+            instanced: COUNTS[INSTANCED].load(Relaxed),
+            indexed: COUNTS[INDEXED].load(Relaxed),
+            indirect: COUNTS[INDIRECT].load(Relaxed),
+            start_vertex: COUNTS[START_VERTEX].load(Relaxed),
+            indirect_position: COUNTS[INDIRECT_POSITION].load(Relaxed),
+            indirect_indexed: COUNTS[INDIRECT_INDEXED].load(Relaxed),
+            indirect_encoded: COUNTS[INDIRECT_ENCODED].load(Relaxed),
+        }
+    }
+}
+
+/// Counters of every rect-list class the host distinguishes (ADR-065/ADR-210).
+///
+/// A nonzero `indirect_*` refusal is a draw the host refused by name; a nonzero
+/// `indirect_encoded` is a GPU-driven rect list the compute pre-pass rewrote and
+/// the host drew. They are separate fields so a boot can never read one as the
+/// other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RectListCensus {
+    /// Rect lists with no vertex buffer bound at slot 0.
+    pub unbound_position: u64,
+    /// Position-stream rect lists that were instanced.
+    pub instanced: u64,
+    /// Rect lists submitted as CPU-side indexed draws.
+    pub indexed: u64,
+    /// GPU-driven rect lists whose pre-pass could not be built.
+    pub indirect: u64,
+    /// Vertexless rect lists whose `start_vertex` is not rect-aligned.
+    pub start_vertex: u64,
+    /// Position-stream rect lists inside an indirect pass.
+    pub indirect_position: u64,
+    /// Rect lists submitted as GPU-driven indexed draws.
+    pub indirect_indexed: u64,
+    /// GPU-driven rect lists the pre-pass rewrote and the host drew.
+    pub indirect_encoded: u64,
+}
+
+/// Reads the rect-list census without clearing it.
+pub fn rect_list_census() -> RectListCensus {
+    rect_list_census::snapshot()
 }
 
 /// Publishes one bounded per-pipeline draw row from what the encoder encoded.
@@ -16513,10 +16977,6 @@ fn build_render_ops(
                 });
             }
             CommandV3::ExecuteIndirectDraw(draw) => {
-                if rect_list {
-                    rect_list_census::note(rect_list_census::INDIRECT);
-                    return Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into());
-                }
                 if !current_pipeline || mesh_pipeline.is_some() {
                     return Err(MetalError::InvalidArg(
                         "draw requires a selected graphics pipeline in its render pass",
@@ -16534,6 +16994,77 @@ fn build_render_ops(
                     indirect::DRAW_ARGUMENT_STRIDE,
                 )?;
                 indirect::validate(&arguments)?;
+                if rect_list {
+                    // ADR-210: the guest's 16-byte record is rewritten by the
+                    // compute pre-pass this pass encodes before its render
+                    // encoder opens, then executed as an indexed draw over the
+                    // synthesized rect-list ids. Nothing is read on the CPU.
+                    //
+                    // That expansion is the vertexless one: the shader derives
+                    // its corner from `[[vertex_id]]`, so the id sequence is
+                    // the geometry. A rect list whose pipeline binds a position
+                    // stream feeds those ids through the guest's own vertex
+                    // fetch instead, and `4r+3` would read the next
+                    // rectangle's first vertex -- a wrong draw. That class
+                    // cannot be expanded without the record's counts, so it
+                    // keeps its own named, counted refusal.
+                    if rect_position.is_some() {
+                        rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                        return Err(
+                            MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT_POSITION)
+                                .into(),
+                        );
+                    }
+                    // Fail here, before any encoder exists, if the pre-pass
+                    // cannot be built: a named, counted refusal instead of a
+                    // submission that dies half-encoded.
+                    if let Err(error) = transport.rect_list_rewrite_pipeline() {
+                        rect_list_census::note(rect_list_census::INDIRECT);
+                        return Err(error.into());
+                    }
+                    let index_buffer = match transport.rect_list_index_buffer() {
+                        Ok(buffer) => buffer,
+                        Err(error) => {
+                            rect_list_census::note(rect_list_census::INDIRECT);
+                            return Err(error.into());
+                        }
+                    };
+                    let abi_bindings = flush_render_abi(
+                        transport,
+                        state,
+                        abi.as_ref(),
+                        mesh_pipeline.is_some(),
+                        &mut pending,
+                        &mut ops,
+                        true,
+                        current_pipeline_id,
+                    )?;
+                    transport.encode_counters.bump_indirect();
+                    pipeline_pass_census::note_draw(current_pipeline_id);
+                    trace_encoded_work(
+                        state,
+                        "draw_rect_list_indirect",
+                        current_pipeline_id,
+                        0,
+                        1,
+                        viewport_rect,
+                        scissor_rect,
+                        abi.as_ref(),
+                        mesh_pipeline.is_some(),
+                        abi_bindings,
+                        trace_target,
+                    );
+                    ops.push(PreparedRenderOp::DrawRectListIndirect {
+                        input: arguments,
+                        records: arguments.max_count,
+                        index_buffer,
+                        pipeline_id: current_pipeline_id,
+                        rewrite: None,
+                    });
+                    // The rect-list arm is complete: no non-indexed
+                    // `DrawIndirect` op is pushed for it.
+                    continue;
+                }
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
@@ -16566,8 +17097,14 @@ fn build_render_ops(
             }
             CommandV3::ExecuteIndirectDrawIndexed(draw) => {
                 if rect_list {
-                    rect_list_census::note(rect_list_census::INDIRECT);
-                    return Err(MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into());
+                    // ADR-210 rewrites `MTLDrawPrimitivesIndirectArguments`
+                    // only; an indexed indirect record already names an index
+                    // range, and handing it the rect-list ids would renumber
+                    // them. Named and counted, never a guessed draw.
+                    rect_list_census::note(rect_list_census::INDIRECT_INDEXED);
+                    return Err(
+                        MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT_INDEXED).into(),
+                    );
                 }
                 if !current_pipeline || mesh_pipeline.is_some() {
                     return Err(MetalError::InvalidArg(
@@ -18341,7 +18878,7 @@ impl DirectMetalTransport {
         // sampled submission carried no indexed draw. With the draw trace on,
         // every submission may arm its own bounded buffer instead.
         let visibility_wanted = crate::macos::trace::enabled();
-        let (encoded, visibility) = match self.encode_v3_segments(
+        let (encoded, visibility, rect_list_rewrites) = match self.encode_v3_segments(
             prepared,
             &mut stats,
             state.residency.as_ref(),
@@ -18372,9 +18909,14 @@ impl DirectMetalTransport {
             .map(segment_failure_site)
             .unwrap_or(("command buffer", 0));
         let trace_wait = trace_sample.is_some() || !texture_samples.is_empty();
-        if let Err(error) =
-            self.commit_async(encoded, submission.sequence, site, trace_wait, visibility)
-        {
+        if let Err(error) = self.commit_async(
+            encoded,
+            submission.sequence,
+            site,
+            trace_wait,
+            visibility,
+            rect_list_rewrites,
+        ) {
             return Err(error);
         }
         if let Some(target) = trace_sample {
@@ -18408,7 +18950,14 @@ impl DirectMetalTransport {
         stats: &mut EncoderStats,
         residency: Option<&ResidencySet>,
         visibility_wanted: bool,
-    ) -> Result<(EncodedSubmission, Option<PendingVisibility>), MetalError> {
+    ) -> Result<
+        (
+            EncodedSubmission,
+            Option<PendingVisibility>,
+            Vec<PendingRectListRewrite>,
+        ),
+        MetalError,
+    > {
         let _pool = AutoreleasePool::new();
         // SAFETY: `queue_raw()` is a valid `MTLCommandQueue`; the command buffer
         // is autoreleased and stays alive for this pool.
@@ -18436,6 +18985,9 @@ impl DirectMetalTransport {
             None
         };
         let mut visibility_pending: Option<PendingVisibility> = None;
+        // ADR-210: the pre-pass status words this submission has to count once
+        // its command buffer completes.
+        let mut rect_list_pending: Vec<PendingRectListRewrite> = Vec::new();
 
         for segment in segments {
             match segment {
@@ -18631,6 +19183,17 @@ impl DirectMetalTransport {
                             probe.attach(descriptor);
                         }
                         if indirect_pass {
+                            // ADR-210: rewrite every indirect rect-list record
+                            // on the GPU before this pass's render encoder
+                            // exists. Encoder boundaries serialize on the GPU,
+                            // so the draws below read finished records.
+                            self.encode_rect_list_prepass(
+                                cb,
+                                &mut ops,
+                                stats,
+                                residency,
+                                &mut rect_list_pending,
+                            )?;
                             encode_indirect_render_segment(
                                 self.device_raw(),
                                 cb,
@@ -18674,6 +19237,17 @@ impl DirectMetalTransport {
                         let mut fragment_samplers = 0u32;
                         for op in &ops {
                             match op {
+                                PreparedRenderOp::DrawRectListIndirect { .. } => {
+                                    // ADR-210: this executor only replays a
+                                    // pass with no indirect command, and this
+                                    // op is one by construction, so a pass that
+                                    // reaches here never ran the pre-pass.
+                                    rect_list_census::note(rect_list_census::INDIRECT);
+                                    return Err(MetalError::InvalidArg(
+                                        rect_list_census::REFUSAL_INDIRECT,
+                                    )
+                                    .into());
+                                }
                                 PreparedRenderOp::Pipeline {
                                     state,
                                     depth_state,
@@ -19290,6 +19864,7 @@ impl DirectMetalTransport {
                 staged,
             },
             visibility_pending,
+            rect_list_pending,
         ))
     }
 }
@@ -20491,13 +21066,62 @@ fn encode_indirect_render_segment(
             }
             PreparedRenderOp::DrawRectList { .. } => {
                 // ADR-065: the CPU expansion lives on the encoder used by
-                // `encode_v3_segments`. A segment that reaches here has no
-                // expansion available, so it refuses by name instead of
-                // drawing a triangle that is not the rectangle.
-                rect_list_census::note(rect_list_census::INDIRECT);
-                return Err(
-                    MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into()
-                );
+                // `encode_v3_segments`. A position-stream rect list inside a
+                // pass that also encodes an indirect command has no expansion
+                // available here, so it refuses by its own name instead of
+                // drawing a triangle that is not the rectangle. ADR-210 closed
+                // the vertexless indirect class; this is a different one.
+                rect_list_census::note(rect_list_census::INDIRECT_POSITION);
+                return Err(MetalError::InvalidArg(
+                    rect_list_census::REFUSAL_INDIRECT_POSITION,
+                )
+                .into());
+            }
+            PreparedRenderOp::DrawRectListIndirect {
+                input: _,
+                records,
+                index_buffer,
+                pipeline_id,
+                rewrite,
+            } => {
+                // ADR-210: the pre-pass ran before this encoder opened, so the
+                // rewritten records are already in GPU memory. The draw is the
+                // indexed one the synthesized ids were built for; `baseVertex`
+                // inside each record carries the guest's `vertexStart`.
+                let Some(target) = rewrite else {
+                    rect_list_census::note(rect_list_census::INDIRECT);
+                    return Err(
+                        MetalError::InvalidArg(rect_list_census::REFUSAL_INDIRECT).into()
+                    );
+                };
+                // SAFETY: both buffers are live for this encoder: the id buffer
+                // is transport-cached, and the rewritten records are owned by
+                // `plan` (and retained by the submission) until completion.
+                unsafe {
+                    objc::msg_send_use_resource(
+                        enc,
+                        target.output.as_raw(),
+                        MTL_RESOURCE_USAGE_READ,
+                    );
+                    objc::msg_send_use_resource(enc, *index_buffer, MTL_RESOURCE_USAGE_READ);
+                }
+                let arguments = indirect::IndirectArguments {
+                    argument_buffer: target.output.as_raw(),
+                    argument_offset: 0,
+                    max_count: *records,
+                    count: None,
+                };
+                indirect::encode_draw_indexed(
+                    enc,
+                    PrimitiveType::Triangle,
+                    IndexType::Uint32,
+                    *index_buffer,
+                    0,
+                    &arguments,
+                )?;
+                indirect::note_rewrite_drawn(*records);
+                rect_list_census::note(rect_list_census::INDIRECT_ENCODED);
+                pipeline_pass_census::note_rect_list(*pipeline_id, true, false);
             }
             PreparedRenderOp::DrawRectListVertexless {
                 vertex_start,
