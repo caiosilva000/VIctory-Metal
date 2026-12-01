@@ -19,6 +19,7 @@ pub mod registry;
 pub mod render;
 pub mod residency;
 pub mod retire;
+pub mod scene_probe;
 pub(crate) mod root_arguments;
 pub mod state;
 pub mod texture;

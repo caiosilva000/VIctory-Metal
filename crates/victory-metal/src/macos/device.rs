@@ -2321,6 +2321,80 @@ impl DirectMetalTransport {
         }
     }
 
+    /// Cycle 55: reads back the scene-target probe's attachments.
+    ///
+    /// Called only after the command buffer completed (the probe forces the
+    /// same `waitUntilCompleted` a traced submission pays for). At most four
+    /// attachments per submission and twelve per process reach this path, so a
+    /// boot pays a bounded cost. Only counts and numbers are printed: the
+    /// readback bytes never leave this function and no handle is published.
+    fn scene_sample_targets(&self, targets: &[crate::macos::trace::TraceTarget]) {
+        let frame = crate::macos::trace::audit_point()
+            .map(|point| point.frame)
+            .unwrap_or(0);
+        for target in targets {
+            if !crate::macos::scene_probe::take_sample_slot() {
+                return;
+            }
+            // Bound the copy before allocating anything: a 4 Ki square target is
+            // the largest attachment this probe will stage.
+            let texels = u64::from(target.width).saturating_mul(u64::from(target.height));
+            if target.width == 0
+                || target.height == 0
+                || texels > crate::macos::scene_probe::MAX_TEXELS
+            {
+                eprintln!(
+                    "scene_probe_skip reason=extent frame={frame} size={}x{} format={}",
+                    target.width, target.height, target.format
+                );
+                continue;
+            }
+            let Some(texture) = retain_object(target.texture as objc::Id) else {
+                eprintln!(
+                    "scene_probe_failure=texture_gone frame={frame} format={}",
+                    target.format
+                );
+                continue;
+            };
+            let Ok(render_target) = RenderTarget::from_objc(texture) else {
+                eprintln!(
+                    "scene_probe_failure=format frame={frame} format={}",
+                    target.format
+                );
+                continue;
+            };
+            match read_back_render_target(self, &render_target) {
+                Ok(bytes) => {
+                    let Some(sample) = crate::macos::scene_probe::analyze(
+                        &bytes,
+                        target.width,
+                        target.height,
+                        target.format,
+                    ) else {
+                        eprintln!(
+                            "scene_probe_failure=analysis frame={frame} format={} size={}x{}",
+                            target.format, target.width, target.height
+                        );
+                        continue;
+                    };
+                    eprintln!(
+                        "{}",
+                        sample.line(&format!(
+                            "frame={frame} size={}x{} format={} swapchain={}",
+                            target.width, target.height, target.format, target.swapchain
+                        ))
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "scene_probe_failure=readback frame={frame} format={} error={error}",
+                        target.format
+                    );
+                }
+            }
+        }
+    }
+
     /// ADR-069: reads back the bounded fragment-texture samples of one
     /// submission.
     ///
@@ -6147,6 +6221,33 @@ struct PreparedRenderPass {
     /// ADR-053: draw-family ops this sub-pass encodes.
     draws: u32,
     audit: Option<trace::AuditPoint>,
+}
+
+/// Cycle 55: the distinct colour attachments one submission renders into.
+///
+/// Only attachments the pass already recorded as a trace target are eligible,
+/// which means the caller is inside a frame audit and the object is the pass's
+/// first colour attachment. Deduplicated by object address and bounded.
+fn collect_scene_targets(prepared: &[PreparedSegment]) -> Vec<crate::macos::trace::TraceTarget> {
+    let mut targets: Vec<crate::macos::trace::TraceTarget> = Vec::new();
+    for segment in prepared {
+        let PreparedSegment::Render { passes, .. } = segment else {
+            continue;
+        };
+        for target in passes.iter().filter_map(|pass| pass.trace_target) {
+            if targets.len() >= crate::macos::scene_probe::MAX_TARGETS_PER_SUBMISSION {
+                return targets;
+            }
+            if targets
+                .iter()
+                .any(|seen| seen.texture == target.texture)
+            {
+                continue;
+            }
+            targets.push(target);
+        }
+    }
+    targets
 }
 
 /// Counts the draw-family ops one prepared sub-pass encodes.
@@ -19866,6 +19967,20 @@ impl DirectMetalTransport {
         } else {
             None
         };
+        // Cycle 55: env-gated scene-target probe. When armed and the frame is
+        // under audit, every distinct colour attachment this submission renders
+        // into is read back after the command buffer completes, so the boot can
+        // answer "did the title render world pixels" independently of what the
+        // presented drawable happens to hold. Bounded by
+        // `scene_probe::MAX_TARGETS_PER_SUBMISSION` and a process-wide sample
+        // budget; never armed on the production path.
+        let scene_targets = if crate::macos::scene_probe::armed()
+            && crate::macos::trace::audit_point().is_some()
+        {
+            collect_scene_targets(&prepared)
+        } else {
+            Vec::new()
+        };
         // Attach every live buffer and registered texture to the persistent
         // residency set and publish the additions before the queues run.
         self.sync_residency(&mut state)?;
@@ -19906,7 +20021,8 @@ impl DirectMetalTransport {
             .first()
             .map(segment_failure_site)
             .unwrap_or(("command buffer", 0));
-        let trace_wait = trace_sample.is_some() || !texture_samples.is_empty();
+        let trace_wait =
+            trace_sample.is_some() || !texture_samples.is_empty() || !scene_targets.is_empty();
         if let Err(error) = self.commit_async(
             encoded,
             submission.sequence,
@@ -19919,6 +20035,9 @@ impl DirectMetalTransport {
         }
         if let Some(target) = trace_sample {
             self.trace_sample_target(&target);
+        }
+        if !scene_targets.is_empty() {
+            self.scene_sample_targets(&scene_targets);
         }
         if !texture_samples.is_empty() {
             crate::macos::trace::note_texture_submission();

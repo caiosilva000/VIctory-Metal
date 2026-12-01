@@ -688,7 +688,11 @@ struct DaemonExecutor {
     transport: Arc<DirectMetalTransport>,
     stats: Arc<Mutex<Stats>>,
     window: Option<Arc<Mutex<NativeWindow>>>,
-    audit_frame: Option<u64>,
+    /// Frames whose submissions carry the bounded audit (and therefore the
+    /// scene probe's pass-target identities). A comma-separated list, so one
+    /// boot can audit more than one frame; a single value is the historical
+    /// form and still parses.
+    audit_frames: Vec<u64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -702,9 +706,15 @@ impl DaemonExecutor {
             transport,
             stats,
             window,
-            audit_frame: std::env::var("VICTORY_METAL_FRAME_AUDIT")
+            audit_frames: std::env::var("VICTORY_METAL_FRAME_AUDIT")
                 .ok()
-                .and_then(|frame| frame.parse().ok()),
+                .map(|frames| {
+                    frames
+                        .split(',')
+                        .filter_map(|frame| frame.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -807,11 +817,11 @@ impl DaemonExecutor {
                 plan,
             )
         };
-        let result = if let Some(frame) = self.audit_frame
-            && self
-                .stats
-                .lock()
-                .is_ok_and(|stats| stats.window_presented == frame)
+        let result = if let Some(frame) = self
+            .audit_frames
+            .iter()
+            .copied()
+            .find(|frame| self.stats.lock().is_ok_and(|stats| stats.window_presented == *frame))
         {
             victory_metal::macos::trace::with_frame_audit(frame, submission.sequence, submit)
         } else {
