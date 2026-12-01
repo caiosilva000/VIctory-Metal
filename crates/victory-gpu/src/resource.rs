@@ -15,6 +15,10 @@ use crate::object::{
     self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table,
     This, guid,
 };
+// A refused host registration answers `S_FALSE` on a valid resource: only the
+// windows guest and the tests that exercise the registration seam see it.
+#[cfg(any(windows, test))]
+use crate::object::S_FALSE;
 use crate::native_metal::abi_trace;
 #[cfg(any(windows, test, target_os = "macos"))]
 use crate::native_metal::telemetry::{self, call_names};
@@ -3081,13 +3085,14 @@ pub(crate) fn texture_registration_refusals() -> u64 {
     TEXTURE_REGISTRATION_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Records one refused target texture registration at creation and answers
-/// `S_OK`.
+/// Records one refused target texture registration at creation.
 ///
 /// Creation never fails for a registration gap, exactly as it does not for a
 /// buffer: the resource exists and the first explicit bind refuses with the
 /// same named reason (see `list.rs`). The refusal is logged and counted here,
-/// so it is never silent and never falls back to D3DMetal.
+/// so it is never silent and never falls back to D3DMetal; the answer is
+/// `S_FALSE` on the valid resource, never `S_OK`, so a refused registration is
+/// not reported as success.
 #[cfg(any(windows, test))]
 fn refuse_target_texture_registration(
     shape: TargetTextureShape,
@@ -3097,6 +3102,9 @@ fn refuse_target_texture_registration(
     let refusals = TEXTURE_REGISTRATION_REFUSALS
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         .saturating_add(1);
+    crate::native_metal::queue::null_handle_refusals::note(
+        crate::native_metal::queue::null_handle_refusals::TEXTURE_REGISTRATION_REFUSED,
+    );
     let (dimension_code, format_code, usage_code) = codes.unwrap_or((u8::MAX, u8::MAX, u8::MAX));
     tracing::warn!(
         id = format_args!("{:#x}", shape.id),
@@ -3116,7 +3124,7 @@ fn refuse_target_texture_registration(
         "VICTORY_BACKEND=metal: target texture registration refused at creation; \
          the resource is still created and its first bind will be refused"
     );
-    S_OK
+    S_FALSE
 }
 
 /// Records one refused eager attachment registration made while a view was
@@ -3148,9 +3156,11 @@ pub(crate) fn note_view_registration_refusal(handle: u64, usage: u8, reason: &st
 /// `send` is the transport call (injected in tests): `Ok((true, _))` registered,
 /// `Ok((false, reason))` is the host's named refusal, `Err` is a transport
 /// refusal. Every non-success outcome is a named, counted registration refusal
-/// and still `S_OK`. A description with no host code
+/// answered as `S_FALSE` (a valid resource, a degradation) — never `S_OK`, and
+/// never a creation failure. A description with no host code
 /// ([`native_texture_registration`]'s `Err`) is the same named refusal, not a
-/// creation failure.
+/// creation failure; a description that is not a target texture at all has
+/// nothing to register and stays `S_OK`.
 #[cfg(any(windows, test))]
 fn settle_native_texture_registration(
     shape: TargetTextureShape,
@@ -3493,10 +3503,19 @@ fn depth_wire_code(dxgi: u32) -> Option<u8> {
 /// refuses explicitly when the host has no registration (see `list.rs`). The
 /// failure is logged and counted here, so it is never silent, and nothing falls
 /// back to D3DMetal.
+///
+/// A refused registration answers `S_FALSE` on a resource that still exists: the
+/// resource is valid and may be bound later, but this call is not allowed to
+/// report the registration as success ([`hand_out_resource`] treats only a
+/// failed `HRESULT` as fatal).
 #[cfg(windows)]
 fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
     use crate::native_metal::{bindings, queue, telemetry};
 
+    let refused = || {
+        queue::null_handle_refusals::note(queue::null_handle_refusals::BUFFER_REGISTRATION_REFUSED);
+        S_FALSE
+    };
     let Some(resolver) = bindings::resolver() else {
         telemetry::note_registration_failure();
         tracing::warn!(
@@ -3504,7 +3523,7 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
             "VICTORY_BACKEND=metal: a buffer was created without the guest range resolver; \
              its first bind will be refused (no D3DMetal fallback)"
         );
-        return S_OK;
+        return refused();
     };
     let address = resource.data() as u64;
     let len = desc.width.max(1);
@@ -3525,7 +3544,7 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
             // name instead of reading as an `xmem` miss. The probe does not
             // count itself, so this is the one count for the buffer.
             queue::note_creation_refusal(address, len, &error);
-            return S_OK;
+            return refused();
         }
     };
     match queue::ensure_allocation(range.allocation_id) {
@@ -3536,6 +3555,7 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
                 bytes = len,
                 "native buffer registered"
             );
+            S_OK
         }
         Ok(false) => {
             telemetry::note_registration_failure();
@@ -3543,6 +3563,7 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
                 allocation = range.allocation_id,
                 "VICTORY_BACKEND=metal: the host did not register the buffer's allocation"
             );
+            refused()
         }
         Err(error) => {
             telemetry::note_registration_failure();
@@ -3551,9 +3572,9 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
                 %error,
                 "VICTORY_BACKEND=metal: a buffer could not be registered with the host"
             );
+            refused()
         }
     }
-    S_OK
 }
 
 #[cfg(windows)]
@@ -3604,16 +3625,22 @@ fn hand_out_resource(
     }
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
-        if desc.dimension == BUFFER {
-            let hr = register_native_buffer(&resource, &desc);
-            if hr != S_OK {
-                return hr;
-            }
+        let registration = if desc.dimension == BUFFER {
+            register_native_buffer(&resource, &desc)
         } else {
-            let hr = register_native_texture(&resource, &desc);
-            if hr != S_OK {
-                return hr;
+            register_native_texture(&resource, &desc)
+        };
+        // `S_FALSE` is a counted degradation: the host refused the
+        // registration, the resource still exists and its first bind refuses
+        // by name. Only a failed `HRESULT` frees the object, and it hands the
+        // title a concrete failure with a null out pointer instead of a
+        // half-made resource.
+        if registration < 0 {
+            if !out.is_null() {
+                // SAFETY: checked non-null; the title passes room for a pointer.
+                unsafe { out.write(std::ptr::null()) };
             }
+            return registration;
         }
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -4221,19 +4248,47 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 ///
-/// A resource whose memory is null would hand the title a null pointer while
-/// returning `S_OK`; the documented behaviour is kept and the failure is
-/// recorded so the store through that pointer is no longer silent.
+/// A resource with no backing bytes has no pointer to hand over. The call used
+/// to answer `S_OK` with a null data pointer, which turns the title's first
+/// store through that pointer into a write to address zero (the
+/// `+0x23cf683` fault of Boots 176–178). It now writes the null pointer *and*
+/// answers a concrete failure, so a title that checks the `HRESULT` never
+/// stores, and one that does not is named by
+/// [`null_handle_refusals`](crate::native_metal::queue::null_handle_refusals).
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
-    if !out.is_null() {
-        let data = resource(this).data();
-        #[cfg(any(windows, test, target_os = "macos"))]
-        if data.is_null() {
-            telemetry::note_call_failure(call_names::MAP, S_OK, [0, 0, 0]);
+    if this.is_null() {
+        if !out.is_null() {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(std::ptr::null_mut()) };
         }
-        // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(data) };
+        #[cfg(any(windows, test, target_os = "macos"))]
+        {
+            let class = crate::native_metal::queue::null_handle_refusals::MAP_WITHOUT_RESOURCE;
+            telemetry::note_call_failure(call_names::MAP, E_INVALIDARG, [0, 0, 0]);
+            crate::native_metal::queue::null_handle_refusals::note(class);
+        }
+        return E_INVALIDARG;
     }
+    if out.is_null() {
+        // A residency query asks whether the memory is resident, not for the
+        // pointer: nothing is written, so this is not a null pointer with
+        // success.
+        return S_OK;
+    }
+    let data = resource(this).data();
+    if data.is_null() {
+        // SAFETY: checked non-null; the title passes room for a pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+        #[cfg(any(windows, test, target_os = "macos"))]
+        {
+            let class = crate::native_metal::queue::null_handle_refusals::MAP_WITHOUT_BACKING;
+            telemetry::note_call_failure(call_names::MAP, E_OUTOFMEMORY, [0, 0, 0]);
+            crate::native_metal::queue::null_handle_refusals::note(class);
+        }
+        return E_OUTOFMEMORY;
+    }
+    // SAFETY: checked non-null; the title passes room for a pointer.
+    unsafe { out.write(data) };
     S_OK
 }
 
@@ -4295,10 +4350,22 @@ pub(crate) extern "system" fn custom_heap_properties(
 }
 
 extern "system" fn gpu_address(this: This) -> u64 {
+    if this.is_null() {
+        // No address exists for no resource, and this call has no `HRESULT` to
+        // name it: zero plus a counted class is the only signal available.
+        #[cfg(any(windows, test, target_os = "macos"))]
+        {
+            let class = crate::native_metal::queue::null_handle_refusals::ADDRESS_WITHOUT_RESOURCE;
+            telemetry::note_call_failure(call_names::GET_GPU_VIRTUAL_ADDRESS, S_OK, [0, 0, 0]);
+            crate::native_metal::queue::null_handle_refusals::note(class);
+        }
+        return 0;
+    }
     let r = resource(this);
     let at = r.data() as u64;
     #[cfg(any(windows, test, target_os = "macos"))]
     if at == 0 {
+        let class = crate::native_metal::queue::null_handle_refusals::ZERO_GPU_ADDRESS;
         telemetry::note_call_failure(
             call_names::GET_GPU_VIRTUAL_ADDRESS,
             S_OK,
@@ -4308,6 +4375,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
                 u64::from(r.desc.flags),
             ],
         );
+        crate::native_metal::queue::null_handle_refusals::note(class);
     }
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
     // refuses others (diagnostics: which memory breaks that).
@@ -5170,11 +5238,14 @@ mod tests {
         assert_eq!(alias_source(std::ptr::null()), None);
     }
 
-    /// A resource whose backing address is null still maps to a null pointer
-    /// (the documented behaviour), but the failure is recorded: the title's
-    /// store through that pointer is no longer silent.
+    /// A resource whose backing address is null has no pointer to hand over.
+    /// `Map` used to answer `S_OK` with that null pointer, which turns the
+    /// title's first store into a write to address zero (the `+0x23cf683`
+    /// fault). It now writes the null pointer *and* fails with a concrete
+    /// `HRESULT`, counted and named by class.
     #[test]
-    fn mapping_a_null_data_resource_records_the_failure_and_still_returns_s_ok() {
+    fn mapping_a_null_data_resource_fails_and_names_its_class() {
+        use crate::native_metal::queue::null_handle_refusals;
         let desc = buffer(64);
         let resource = Box::new(Resource {
             object: Object::new(&RESOURCE_FUNCTIONS),
@@ -5191,11 +5262,15 @@ mod tests {
 
         let telemetry = crate::native_metal::telemetry::global();
         telemetry.reset_call_failures();
+        let before = null_handle_refusals::counts();
         let mut mapped = 0x1usize as *mut u8;
         let hr = map(this, 0, std::ptr::null(), &mut mapped);
 
-        assert_eq!(hr, S_OK, "Map keeps its documented HRESULT");
-        assert!(mapped.is_null(), "Map still writes the null pointer");
+        assert_eq!(
+            hr, E_OUTOFMEMORY,
+            "a null data pointer is a concrete failure, never S_OK"
+        );
+        assert!(mapped.is_null(), "the failed Map writes the null pointer");
         assert_eq!(telemetry.call_failure_count(), 1);
         assert_eq!(
             telemetry.first_call_failure().map(|failure| failure.name),
@@ -5208,9 +5283,60 @@ mod tests {
                 1
             )])
         );
+        let after = null_handle_refusals::counts();
+        assert_eq!(
+            after[null_handle_refusals::MAP_WITHOUT_BACKING],
+            before[null_handle_refusals::MAP_WITHOUT_BACKING] + 1,
+            "the refusal is counted under its own class"
+        );
+
+        // A residency-only query (a null `out`) writes nothing and stays
+        // `S_OK`: it is not a null pointer handed over with success.
+        assert_eq!(
+            map(this, 0, std::ptr::null(), std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(
+            null_handle_refusals::counts()[null_handle_refusals::MAP_WITHOUT_BACKING],
+            after[null_handle_refusals::MAP_WITHOUT_BACKING],
+            "a residency query is not a second refusal"
+        );
 
         // SAFETY: made by `Box::into_raw` just above.
         unsafe { drop(Box::from_raw(this.cast_mut().cast::<Resource>())) };
+    }
+
+    /// A `Map` on no resource is an invalid argument, not a null dereference
+    /// inside this DLL and not a success.
+    #[test]
+    fn mapping_a_null_resource_is_invalid_and_counted() {
+        use crate::native_metal::queue::null_handle_refusals;
+        let before = null_handle_refusals::counts();
+        let mut mapped = 0x1usize as *mut u8;
+        let hr = map(std::ptr::null(), 0, std::ptr::null(), &mut mapped);
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(mapped.is_null(), "the failed Map writes the null pointer");
+        let after = null_handle_refusals::counts();
+        assert_eq!(
+            after[null_handle_refusals::MAP_WITHOUT_RESOURCE],
+            before[null_handle_refusals::MAP_WITHOUT_RESOURCE] + 1
+        );
+    }
+
+    /// A GPU address of zero is the only signal this call has (it returns a
+    /// `u64`, not an `HRESULT`), so it is counted and named; no resource is
+    /// dereferenced when there is none.
+    #[test]
+    fn a_zero_gpu_address_is_named_by_class() {
+        use crate::native_metal::queue::null_handle_refusals;
+        assert_eq!(gpu_address(std::ptr::null()), 0);
+        let before = null_handle_refusals::counts();
+        assert_eq!(gpu_address(std::ptr::null()), 0);
+        let after = null_handle_refusals::counts();
+        assert_eq!(
+            after[null_handle_refusals::ADDRESS_WITHOUT_RESOURCE],
+            before[null_handle_refusals::ADDRESS_WITHOUT_RESOURCE] + 1
+        );
     }
 
     #[test]
@@ -5378,6 +5504,7 @@ mod tests {
             }
         );
         let before = texture_registration_refusals();
+        let before_class = crate::native_metal::queue::null_handle_refusals::counts();
         let mut seen = None;
         let hr = settle_native_texture_registration(
             target_texture_shape(0xe2e_190000u64, &desc),
@@ -5387,9 +5514,20 @@ mod tests {
                 Ok((false, Some("the host refused the registration".to_string())))
             },
         );
-        assert_eq!(hr, S_OK, "a host refusal must not fail creation");
+        assert_eq!(
+            hr, S_FALSE,
+            "a host refusal is a counted degradation on a valid resource, not success"
+        );
         assert_eq!(seen, Some(request), "the request reached the registration");
         assert_eq!(texture_registration_refusals(), before + 1);
+        let after_class = crate::native_metal::queue::null_handle_refusals::counts();
+        let index =
+            crate::native_metal::queue::null_handle_refusals::TEXTURE_REGISTRATION_REFUSED;
+        assert_eq!(
+            after_class[index],
+            before_class[index] + 1,
+            "the refusal is counted under its own class"
+        );
     }
 
     /// A format the host cannot view (DXGI 6, `R32G32B32_FLOAT`: Metal has no
@@ -5412,7 +5550,10 @@ mod tests {
             request,
             |_| panic!("a format with no host code must not reach register_texture"),
         );
-        assert_eq!(hr, S_OK);
+        assert_eq!(
+            hr, S_FALSE,
+            "a description with no host code is a counted degradation too"
+        );
         assert_eq!(texture_registration_refusals(), before + 1);
     }
 

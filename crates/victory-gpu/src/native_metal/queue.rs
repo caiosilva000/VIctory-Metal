@@ -2397,7 +2397,9 @@ pub(crate) mod created_range_refusals {
 /// line answers "does a draw bind bytes in a refused range?" without a second
 /// log field: `refused_ranges_referenced_by_live_binding` is the count of
 /// distinct refused ranges a live binding covers and the `_bytes` entry their
-/// total length (zero omitted).
+/// total length (zero omitted). The null-handle census rides along the same
+/// way, so a call that used to answer success with a null pointer is named in
+/// the same line instead of only in a one-shot warning.
 pub(crate) fn created_range_refusal_pairs() -> Vec<(&'static str, u64)> {
     let mut pairs: Vec<(&'static str, u64)> = created_range_refusals::NAMES
         .iter()
@@ -2410,7 +2412,91 @@ pub(crate) fn created_range_refusal_pairs() -> Vec<(&'static str, u64)> {
         pairs.push(("refused_ranges_referenced_by_live_binding", count));
         pairs.push(("refused_ranges_referenced_by_live_binding_bytes", bytes));
     }
+    pairs.extend(null_handle_refusals::pairs());
     pairs
+}
+
+/// Handles a call handed the title that named nothing, under fixed classes.
+///
+/// Every class here used to read as success: `Map` wrote a null data pointer
+/// and answered `S_OK`, a buffer or target texture whose creation-time host
+/// registration was refused still reported success, and a zero GPU address was
+/// counted only as a telemetry call failure with no class. A boot that then
+/// stores through the null pointer dies at address zero with no named cause
+/// (the `+0x23cf683` fault of Boots 176–178), so each refusal has its own
+/// class, is counted, and is named once per session. Bounded by construction:
+/// one line per class, no address, no payload, and the counters are read by
+/// [`created_range_refusal_pairs`] for the cumulative census.
+pub(crate) mod null_handle_refusals {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    /// `Map` on a resource whose host memory is null. The call now answers
+    /// `E_OUTOFMEMORY` instead of writing a null data pointer with `S_OK`.
+    pub(crate) const MAP_WITHOUT_BACKING: usize = 0;
+    /// `Map` on a null resource pointer, which used to be dereferenced here.
+    pub(crate) const MAP_WITHOUT_RESOURCE: usize = 1;
+    /// A buffer whose creation-time host registration the host refused. The
+    /// resource still exists (creation is `S_OK` on a valid object) and the
+    /// refusal is `S_FALSE`, never success.
+    #[cfg(windows)]
+    pub(crate) const BUFFER_REGISTRATION_REFUSED: usize = 2;
+    /// A target texture whose creation-time host registration was refused; the
+    /// same `S_FALSE` degradation as a buffer's.
+    #[cfg(any(windows, test))]
+    pub(crate) const TEXTURE_REGISTRATION_REFUSED: usize = 3;
+    /// `GetGpuVirtualAddress` answered zero for a resource that exists. The
+    /// call has no error channel, so the zero is named here instead.
+    pub(crate) const ZERO_GPU_ADDRESS: usize = 4;
+    /// `GetGpuVirtualAddress` on a null resource pointer.
+    pub(crate) const ADDRESS_WITHOUT_RESOURCE: usize = 5;
+
+    /// The static class names, in the order of the constants above.
+    pub(crate) const NAMES: [&str; 6] = [
+        "map-without-backing",
+        "map-without-resource",
+        "buffer-registration-refused",
+        "texture-registration-refused",
+        "zero-gpu-address",
+        "address-without-resource",
+    ];
+
+    static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+    static NAMED: [AtomicBool; NAMES.len()] = [const { AtomicBool::new(false) }; NAMES.len()];
+
+    /// Counts one refusal and names its class the first time this session.
+    ///
+    /// An unknown class is ignored rather than panicking: this is called from
+    /// `extern "system"` paths that must not unwind.
+    pub(crate) fn note(class: usize) {
+        let Some(count) = COUNTS.get(class) else {
+            return;
+        };
+        let total = count.fetch_add(1, Relaxed).saturating_add(1);
+        if let Some(named) = NAMED.get(class)
+            && !named.swap(true, Relaxed)
+        {
+            tracing::warn!(
+                class = NAMES[class],
+                total,
+                "a native call that used to report success refused a null handle"
+            );
+        }
+    }
+
+    /// The counters, in [`NAMES`] order.
+    pub(crate) fn counts() -> [u64; NAMES.len()] {
+        std::array::from_fn(|index| COUNTS[index].load(Relaxed))
+    }
+
+    /// The classes with a non-zero count, for the cumulative census line.
+    pub(crate) fn pairs() -> Vec<(&'static str, u64)> {
+        NAMES
+            .iter()
+            .copied()
+            .zip(counts())
+            .filter(|(_, count)| *count != 0)
+            .collect()
+    }
 }
 
 /// The installed resolver, wrapped so a range inside memory this backend
