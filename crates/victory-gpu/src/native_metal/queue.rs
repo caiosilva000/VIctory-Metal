@@ -272,6 +272,24 @@ pub trait V3Sink {
     ) -> Result<ReplyStatus, NativeQueueError> {
         self.send(bytes)
     }
+
+    /// The sequence the current host session stamped on its last answer.
+    ///
+    /// The host (and its shared completion page) numbers submissions per
+    /// session, starting at `1`, so this — not the guest's process-wide
+    /// sequence — is what a fence signal waits on. A sink that has no host
+    /// session numbers nothing and answers `None`.
+    fn last_wire_sequence(&self) -> Option<u32> {
+        None
+    }
+
+    /// The named reason this sink can no longer carry a submission, if any.
+    ///
+    /// A terminal sink is refused explicitly on every call; the queue counts
+    /// the refusal once instead of once per frame.
+    fn terminal_reason(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The sink in place until the IPC bridge lands: every send is an explicit
@@ -353,6 +371,20 @@ impl V3Sink for NativeSink {
         match self {
             Self::Disconnected(sink) => sink.send_with_plan(bytes, plan),
             Self::Live(client) => client.send_with_plan(bytes, plan),
+        }
+    }
+
+    fn last_wire_sequence(&self) -> Option<u32> {
+        match self {
+            Self::Disconnected(_) => None,
+            Self::Live(client) => client.last_wire_sequence(),
+        }
+    }
+
+    fn terminal_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Disconnected(_) => None,
+            Self::Live(client) => client.terminal_reason(),
         }
     }
 }
@@ -973,7 +1005,11 @@ fn native_queue() -> std::sync::MutexGuard<'static, NativeQueue<NativeSink>> {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the session queue holds a live Wire v3 host session.
+/// Whether the session queue holds an installed Wire v3 client.
+///
+/// An installed client is not necessarily a *usable* session: a terminal one
+/// answers [`native_session_terminal_reason`]. This stays true for it on
+/// purpose, so `ensure_live` never redials the host per submission.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn native_queue_is_live() -> bool {
     native_queue().sink().is_live()
@@ -986,6 +1022,10 @@ pub fn native_queue_is_live() -> bool {
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn native_queue_install_client(client: WireV3Client) {
     *native_queue().sink_mut() = NativeSink::Live(client);
+    // An installed session starts with no guest-visible fence progress: the
+    // host's page is cleared on registration and its numbering starts at 1, so
+    // any sequence a previous sink left behind must not gate a new signal.
+    note_session_restarted(0);
 }
 
 /// Drops the session queue's sink and every unsent frame (teardown, tests).
@@ -996,10 +1036,56 @@ pub fn native_queue_reset() {
     let abandoned = std::mem::take(&mut *pending_signals());
     drop(abandoned);
     deferred_batches_reset();
+    reset_terminal_counting();
     TEXTURE_FORMATS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+}
+
+/// Re-bases the guest's fence bookkeeping onto a new host session.
+///
+/// A new connection is a new host session: its completion page was cleared by
+/// the registration and its submissions are numbered from `1` again, so the
+/// sequence a guest fence waits on must be rebased too. Signals that were
+/// waiting on the old session can never be completed by the new one, so they
+/// are completed now — the old session's work is lost, and a fence that never
+/// moves would hang the title — and counted once as the degradation it is.
+///
+/// Called by [`crate::native_metal::client::WireV3Client::reconnect`] while the
+/// queue's own sink is borrowed, so this touches no queue lock: only the
+/// process-wide fence statics.
+pub(crate) fn note_session_restarted(epoch: u64) {
+    #[cfg(any(windows, test, target_os = "macos"))]
+    {
+        LAST_SEQUENCE.store(0, Ordering::Release);
+        let released = {
+            let mut pending = pending_signals();
+            let released = pending.len();
+            for signal in pending.drain(..) {
+                crate::fence::set(signal.fence as crate::object::This, signal.value);
+            }
+            released
+        };
+        deferred_batches_reset();
+        reset_terminal_counting();
+        if released != 0 {
+            crate::native_metal::telemetry::note_fences_released_on_restart(
+                u64::try_from(released).unwrap_or(u64::MAX),
+            );
+            tracing::warn!(
+                epoch,
+                released,
+                "wire v3 session restarted: fence signals of the old session were released"
+            );
+        } else if epoch > 1 {
+            tracing::info!(epoch, "wire v3 session restarted on a new host session");
+        } else {
+            tracing::debug!(epoch, "wire v3 session installed: fence sequence rebased");
+        }
+    }
+    #[cfg(not(any(windows, test, target_os = "macos")))]
+    let _ = epoch;
 }
 
 /// Connects the session queue on first use, if the environment names a host.
@@ -1090,9 +1176,10 @@ pub fn register_texture_with_reason(
         note_texture_format(id, format);
         return Ok((true, None));
     }
-    let client = queue.sink_mut().client_mut().ok_or_else(|| {
-        NativeQueueError::Transport("no live Wire v3 host session".to_string())
-    })?;
+    let client = queue
+        .sink_mut()
+        .client_mut()
+        .ok_or_else(|| NativeQueueError::Transport("no live Wire v3 host session".to_string()))?;
     let accepted = client.register_texture(
         id,
         generation,
@@ -1127,8 +1214,7 @@ static TEXTURE_FORMATS: std::sync::Mutex<std::collections::BTreeMap<u64, u8>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Kind 8 registrations the copy path sent on behalf of a copied texture.
-static COPY_REGISTRATIONS_SENT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static COPY_REGISTRATIONS_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of [`COPY_REGISTRATIONS_SENT`], how many the host refused, or how many
 /// could not be sent.
@@ -1207,9 +1293,10 @@ pub fn register_surface(surface_id: u64, texture_id: u64) -> Result<bool, Native
     ensure_live(LiveConfig::from_env)
         .map_err(|error| NativeQueueError::Transport(format!("{error}")))?;
     let mut queue = native_queue();
-    let client = queue.sink_mut().client_mut().ok_or_else(|| {
-        NativeQueueError::Transport("no live Wire v3 host session".to_string())
-    })?;
+    let client = queue
+        .sink_mut()
+        .client_mut()
+        .ok_or_else(|| NativeQueueError::Transport("no live Wire v3 host session".to_string()))?;
     client.register_surface(surface_id, texture_id)
 }
 
@@ -1230,9 +1317,10 @@ pub fn register_sampler_state(
     ensure_live(LiveConfig::from_env)
         .map_err(|error| NativeQueueError::Transport(format!("{error}")))?;
     let mut queue = native_queue();
-    let client = queue.sink_mut().client_mut().ok_or_else(|| {
-        NativeQueueError::Transport("no live Wire v3 host session".to_string())
-    })?;
+    let client = queue
+        .sink_mut()
+        .client_mut()
+        .ok_or_else(|| NativeQueueError::Transport("no live Wire v3 host session".to_string()))?;
     if client.sampler_registered(handle) {
         return Ok(handle);
     }
@@ -1248,25 +1336,23 @@ pub fn register_sampler_state(
 /// Whether a live session registered this sampler handle.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn sampler_registered(handle: u64) -> bool {
-    match LiveConfig::from_env() {
-        Some(Ok(_)) => native_queue()
+    // The installed client *is* the session; the endpoint environment only
+    // configures how it was dialled. A terminal session registers nothing and
+    // answers `false`, so its caller re-asks the host and gets the explicit
+    // failure instead of a stale "already registered".
+    native_queue()
             .sink()
             .client()
-            .is_some_and(|client| client.sampler_registered(handle)),
-        _ => false,
-    }
+        .is_some_and(|client| client.sampler_registered(handle))
 }
 
 /// Whether a live session registered this texture handle.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn texture_registered(handle: u64) -> bool {
-    match LiveConfig::from_env() {
-        Some(Ok(_)) => native_queue()
+    native_queue()
             .sink()
             .client()
-            .is_some_and(|client| client.texture_registered(handle)),
-        _ => false,
-    }
+        .is_some_and(|client| client.texture_registered(handle))
 }
 
 /// Registers one guest host-visible allocation with the host (kind 2).
@@ -1282,9 +1368,10 @@ pub fn register_buffer(allocation_id: u64, byte_len: u64) -> Result<bool, Native
     ensure_live(LiveConfig::from_env)
         .map_err(|error| NativeQueueError::Transport(format!("{error}")))?;
     let mut queue = native_queue();
-    let client = queue.sink_mut().client_mut().ok_or_else(|| {
-        NativeQueueError::Transport("no live Wire v3 host session".to_string())
-    })?;
+    let client = queue
+        .sink_mut()
+        .client_mut()
+        .ok_or_else(|| NativeQueueError::Transport("no live Wire v3 host session".to_string()))?;
     client.register_allocation(allocation_id, byte_len)
 }
 
@@ -1397,11 +1484,13 @@ impl std::fmt::Display for BufferRegistrationError {
             Self::InvalidRange {
                 allocation_id,
                 reason,
-            } => write!(f, "allocation {allocation_id} cannot be registered: {reason}"),
-            Self::ShareDirectory(why) => write!(
+            } => write!(
                 f,
-                "the session's share directory is unusable: {why}"
+                "allocation {allocation_id} cannot be registered: {reason}"
             ),
+            Self::ShareDirectory(why) => {
+                write!(f, "the session's share directory is unusable: {why}")
+            }
             Self::MissingShareBacking {
                 allocation_id,
                 path,
@@ -1413,7 +1502,10 @@ impl std::fmt::Display for BufferRegistrationError {
             Self::EmptyShareBacking {
                 allocation_id,
                 path,
-            } => write!(f, "allocation {allocation_id}'s share file ({path}) is empty"),
+            } => write!(
+                f,
+                "allocation {allocation_id}'s share file ({path}) is empty"
+            ),
             Self::Decreasing {
                 allocation_id,
                 last_registered,
@@ -1862,7 +1954,9 @@ pub fn sync_title_memory_map() -> Result<bool, NativeQueueError> {
         TITLE_MAP_NO_SESSION.fetch_add(1, Ordering::Relaxed);
         return Ok(false);
     };
-    let generation = u32::try_from(TITLE_MAP_GENERATION.fetch_add(1, Ordering::Relaxed) % u64::from(u32::MAX - 1) + 1)
+    let generation = u32::try_from(
+        TITLE_MAP_GENERATION.fetch_add(1, Ordering::Relaxed) % u64::from(u32::MAX - 1) + 1,
+    )
         .unwrap_or(1);
     match client.send_title_memory_map(generation, &ranges) {
         Ok(sent) => {
@@ -1907,7 +2001,8 @@ fn resolve_guest_buffer(
             reason: "the guest range is empty",
         });
     }
-    let range = resolver
+    let range =
+        resolver
         .resolve(address, len)
         .map_err(|reason| BufferRegistrationError::Unresolved {
             address,
@@ -2429,9 +2524,7 @@ fn created_range_refusal_reason(
             {
                 created_range_refusals::BACKEND_COMMITTED
             }
-            ResolveError::Retain(_) | ResolveError::Retire(_) => {
-                created_range_refusals::PIN_FAILED
-            }
+            ResolveError::Retain(_) | ResolveError::Retire(_) => created_range_refusals::PIN_FAILED,
             ResolveError::Invalid(_) => created_range_refusals::MALFORMED,
             ResolveError::Unsupported(_) => created_range_refusals::SHARE_TABLE_MISS,
         },
@@ -2480,9 +2573,10 @@ pub fn register_pipeline(metallib: &[u8], entry: &str) -> Result<u64, NativeQueu
     ensure_live(LiveConfig::from_env)
         .map_err(|error| NativeQueueError::Transport(format!("{error}")))?;
     let mut queue = native_queue();
-    let client = queue.sink_mut().client_mut().ok_or_else(|| {
-        NativeQueueError::Transport("no live Wire v3 host session".to_string())
-    })?;
+    let client = queue
+        .sink_mut()
+        .client_mut()
+        .ok_or_else(|| NativeQueueError::Transport("no live Wire v3 host session".to_string()))?;
     let ticket = client.next_pipeline_ticket();
     let path = crate::native_metal::pso::metallib_path(ticket).ok_or_else(|| {
         NativeQueueError::Refused(
@@ -2543,9 +2637,10 @@ pub fn register_pipeline_v2(
     ensure_live(LiveConfig::from_env)
         .map_err(|error| NativeQueueError::Transport(format!("{error}")))?;
     let mut queue = native_queue();
-    let client = queue.sink_mut().client_mut().ok_or_else(|| {
-        NativeQueueError::Transport("no live Wire v3 host session".to_string())
-    })?;
+    let client = queue
+        .sink_mut()
+        .client_mut()
+        .ok_or_else(|| NativeQueueError::Transport("no live Wire v3 host session".to_string()))?;
     let first = client.next_pipeline_ticket();
     let mut wire: Vec<(u8, u64, &str)> = Vec::with_capacity(stages.len());
     for (index, stage) in stages.iter().enumerate() {
@@ -2691,23 +2786,24 @@ pub fn submit_recorded_batch_with_root_arguments(
     let _ = sync_title_memory_map();
 
     let mut queue = native_queue();
-    let outcome = dispatch_measured_with_root_arguments(
-        GpuBackend::Metal,
-        &mut queue,
-        submissions,
-        plans,
-    );
+    let outcome =
+        dispatch_measured_with_root_arguments(GpuBackend::Metal, &mut queue, submissions, plans);
     // The sequences were assigned at enqueue, so the callers' submissions may
     // still be unassigned here; the queue knows the last one it handed out.
     let highest_sequence = queue.highest_sequence();
+    // A live host numbers its own submissions per session (starting at 1) and
+    // publishes those numbers on the completion page, so a fence waits on the
+    // wire sequence, never on the guest's process-wide one.
+    let wire_sequence = queue.sink().last_wire_sequence();
     drop(queue);
 
     match outcome {
         Ok((dispatch, timing)) => {
             // A carried batch ends any no-client deferral streak.
             deferred_batches_reset();
-            if highest_sequence != 0 {
-                LAST_SEQUENCE.fetch_max(u64::from(highest_sequence), Ordering::AcqRel);
+            let fence_sequence = wire_sequence.unwrap_or(highest_sequence);
+            if fence_sequence != 0 {
+                LAST_SEQUENCE.fetch_max(u64::from(fence_sequence), Ordering::AcqRel);
             }
             if let Some(timing) = timing {
                 // `gpu_us` is 0: the kind 5 reply carries a status only. The
@@ -2742,13 +2838,40 @@ pub fn submit_recorded_batch_with_root_arguments(
             Ok(dispatch)
         }
         Err(error) => {
+            // A terminal session refuses every later batch the same way. It is
+            // named and counted once (`session_lost`), not once per frame; the
+            // caller still gets the explicit failure HRESULT every time.
+            let terminal = match &error {
+                NativeQueueError::Transport(_) => native_session_terminal_reason(),
+                _ => None,
+            };
+            let suppressed = match terminal {
+                Some(reason) => {
+                    let first = note_session_terminal(reason).is_some();
+                    if !first {
+                        tracing::debug!(
+                            reason,
+                            "VICTORY_BACKEND=metal: the lost session refused another batch; its \
+                             terminal state was already counted"
+                        );
+                    }
+                    !first
+                }
+                None => {
             let reason = submit_refusal_reason(&error, attached);
-            // A submission that arrives before the client is attached is
-            // deferred, not refused: `flush` keeps its frame queued, so the
-            // first batch after the client attaches carries it. The deferral
-            // is bounded, and at the bound the refusal is counted exactly once
-            // under `no_client` (never once per attempt).
-            let suppressed = reason == submit_refusals::NO_CLIENT && defer_no_client_refusal();
+                    // A submission that arrives before the client is attached
+                    // is deferred, not refused: `flush` keeps its frame
+                    // queued, so the first batch after the client attaches
+                    // carries it. The deferral is bounded, and at the bound the
+                    // refusal is counted exactly once under `no_client` (never
+                    // once per attempt).
+                    reason == submit_refusals::NO_CLIENT && defer_no_client_refusal()
+                }
+            };
+            let reason = match terminal {
+                Some(_) => submit_refusals::SESSION_LOST,
+                None => submit_refusal_reason(&error, attached),
+            };
             if !suppressed {
                 crate::native_metal::telemetry::note_submit_refused(reason);
             }
@@ -2805,8 +2928,7 @@ pub const NO_CLIENT_DEFER_BOUND: u32 = 8;
 
 /// Batches deferred in the current no-client streak.
 #[cfg(any(windows, test, target_os = "macos"))]
-static DEFERRED_WITHOUT_CLIENT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+static DEFERRED_WITHOUT_CLIENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Counts one deferred batch; true while the refusal must stay uncounted.
 ///
@@ -2831,6 +2953,46 @@ fn defer_no_client_refusal() -> bool {
 #[cfg(any(windows, test, target_os = "macos"))]
 fn deferred_batches_reset() {
     DEFERRED_WITHOUT_CLIENT.store(0, Ordering::Release);
+}
+
+/// Whether the terminal-session refusal was already counted for this session.
+#[cfg(any(windows, test, target_os = "macos"))]
+static TERMINAL_REFUSAL_COUNTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Restarts the once-per-session terminal refusal count (a new session).
+#[cfg(any(windows, test, target_os = "macos"))]
+fn reset_terminal_counting() {
+    TERMINAL_REFUSAL_COUNTED.store(0, Ordering::Release);
+}
+
+/// Whether this is the first terminal-session refusal of the current session.
+///
+/// A lost session refuses every later frame the same way; the boot log must show
+/// one counted terminal state, not one per frame. Reached through
+/// [`note_session_terminal`], which keeps the count and the latch in step.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn count_terminal_refusal_once() -> bool {
+    TERMINAL_REFUSAL_COUNTED
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Publishes the one named terminal state of the installed session.
+///
+/// Returns the reason exactly once per terminal session; later frames get
+/// `None`, so their refusal is neither recounted nor logged as a new failure.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn note_session_terminal(reason: &'static str) -> Option<&'static str> {
+    count_terminal_refusal_once().then_some(reason)
+}
+
+/// The named reason the installed session can no longer carry a submission.
+///
+/// A terminal session answers `Some(reason)`; the queue refuses every later
+/// batch explicitly (never a silent success) and counts the state once.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn native_session_terminal_reason() -> Option<&'static str> {
+    native_queue().sink().terminal_reason()
 }
 
 /// How many batches of the current streak were deferred without a client.
@@ -3270,7 +3432,9 @@ impl SurfacePresenter for WirePresenter {
                 frame_index: frame.frame_index,
                 reason: error.to_string(),
             })?;
-        let submission = producer.flush().map_err(|error| PresentError::SinkRefused {
+        let submission = producer
+            .flush()
+            .map_err(|error| PresentError::SinkRefused {
             frame_index: frame.frame_index,
             reason: error.to_string(),
         })?;
@@ -3319,13 +3483,7 @@ pub fn install_present_from_env() -> Result<bool, NativeQueueError> {
         .unwrap_or(surface_id);
     let width = number("VICTORY_METAL_SURFACE_WIDTH").unwrap_or(3840) as u32;
     let height = number("VICTORY_METAL_SURFACE_HEIGHT").unwrap_or(2160) as u32;
-    install_wire_present_as(
-        surface_id,
-        texture_id,
-        width,
-        height,
-        SurfaceOrigin::Env,
-    )?;
+    install_wire_present_as(surface_id, texture_id, width, height, SurfaceOrigin::Env)?;
     Ok(true)
 }
 
@@ -3360,13 +3518,7 @@ pub fn install_wire_present(
     width: u32,
     height: u32,
 ) -> Result<(), NativeQueueError> {
-    install_wire_present_as(
-        surface_id,
-        texture_id,
-        width,
-        height,
-        SurfaceOrigin::Target,
-    )
+    install_wire_present_as(surface_id, texture_id, width, height, SurfaceOrigin::Target)
 }
 
 #[cfg(any(windows, test, target_os = "macos"))]
@@ -3408,13 +3560,13 @@ mod tests {
     use victory_metal::wire::{BufferBinding, Dispatch1d, MAX_RESOURCE_LEN};
     use victory_metal::wire_v3::{CommandV3, PipelineRef, Present, decode_submission_v3};
 
-    use crate::object::S_OK;
     use crate::native_metal::bindings::{self, GuestRange, GuestRangeResolver, ResolveError};
     use crate::native_metal::client::{
         ENVELOPE_LEN, KIND_ACK, KIND_AUTH, KIND_REGISTER, KIND_SUBMISSION_V3,
     };
     use crate::native_metal::producer::{MetalList, UNASSIGNED_SEQUENCE, reset_sequences};
     use crate::native_metal::telemetry;
+    use crate::object::S_OK;
 
     const SECRET: [u8; 32] = [0x5a; 32];
     const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3460,11 +3612,7 @@ mod tests {
     }
 
     /// One compute pipeline selection followed by its dispatch.
-    fn compute_pipeline_submission(
-        sequence: u32,
-        list_id: u64,
-        pipeline_id: u64,
-    ) -> SubmissionV3 {
+    fn compute_pipeline_submission(sequence: u32, list_id: u64, pipeline_id: u64) -> SubmissionV3 {
         SubmissionV3 {
             sequence,
             list: Some(ListIdentity {
@@ -3515,7 +3663,10 @@ mod tests {
         let (ready, reached) = mpsc::channel();
         notify_on_pipeline_wait(Some(ready));
 
-        let order = Arc::new((Mutex::new(Vec::<&'static str>::new()), std::sync::Condvar::new()));
+        let order = Arc::new((
+            Mutex::new(Vec::<&'static str>::new()),
+            std::sync::Condvar::new(),
+        ));
         let mut queue = NativeQueue::new(OrderedSink {
             order: Arc::clone(&order),
         });
@@ -3548,10 +3699,7 @@ mod tests {
         let (_queue, result) = handle.join().expect("submission thread");
         assert_eq!(result, Ok(ReplyStatus::Ok));
         assert_eq!(
-            *order
-                .0
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
+            *order.0.lock().unwrap_or_else(|error| error.into_inner()),
             vec!["registration", "submission"],
             "registration completes before the submission is carried"
         );
@@ -3600,10 +3748,7 @@ mod tests {
 
         assert_eq!(
             telemetry::global().refusal_site_histogram(),
-            std::collections::BTreeMap::from([(
-                telemetry::refusal_sites::PIPELINE_COMPUTE,
-                1
-            )])
+            std::collections::BTreeMap::from([(telemetry::refusal_sites::PIPELINE_COMPUTE, 1)])
         );
         assert_eq!(telemetry::global().unknown_handle_sites(), 1);
         let sites = telemetry::global().submit_refusal_sites();
@@ -3622,8 +3767,14 @@ mod tests {
             "the host reason is retained: {site:?}"
         );
         let line = telemetry::global().snapshot().to_string();
-        assert!(line.contains("refusal_sites=[pipeline:compute=1]"), "{line}");
-        assert!(line.contains("sequence=1 list=21 generation=1 part=0 index=0"), "{line}");
+        assert!(
+            line.contains("refusal_sites=[pipeline:compute=1]"),
+            "{line}"
+        );
+        assert!(
+            line.contains("sequence=1 list=21 generation=1 part=0 index=0"),
+            "{line}"
+        );
     }
 
     /// Two closed title lists submitted one after the other reach the sink in
@@ -3804,7 +3955,10 @@ mod tests {
         let installed = take_present().expect("the presenter is installed");
         assert_eq!(installed.swapchain().format(), SurfaceFormat::Rgba16Float);
         assert_eq!(
-            (installed.swapchain().width(), installed.swapchain().height()),
+            (
+                installed.swapchain().width(),
+                installed.swapchain().height()
+            ),
             (2560, 1440)
         );
         native_queue_reset();
@@ -3978,12 +4132,17 @@ mod tests {
                 submissions: 1,
             })
         );
+        // The guest numbers the frame 31; the session stamps its own sequence,
+        // which starts at 1, into the frame it sends. Everything else is the
+        // encoded submission unchanged.
+        let mut wire = batch.clone();
+        wire.sequence = 1;
         assert_eq!(
             carried
                 .recv_timeout(TEST_TIMEOUT)
                 .expect("host saw the frame"),
-            batch,
-            "the submission reached the real socket unchanged"
+            wire,
+            "the submission reached the real socket with the session's own sequence"
         );
 
         assert_eq!(telemetry::global().recorded_frames(), 1);
@@ -4203,7 +4362,10 @@ mod tests {
                 NativeQueueError::Producer(producer),
                 submit_refusals::PRODUCER_UNSUPPORTED,
             ),
-            (NativeQueueError::NoSwapchain, submit_refusals::PRESENT_REFUSED),
+            (
+                NativeQueueError::NoSwapchain,
+                submit_refusals::PRESENT_REFUSED,
+            ),
         ];
         for (error, expected) in cases {
             for attached in [false, true] {
@@ -4290,7 +4452,8 @@ mod tests {
             expected_second,
             "the skipped empty list consumed no sequence"
         );
-        native_queue_reset();    }
+        native_queue_reset();
+    }
 
     /// A refused send leaves the batch at the front of the queue, intact and
     /// unsent; the next flush carries exactly those bytes once.
@@ -4423,8 +4586,8 @@ mod tests {
     where
         F: FnOnce(&mut std::net::TcpStream) + Send + 'static,
     {
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .expect("bind loopback");
+        let listener =
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
         let port = listener.local_addr().expect("listener address").port();
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept the guest");
@@ -4470,7 +4633,19 @@ mod tests {
         .expect("an authenticated client with a page");
         assert_eq!(client.completed_fence(), Some(0), "one atomic load");
         native_queue_install_client(client);
-        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+        ready_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("page registered");
+        // Installing the session rebases the fence bookkeeping: a new host
+        // page is cleared and numbers from 1, so the sequence a signal waits on
+        // belongs to this session.
+        assert_eq!(
+            super::LAST_SEQUENCE.load(Ordering::Acquire),
+            0,
+            "a new session starts with no guest-visible fence progress"
+        );
+        // The submission before the signal reached sequence 7 in this session.
+        super::LAST_SEQUENCE.store(7, Ordering::Release);
 
         let mut fence = std::ptr::null();
         assert_eq!(
@@ -4509,7 +4684,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         // SAFETY: the fence is one of ours; drop the test reference.
         assert_eq!(
-            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(fence),
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(
+                fence
+            ),
             0
         );
     }
@@ -4535,7 +4712,9 @@ mod tests {
         assert_eq!(crate::fence::value(fence), 3);
         // SAFETY: the fence is one of ours.
         assert_eq!(
-            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(fence),
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(
+                fence
+            ),
             0
         );
     }
@@ -4586,7 +4765,9 @@ mod tests {
 
         let frame = present_registered().expect("the host accepted the frame");
         assert_eq!((frame.surface_id, frame.frame_index), (42, 0));
-        let delivered = carried_rx.recv_timeout(TEST_TIMEOUT).expect("the host saw it");
+        let delivered = carried_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("the host saw it");
         assert_eq!(delivered.list.map(|list| list.list_id), Some(1));
         assert!(
             matches!(
@@ -4745,7 +4926,12 @@ mod tests {
         );
         let counts = crate::resource::composition_rebind_counts();
         assert_eq!(
-            (counts.attempts, counts.accepted, counts.refused, counts.frozen),
+            (
+                counts.attempts,
+                counts.accepted,
+                counts.refused,
+                counts.frozen
+            ),
             (1, 1, 0, 0),
             "one accepted rebind: {counts:?}"
         );
@@ -4766,7 +4952,12 @@ mod tests {
         );
         let counts = crate::resource::composition_rebind_counts();
         assert_eq!(
-            (counts.attempts, counts.accepted, counts.refused, counts.frozen),
+            (
+                counts.attempts,
+                counts.accepted,
+                counts.refused,
+                counts.frozen
+            ),
             (1, 1, 0, 0),
             "an unchanged target must not register again: {counts:?}"
         );
@@ -4838,7 +5029,9 @@ mod tests {
         .expect("an authenticated client");
         native_queue_install_client(client);
         ready_rx.recv_timeout(TEST_TIMEOUT).expect("registered");
-        assert!(register_texture(REBIND_TARGET, 1, 3, 28, 1, 1, 64, 64, 1, 1, 1).expect("register"));
+        assert!(
+            register_texture(REBIND_TARGET, 1, 3, 28, 1, 1, 64, 64, 1, 1, 1).expect("register")
+        );
         install_wire_present(42, 42, 64, 64).expect("install the wire presenter");
         let desc = crate::resource::test_texture_desc(64, 64, 28, 0x1);
         crate::resource::note_present_surface(42, &desc);
@@ -4860,7 +5053,12 @@ mod tests {
         );
         let counts = crate::resource::composition_rebind_counts();
         assert_eq!(
-            (counts.attempts, counts.accepted, counts.refused, counts.frozen),
+            (
+                counts.attempts,
+                counts.accepted,
+                counts.refused,
+                counts.frozen
+            ),
             (1, 0, 1, 1),
             "one refused rebind: {counts:?}"
         );
@@ -4881,7 +5079,12 @@ mod tests {
         );
         let counts = crate::resource::composition_rebind_counts();
         assert_eq!(
-            (counts.attempts, counts.accepted, counts.refused, counts.frozen),
+            (
+                counts.attempts,
+                counts.accepted,
+                counts.refused,
+                counts.frozen
+            ),
             (1, 0, 1, 2),
             "the refused target is not retried every frame: {counts:?}"
         );
@@ -4937,7 +5140,9 @@ mod tests {
 
         let frame = present_registered().expect("the frozen surface presents");
         assert_eq!((frame.surface_id, frame.frame_index), (42, 0));
-        let delivered = carried_rx.recv_timeout(TEST_TIMEOUT).expect("the host saw it");
+        let delivered = carried_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("the host saw it");
         assert!(
             matches!(
                 delivered.commands.as_slice(),
@@ -5134,7 +5339,10 @@ mod tests {
             .map(|bytes| decode_submission_v3(bytes).expect("canonical v3"))
             .collect();
         assert_eq!(
-            decoded.iter().map(|frame| frame.sequence).collect::<Vec<_>>(),
+            decoded
+                .iter()
+                .map(|frame| frame.sequence)
+                .collect::<Vec<_>>(),
             vec![1, 2],
             "the retry keeps the sequences assigned at enqueue"
         );
@@ -5163,10 +5371,7 @@ mod tests {
         ));
 
         let warning = refusal_warning(&error);
-        assert!(
-            warning.starts_with("native queue refused: "),
-            "{warning}"
-        );
+        assert!(warning.starts_with("native queue refused: "), "{warning}");
         assert!(warning.contains(host_reason), "{warning}");
         assert!(counts_as_refused_submission(&error));
 
@@ -5279,8 +5484,7 @@ mod tests {
             100
         );
         assert!(
-            telemetry::global().submit_refusal_sites().len()
-                <= telemetry::MAX_SUBMIT_REFUSAL_SITES,
+            telemetry::global().submit_refusal_sites().len() <= telemetry::MAX_SUBMIT_REFUSAL_SITES,
             "the retained detail is bounded"
         );
     }
@@ -5406,9 +5610,7 @@ mod tests {
             "the first real frame carries the sequence the host expects"
         );
         assert_eq!(queue.highest_sequence(), 41);
-        println!(
-            "C41B-SEQUENCE-INTEGRITY guest verdict: next submission carried sequence=41"
-        );
+        println!("C41B-SEQUENCE-INTEGRITY guest verdict: next submission carried sequence=41");
 
         // A batch with one valid frame and one refused frame is all-or-nothing:
         // neither frame is queued and neither spends a sequence.
@@ -5464,12 +5666,10 @@ mod tests {
                         }
                         KIND_REGISTER => {
                             assert_eq!(payload.len(), 16, "a kind 2 payload");
-                            let id = u64::from_le_bytes(
-                                payload[0..8].try_into().expect("eight bytes"),
-                            );
-                            let len = u64::from_le_bytes(
-                                payload[8..16].try_into().expect("eight bytes"),
-                            );
+                            let id =
+                                u64::from_le_bytes(payload[0..8].try_into().expect("eight bytes"));
+                            let len =
+                                u64::from_le_bytes(payload[8..16].try_into().expect("eight bytes"));
                             sender.send((id, len)).expect("report the registration");
                             write_frame(&mut stream, KIND_ACK, &[0]);
                         }
@@ -5503,7 +5703,9 @@ mod tests {
         /// Asserts no further registration reaches this session.
         fn assert_quiet(&self) {
             assert!(
-                self.seen.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+                self.seen
+                    .recv_timeout(std::time::Duration::from_millis(100))
+                    .is_err(),
                 "an idempotent bind must issue no registration frame"
             );
         }
@@ -5523,10 +5725,7 @@ mod tests {
         let mut envelope = [0u8; ENVELOPE_LEN];
         stream.read_exact(&mut envelope).ok()?;
         let kind = envelope[0];
-        let length = usize::try_from(u32::from_le_bytes(
-            envelope[1..].try_into().ok()?,
-        ))
-        .ok()?;
+        let length = usize::try_from(u32::from_le_bytes(envelope[1..].try_into().ok()?)).ok()?;
         let mut payload = vec![0u8; length];
         stream.read_exact(&mut payload).ok()?;
         Some((kind, payload))
@@ -5751,8 +5950,8 @@ mod tests {
         // (iv) A subrange that ends exactly on the chunk boundary resolves.
         let edge_address = second - 0x100;
         let edge_len = 0x100;
-        let windows = register_guest_windows(&[(edge_address, edge_len)])
-            .expect("a boundary end resolves");
+        let windows =
+            register_guest_windows(&[(edge_address, edge_len)]).expect("a boundary end resolves");
         assert_eq!(windows[0].range.allocation_id, 1);
         assert_eq!(
             (windows[0].offset, windows[0].length),
@@ -5804,13 +6003,7 @@ mod tests {
         // ExecuteIndirect: arguments in chunk 2, count in chunk 3, as a
         // multi-chunk resource with a gap elsewhere would place them.
         let (argument_region, count_region) = (
-            indirect_argument_region(
-                base + chunk + 0x40,
-                BIG_ALLOCATION,
-                0x80,
-                4,
-                20,
-            )
+            indirect_argument_region(base + chunk + 0x40, BIG_ALLOCATION, 0x80, 4, 20)
             .expect("the argument records are inside the buffer"),
             indirect_count_region(base + 2 * chunk, chunk, 0x10)
                 .expect("the count is inside its buffer"),
@@ -5841,8 +6034,8 @@ mod tests {
             buffer_region(source, chunk, 0x20, 0x100).expect("the source subrange"),
             buffer_region(destination, chunk, 0x40, 0x100).expect("the destination subrange"),
         );
-        let windows = register_guest_windows(&[regions.0, regions.1])
-            .expect("both copy subranges resolve");
+        let windows =
+            register_guest_windows(&[regions.0, regions.1]).expect("both copy subranges resolve");
         assert_eq!(
             windows
                 .iter()
@@ -5851,7 +6044,11 @@ mod tests {
             vec![(4, 0x420, 0x100), (1, 0x40, 0x100)],
             "source/destination order is preserved"
         );
-        assert_eq!(host.next(), (4, chunk), "only the higher id is still pending");
+        assert_eq!(
+            host.next(),
+            (4, chunk),
+            "only the higher id is still pending"
+        );
         host.assert_quiet();
 
         let _ = bindings::clear_resolver();
@@ -6046,10 +6243,7 @@ mod tests {
             "committed: {pairs:?}"
         );
         assert!(pairs.contains(&("heap-table", 1)), "heap: {pairs:?}");
-        assert!(
-            pairs.contains(&("xmem-unbacked", 1)),
-            "unbacked: {pairs:?}"
-        );
+        assert!(pairs.contains(&("xmem-unbacked", 1)), "unbacked: {pairs:?}");
 
         crate::resource::clear_created_ranges_for_test();
         created_range_refusals::reset();
@@ -6311,9 +6505,9 @@ mod tests {
                         crate::native_metal::fence_page_guest::SHARE_DIR_ENV,
                         value,
                     ),
-                    None => std::env::remove_var(
-                        crate::native_metal::fence_page_guest::SHARE_DIR_ENV,
-                    ),
+                    None => {
+                        std::env::remove_var(crate::native_metal::fence_page_guest::SHARE_DIR_ENV)
+                    }
                 }
             }
         }
@@ -6366,7 +6560,9 @@ mod tests {
 
         // Idempotent: a second bind of the same buffer sends no frame.
         assert_eq!(
-            register_guest_buffer(address, 352).expect("the second bind is a no-op").allocation_id,
+            register_guest_buffer(address, 352)
+                .expect("the second bind is a no-op")
+                .allocation_id,
             1
         );
         host.assert_quiet();
@@ -6513,7 +6709,10 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                BufferRegistrationError::MissingShareBacking { allocation_id: 9, .. }
+                BufferRegistrationError::MissingShareBacking {
+                    allocation_id: 9,
+                    ..
+                }
             ),
             "unexpected error {error:?}"
         );
@@ -6521,8 +6720,8 @@ mod tests {
         assert!(!session_allocation_registered(9));
 
         // An address the resolver does not map.
-        let error = register_guest_buffer(address + 0x10_0000, 4096)
-            .expect_err("an unmapped guest range");
+        let error =
+            register_guest_buffer(address + 0x10_0000, 4096).expect_err("an unmapped guest range");
         assert!(
             matches!(&error, BufferRegistrationError::Unresolved { .. }),
             "unexpected error {error:?}"
@@ -6535,7 +6734,10 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                BufferRegistrationError::EmptyShareBacking { allocation_id: 9, .. }
+                BufferRegistrationError::EmptyShareBacking {
+                    allocation_id: 9,
+                    ..
+                }
             ),
             "unexpected error {error:?}"
         );
@@ -6565,7 +6767,10 @@ mod tests {
         let (from, to) = register_copy_buffers((source, 4096), (destination, 4096))
             .expect("both copy buffers register");
         assert_eq!(from.allocation_id, 3, "the source keeps its own identity");
-        assert_eq!(to.allocation_id, 2, "the destination keeps its own identity");
+        assert_eq!(
+            to.allocation_id, 2,
+            "the destination keeps its own identity"
+        );
         assert_eq!(host.next(), (2, 4096), "the lower id is registered first");
         assert_eq!(host.next(), (3, 8192), "then the source's id");
         host.assert_quiet();
@@ -6591,10 +6796,7 @@ mod tests {
         // lower file at all.
         let share = ShareDir::install(&[(7, 8192)]);
         let host = live_registration_host();
-        bindings::set_resolver(RangeMapResolver::new(&[
-            (high, 4096, 7),
-            (low, 4096, 5),
-        ]));
+        bindings::set_resolver(RangeMapResolver::new(&[(high, 4096, 7), (low, 4096, 5)]));
 
         register_guest_buffer(high, 4096).expect("the higher id registers");
         assert_eq!(host.next(), (7, 8192));
@@ -6647,7 +6849,9 @@ mod tests {
     ) -> (SubmissionV3, Vec<bindings::RootArgument>) {
         let mut producer = producer::MetalProducer::new(list_id, 1).expect("a list generation");
         record(&mut producer);
-        producer.set_compute_pipeline(0x700).expect("compute pipeline");
+        producer
+            .set_compute_pipeline(0x700)
+            .expect("compute pipeline");
         producer
             .set_compute_threadgroup_size([64, 1, 1])
             .expect("threadgroup size");

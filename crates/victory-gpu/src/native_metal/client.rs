@@ -80,28 +80,56 @@
 //! reserved module), so it returns `None` and the synchronous kind 5 reply is
 //! the only completion signal available to this wave.
 //!
+//! # Session contract
+//!
+//! A TCP connection *is* a host session. The host numbers its submissions from
+//! `1` and starts a fresh `ListLedger`, so a new connection is a new session,
+//! never a continuation of the old one. The guest therefore owns this side of
+//! the same contract:
+//!
+//! * the client numbers the frames of a session itself, from `1`, and stamps
+//!   the sequence into both sequence fields of a kind 5 request
+//!   ([`WireV3Client::assign_wire_sequence`]). A frame the session already
+//!   carried keeps its number, so a genuine duplicate is still refused by the
+//!   host instead of being laundered into a new submission; a frame from an
+//!   earlier session is renumbered instead of poisoning the new one (the
+//!   `sequence mismatch: expected 1, got N` failure of boot `c55-boot175long`);
+//! * the registrations a session needs (allocations, textures, samplers,
+//!   present surfaces) are replayed on the new connection before its first
+//!   submission, so a bind the title already made does not become
+//!   `render target is not registered` after a reconnect. The payloads are
+//!   kept per handle, so a replay sends exactly the frames the first session
+//!   sent and the wire format does not change. Pipeline registrations are
+//!   driven by the pipeline channel and `pso.rs` (read-only here): its content
+//!   map re-asks the host for a pipeline the new session has not seen.
+//!
+//! [`WireV3Client::session_state`] is the observable result: `Live`, or a
+//! named `Lost` state with the one reason that ended the session.
+//!
 //! # Retry policy
 //!
 //! One transport failure is followed by exactly one reconnect attempt
-//! ([`WireV3Client::reconnect`]) and one re-send. A second failure is an
-//! explicit error; there is no loop. Only a submission that names a list
-//! identity is retried, because the host's `ListLedger` makes that replay
-//! harmless (`AlreadyExecuted`). A submission without a list identity cannot
-//! be deduplicated by the host, so it is never re-sent.
+//! ([`WireV3Client::reconnect`]). If that reconnect fails, or the one re-send
+//! after it fails, the session enters its named terminal state and nothing
+//! dials the host again for a submission: a dead session costs one attempt, not
+//! one per frame. Only a submission that names a list identity is re-sent after
+//! the reconnect, because the host's `ListLedger` makes that replay harmless
+//! (`AlreadyExecuted`). A submission without a list identity cannot be
+//! deduplicated, so it is never re-sent.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
-use victory_metal::wire::{decode_reply_with_reason, ReplyStatus, MAGIC};
+use victory_metal::wire::{MAGIC, ReplyStatus, decode_reply_with_reason};
 use victory_metal::wire_v3::PROTOCOL_VERSION_V3;
 
 use crate::native_metal::fence_page_guest::GuestFencePage;
-use crate::native_metal::sampler::SamplerStateDesc;
 use crate::native_metal::queue::{NativeQueueError, V3Sink};
+use crate::native_metal::sampler::SamplerStateDesc;
 
 /// Frame kind of the first, authentication frame (`ipc_host::KIND_AUTH`).
 pub const KIND_AUTH: u8 = 1;
@@ -482,8 +510,7 @@ pub const MAX_SUBMISSION_V3_LEN: usize = 4 * 1024 * 1024;
 /// The plan rides *after* the declared submission, so this section never
 /// affects [`MAX_SUBMISSION_V3_LEN`] or the codec: a frame without it is the
 /// envelope the host decoded before the section existed.
-pub const MAX_ROOT_PLAN_SECTION_LEN: usize =
-    4 + victory_metal::root_arguments::MAX_ROOT_PLAN_LEN;
+pub const MAX_ROOT_PLAN_SECTION_LEN: usize = 4 + victory_metal::root_arguments::MAX_ROOT_PLAN_LEN;
 /// Largest v3 frame payload the host accepts.
 pub const MAX_PAYLOAD_LEN_V3: usize =
     V3_REQUEST_HEADER_LEN + MAX_SUBMISSION_V3_LEN + MAX_ROOT_PLAN_SECTION_LEN;
@@ -513,6 +540,30 @@ const V3_FRAME_HEADER_LEN: usize = 20;
 const V3_LIST_BLOCK_LEN: usize = 12;
 /// Frame kind inside an encoded v3 submission (`wire_v3::KIND_SUBMISSION`).
 const V3_KIND_SUBMISSION: u16 = 1;
+
+/// Offset of the sequence field inside the `V3RQ` request envelope: magic
+/// (`4` bytes), then the protocol version (`u16`).
+const V3_REQUEST_SEQUENCE_OFFSET: usize = V3_REQUEST_MAGIC.len() + 2;
+/// Offset of the sequence field inside the encoded frame carried by a `V3RQ`
+/// envelope: the envelope header, then the frame magic, version and kind.
+const V3_INNER_SEQUENCE_OFFSET: usize = V3_REQUEST_HEADER_LEN + MAGIC.len() + 2 + 2;
+
+/// How many frames of one session the client remembers for duplicate
+/// detection.
+///
+/// The guest keeps its own monotone numbering, so a session's in-flight window
+/// is small (one flush batch); this bound only stops a pathological caller from
+/// growing the table. A duplicate older than the window is treated as a new
+/// frame, and the host's list ledger still refuses it with
+/// `AlreadyExecuted`, so exactly-once execution is preserved.
+pub const MAX_TRACKED_SUBMISSIONS: usize = 256;
+
+/// Terminal session reason: the one reconnect attempt was refused.
+pub const SESSION_LOST_RECONNECT: &str =
+    crate::native_metal::telemetry::session_loss_reasons::RECONNECT_REFUSED;
+/// Terminal session reason: the frame could not be carried after the reconnect.
+pub const SESSION_LOST_RETRY: &str =
+    crate::native_metal::telemetry::session_loss_reasons::RETRY_FAILED;
 
 /// Why the guest could not connect to, authenticate with or talk to the host.
 ///
@@ -572,6 +623,15 @@ pub enum TransportError {
     MalformedSubmission(String),
     /// The client has no open stream (a previous failure closed it).
     NotConnected,
+    /// The session ended and nothing will dial the host again for a submission.
+    ///
+    /// The reason is one of
+    /// [`session_loss_reasons`](crate::native_metal::telemetry::session_loss_reasons);
+    /// only an explicit [`WireV3Client::reconnect`] can start a new session.
+    SessionLost {
+        /// Why the session is terminal.
+        reason: &'static str,
+    },
     /// The secret is not 32 bytes (or not 64 hex characters of text).
     Secret(String),
 }
@@ -612,6 +672,10 @@ impl std::fmt::Display for TransportError {
                 write!(f, "wire v3 submission is not an encoded frame: {why}")
             }
             Self::NotConnected => write!(f, "wire v3 client is not connected"),
+            Self::SessionLost { reason } => write!(
+                f,
+                "wire v3 session is lost ({reason}); no further submission is attempted"
+            ),
             Self::Secret(why) => write!(f, "wire v3 secret: {why}"),
         }
     }
@@ -951,6 +1015,53 @@ impl LiveConfig {
     }
 }
 
+/// The observable state of one Wire v3 render session.
+///
+/// A client starts `Live`; it becomes `Lost` after the one bounded retry of a
+/// transport failure fails. A `Lost` client never dials the host for a
+/// submission again, so a dead session is one named terminal state instead of a
+/// reconnect per frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// The session has an authenticated connection.
+    Live,
+    /// The session ended; no submission is attempted until an explicit
+    /// [`WireV3Client::reconnect`].
+    Lost {
+        /// One of the
+        /// [`session_loss_reasons`](crate::native_metal::telemetry::session_loss_reasons).
+        reason: &'static str,
+    },
+}
+
+impl SessionState {
+    /// Whether the session still carries submissions.
+    pub const fn is_live(&self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// Whether the session is terminal.
+    pub const fn is_lost(&self) -> bool {
+        matches!(self, Self::Lost { .. })
+    }
+
+    /// The named terminal reason, when the session is lost.
+    pub const fn loss_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Live => None,
+            Self::Lost { reason } => Some(reason),
+        }
+    }
+}
+
+/// One frame of the current session: the guest sequence it arrived with and the
+/// sequence the session stamped on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackedSubmission {
+    guest: u32,
+    wire: u32,
+}
+
 /// One authenticated Wire v3 render session with the native host.
 ///
 /// Construction performs the hello exchange, so a client that exists has
@@ -962,6 +1073,37 @@ pub struct WireV3Client {
     endpoint: Endpoint,
     secret: Secret,
     timeout: Duration,
+    /// Whether the session still carries submissions, or why it ended.
+    state: SessionState,
+    /// Monotone count of live sessions this client opened (1 after connect).
+    session_epoch: u64,
+    /// The next sequence this session stamps on a submission (host numbering).
+    next_wire_sequence: u32,
+    /// Frames of the current session the client carried, for duplicate
+    /// detection: a frame whose guest sequence is already here keeps its wire
+    /// number instead of being numbered as a new submission.
+    tracked: VecDeque<TrackedSubmission>,
+    /// The wire sequence of the last frame the host answered in this session.
+    last_wire_sequence: Option<u32>,
+    /// The exact kind 8 payloads this client registered, by texture handle.
+    ///
+    /// They are the replay record: a reconnect sends them again on the new
+    /// session before its first submission, so a bind the title already made
+    /// still names a registered texture.
+    texture_requests: std::collections::BTreeMap<u64, [u8; TEXTURE_REG_PAYLOAD_LEN_V2]>,
+    /// The exact kind 10 payloads this client registered, by sampler handle.
+    sampler_requests: std::collections::BTreeMap<u64, [u8; SAMPLER_REG_PAYLOAD_LEN]>,
+    /// Present surfaces this client registered, as `surface -> texture`, for the
+    /// kind 9 replay.
+    surface_requests: std::collections::BTreeMap<u64, u64>,
+    /// Allocations this client registered, as `id -> byte_len`, for the kind 2
+    /// replay (ascending, which is the only order the host accepts).
+    allocation_requests: std::collections::BTreeMap<u64, u64>,
+    /// Registrations replayed on the current session (session total).
+    replayed_registrations: u64,
+    /// Registrations the host refused during a replay and were dropped from the
+    /// replay record, so they are not retried forever.
+    refused_replays: u64,
     /// The single render/submission socket, owned by the queue.
     ///
     /// The render thread submits on this connection only. Pipeline requests use
@@ -1083,6 +1225,17 @@ impl WireV3Client {
             endpoint,
             secret,
             timeout,
+            state: SessionState::Live,
+            session_epoch: 1,
+            next_wire_sequence: 1,
+            tracked: VecDeque::new(),
+            last_wire_sequence: None,
+            texture_requests: std::collections::BTreeMap::new(),
+            sampler_requests: std::collections::BTreeMap::new(),
+            surface_requests: std::collections::BTreeMap::new(),
+            allocation_requests: std::collections::BTreeMap::new(),
+            replayed_registrations: 0,
+            refused_replays: 0,
             stream: Arc::new(Mutex::new(None)),
             pipeline,
             reconnects: 0,
@@ -1151,11 +1304,7 @@ impl WireV3Client {
     /// stays `None`: the synchronous kind 5 reply remains the only completion
     /// signal, and `GetCompletedValue` never fabricates a value from an
     /// unregistered page.
-    fn register_fence_page(
-        &mut self,
-        stream: &mut TcpStream,
-        path: Option<std::path::PathBuf>,
-    ) {
+    fn register_fence_page(&mut self, stream: &mut TcpStream, path: Option<std::path::PathBuf>) {
         let page = match path {
             Some(path) => GuestFencePage::open(path),
             None => GuestFencePage::from_env(),
@@ -1164,9 +1313,23 @@ impl WireV3Client {
             return;
         };
         let mut payload = [0u8; FENCE_PAGE_REGISTER_PAYLOAD_LEN];
-        payload.copy_from_slice(&crate::native_metal::fence_page_guest::FENCE_PAGE_LEN.to_le_bytes());
-        let status = write_frame(stream, KIND_FENCE_PAGE, &payload, "register fence page", self.timeout)
-            .and_then(|()| read_frame(stream, "register fence page", MAX_PAYLOAD_LEN as usize, self.timeout))
+        payload
+            .copy_from_slice(&crate::native_metal::fence_page_guest::FENCE_PAGE_LEN.to_le_bytes());
+        let status = write_frame(
+            stream,
+            KIND_FENCE_PAGE,
+            &payload,
+            "register fence page",
+            self.timeout,
+        )
+        .and_then(|()| {
+            read_frame(
+                stream,
+                "register fence page",
+                MAX_PAYLOAD_LEN as usize,
+                self.timeout,
+            )
+        })
             .map(|(kind, payload)| (kind, payload));
         match status {
             Ok((KIND_ACK, payload)) if payload == [0] => {
@@ -1204,6 +1367,40 @@ impl WireV3Client {
         self.transport_errors
     }
 
+    /// Whether the session still carries submissions, or why it ended.
+    pub fn session_state(&self) -> SessionState {
+        self.state
+    }
+
+    /// The number of sessions this client has opened (1 after the connect).
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch
+    }
+
+    /// The sequence the current session stamped on its last answered frame.
+    ///
+    /// This is the host's own numbering (it restarts at `1` with a new
+    /// connection), which is what the shared completion page publishes; the
+    /// fence path must use it, never the guest's process-wide sequence.
+    pub fn last_wire_sequence(&self) -> Option<u32> {
+        self.last_wire_sequence
+    }
+
+    /// The next sequence this session will stamp on a submission.
+    pub fn next_wire_sequence(&self) -> u32 {
+        self.next_wire_sequence
+    }
+
+    /// Registrations replayed on the current session so far.
+    pub fn replayed_registrations(&self) -> u64 {
+        self.replayed_registrations
+    }
+
+    /// Replayed registrations the host refused (dropped from the record).
+    pub fn refused_replays(&self) -> u64 {
+        self.refused_replays
+    }
+
     /// Dials the host and performs the authenticated hello.
     ///
     /// The returned client is only constructed after the host acknowledged the
@@ -1212,17 +1409,32 @@ impl WireV3Client {
         authenticate(&self.endpoint, &self.secret, self.timeout)
     }
 
-    /// Closes the current stream, if any, and authenticates a fresh one.
+    /// Closes the current stream, if any, and opens a *new* session.
     ///
     /// Called by [`V3Sink::send`] after a transport failure, and exposed for
-    /// the session owner. A failed reconnect leaves the client disconnected
-    /// and returns the explicit reason; it never claims a session it does not
-    /// have.
+    /// the session owner. A new connection is a new host session, so the
+    /// submission numbering restarts at `1`, the fence page is registered again
+    /// (the host clears it), and every registration the session needs is
+    /// replayed before its first submission. A failed reconnect leaves the
+    /// client in its named terminal state and returns the explicit reason; it
+    /// never claims a session it does not have.
     pub fn reconnect(&mut self) -> Result<(), TransportError> {
+        match self.open_new_session() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.enter_session_lost(SESSION_LOST_RECONNECT);
+                Err(error)
+            }
+        }
+    }
+
+    /// Opens one authenticated session and replays what it needs.
+    fn open_new_session(&mut self) -> Result<(), TransportError> {
         self.close();
         let mut stream = self.handshake()?;
-        // A new socket is a new host session: the fence page and every
-        // registration belong to the old one and must be made again.
+        // A new socket is a new host session: everything the host carried is
+        // gone. The replay records stay; only the "registered in this session"
+        // sets and the submission numbering start again.
         self.fence_page = None;
         self.textures.clear();
         self.samplers.clear();
@@ -1233,11 +1445,173 @@ impl WireV3Client {
         self.last_allocation = 0;
         self.last_pipeline_ticket = 0;
         self.pipelines.clear();
+        self.tracked.clear();
+        self.next_wire_sequence = 1;
+        self.last_wire_sequence = None;
         let page = self.fence_page_path.clone();
         self.register_fence_page(&mut stream, page);
         *self.stream_slot() = Some(stream);
+        // Registrations first: the new session must know every handle the
+        // frames it is about to accept name.
+        self.replay_registrations()?;
+        self.session_epoch = self.session_epoch.saturating_add(1);
         self.reconnects = self.reconnects.saturating_add(1);
+        self.state = SessionState::Live;
+        // The fence page starts at zero on the host, so the guest's fence
+        // bookkeeping is rebased onto the new session's numbering.
+        crate::native_metal::queue::note_session_restarted(self.session_epoch);
         Ok(())
+    }
+
+    /// Sends every registration a previous session accepted on this one.
+    ///
+    /// The payloads are the exact frames the first session sent, so the wire
+    /// format does not change and the host accepts exactly what it accepted
+    /// before. Allocations go first and ascending, because the host requires
+    /// strictly increasing kind 2 ids. A registration the new host refuses is
+    /// dropped from the replay record and counted, so it is neither retried on
+    /// every reconnect nor reported as registered.
+    fn replay_registrations(&mut self) -> Result<(), TransportError> {
+        let to_transport = |error: NativeQueueError| TransportError::Protocol(error.to_string());
+        let allocations: Vec<(u64, u64)> = self
+            .allocation_requests
+            .iter()
+            .map(|(id, len)| (*id, *len))
+            .collect();
+        for (id, byte_len) in allocations {
+            let mut payload = [0u8; REGISTER_PAYLOAD_LEN];
+            payload[0..8].copy_from_slice(&id.to_le_bytes());
+            payload[8..16].copy_from_slice(&byte_len.to_le_bytes());
+            let status = self
+                .registration(KIND_REGISTER, &payload, "replay allocation")
+                .map_err(to_transport)?;
+            if status == REGISTRATION_ACCEPTED {
+                self.allocations.insert(id);
+                self.last_allocation = id;
+                self.replayed_registrations = self.replayed_registrations.saturating_add(1);
+            } else {
+                self.allocation_requests.remove(&id);
+                self.note_refused_replay(id, "allocation");
+            }
+        }
+        let textures: Vec<(u64, [u8; TEXTURE_REG_PAYLOAD_LEN_V2])> = self
+            .texture_requests
+            .iter()
+            .map(|(id, payload)| (*id, *payload))
+            .collect();
+        for (id, payload) in textures {
+            let (status, reason) = self
+                .registration_reply(KIND_TEXTURE_REG, &payload, "replay texture")
+                .map_err(to_transport)?;
+            if status == REGISTRATION_ACCEPTED {
+                self.textures.insert(id);
+                self.replayed_registrations = self.replayed_registrations.saturating_add(1);
+            } else {
+                self.last_texture_refusal = reason;
+                self.texture_requests.remove(&id);
+                self.note_refused_replay(id, "texture");
+            }
+        }
+        let samplers: Vec<(u64, [u8; SAMPLER_REG_PAYLOAD_LEN])> = self
+            .sampler_requests
+            .iter()
+            .map(|(handle, payload)| (*handle, *payload))
+            .collect();
+        for (handle, payload) in samplers {
+            let status = self
+                .registration(KIND_SAMPLER_REG, &payload, "replay sampler")
+                .map_err(to_transport)?;
+            if status == REGISTRATION_ACCEPTED {
+                self.samplers.insert(handle);
+                self.replayed_registrations = self.replayed_registrations.saturating_add(1);
+            } else {
+                self.sampler_requests.remove(&handle);
+                self.note_refused_replay(handle, "sampler");
+            }
+        }
+        let surfaces: Vec<(u64, u64)> = self
+            .surface_requests
+            .iter()
+            .map(|(surface, texture)| (*surface, *texture))
+            .collect();
+        for (surface, texture) in surfaces {
+            let mut payload = [0u8; SURFACE_REG_PAYLOAD_LEN];
+            payload[0..8].copy_from_slice(&surface.to_le_bytes());
+            payload[8..16].copy_from_slice(&texture.to_le_bytes());
+            let status = self
+                .registration(KIND_SURFACE_REG, &payload, "replay surface")
+                .map_err(to_transport)?;
+            if status == REGISTRATION_ACCEPTED {
+                self.surfaces.insert(surface);
+                self.replayed_registrations = self.replayed_registrations.saturating_add(1);
+            } else {
+                self.surface_requests.remove(&surface);
+                self.note_refused_replay(surface, "surface");
+            }
+        }
+        if self.replayed_registrations != 0 || self.refused_replays != 0 {
+            tracing::info!(
+                epoch = self.session_epoch + 1,
+                replayed = self.replayed_registrations,
+                refused = self.refused_replays,
+                "wire v3 session restarted: registrations replayed on the new session"
+            );
+        }
+        Ok(())
+    }
+
+    /// Counts a registration the new session refused during the replay.
+    fn note_refused_replay(&mut self, id: u64, class: &'static str) {
+        self.refused_replays = self.refused_replays.saturating_add(1);
+        crate::native_metal::telemetry::note_registration_failure();
+        tracing::warn!(
+            id = format_args!("{id:#x}"),
+            class,
+            "wire v3: the new session refused a replayed registration; it is dropped from the \
+             replay record and its first use will be refused by name"
+        );
+    }
+
+    /// Enters the named terminal state exactly once.
+    ///
+    /// The socket is closed so a later submission cannot touch it, and the
+    /// process-wide session-loss counter moves once (never once per frame).
+    fn enter_session_lost(&mut self, reason: &'static str) {
+        if self.state.is_lost() {
+            return;
+        }
+        self.state = SessionState::Lost { reason };
+        self.close();
+        crate::native_metal::telemetry::note_session_lost(reason);
+    }
+
+    /// The explicit error of a terminal session.
+    fn session_lost_error(&self, reason: &'static str) -> NativeQueueError {
+        NativeQueueError::Transport(TransportError::SessionLost { reason }.to_string())
+    }
+
+    /// Assigns the wire sequence of `guest` in the current session.
+    ///
+    /// A frame the session already carried keeps the sequence it was sent with,
+    /// so a genuine duplicate is refused by the host instead of becoming a new
+    /// submission. A frame from an earlier session (or one the guest numbered
+    /// with a gap) takes the session's next number, which is exactly what makes
+    /// the first frame after a reconnect sequence `1` again.
+    fn assign_wire_sequence(&mut self, guest: u32) -> Result<u32, NativeQueueError> {
+        if let Some(tracked) = self.tracked.iter().find(|tracked| tracked.guest == guest) {
+            return Ok(tracked.wire);
+        }
+        let wire = self.next_wire_sequence;
+        self.next_wire_sequence = wire.checked_add(1).ok_or_else(|| {
+            NativeQueueError::Transport(
+                "the session's submission sequence is exhausted".to_string(),
+            )
+        })?;
+        if self.tracked.len() == MAX_TRACKED_SUBMISSIONS {
+            self.tracked.pop_front();
+        }
+        self.tracked.push_back(TrackedSubmission { guest, wire });
+        Ok(wire)
     }
 
     /// Closes the render socket and the pipeline socket. Later sends fail
@@ -1300,6 +1674,12 @@ impl WireV3Client {
                 "texture registration needs a nonzero id and generation".to_string(),
             ));
         }
+        if let Some(reason) = self.state.loss_reason() {
+            // Never report an accepted registration for a session that cannot
+            // carry it: the wrapper turns this into a concrete failure HRESULT.
+            crate::native_metal::telemetry::note_registration_failure();
+            return Err(self.session_lost_error(reason));
+        }
         let mut payload = [0u8; TEXTURE_REG_PAYLOAD_LEN_V2];
         payload[0..8].copy_from_slice(&id.to_le_bytes());
         payload[8..12].copy_from_slice(&generation.to_le_bytes());
@@ -1318,6 +1698,8 @@ impl WireV3Client {
         let accepted = status == REGISTRATION_ACCEPTED;
         if accepted {
             self.textures.insert(id);
+            // The exact frame, kept for the next session's replay.
+            self.texture_requests.insert(id, payload);
             self.last_texture_refusal = None;
         } else {
             self.last_texture_refusal = reason;
@@ -1331,6 +1713,10 @@ impl WireV3Client {
         surface_id: u64,
         texture_id: u64,
     ) -> Result<bool, NativeQueueError> {
+        if let Some(reason) = self.state.loss_reason() {
+            crate::native_metal::telemetry::note_registration_failure();
+            return Err(self.session_lost_error(reason));
+        }
         let mut payload = [0u8; SURFACE_REG_PAYLOAD_LEN];
         payload[0..8].copy_from_slice(&surface_id.to_le_bytes());
         payload[8..16].copy_from_slice(&texture_id.to_le_bytes());
@@ -1338,13 +1724,18 @@ impl WireV3Client {
         let accepted = status == REGISTRATION_ACCEPTED;
         if accepted {
             self.surfaces.insert(surface_id);
+            self.surface_requests.insert(surface_id, texture_id);
         }
         Ok(accepted)
     }
 
     /// Whether a texture handle was accepted by this session.
+    ///
+    /// A terminal session registers nothing, so it answers `false`: a caller
+    /// that would otherwise reuse a stale "already registered" answer to skip a
+    /// bind must ask the host again (and get the explicit failure) instead.
     pub fn texture_registered(&self, id: u64) -> bool {
-        self.textures.contains(&id)
+        self.state.is_live() && self.textures.contains(&id)
     }
 
     /// Registers one reduced `MTLSamplerState` content (transport kind 10).
@@ -1363,6 +1754,10 @@ impl WireV3Client {
             return Err(NativeQueueError::Refused(
                 "sampler registration needs a nonzero handle".to_string(),
             ));
+        }
+        if let Some(reason) = self.state.loss_reason() {
+            crate::native_metal::telemetry::note_registration_failure();
+            return Err(self.session_lost_error(reason));
         }
         if self.samplers.contains(&handle) {
             return Ok(true);
@@ -1386,13 +1781,14 @@ impl WireV3Client {
         let accepted = status == REGISTRATION_ACCEPTED;
         if accepted {
             self.samplers.insert(handle);
+            self.sampler_requests.insert(handle, payload);
         }
         Ok(accepted)
     }
 
     /// Whether a sampler handle was accepted by this session.
     pub fn sampler_registered(&self, handle: u64) -> bool {
-        self.samplers.contains(&handle)
+        self.state.is_live() && self.samplers.contains(&handle)
     }
 
     /// Sampler registrations this session made.
@@ -1402,7 +1798,7 @@ impl WireV3Client {
 
     /// Whether a present surface was accepted by this session.
     pub fn surface_registered(&self, id: u64) -> bool {
-        self.surfaces.contains(&id)
+        self.state.is_live() && self.surfaces.contains(&id)
     }
 
     /// Registers one guest host-visible allocation (transport kind 2).
@@ -1437,6 +1833,10 @@ impl WireV3Client {
                 "buffer registration for allocation {allocation_id} names no bytes"
             )));
         }
+        if let Some(reason) = self.state.loss_reason() {
+            crate::native_metal::telemetry::note_registration_failure();
+            return Err(self.session_lost_error(reason));
+        }
         if self.allocations.contains(&allocation_id) {
             return Ok(true);
         }
@@ -1457,13 +1857,14 @@ impl WireV3Client {
             )));
         }
         self.allocations.insert(allocation_id);
+        self.allocation_requests.insert(allocation_id, byte_len);
         self.last_allocation = allocation_id;
         Ok(true)
     }
 
     /// Whether this session registered `allocation_id` with the host.
     pub fn allocation_registered(&self, allocation_id: u64) -> bool {
-        self.allocations.contains(&allocation_id)
+        self.state.is_live() && self.allocations.contains(&allocation_id)
     }
 
     /// The highest allocation id registered in this session (0: none).
@@ -1514,11 +1915,7 @@ impl WireV3Client {
     /// the session open. A malformed reply is a protocol error and closes it.
     /// Tickets must be nonzero and strictly increasing, exactly like the
     /// host's own ledger.
-    pub fn register_pipeline(
-        &mut self,
-        ticket: u64,
-        entry: &str,
-    ) -> Result<u64, NativeQueueError> {
+    pub fn register_pipeline(&mut self, ticket: u64, entry: &str) -> Result<u64, NativeQueueError> {
         if ticket == 0 {
             return Err(NativeQueueError::Refused(
                 "pipeline registration needs a nonzero ticket".to_string(),
@@ -1543,12 +1940,9 @@ impl WireV3Client {
 
         let result = self.pipeline.exchange(&payload, "register pipeline");
         match result {
-            Ok((KIND_PIPELINE_REPLY, reply)) => {
-                match (reply.first().copied(), reply.len()) {
+            Ok((KIND_PIPELINE_REPLY, reply)) => match (reply.first().copied(), reply.len()) {
                     (Some(PIPELINE_REPLY_OK), PIPELINE_REPLY_OK_LEN) => {
-                        let id = u64::from_le_bytes(
-                            reply[1..].try_into().expect("eight bytes"),
-                        );
+                    let id = u64::from_le_bytes(reply[1..].try_into().expect("eight bytes"));
                         if id == 0 {
                             return Err(NativeQueueError::Transport(
                                 "the host answered pipeline registration with id zero".to_string(),
@@ -1558,19 +1952,16 @@ impl WireV3Client {
                         self.pipelines.insert(ticket, id);
                         Ok(id)
                     }
-                    (Some(PIPELINE_REPLY_REJECTED), 1) => Err(NativeQueueError::Refused(
-                        format!(
+                (Some(PIPELINE_REPLY_REJECTED), 1) => Err(NativeQueueError::Refused(format!(
                             "the host rejected pipeline ticket {ticket}; the reply was `{}`",
                             bounded_reply_preview(&reply)
-                        ),
-                    )),
+                ))),
                     _ => Err(NativeQueueError::Transport(format!(
                         "malformed kind 129 reply of {} byte(s): `{}`",
                         reply.len(),
                         bounded_reply_preview(&reply)
                     ))),
-                }
-            }
+            },
             Ok((actual, payload)) => {
                 self.transport_errors = self.transport_errors.saturating_add(1);
                 Err(NativeQueueError::Transport(format!(
@@ -1661,7 +2052,10 @@ impl WireV3Client {
 
         let mut payload = Vec::with_capacity(
             PIPELINE_V2_HEADER_LEN
-                + stages.iter().map(|(_, _, entry)| 11 + entry.len()).sum::<usize>()
+                + stages
+                    .iter()
+                    .map(|(_, _, entry)| 11 + entry.len())
+                    .sum::<usize>()
                 + state.len()
                 + abi.len()
                 + root_signature.len(),
@@ -1709,11 +2103,9 @@ impl WireV3Client {
 
         let result = self.pipeline.exchange(&payload, "register pipeline v2");
         match result {
-            Ok((KIND_PIPELINE_REPLY, reply)) => {
-                match (reply.first().copied(), reply.len()) {
+            Ok((KIND_PIPELINE_REPLY, reply)) => match (reply.first().copied(), reply.len()) {
                     (Some(PIPELINE_REPLY_OK), PIPELINE_REPLY_OK_LEN) => {
-                        let id =
-                            u64::from_le_bytes(reply[1..].try_into().expect("eight bytes"));
+                    let id = u64::from_le_bytes(reply[1..].try_into().expect("eight bytes"));
                         if id == 0 {
                             return Err(NativeQueueError::Transport(
                                 "the host answered pipeline registration with id zero".to_string(),
@@ -1734,8 +2126,7 @@ impl WireV3Client {
                         reply.len(),
                         bounded_reply_preview(&reply)
                     ))),
-                }
-            }
+            },
             Ok((actual, payload)) => {
                 self.transport_errors = self.transport_errors.saturating_add(1);
                 Err(NativeQueueError::Transport(format!(
@@ -1939,7 +2330,8 @@ impl WireV3Client {
         envelope.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
         envelope.extend_from_slice(bytes);
         if let Some(plan) = plan {
-            envelope.extend_from_slice(&u32::try_from(plan.len()).unwrap_or(u32::MAX).to_le_bytes());
+            envelope
+                .extend_from_slice(&u32::try_from(plan.len()).unwrap_or(u32::MAX).to_le_bytes());
             envelope.extend_from_slice(plan);
         }
         if envelope.len() > MAX_PAYLOAD_LEN_V3 {
@@ -1954,6 +2346,7 @@ impl WireV3Client {
         Ok(Request {
             envelope,
             sequence,
+            guest_sequence: sequence,
             list_bound: list_id != 0,
         })
     }
@@ -2009,8 +2402,8 @@ impl WireV3Client {
         };
         if reply.sequence != request.sequence {
             return broken(TransportError::Protocol(format!(
-                "the reply names sequence {} but {} was sent",
-                reply.sequence, request.sequence
+                "the reply names sequence {} but {} was sent (guest sequence {})",
+                reply.sequence, request.sequence, request.guest_sequence
             )));
         }
         match reply.status {
@@ -2024,10 +2417,8 @@ impl WireV3Client {
                     // The reason is the host's own diagnostic. It is bounded and
                     // sanitised once here, recorded in telemetry, and logged as
                     // the one stable line a boot log can be grepped for.
-                    let record = crate::native_metal::telemetry::note_host_error(
-                        reply.sequence,
-                        &reason,
-                    );
+                    let record =
+                        crate::native_metal::telemetry::note_host_error(reply.sequence, &reason);
                     tracing::error!(
                         "{}",
                         crate::native_metal::telemetry::host_error_line(
@@ -2071,7 +2462,13 @@ fn authenticate(
         .set_write_timeout(Some(timeout))
         .map_err(|source| io_error("configure the socket", timeout, source))?;
 
-    write_frame(&mut stream, KIND_AUTH, secret.bytes(), "authenticate", timeout)?;
+    write_frame(
+        &mut stream,
+        KIND_AUTH,
+        secret.bytes(),
+        "authenticate",
+        timeout,
+    )?;
     let (kind, payload) = read_frame(
         &mut stream,
         "authenticate",
@@ -2140,8 +2537,7 @@ fn pipeline_socket() -> usize {
         if current != usize::MAX {
             return current;
         }
-        let assigned =
-            NEXT_FIRST_BIND_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        let assigned = NEXT_FIRST_BIND_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 % FIRST_BIND_SOCKETS;
         slot.set(assigned);
         assigned
@@ -2192,7 +2588,9 @@ impl PipelineChannel {
         let index = pipeline_socket();
         #[cfg(all(windows, feature = "diagnostics"))]
         let started = std::time::Instant::now();
-        let mut slot = self.streams[index].lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.streams[index]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         #[cfg(all(windows, feature = "diagnostics"))]
         let slot_wait = started.elapsed();
         if slot.is_none() {
@@ -2202,9 +2600,7 @@ impl PipelineChannel {
         }
         let stream = slot.as_mut().expect("the pipeline socket was just opened");
         let result = write_frame(stream, KIND_PIPELINE, payload, operation, self.timeout)
-            .and_then(|()| {
-                read_frame(stream, operation, MAX_PAYLOAD_LEN as usize, self.timeout)
-            });
+            .and_then(|()| read_frame(stream, operation, MAX_PAYLOAD_LEN as usize, self.timeout));
         #[cfg(all(windows, feature = "diagnostics"))]
         {
             let waited_us: u64 = slot_wait.as_micros().try_into().unwrap_or(u64::MAX);
@@ -2383,8 +2779,10 @@ fn publish_live_pipeline_session(session: PipelineTranslateSession) {
 impl V3Sink for WireV3Client {
     /// Carries one encoded submission and reads exactly one reply frame.
     ///
-    /// One transport failure is followed by one reconnect and one re-send;
-    /// only a list-bound submission is retried (see the module docs). A host
+    /// The frame is stamped with the session's own sequence first (a new
+    /// session numbers from `1`). One transport failure is followed by one
+    /// reconnect and, for a list-bound submission, one re-send; any failure
+    /// after that enters the named terminal state (see the module docs). A host
     /// refusal is surfaced as [`NativeQueueError::Refused`] and never retried.
     fn send(&mut self, bytes: &[u8]) -> Result<ReplyStatus, NativeQueueError> {
         self.send_with_plan(bytes, None)
@@ -2399,30 +2797,75 @@ impl V3Sink for WireV3Client {
         bytes: &[u8],
         plan: Option<&[u8]>,
     ) -> Result<ReplyStatus, NativeQueueError> {
-        let request = self.request_with_plan(bytes, plan)?;
+        // A terminal session never dials the host again: the caller sees the
+        // same named state every frame instead of a reconnect per frame.
+        if let Some(reason) = self.state.loss_reason() {
+            return Err(self.session_lost_error(reason));
+        }
+        let mut request = self.request_with_plan(bytes, plan)?;
+        let guest = request.sequence;
+        let wire = self.assign_wire_sequence(guest)?;
+        request.stamp_sequence(wire);
         match self.exchange(&request) {
-            Ok(status) => Ok(status),
+            Ok(status) => {
+                self.last_wire_sequence = Some(wire);
+                Ok(status)
+            }
             Err(NativeQueueError::Transport(first)) => {
-                if !request.list_bound {
-                    return Err(NativeQueueError::Transport(format!(
-                        "{first}; the submission names no list identity, so the host cannot \
-                         deduplicate a replay and it is not retried"
-                    )));
-                }
+                // One bounded reconnect, whatever the frame is: a session that
+                // cannot be re-established is terminal, so the next frame does
+                // not try again.
                 if let Err(error) = self.reconnect() {
                     return Err(NativeQueueError::Transport(format!(
-                        "{first}; the one reconnect attempt failed: {error}"
+                        "{first}; frame {guest} could not be carried after the one reconnect \
+                         attempt failed: {error}; the session is lost \
+                         ({SESSION_LOST_RECONNECT}) and no further submission is attempted"
                     )));
                 }
+                if !request.list_bound {
+                    return Err(NativeQueueError::Transport(format!(
+                        "{first}; frame {guest} names no list identity, so the host cannot \
+                         deduplicate a replay and it is not re-sent; the session was \
+                         re-established as epoch {}",
+                        self.session_epoch
+                    )));
+                }
+                // The re-sent frame belongs to the new session: it takes that
+                // session's first sequence, exactly as the host expects.
+                let wire = self.assign_wire_sequence(guest)?;
+                request.stamp_sequence(wire);
                 match self.exchange(&request) {
-                    Ok(status) => Ok(status),
-                    Err(second) => Err(NativeQueueError::Transport(format!(
-                        "{first}; one reconnect did not restore the session: {second}"
-                    ))),
+                    Ok(status) => {
+                        self.last_wire_sequence = Some(wire);
+                        Ok(status)
+                    }
+                    // The host answered the frame: the session is in step and a
+                    // refusal is an ordinary reply, not a transport failure.
+                    Err(NativeQueueError::Refused(reason)) => {
+                        Err(NativeQueueError::Refused(reason))
+                    }
+                    Err(second) => {
+                        self.enter_session_lost(SESSION_LOST_RETRY);
+                        Err(NativeQueueError::Transport(format!(
+                            "{first}; one reconnect did not restore the session for frame \
+                             {guest}: {second}; the session is lost ({SESSION_LOST_RETRY}) and no \
+                             further submission is attempted"
+                        )))
+                    }
                 }
             }
             Err(other) => Err(other),
         }
+    }
+
+    /// The wire sequence the current session stamped on its last answer.
+    fn last_wire_sequence(&self) -> Option<u32> {
+        self.last_wire_sequence
+    }
+
+    /// The named reason the session can no longer carry a submission.
+    fn terminal_reason(&self) -> Option<&'static str> {
+        self.state.loss_reason()
     }
 }
 
@@ -2431,6 +2874,8 @@ impl std::fmt::Debug for WireV3Client {
         f.debug_struct("WireV3Client")
             .field("endpoint", &self.endpoint.to_string())
             .field("connected", &self.is_connected())
+            .field("state", &self.state)
+            .field("session_epoch", &self.session_epoch)
             .field("reconnects", &self.reconnects)
             .field("transport_errors", &self.transport_errors)
             .field("timeout", &self.timeout)
@@ -2441,9 +2886,28 @@ impl std::fmt::Debug for WireV3Client {
 /// One framed request, with the facts the retry policy needs.
 struct Request {
     envelope: Vec<u8>,
+    /// The session sequence the envelope currently carries.
     sequence: u32,
+    /// The sequence the guest numbered the frame with before the session
+    /// stamped its own (kept for the log line a refusal produces).
+    guest_sequence: u32,
     /// Whether the submission names a list identity (only those are retried).
     list_bound: bool,
+}
+
+impl Request {
+    /// Stamps the session's sequence into both sequence fields of the request.
+    ///
+    /// The `V3RQ` envelope carries the sequence twice (its own field and the
+    /// inner frame's), and the host requires both to be the submission's own;
+    /// only these four bytes change, so no frame is re-encoded.
+    fn stamp_sequence(&mut self, sequence: u32) {
+        self.envelope[V3_REQUEST_SEQUENCE_OFFSET..V3_REQUEST_SEQUENCE_OFFSET + 4]
+            .copy_from_slice(&sequence.to_le_bytes());
+        self.envelope[V3_INNER_SEQUENCE_OFFSET..V3_INNER_SEQUENCE_OFFSET + 4]
+            .copy_from_slice(&sequence.to_le_bytes());
+        self.sequence = sequence;
+    }
 }
 
 /// How one round trip ended.
@@ -2585,13 +3049,18 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     use victory_metal::wire::{BufferBinding, Dispatch1d, ListIdentity, Reply};
-    use victory_metal::wire_v3::{encode_submission_v3, CommandV3, SubmissionV3};
+    use victory_metal::wire_v3::{CommandV3, SubmissionV3, encode_submission_v3};
 
     use super::*;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const SECRET: [u8; SECRET_LEN] = [0x5a; SECRET_LEN];
+    /// The guest's own sequence for a test frame. It is deliberately not `1`:
+    /// a session numbers its frames itself from `1`, so this proves the frame
+    /// is renumbered rather than carried verbatim.
     const SEQUENCE: u32 = 17;
+    /// The first sequence of any host session (the host's own numbering).
+    const WIRE_SEQUENCE: u32 = 1;
 
     /// An unmappable fence-page path. Passing it explicitly keeps a pipeline
     /// test from reading a `VICTORY_METAL_SHARE_DIR` a parallel test leaked into
@@ -2787,7 +3256,8 @@ mod tests {
             );
             assert_eq!(
                 u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]),
-                SEQUENCE
+                WIRE_SEQUENCE,
+                "the session numbers its own frames from 1, not with the guest's {SEQUENCE}"
             );
             assert_eq!(u16::from_le_bytes([payload[10], payload[11]]), 0);
             let declared =
@@ -2796,8 +3266,12 @@ mod tests {
             let inner =
                 victory_metal::wire_v3::decode_submission_v3(&payload[V3_REQUEST_HEADER_LEN..])
                     .expect("the host decodes the carried frame");
+            assert_eq!(
+                inner.sequence, WIRE_SEQUENCE,
+                "both sequence fields of the envelope carry the session's number"
+            );
             sender.send((kind, inner)).expect("report the request");
-            TestHost::write_reply(&mut stream, SEQUENCE, ReplyStatus::Ok);
+            TestHost::write_reply(&mut stream, WIRE_SEQUENCE, ReplyStatus::Ok);
             // The client keeps the connection open for the next frame.
             let mut byte = [0u8; 1];
             assert!(matches!(stream.read(&mut byte), Ok(0) | Err(_)));
@@ -2822,7 +3296,15 @@ mod tests {
         );
         let (kind, carried) = receiver.recv().expect("the host saw the frame");
         assert_eq!(kind, KIND_SUBMISSION_V3);
-        assert_eq!(carried, submission(SEQUENCE, 100));
+        assert_eq!(
+            carried,
+            submission(WIRE_SEQUENCE, 100),
+            "the guest sequence {SEQUENCE} was renumbered to the session's first"
+        );
+        assert_eq!(client.session_state(), SessionState::Live);
+        assert_eq!(client.session_epoch(), 1);
+        assert_eq!(client.last_wire_sequence(), Some(WIRE_SEQUENCE));
+        assert_eq!(client.next_wire_sequence(), WIRE_SEQUENCE + 1);
         assert!(client.is_connected(), "a success keeps the one stream");
     }
 
@@ -2838,7 +3320,7 @@ mod tests {
             while let Some((kind, _payload)) = TestHost::try_read_frame(&mut stream) {
                 assert_eq!(kind, KIND_SUBMISSION_V3);
                 frames += 1;
-                TestHost::write_reply(&mut stream, SEQUENCE, ReplyStatus::AlreadyExecuted);
+                TestHost::write_reply(&mut stream, WIRE_SEQUENCE, ReplyStatus::AlreadyExecuted);
             }
             sender.send(frames).expect("report the frame count");
         });
@@ -2872,7 +3354,7 @@ mod tests {
             assert_eq!(kind, KIND_SUBMISSION_V3);
             TestHost::write_reply_with_reason(
                 &mut stream,
-                SEQUENCE,
+                WIRE_SEQUENCE,
                 ReplyStatus::ExecutionFailed,
                 reason,
             );
@@ -2896,11 +3378,11 @@ mod tests {
             "the reason is counted once"
         );
         let record = crate::native_metal::telemetry::last_host_error().expect("last host error");
-        assert_eq!(record.sequence, SEQUENCE);
+        assert_eq!(record.sequence, WIRE_SEQUENCE);
         assert_eq!(record.reason, reason);
         assert_eq!(
             crate::native_metal::telemetry::host_error_line(record.sequence, &record.reason),
-            format!("METAL_HOST_ERROR sequence={SEQUENCE} reason={reason}")
+            format!("METAL_HOST_ERROR sequence={WIRE_SEQUENCE} reason={reason}")
         );
         assert!(client.is_connected(), "a refusal keeps the one stream open");
     }
@@ -2914,7 +3396,7 @@ mod tests {
             let mut stream = accept_authenticated(&listener, &SECRET);
             let (kind, _payload) = TestHost::read_frame(&mut stream);
             assert_eq!(kind, KIND_SUBMISSION_V3);
-            TestHost::write_reply(&mut stream, SEQUENCE, ReplyStatus::ExecutionFailed);
+            TestHost::write_reply(&mut stream, WIRE_SEQUENCE, ReplyStatus::ExecutionFailed);
             let mut byte = [0u8; 1];
             assert!(matches!(stream.read(&mut byte), Ok(0) | Err(_)));
         });
@@ -2928,7 +3410,7 @@ mod tests {
         assert_eq!(
             error,
             NativeQueueError::Refused(format!(
-                "the host answered ExecutionFailed for sequence {SEQUENCE}"
+                "the host answered ExecutionFailed for sequence {WIRE_SEQUENCE}"
             ))
         );
         assert_eq!(
@@ -2943,8 +3425,8 @@ mod tests {
     #[test]
     fn a_v3_reply_reason_trailer_decodes_present_absent_and_oversized() {
         use victory_metal::wire::{
-            decode_reply_with_reason, encode_reply, encode_reply_with_reason,
-            MAX_REPLY_REASON_BYTES, REPLY_REASON_MAGIC,
+            MAX_REPLY_REASON_BYTES, REPLY_REASON_MAGIC, decode_reply_with_reason, encode_reply,
+            encode_reply_with_reason,
         };
 
         let reply = Reply {
@@ -3081,12 +3563,15 @@ mod tests {
             assert_eq!(kind, KIND_SUBMISSION_V3);
             // Drop the connection without a reply: the guest's read fails.
             let _ = stream.shutdown(Shutdown::Both);
-            // Any reconnect is accepted and closed again at once, so the test
-            // cannot depend on whether the port still has a listener.
-            let _ = listener.set_nonblocking(true);
-            if let Ok((stream, _)) = listener.accept() {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(TEST_TIMEOUT));
+            // The one reconnect is authenticated and then dropped too, so the
+            // re-sent frame fails and the session becomes terminal.
+            if let Ok((mut second, _)) = listener.accept() {
+                let _ = second.set_read_timeout(Some(TEST_TIMEOUT));
+                let (kind, _payload) = TestHost::read_frame(&mut second);
+                assert_eq!(kind, KIND_AUTH, "the one reconnect authenticates");
+                TestHost::write_frame(&mut second, KIND_ACK, &[0]);
+                let _ = TestHost::read_frame(&mut second);
+                let _ = second.shutdown(Shutdown::Both);
             }
         });
 
@@ -3100,20 +3585,30 @@ mod tests {
             panic!("expected a transport error, got {error:?}");
         };
         assert!(
-            message.contains("reconnect"),
-            "the error names the failed reconnect: {message}"
+            message.contains("session is lost (retry_failed)"),
+            "the error names the terminal state: {message}"
         );
-        assert_eq!(client.transport_errors(), 1);
-        assert!(
-            !client.is_connected(),
-            "a broken stream is closed and the one reconnect did not restore it"
+        assert_eq!(
+            client.session_state().loss_reason(),
+            Some(SESSION_LOST_RETRY),
+            "one reconnect that does not restore the session ends it"
         );
+        assert_eq!(client.reconnects(), 1, "exactly one reconnect per failure");
+        assert!(!client.is_connected(), "a terminal session holds no stream");
         let again = client
             .send(&encoded(SEQUENCE + 1, 100))
-            .expect_err("a still-disconnected client never succeeds silently");
+            .expect_err("a lost session never succeeds silently");
+        let NativeQueueError::Transport(again) = &again else {
+            panic!("expected the terminal error, got {again:?}");
+        };
         assert!(
-            matches!(again, NativeQueueError::Transport(_)),
-            "the second send is an explicit transport error, got {again:?}"
+            again.contains("session is lost (retry_failed)"),
+            "every later frame reports the same named state: {again}"
+        );
+        assert_eq!(
+            client.reconnects(),
+            1,
+            "no reconnect is attempted per frame"
         );
         assert!(!client.is_connected());
     }
@@ -3126,13 +3621,20 @@ mod tests {
             let (kind, _payload) = TestHost::read_frame(&mut first);
             assert_eq!(kind, KIND_SUBMISSION_V3);
             let _ = first.shutdown(Shutdown::Both);
-            // Second session: the retry is answered.
+            // Second session: the retry is answered, numbered from 1 again.
             let mut second = accept_authenticated(&listener, &SECRET);
             let (kind, payload) = TestHost::read_frame(&mut second);
             assert_eq!(kind, KIND_SUBMISSION_V3);
             let sequence = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
-            assert_eq!(sequence, SEQUENCE, "the same frame is re-sent");
-            TestHost::write_reply(&mut second, SEQUENCE, ReplyStatus::Ok);
+            assert_eq!(
+                sequence, WIRE_SEQUENCE,
+                "the new session's first submission is sequence 1, not the guest's {SEQUENCE}"
+            );
+            let inner =
+                victory_metal::wire_v3::decode_submission_v3(&payload[V3_REQUEST_HEADER_LEN..])
+                    .expect("the host decodes the re-sent frame");
+            assert_eq!(inner.sequence, WIRE_SEQUENCE);
+            TestHost::write_reply(&mut second, WIRE_SEQUENCE, ReplyStatus::Ok);
         });
 
         let mut client =
@@ -3140,8 +3642,100 @@ mod tests {
                 .expect("authenticated connect");
         assert_eq!(client.send(&encoded(SEQUENCE, 100)), Ok(ReplyStatus::Ok));
         assert_eq!(client.reconnects(), 1);
+        assert_eq!(client.session_epoch(), 2, "a reconnect opens a new session");
         assert_eq!(client.transport_errors(), 1);
+        assert_eq!(client.last_wire_sequence(), Some(WIRE_SEQUENCE));
         assert!(client.is_connected());
+    }
+
+    /// The boot `c55-boot175long` failure: the one reconnect succeeded, the
+    /// re-sent frame still carried the old session's sequence, the host closed
+    /// the session on the mismatch, and every later frame reconnected again.
+    /// A lost session is now one named terminal state, counted once.
+    #[test]
+    fn a_lost_session_is_terminal_and_is_counted_once() {
+        let (count_sender, count_receiver) = mpsc::channel::<usize>();
+        let host = TestHost::spawn(move |listener| {
+            let mut first = accept_authenticated(&listener, &SECRET);
+            let (kind, _payload) = TestHost::read_frame(&mut first);
+            assert_eq!(kind, KIND_SUBMISSION_V3);
+            let _ = first.shutdown(Shutdown::Both);
+            // The one reconnect is deterministically refused at authentication,
+            // so the terminal state is reached without a timing race.
+            let (mut second, _) = listener.accept().expect("the one reconnect");
+            let _ = second.set_read_timeout(Some(Duration::from_millis(500)));
+            let (kind, _payload) = TestHost::read_frame(&mut second);
+            assert_eq!(kind, KIND_AUTH);
+            TestHost::write_frame(&mut second, KIND_ACK, &[1]);
+            // Any further connection would be the per-frame reconnect this
+            // change removes.
+            let _ = listener.set_nonblocking(true);
+            thread::sleep(Duration::from_millis(200));
+            let mut extra = 0usize;
+            while let Ok((stream, _)) = listener.accept() {
+                extra += 1;
+                drop(stream);
+            }
+            count_sender.send(extra).expect("report extra connections");
+        });
+
+        let before = crate::native_metal::telemetry::session_losses();
+        let mut client =
+            WireV3Client::connect_with_timeout(&host.endpoint(), &SECRET, TEST_TIMEOUT)
+                .expect("authenticated connect");
+        let error = client
+            .send(&encoded(SEQUENCE, 100))
+            .expect_err("a refused reconnect ends the session");
+        let NativeQueueError::Transport(message) = &error else {
+            panic!("expected a transport error, got {error:?}");
+        };
+        assert!(
+            message.contains("session is lost (reconnect_refused)"),
+            "the terminal reason is named: {message}"
+        );
+        assert_eq!(
+            client.session_state().loss_reason(),
+            Some(SESSION_LOST_RECONNECT)
+        );
+        assert_eq!(
+            client.reconnects(),
+            0,
+            "the refused reconnect does not count"
+        );
+        assert_eq!(
+            crate::native_metal::telemetry::session_losses(),
+            before + 1,
+            "the terminal state is published once"
+        );
+        for _ in 0..3 {
+            let again = client
+                .send(&encoded(SEQUENCE + 1, 100))
+                .expect_err("a terminal session refuses every later frame");
+            let NativeQueueError::Transport(again) = &again else {
+                panic!("expected the terminal error, got {again:?}");
+            };
+            assert!(
+                again.contains("session is lost (reconnect_refused)"),
+                "{again}"
+            );
+        }
+        assert_eq!(
+            crate::native_metal::telemetry::session_losses(),
+            before + 1,
+            "a lost session is counted once, not once per frame"
+        );
+        assert_eq!(
+            crate::native_metal::telemetry::last_session_loss(),
+            Some(SESSION_LOST_RECONNECT)
+        );
+        drop(client);
+        assert_eq!(
+            count_receiver
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("extra connection count"),
+            0,
+            "a terminal session never dials the host for a submission"
+        );
     }
 
     #[test]
@@ -3152,18 +3746,27 @@ mod tests {
             let (kind, _payload) = TestHost::read_frame(&mut stream);
             assert_eq!(kind, KIND_SUBMISSION_V3);
             let _ = stream.shutdown(Shutdown::Both);
-            // A second connection would mean the frame was re-sent.
-            let _ = listener.set_nonblocking(true);
+            // The one reconnect carries no frame: a list-less frame cannot be
+            // deduplicated, so it is not re-sent.
             let frames = match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(TEST_TIMEOUT));
-                    let _ = TestHost::try_read_frame(&mut stream);
-                    2usize
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                    match TestHost::try_read_frame(&mut stream) {
+                        Some((kind, _)) if kind == KIND_AUTH => {
+                            TestHost::write_frame(&mut stream, KIND_ACK, &[0]);
+                            matches!(
+                                TestHost::try_read_frame(&mut stream),
+                                Some((KIND_SUBMISSION_V3, _))
+                            )
+                        }
+                        _ => false,
                 }
-                Err(_) => 0,
+                }
+                Err(_) => false,
             };
-            sender.send(frames).expect("report the frame count");
+            sender
+                .send(usize::from(frames))
+                .expect("report the frame count");
         });
 
         let mut client =
@@ -3471,8 +4074,7 @@ mod tests {
                 assert_eq!(kind, KIND_PIPELINE, "one kind 4 request per PSO");
                 assert_eq!(payload.len(), PIPELINE_HEADER_LEN + 4);
                 let ticket = u64::from_le_bytes(payload[0..8].try_into().expect("eight bytes"));
-                let entry_len =
-                    u16::from_le_bytes(payload[8..10].try_into().expect("two bytes"));
+                let entry_len = u16::from_le_bytes(payload[8..10].try_into().expect("two bytes"));
                 assert_eq!(usize::from(entry_len), payload.len() - PIPELINE_HEADER_LEN);
                 let entry = String::from_utf8(payload[PIPELINE_HEADER_LEN..].to_vec())
                     .expect("an ASCII entry");
@@ -3484,8 +4086,12 @@ mod tests {
             sender.send(seen).expect("report the frames");
         });
 
-        let mut client =
-            WireV3Client::connect_with_fence_page(&host.endpoint(), &SECRET, TEST_TIMEOUT, no_fence_page())
+        let mut client = WireV3Client::connect_with_fence_page(
+            &host.endpoint(),
+            &SECRET,
+            TEST_TIMEOUT,
+            no_fence_page(),
+        )
                 .expect("authenticated connect");
         assert_eq!(client.next_pipeline_ticket(), 1);
         assert_eq!(client.register_pipeline(1, "main"), Ok(0x51));
@@ -3528,8 +4134,12 @@ mod tests {
             TestHost::write_frame(&mut stream, KIND_PIPELINE_REPLY, &reply);
         });
 
-        let mut client =
-            WireV3Client::connect_with_fence_page(&host.endpoint(), &SECRET, TEST_TIMEOUT, no_fence_page())
+        let mut client = WireV3Client::connect_with_fence_page(
+            &host.endpoint(),
+            &SECRET,
+            TEST_TIMEOUT,
+            no_fence_page(),
+        )
                 .expect("authenticated connect");
         assert_eq!(
             client.register_pipeline_v2(
@@ -3585,12 +4195,8 @@ mod tests {
                 entry: "ps_main",
             },
         ];
-        let payload = encode_pipeline_v3_request(
-            PIPELINE_KIND_GRAPHICS,
-            &stages,
-            b"VPS1state",
-            Some(root),
-        )
+        let payload =
+            encode_pipeline_v3_request(PIPELINE_KIND_GRAPHICS, &stages, b"VPS1state", Some(root))
         .expect("encode version 3 frame");
         assert!(payload.len() < MAX_PAYLOAD_LEN as usize);
         let decoded = decode_pipeline_v3_request(&payload).expect("decode version 3 frame");
@@ -3600,8 +4206,16 @@ mod tests {
         assert_eq!(
             decoded.stages,
             vec![
-                (PIPELINE_STAGE_VERTEX, vertex.to_string(), "vs_main".to_string()),
-                (PIPELINE_STAGE_PIXEL, pixel.to_string(), "ps_main".to_string()),
+                (
+                    PIPELINE_STAGE_VERTEX,
+                    vertex.to_string(),
+                    "vs_main".to_string()
+                ),
+                (
+                    PIPELINE_STAGE_PIXEL,
+                    pixel.to_string(),
+                    "ps_main".to_string()
+                ),
             ]
         );
 
@@ -3729,8 +4343,12 @@ mod tests {
             }
         });
         let client = WireV3Client::connect_with_fence_page(
-            &host.endpoint(), &SECRET, TEST_TIMEOUT, no_fence_page(),
-        ).unwrap();
+            &host.endpoint(),
+            &SECRET,
+            TEST_TIMEOUT,
+            no_fence_page(),
+        )
+        .unwrap();
         let session = client.pipeline_session();
         thread::scope(|scope| {
             let mut threads = Vec::new();
@@ -3844,18 +4462,22 @@ mod tests {
                     "submit",
                     TEST_TIMEOUT,
                 )
-                .and_then(|()| {
-                    read_frame(stream, "submit", MAX_PAYLOAD_LEN as usize, TEST_TIMEOUT)
-                })
+                .and_then(|()| read_frame(stream, "submit", MAX_PAYLOAD_LEN as usize, TEST_TIMEOUT))
             })
             .expect("the render submission completes while the pipeline reply is withheld");
         let elapsed = started.elapsed();
-        assert_eq!(reply.0, KIND_SUBMISSION_V3, "the render reply is its own frame");
+        assert_eq!(
+            reply.0, KIND_SUBMISSION_V3,
+            "the render reply is its own frame"
+        );
         assert!(
             elapsed < Duration::from_millis(500),
             "a withheld pipeline translation stalled the submission for {elapsed:?}"
         );
-        assert!(!blocked.is_finished(), "the pipeline exchange must still be blocked");
+        assert!(
+            !blocked.is_finished(),
+            "the pipeline exchange must still be blocked"
+        );
 
         release_sender.send(()).expect("release the withheld reply");
         assert_eq!(
@@ -3896,7 +4518,10 @@ mod tests {
             .register_pipeline_v3(PIPELINE_KIND_GRAPHICS, &stage, b"VPS1state", None)
             .expect_err("a reply that is not a VP3 frame is an error");
         let text = error.to_string();
-        assert!(text.contains("no-vp3"), "the reply text is surfaced: {text}");
+        assert!(
+            text.contains("no-vp3"),
+            "the reply text is surfaced: {text}"
+        );
         assert!(
             text.contains("\\n"),
             "line breaks are escaped in the bounded preview: {text}"

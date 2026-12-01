@@ -155,9 +155,8 @@ pub mod dispatch_refusals {
 }
 
 /// Per-reason `Dispatch` refusals for this session (session totals).
-static COMPUTE_DISPATCH_REFUSAL_REASONS: OnceLock<
-    Mutex<BTreeMap<&'static str, u64>>,
-> = OnceLock::new();
+static COMPUTE_DISPATCH_REFUSAL_REASONS: OnceLock<Mutex<BTreeMap<&'static str, u64>>> =
+    OnceLock::new();
 
 fn compute_dispatch_refusal_map() -> &'static Mutex<BTreeMap<&'static str, u64>> {
     COMPUTE_DISPATCH_REFUSAL_REASONS.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -359,11 +358,9 @@ pub mod call_names {
     /// `ID3D12Device::CreateDescriptorHeap`.
     pub const CREATE_DESCRIPTOR_HEAP: &str = "CreateDescriptorHeap";
     /// `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart`.
-    pub const GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START: &str =
-        "GetCPUDescriptorHandleForHeapStart";
+    pub const GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START: &str = "GetCPUDescriptorHandleForHeapStart";
     /// `ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart`.
-    pub const GET_GPU_DESCRIPTOR_HANDLE_FOR_HEAP_START: &str =
-        "GetGPUDescriptorHandleForHeapStart";
+    pub const GET_GPU_DESCRIPTOR_HANDLE_FOR_HEAP_START: &str = "GetGPUDescriptorHandleForHeapStart";
     /// `ID3D12Device::CreateConstantBufferView`.
     pub const CREATE_CONSTANT_BUFFER_VIEW: &str = "CreateConstantBufferView";
     /// `ID3D12Device::CreateShaderResourceView`.
@@ -480,7 +477,8 @@ impl FirstCallFailure {
         {
             return false;
         }
-        self.name.store(failure.name.as_ptr() as usize, Ordering::Relaxed);
+        self.name
+            .store(failure.name.as_ptr() as usize, Ordering::Relaxed);
         self.name_len.store(failure.name.len(), Ordering::Relaxed);
         self.hr.store(failure.hr, Ordering::Relaxed);
         for (slot, value) in self.args.iter().zip(failure.args) {
@@ -499,7 +497,8 @@ impl FirstCallFailure {
         let len = self.name_len.load(Ordering::Relaxed);
         // SAFETY: the only names the latch accepts are `&'static str`, so the
         // bytes stay valid for the process.
-        let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(pointer, len)) };
+        let name =
+            unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(pointer, len)) };
         let mut args = [0u64; MAX_CALL_FAILURE_ARGS];
         for (slot, value) in self.args.iter().zip(args.iter_mut()) {
             *value = slot.load(Ordering::Relaxed);
@@ -566,12 +565,7 @@ impl CallFailureLatch {
 
     /// Records `hr` only when it is a failure, so a successful export adds
     /// nothing.
-    pub fn note_result(
-        &self,
-        name: &'static str,
-        hr: i32,
-        args: [u64; MAX_CALL_FAILURE_ARGS],
-    ) {
+    pub fn note_result(&self, name: &'static str, hr: i32, args: [u64; MAX_CALL_FAILURE_ARGS]) {
         if hr < 0 {
             self.note(name, hr, args);
         }
@@ -817,9 +811,7 @@ impl HeapBindCensus {
                 }
                 HeapBind::NullSlot => self.refuse(heap_refusals::NULL_SLOT),
                 HeapBind::UnknownObject => self.refuse(heap_refusals::UNKNOWN_OBJECT),
-                HeapBind::KindNotExpressible => {
-                    self.refuse(heap_refusals::KIND_NOT_EXPRESSIBLE)
-                }
+                HeapBind::KindNotExpressible => self.refuse(heap_refusals::KIND_NOT_EXPRESSIBLE),
             }
         }
     }
@@ -913,6 +905,9 @@ pub mod submit_refusals {
     pub const PRODUCER_SEQUENCE_EXHAUSTED: &str = "producer_sequence_exhausted";
     /// A refusal whose reason is not in [`SUBMIT_REFUSAL_NAMES`].
     pub const UNKNOWN: &str = "unknown_reason";
+    /// The session reached its named terminal state, so the batch was refused
+    /// before the wire. Counted once per terminal session, not once per frame.
+    pub const SESSION_LOST: &str = "session_lost";
 }
 
 /// The fixed set of submission-refusal names, in a stable order.
@@ -940,8 +935,21 @@ pub const SUBMIT_REFUSAL_NAMES: &[&str] = &[
     submit_refusals::PRODUCER_TOO_MANY_COMMANDS,
     submit_refusals::PRODUCER_LIST_IDENTITY_EXHAUSTED,
     submit_refusals::PRODUCER_SEQUENCE_EXHAUSTED,
+    submit_refusals::SESSION_LOST,
     submit_refusals::UNKNOWN,
 ];
+
+/// The named reasons a Wire v3 session can reach its terminal state.
+///
+/// The set is fixed, exactly like [`submit_refusals`]: the client reports one
+/// of these when it stops carrying submissions, and the process-wide
+/// [`note_session_lost`] counter moves once for that transition.
+pub mod session_loss_reasons {
+    /// The one reconnect attempt after a transport failure was refused.
+    pub const RECONNECT_REFUSED: &str = "reconnect_refused";
+    /// The frame could not be carried after the session was re-established.
+    pub const RETRY_FAILED: &str = "retry_failed";
+}
 
 /// The fixed command classes a refused submission is attributed to.
 ///
@@ -1052,7 +1060,9 @@ impl SubmitRefusalSite {
 
 /// The histogram slot for `reason`, if it is one of [`SUBMIT_REFUSAL_NAMES`].
 pub(crate) fn submit_refusal_index(reason: &str) -> Option<usize> {
-    SUBMIT_REFUSAL_NAMES.iter().position(|&known| known == reason)
+    SUBMIT_REFUSAL_NAMES
+        .iter()
+        .position(|&known| known == reason)
 }
 
 /// How many logical lists the streamed-submission census keeps a row for.
@@ -1266,6 +1276,19 @@ pub struct FrameTelemetry {
     host_errors: AtomicU64,
     /// The most recent bounded host error, retained for the telemetry snapshot.
     last_host_error: Mutex<Option<HostError>>,
+    /// Wire v3 sessions that reached their named terminal state.
+    ///
+    /// Moves once per transition (never once per refused frame), so a boot can
+    /// tell "the session was lost" from "the transport was refused once".
+    session_losses: AtomicU64,
+    /// Why the most recent session ended, one of [`session_loss_reasons`].
+    last_session_loss: Mutex<Option<&'static str>>,
+    /// Fence signals released when a session restart lost their submission.
+    ///
+    /// A new host session can never complete a fence that waited on the old
+    /// one; releasing it keeps the title from hanging, and this count makes the
+    /// degradation visible instead of silent.
+    fences_released_on_restart: AtomicU64,
     /// Compute dispatches recorded with no root view or descriptor table.
     ///
     /// The producer cannot see a pipeline's declared root layout, so it reports
@@ -1650,6 +1673,45 @@ impl FrameTelemetry {
         record
     }
 
+    /// Records the one named terminal state of a Wire v3 session.
+    ///
+    /// Called by the client exactly on the `Live -> Lost` transition, so the
+    /// counter moves once and the stable line is logged once; a frame refused
+    /// by that lost session does not call it again.
+    pub fn note_session_lost(&self, reason: &'static str) -> u64 {
+        let losses = self.session_losses.fetch_add(1, Ordering::Relaxed) + 1;
+        *self
+            .last_session_loss
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(reason);
+        tracing::error!(losses, "{}", session_loss_line(reason));
+        losses
+    }
+
+    /// Wire v3 sessions that reached their named terminal state.
+    pub fn session_losses(&self) -> u64 {
+        self.session_losses.load(Ordering::Relaxed)
+    }
+
+    /// Why the most recent Wire v3 session ended, if one did.
+    pub fn last_session_loss(&self) -> Option<&'static str> {
+        *self
+            .last_session_loss
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Records fence signals released when a session restart lost their work.
+    pub fn note_fences_released_on_restart(&self, released: u64) {
+        self.fences_released_on_restart
+            .fetch_add(released, Ordering::Relaxed);
+    }
+
+    /// Fence signals released by a session restart so far.
+    pub fn fences_released_on_restart(&self) -> u64 {
+        self.fences_released_on_restart.load(Ordering::Relaxed)
+    }
+
     /// Wire v3 error replies that carried a host reason.
     pub fn host_error_count(&self) -> u64 {
         self.host_errors.load(Ordering::Relaxed)
@@ -1689,7 +1751,12 @@ impl FrameTelemetry {
     }
 
     /// Records `hr` only if it is a failure.
-    pub fn note_call_result(&self, name: &'static str, hr: i32, args: [u64; MAX_CALL_FAILURE_ARGS]) {
+    pub fn note_call_result(
+        &self,
+        name: &'static str,
+        hr: i32,
+        args: [u64; MAX_CALL_FAILURE_ARGS],
+    ) {
         self.call_failures.note_result(name, hr, args);
     }
 
@@ -1806,6 +1873,9 @@ impl FrameTelemetry {
             pipeline_census: crate::native_metal::pso::census(),
             host_errors: self.host_error_count(),
             last_host_error: self.last_host_error(),
+            session_losses: self.session_losses(),
+            last_session_loss: self.last_session_loss(),
+            fences_released_on_restart: self.fences_released_on_restart(),
             call_failures: self.call_failures.count(),
             first_call_failure: self.call_failures.first(),
             heaps: self.heap_bindings(),
@@ -1927,6 +1997,13 @@ pub struct TelemetrySnapshot {
     pub host_errors: u64,
     /// The most recent bounded host error, if any.
     pub last_host_error: Option<HostError>,
+    /// Wire v3 sessions that reached their named terminal state.
+    pub session_losses: u64,
+    /// Why the most recent Wire v3 session ended, one of
+    /// [`session_loss_reasons`].
+    pub last_session_loss: Option<&'static str>,
+    /// Fence signals released when a session restart lost their submission.
+    pub fences_released_on_restart: u64,
     /// Failing GPU calls recorded so far (session total).
     pub call_failures: u64,
     /// The one bounded first failure, if any.
@@ -2042,7 +2119,11 @@ impl std::fmt::Display for TelemetrySnapshot {
             )?,
             None => write!(f, " first_call_failure=none hr=0x0")?,
         }
-        write!(f, "{}", name_count_list(&self.refusal_sites, "refusal_sites"))?;
+        write!(
+            f,
+            "{}",
+            name_count_list(&self.refusal_sites, "refusal_sites")
+        )?;
         write!(
             f,
             ", unknown_handle_sites={} retained={}/{} overflow={}, registration_epoch={} \
@@ -2097,6 +2178,22 @@ impl std::fmt::Display for TelemetrySnapshot {
             }
             write!(f, "]")?;
         }
+        // The Wire v3 session state: a lost session is one named transition
+        // (never one line per refused frame), so it is appended after the
+        // submission counters it explains.
+        match self.last_session_loss {
+            Some(reason) => write!(
+                f,
+                ", sessions_lost={} last_session_loss={reason}",
+                self.session_losses
+            )?,
+            None => write!(f, ", sessions_lost={}", self.session_losses)?,
+        }
+        write!(
+            f,
+            ", fences_released_on_restart={}",
+            self.fences_released_on_restart
+        )?;
         Ok(())
     }
 }
@@ -2208,6 +2305,15 @@ pub fn sanitize_host_error(text: &str) -> String {
 /// `METAL_HOST_ERROR sequence=` and read the exact host/Metal text.
 pub fn host_error_line(sequence: u32, reason: &str) -> String {
     format!("METAL_HOST_ERROR sequence={sequence} reason={reason}")
+}
+
+/// The stable single guest log line for one lost Wire v3 session.
+///
+/// The format is fixed so an operator can grep a boot log for
+/// `METAL_SESSION_LOST reason=` and read why the session stopped, instead of
+/// counting one identical transport error per frame.
+pub fn session_loss_line(reason: &str) -> String {
+    format!("METAL_SESSION_LOST reason={reason}")
 }
 
 /// The process-wide telemetry the entry points record into.
@@ -2322,6 +2428,31 @@ pub fn pool_translations() -> (u64, u64) {
 /// The process-wide registration failure count.
 pub fn registration_failures() -> u64 {
     global().registration_failures()
+}
+
+/// Records the one named terminal state of the process-wide Wire v3 session.
+pub fn note_session_lost(reason: &'static str) -> u64 {
+    global().note_session_lost(reason)
+}
+
+/// The process-wide count of Wire v3 sessions that reached a terminal state.
+pub fn session_losses() -> u64 {
+    global().session_losses()
+}
+
+/// Why the most recent process-wide Wire v3 session ended, if one did.
+pub fn last_session_loss() -> Option<&'static str> {
+    global().last_session_loss()
+}
+
+/// Records fence signals released when a session restart lost their work.
+pub fn note_fences_released_on_restart(released: u64) {
+    global().note_fences_released_on_restart(released);
+}
+
+/// The process-wide count of fence signals released by a session restart.
+pub fn fences_released_on_restart() -> u64 {
+    global().fences_released_on_restart()
 }
 
 /// The process-wide count of compute dispatches without a root binding.
@@ -2758,7 +2889,10 @@ mod tests {
         ] {
             assert!(line.contains(expected), "{expected} missing from {line}");
         }
-        assert!(!line.contains('\n'), "the log line must stay one line: {line}");
+        assert!(
+            !line.contains('\n'),
+            "the log line must stay one line: {line}"
+        );
     }
 
     /// Binding 1, then 2, then 8 heaps records the bind calls, the distinct
@@ -2920,7 +3054,11 @@ mod tests {
         let start = first.find("heaps_last=[").expect("the field") + "heaps_last=[".len();
         let end = start + first[start..].find(']').expect("the field's end");
         let pairs = &first[start..end];
-        assert_eq!(pairs.matches(':').count(), 8, "bounded to eight pairs: {pairs}");
+        assert_eq!(
+            pairs.matches(':').count(),
+            8,
+            "bounded to eight pairs: {pairs}"
+        );
         assert!(
             pairs.starts_with("0000000000002000:samplers; 0000000000002020:views"),
             "{pairs}"
@@ -3082,7 +3220,10 @@ mod tests {
             ])
         );
         // The opcode histogram keeps its own unchanged view.
-        assert_eq!(telemetry.refusal_histogram(), BTreeMap::from([(NO_OPCODE, 1)]));
+        assert_eq!(
+            telemetry.refusal_histogram(),
+            BTreeMap::from([(NO_OPCODE, 1)])
+        );
 
         let snapshot = telemetry.snapshot();
         assert_eq!(snapshot.named_refusals.len(), 2);
@@ -3144,7 +3285,10 @@ mod tests {
         let line = snapshot.to_string();
         assert!(line.contains("host_errors=4"), "{line}");
         assert!(line.contains("last_host_error=sequence 10"), "{line}");
-        assert!(!line.contains('\n'), "the log line must stay one line: {line}");
+        assert!(
+            !line.contains('\n'),
+            "the log line must stay one line: {line}"
+        );
     }
 
     /// A failure is counted once per call, once per name, and the first one
@@ -3249,9 +3393,16 @@ mod tests {
             }
         }
 
-        assert_eq!(first.call_failure_histogram(), second.call_failure_histogram());
         assert_eq!(
-            first.call_failure_histogram().keys().copied().collect::<Vec<_>>(),
+            first.call_failure_histogram(),
+            second.call_failure_histogram()
+        );
+        assert_eq!(
+            first
+                .call_failure_histogram()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
             vec![
                 call_names::COPY_DESCRIPTORS_SIMPLE,
                 call_names::CREATE_DESCRIPTOR_HEAP,
@@ -3260,7 +3411,6 @@ mod tests {
             "sorted, not insertion order"
         );
     }
-
 
     #[test]
     fn the_global_recorders_reach_the_process_telemetry() {
@@ -3326,7 +3476,9 @@ mod tests {
             "the unknown name is not a new bucket"
         );
         assert!(
-            histogram.keys().all(|reason| submit_refusal_index(reason).is_some()),
+            histogram
+                .keys()
+                .all(|reason| submit_refusal_index(reason).is_some()),
             "every key is a table name: {histogram:?}"
         );
         assert_eq!(telemetry.submit_counts().1, 1);
@@ -3362,7 +3514,11 @@ mod tests {
             BTreeMap::from([(submit_refusals::TRANSPORT, 1)]),
             "the reason outlives the window it was counted in"
         );
-        assert!(after.to_string().contains("named_submit_refusals=[transport=1]"));
+        assert!(
+            after
+                .to_string()
+                .contains("named_submit_refusals=[transport=1]")
+        );
     }
 
     /// The new field is appended: every existing field keeps its position on
@@ -3397,7 +3553,8 @@ mod tests {
         }
         assert!(
             line.ends_with(
-                "streamed_lists=0/16 overflow=0 submissions=0 continuations=0 commands=0"
+                "streamed_lists=0/16 overflow=0 submissions=0 continuations=0 commands=0, \
+                 sessions_lost=0, fences_released_on_restart=0"
             ),
             "{line}"
         );
@@ -3449,7 +3606,10 @@ mod tests {
             telemetry.unknown_handle_sites(),
             "the total equals the sum of the named classes"
         );
-        assert_eq!(telemetry.submit_refusal_sites().len(), MAX_SUBMIT_REFUSAL_SITES);
+        assert_eq!(
+            telemetry.submit_refusal_sites().len(),
+            MAX_SUBMIT_REFUSAL_SITES
+        );
         assert_eq!(
             telemetry.submit_refusal_site_overflow(),
             u64::from(overflow),
@@ -3477,9 +3637,11 @@ mod tests {
             telemetry.refusal_site_histogram(),
             BTreeMap::from([(refusal_sites::UNCLASSIFIED, 1)])
         );
-        assert!(telemetry.submit_refusal_sites()[0]
+        assert!(
+            telemetry.submit_refusal_sites()[0]
             .class
-            .eq(refusal_sites::UNCLASSIFIED));
+                .eq(refusal_sites::UNCLASSIFIED)
+        );
     }
 
     /// The reason is flattened to one line and bounded, and an empty reason
@@ -3528,7 +3690,10 @@ mod tests {
             line.starts_with("METAL_REFUSAL_SITE sequence=9 list=109 generation=3"),
             "{line}"
         );
-        assert!(line.contains("index=4 opcode=22 class=pipeline:mesh"), "{line}");
+        assert!(
+            line.contains("index=4 opcode=22 class=pipeline:mesh"),
+            "{line}"
+        );
         assert!(!line.contains('\n'));
     }
 
