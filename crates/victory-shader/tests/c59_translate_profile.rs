@@ -46,6 +46,29 @@ struct Timings {
     io: u64,
     emit: u64,
     total: u64,
+    /// A digest of the translated payload and its statistics: two runs of two
+    /// builds agree only when they produced the same translation.
+    digest: u64,
+}
+
+/// FNV-1a over the emitted program, so a faster translator can be shown to
+/// produce the same bytes as the one it replaced.
+fn digest_of(translated: &emit::TranslatedShader) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    feed(&(translated.host.dxil.len() as u64).to_le_bytes());
+    feed(&translated.host.dxil);
+    feed(&(translated.host.user_data.len() as u64).to_le_bytes());
+    feed(&(translated.host.samplers.len() as u64).to_le_bytes());
+    if let Ok(stats) = &translated.stats {
+        feed(format!("{stats:?}").as_bytes());
+    }
+    hash
 }
 
 impl Timings {
@@ -77,6 +100,29 @@ fn stage_tag(stage: HwStage) -> &'static str {
 
 fn micros(d: Duration) -> u64 {
     d.as_micros() as u64
+}
+
+/// The options to translate with: the guest's own (`runtime`) or the
+/// translator's defaults. A wave64 compute program's lowering cascade only
+/// runs under the guest's options, so the tail has to be measured with them.
+fn options() -> (Options, &'static str) {
+    match std::env::var("VICTORY_SHADER_PROFILE_OPTIONS").as_deref() {
+        Ok("runtime") => (
+            Options {
+                view_marks: true,
+                atomic_locks: true,
+                atomic_lock_rounds: false,
+                atomic_umax: true,
+                bias_as_gradients: true,
+                host_wave32: true,
+                narrow_waves: true,
+                bvh_no_hit: false,
+                wave64_two_slot: false,
+            },
+            "runtime",
+        ),
+        _ => (Options::default(), "default"),
+    }
 }
 
 /// Measures one translation, or the reason it does not translate.
@@ -152,9 +198,11 @@ fn time_one(bytes: &[u8]) -> Result<(Timings, &'static str), String> {
     // Everything after the earlier stages ran: lowering to DXIL, the bitcode
     // writer and the container's own assembly.
     let begin = Instant::now();
-    emit::emit_shader(&c, &native, &p, &st, &io, &res, Options::default())
-        .map_err(|e| format!("emit: {e}"))?;
+    let translated =
+        emit::emit_shader(&c, &native, &p, &st, &io, &res, options().0)
+            .map_err(|e| format!("emit: {e}"))?;
     t.emit = micros(begin.elapsed());
+    t.digest = digest_of(&translated);
 
     t.total = micros(started.elapsed());
     Ok((t, stage))
@@ -294,5 +342,20 @@ fn heavy_container_translation_is_attributed_to_a_stage() {
         "\ntranslated {} of {} containers ({refused} refused)",
         measured.len(),
         files.len()
+    );
+    // Two builds that agree here produce byte-identical translations over the
+    // whole corpus, so a faster translator can prove it changed nothing.
+    let corpus_digest = measured.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, (t, _)| {
+        let mut h = h;
+        for byte in t.digest.to_le_bytes().iter().chain(t.bytes.to_le_bytes().iter()) {
+            h ^= u64::from(*byte);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    });
+    eprintln!(
+        "corpus digest: {corpus_digest:#018x} ({} containers, options={})",
+        measured.len(),
+        options().1
     );
 }
