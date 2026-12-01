@@ -1,0 +1,298 @@
+//! Where a heavy container's translation time goes (task C59).
+//!
+//! An optional, `#[ignore]`d harness: it reads shader containers from the
+//! directory named by `VICTORY_SHADER_PROFILE_DIR` and reports the wall time of
+//! every stage `emit::translate` runs, so a slow class of containers can be
+//! attributed to a stage instead of guessed at. Nothing is read unless the
+//! variable is set, so the normal suite never touches a corpus, and no
+//! container bytes are written anywhere.
+//!
+//! ```sh
+//! VICTORY_SHADER_PROFILE_DIR=/path/to/containers \
+//! VICTORY_SHADER_PROFILE_FILTER=56000:80000 \
+//! VICTORY_SHADER_PROFILE_LIMIT=80 \
+//!   cargo test --profile diag -p victory-shader --test c59_translate_profile \
+//!     -- --ignored --nocapture
+//! ```
+//!
+//! Build the same test for `x86_64-apple-darwin` and run it to measure what a
+//! Rosetta-hosted guest pays for the same translation: the stage split is the
+//! same code, so the difference between the two runs is the translation
+//! penalty of the emulated ISA, not of a different algorithm.
+//!
+//! `VICTORY_SHADER_PROFILE_FILTER=min_bytes:max_bytes` narrows the corpus by
+//! container size; `VICTORY_SHADER_PROFILE_LIMIT=n` keeps the n smallest;
+//! `VICTORY_SHADER_PROFILE_REPEAT=n` repeats each translation and reports the
+//! best time.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use victory_shader::emit::{self, Options};
+use victory_shader::{native_programs, HwStage};
+
+/// One container's measurement, in microseconds.
+#[derive(Default, Clone)]
+struct Timings {
+    bytes: usize,
+    blocks: usize,
+    insts: usize,
+    parse: u64,
+    native: u64,
+    patched: u64,
+    ir: u64,
+    structure: u64,
+    track: u64,
+    io: u64,
+    emit: u64,
+    total: u64,
+}
+
+impl Timings {
+    fn accounted(&self) -> u64 {
+        self.parse
+            + self.native
+            + self.patched
+            + self.ir
+            + self.structure
+            + self.track
+            + self.io
+            + self.emit
+    }
+}
+
+fn stage_tag(stage: HwStage) -> &'static str {
+    match stage {
+        HwStage::Vs => "vs",
+        HwStage::Ps => "ps",
+        HwStage::Cs => "cs",
+        HwStage::Ms => "ms",
+        HwStage::As => "as",
+        HwStage::Gs => "gs",
+        HwStage::Hs => "hs",
+        HwStage::Ls => "ls",
+        HwStage::Es => "es",
+    }
+}
+
+fn micros(d: Duration) -> u64 {
+    d.as_micros() as u64
+}
+
+/// Measures one translation, or the reason it does not translate.
+fn measure(bytes: &[u8], repeat: usize) -> Result<(Timings, &'static str), String> {
+    let mut best: Option<(Timings, &'static str)> = None;
+    for _ in 0..repeat.max(1) {
+        let measured = time_one(bytes)?;
+        if best.as_ref().is_none_or(|b| measured.0.total < b.0.total) {
+            best = Some(measured);
+        }
+    }
+    best.ok_or_else(|| "no measurement".to_string())
+}
+
+fn time_one(bytes: &[u8]) -> Result<(Timings, &'static str), String> {
+    let mut t = Timings {
+        bytes: bytes.len(),
+        ..Timings::default()
+    };
+    let started = Instant::now();
+
+    let begin = Instant::now();
+    let c = victory_shader::Container::parse(bytes).map_err(|e| format!("parse: {e}"))?;
+    t.parse = micros(begin.elapsed());
+
+    let dxil = c
+        .part(victory_shader::FourCC::DXIL)
+        .or(c.part(victory_shader::FourCC::ACCC))
+        .ok_or_else(|| "no DXIL part".to_string())?;
+
+    let begin = Instant::now();
+    let native = native_programs(dxil.data)
+        .map_err(|e| format!("native: {e}"))?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
+            )
+        })
+        .ok_or_else(|| "no supported program in the container".to_string())?;
+    t.native = micros(begin.elapsed());
+    let stage = stage_tag(native.stage);
+
+    let begin = Instant::now();
+    let code = native.patched_code();
+    t.patched = micros(begin.elapsed());
+
+    // The two halves of `range::build`, measured apart: the decoder, CFG and
+    // SSA construction, then the dominator/loop/structured-form pass.
+    let begin = Instant::now();
+    let p = victory_shader::ir::build(&code, native.wave64, native.vgprs)
+        .map_err(|e| format!("ir: {e}"))?;
+    t.ir = micros(begin.elapsed());
+    t.blocks = p.blocks.len();
+    t.insts = p.blocks.iter().map(|b| b.insts.len()).sum();
+
+    let begin = Instant::now();
+    let st = victory_shader::structure::structure(&p);
+    t.structure = micros(begin.elapsed());
+
+    let begin = Instant::now();
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
+        .map_err(|e| format!("track: {e}"))?;
+    t.track = micros(begin.elapsed());
+
+    let begin = Instant::now();
+    let io = victory_shader::io::raise(&p, &native).map_err(|e| format!("io: {e}"))?;
+    t.io = micros(begin.elapsed());
+
+    let st = st.map_err(|e| format!("structure: {e}"))?;
+
+    // Everything after the earlier stages ran: lowering to DXIL, the bitcode
+    // writer and the container's own assembly.
+    let begin = Instant::now();
+    emit::emit_shader(&c, &native, &p, &st, &io, &res, Options::default())
+        .map_err(|e| format!("emit: {e}"))?;
+    t.emit = micros(begin.elapsed());
+
+    t.total = micros(started.elapsed());
+    Ok((t, stage))
+}
+
+fn corpus() -> Vec<PathBuf> {
+    let Ok(dir) = std::env::var("VICTORY_SHADER_PROFILE_DIR") else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    collect(Path::new(&dir), &mut files);
+    files.sort();
+    let filter = std::env::var("VICTORY_SHADER_PROFILE_FILTER").ok();
+    let range = filter.and_then(|f| {
+        let (lo, hi) = f.split_once(':')?;
+        Some((lo.parse::<usize>().ok()?, hi.parse::<usize>().ok()?))
+    });
+    if let Some((lo, hi)) = range {
+        files.retain(|path| {
+            std::fs::metadata(path)
+                .map(|m| (m.len() as usize) >= lo && (m.len() as usize) <= hi)
+                .unwrap_or(false)
+        });
+    }
+    if let Some(limit) = std::env::var("VICTORY_SHADER_PROFILE_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        files.truncate(limit);
+    }
+    files
+}
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect(&path, out);
+        } else if path.extension().is_some_and(|e| e == "bin") {
+            out.push(path);
+        }
+    }
+}
+
+fn percentile(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let index = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+#[test]
+#[ignore = "profiling harness: needs VICTORY_SHADER_PROFILE_DIR"]
+fn heavy_container_translation_is_attributed_to_a_stage() {
+    let files = corpus();
+    if files.is_empty() {
+        eprintln!("VICTORY_SHADER_PROFILE_DIR unset or empty: nothing to profile");
+        return;
+    }
+    let repeat = std::env::var("VICTORY_SHADER_PROFILE_REPEAT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1);
+
+    let mut measured = Vec::new();
+    let mut refused = 0usize;
+    for path in &files {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        match measure(&bytes, repeat) {
+            Ok((t, stage)) => measured.push((t, stage)),
+            Err(reason) => {
+                refused += 1;
+                if refused <= 5 {
+                    eprintln!("refused {}: {reason}", path.display());
+                }
+            }
+        }
+    }
+    if measured.is_empty() {
+        eprintln!("no container translated ({refused} refused)");
+        return;
+    }
+
+    let mut stages: Vec<&str> = measured.iter().map(|(_, s)| *s).collect();
+    stages.sort_unstable();
+    stages.dedup();
+    for stage in stages {
+        let mut set: Vec<Timings> = measured
+            .iter()
+            .filter(|(_, s)| *s == stage)
+            .map(|(t, _)| t.clone())
+            .collect();
+        set.sort_by_key(|t| t.total);
+        let mut totals: Vec<u64> = set.iter().map(|t| t.total).collect();
+        totals.sort_unstable();
+        let sum = |f: fn(&Timings) -> u64| set.iter().map(f).sum::<u64>();
+        let n = set.len() as u64;
+        let mean = |f: fn(&Timings) -> u64| if n == 0 { 0 } else { sum(f) / n };
+        eprintln!(
+            "\nstage={stage} n={n} refused={refused}\n  \
+             total us: p50={} p95={} max={}\n  \
+             mean us: parse={} native={} patched={} ir={} structure={} track={} io={} emit={} \
+             (accounted={} of total={})\n  \
+             mean share: ir={}% structure={}% emit={}%",
+            percentile(&totals, 0.50),
+            percentile(&totals, 0.95),
+            totals.last().copied().unwrap_or(0),
+            mean(|t| t.parse),
+            mean(|t| t.native),
+            mean(|t| t.patched),
+            mean(|t| t.ir),
+            mean(|t| t.structure),
+            mean(|t| t.track),
+            mean(|t| t.io),
+            mean(|t| t.emit),
+            mean(Timings::accounted),
+            mean(|t| t.total),
+            100 * mean(|t| t.ir) / mean(|t| t.total),
+            100 * mean(|t| t.structure) / mean(|t| t.total),
+            100 * mean(|t| t.emit) / mean(|t| t.total),
+        );
+        eprintln!("  slowest five (bytes, blocks, insts, total, ir, structure, emit):");
+        for t in set.iter().rev().take(5) {
+            eprintln!(
+                "    {} B, {} blocks, {} insts, total={} ir={} structure={} emit={}",
+                t.bytes, t.blocks, t.insts, t.total, t.ir, t.structure, t.emit
+            );
+        }
+    }
+    eprintln!(
+        "\ntranslated {} of {} containers ({refused} refused)",
+        measured.len(),
+        files.len()
+    );
+}
