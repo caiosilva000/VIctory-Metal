@@ -22885,10 +22885,19 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
 
     #[test]
     fn v3_packed_color_attachment_clears_and_copies() {
+        check_v3_color_attachment_clear_and_copy(PixelFormat::Bgr5a1Unorm, 86);
+    }
+
+    #[test]
+    fn v3_r16_unorm_attachment_clears_and_copies() {
+        check_v3_color_attachment_clear_and_copy(PixelFormat::R16Unorm, 56);
+    }
+
+    fn check_v3_color_attachment_clear_and_copy(format: PixelFormat, dxgi: u32) {
         let transport = DirectMetalTransport::new().unwrap();
         let create = || {
             transport
-                .create_render_target_2d(64, 4, PixelFormat::Bgr5a1Unorm)
+                .create_render_target_2d(64, 4, format)
                 .unwrap()
         };
         let source = create();
@@ -22901,7 +22910,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
         ]);
         let attachment = ColorAttachment {
             clear_color: [1.0; 4],
-            view_format: 86,
+            view_format: dxgi,
             ..v3_color_attachment(1, LoadOp::Clear)
         };
         let submission = SubmissionV3 {

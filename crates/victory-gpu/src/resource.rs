@@ -5544,6 +5544,8 @@ mod tests {
             ..texture(2560, 1440, 118, 1)
         };
         assert_eq!(native_texture_registration(&depth_uav), Some(Ok((1, 8, 2))));
+        let dxgi_depth = ResourceDesc { format: 20, ..shadow };
+        assert_eq!(native_texture_registration(&dxgi_depth), Some(Ok((1, 8, 2))));
         // Every target usage decodes to the mapped format's code.
         for usage in [1u8, 2, 3] {
             assert_eq!(texture_registration_codes(&shadow, usage), Ok((1, 8, usage)));

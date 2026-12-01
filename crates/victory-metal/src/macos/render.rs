@@ -170,6 +170,8 @@ pub enum PixelFormat {
     A8Unorm,
     /// `MTLPixelFormatR16Float`, a 16-bit float colour target.
     R16Float,
+    /// `MTLPixelFormatR16Unorm`, a 16-bit normalized colour target.
+    R16Unorm,
     /// `MTLPixelFormatRG8Unorm`, a two-channel 8-bit colour target.
     Rg8Unorm,
     /// `MTLPixelFormatBGR5A1Unorm`, a packed 16-bit colour target.
@@ -216,7 +218,7 @@ pub enum PixelFormat {
     Depth32Float,
     /// `MTLPixelFormatDepth32Float_Stencil8`, a depth/stencil attachment.
     ///
-    /// Apple's value is **260** (`MTLPixelFormatDepth24Unorm_Stencil8` is
+    /// Apple's value is **260** (`MTLPixelFormatStencil8` is
     /// 253). The registry table carries it; the value is asserted in this
     /// module's tests because a wrong depth constant once made `texture_info`
     /// reject every `D32_FLOAT_S8X24_UINT` attachment (ADR-054).
@@ -228,7 +230,7 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Every attachment format, for round-trip lookups and tests.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Bgra8Unorm,
         Self::Bgra8Srgb,
         Self::Rgba8Unorm,
@@ -236,6 +238,7 @@ impl PixelFormat {
         Self::R8Unorm,
         Self::A8Unorm,
         Self::R16Float,
+        Self::R16Unorm,
         Self::Rg8Unorm,
         Self::Bgr5a1Unorm,
         Self::R32Uint,
@@ -276,6 +279,7 @@ impl PixelFormat {
             Self::R8Unorm => TextureFormat::R8Unorm,
             Self::A8Unorm => TextureFormat::A8Unorm,
             Self::R16Float => TextureFormat::R16Float,
+            Self::R16Unorm => TextureFormat::R16Unorm,
             Self::Rg8Unorm => TextureFormat::Rg8Unorm,
             Self::Bgr5a1Unorm => TextureFormat::Bgr5a1Unorm,
             Self::R32Uint => TextureFormat::R32Uint,
@@ -377,6 +381,7 @@ impl PixelFormat {
             Self::R8Unorm => "r8unorm",
             Self::A8Unorm => "a8unorm",
             Self::R16Float => "r16float",
+            Self::R16Unorm => "r16unorm",
             Self::Rg8Unorm => "rg8unorm",
             Self::Bgr5a1Unorm => "bgr5a1unorm",
             Self::R32Uint => "r32uint",
@@ -9121,6 +9126,7 @@ mod tests {
     fn hdr_and_integer_attachment_formats_round_trip_to_metals_values() {
         let expected = [
             (PixelFormat::R16Float, 25u32, 2u32),
+            (PixelFormat::R16Unorm, 20, 2),
             (PixelFormat::Rg8Unorm, 30, 2),
             (PixelFormat::Bgr5a1Unorm, 43, 2),
             (PixelFormat::R32Uint, 53, 4),
@@ -9214,7 +9220,7 @@ mod tests {
     }
 
     /// Apple's `MTLPixelFormatDepth32Float_Stencil8` is 260, not 253
-    /// (`Depth24Unorm_Stencil8` is 253). The wrong constant here made every
+    /// (`Stencil8` is 253). The wrong constant here made every
     /// `D32_FLOAT_S8X24_UINT` render attachment unresolvable and was the true
     /// cause of Boot #26's 52 `BeginRenderPass` refusals (ADR-054).
     #[test]

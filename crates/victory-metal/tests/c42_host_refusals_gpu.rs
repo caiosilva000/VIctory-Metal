@@ -1445,14 +1445,36 @@ fn assert_depth_only_variant(stage: PipelineStage) {
 fn packed_depth_copy_preserves_float_depth_and_destination_bounds() {
     use victory_metal::wire_v3::DepthStencilAttachment;
 
+    use victory_metal::macos::registry::{
+        TextureDesc, TextureDimension, TextureFormat, TextureUsage,
+    };
+
     let transport = DirectMetalTransport::new().unwrap();
-    let source = transport
-        .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32FloatStencil8)
+    let source_id = 42;
+    let format = TextureFormat::from_dxgi(20).unwrap();
+    assert_eq!(format, TextureFormat::Depth32FloatStencil8);
+    assert_eq!(TextureFormat::from_wire_code(8), Some(format));
+    assert_eq!(format.mtl_pixel_format(), 260);
+    transport
+        .register_registry_texture(
+            source_id,
+            TextureDesc {
+                width: EDGE,
+                height: EDGE,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUsage::depth_attachment(),
+                label: None,
+            },
+        )
         .unwrap();
     let destination = transport
         .create_render_target_2d(EDGE, EDGE, PixelFormat::Depth32Float)
         .unwrap();
-    let source_id = transport.register_render_target(&source).unwrap().0;
     let destination_id = transport.register_render_target(&destination).unwrap().0;
     let clear_depth = |allocation_id, clear_depth, packed| {
         CommandV3::BeginRenderPass(BeginRenderPass {

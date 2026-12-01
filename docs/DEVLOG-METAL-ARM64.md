@@ -5472,3 +5472,36 @@ Metal was active in both runs. Late rendered content and the two-run watchdog
 gate remain unverified. Next, recover a repeatable compiler-cache baseline,
 identify the format-20 attachment role, and lower rect lists through the
 vertex shader output when a position stream is unavailable.
+
+## Cycle 51: R16Unorm render attachments
+
+**ADR-202.** Accept R16Unorm as a color attachment. The refusal logged Metal
+pixel format 20, which identifies R16Unorm. DXGI format 20 identifies
+D32_FLOAT_S8X24_UINT and already registers as Metal pixel format 260. Keep the
+two formats distinct in attachment lookup and exercise both through render
+passes and copies. The R16Unorm regression checks the entire copied surface.
+The packed depth-stencil regression registers the DXGI format through the
+texture registry, clears both planes, and checks the copied depth plane and
+untouched destination pixels.
+
+Two 240 s bounded boots used matching host, guest, and converter SHA-256
+hashes, a 2 GiB translation cache budget, and no binary archive. They
+presented 2,229 and 2,433 frames. Both hit the guest watchdog, both hosts
+exited with status 0, and both recorded zero D3DMetal images. The host frame
+p50/p95/p99 was 0.007/4.264/4.794 ms and 0.008/4.351/4.873 ms.
+
+The two boots logged three and six submission refusals, respectively. Each
+had one buffer-to-texture UnknownHandle with the host's resolution site
+classified as buffer. No sampled diagnostic identified a missing texture
+format. Texture/sampler argument-buffer refusals numbered two and four.
+The second boot had one undeclared graphics root argument. Both runs saw
+zero rect-list refusals in the submissions they reached. Direct and indirect
+positionless rect-list expansion still require a path through vertex shader
+outputs, and the previous refusal counts cannot be compared at matched
+coverage.
+
+At frame 2,400 in the second boot, all 8,294,400 pixels were
+RGBA (32, 32, 44, 255), with no fallback clear. Frame 2,430 was reached and
+its 4,096-pixel probe was black, with no full-surface result. Later requested
+frames were unreached. Loading-screen and 3D rendering after frame 2,400
+remain unverified.
