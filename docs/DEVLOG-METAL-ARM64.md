@@ -6000,3 +6000,131 @@ census and its lane-tagged GPU proofs, the mesh CPU boundary and its plain and
 validation-layer GPU runs, and the boot-runner/metrics syntax checks. The
 guest-side `#![cfg(windows)]` cache-probe test is asserted present and
 reported as **not executed** on this host, not counted as coverage.
+
+## Cycle 58 — the compile floor was not a compile floor
+
+Cycle 57 attributed the remaining 2.2-3.7 s per 74-78 KB container to Apple's
+Metal compiler, and Cycle 58 was planned around two consequences of that: dedup
+identical PSOs requested under different guest ids, and persist heavy pipelines
+in a binary archive. A live census refutes both. The tail bind is a queue
+latency over ~13.5 k genuinely distinct pipelines, not one slow compile, and the
+duplicate count is one in 13,5xx.
+
+**The census.** The host now prints one `pipeline_census` line from the real
+registration path, beside `pipeline_timing`:
+
+```text
+pipeline_census registrations=15213 raw_distinct=13717 canonical_distinct=13716
+  duplicate_fraction=0.000073 reused_by_key=1496 canonical_reuse=1
+  compute_state_only=1 created=13716 stages=[graphics=9369;mesh=4855;compute=989]
+```
+
+`raw_distinct` counts the guest's own content keys, `canonical_distinct` the
+Metal-visible identity (stage, sorted function digests and entry points, and the
+decoded `PipelineState` re-encoded canonically; compute state bytes excluded
+because `MTLComputePipelineDescriptor` never reads them). Registrations that
+share the canonical identity keep their own guest `PipelineId` and share the
+compiled object through an `Arc`; a different decoded descriptor or function
+never shares it. Across four boots the canonical duplicate fraction is
+`0.000073-0.000077`: **one** pipeline in ~13.7 k. The prewarm, allowance,
+archive and admission machinery therefore cannot be asked to remove the tail by
+deduplication.
+
+**The timing.** Per-request buckets on the same boots:
+
+| boot | registrations | distinct | created | translate | pso | state_lock | worst bind |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| #193 | 13,926 | 13,017 | 13,016 | 20.5 s / 326 ms | 3.0 s / 41 ms | 5.6 s / 322 ms | 1,375 ms |
+| #194 | 14,650 | 13,390 | 13,389 | 20.9 s / 302 ms | 2.8 s / 45 ms | 5.6 s / 302 ms | 1,304 ms |
+| #195 | 15,213 | 13,717 | 13,716 | 22.6 s / 305 ms | 4.1 s / 38 ms | 4.4 s / 301 ms | 1,368 ms |
+| #196 | 15,177 | 13,717 | 13,716 | 22.2 s / 324 ms | 2.9 s / 42 ms | 6.5 s / 322 ms | 1,450 ms |
+
+The slowest single host request is 302-502 ms and is attributed in its own
+`pipeline_slowest_bind` line; a 1.3 s guest bind therefore spans several requests
+and waits, and the aggregate buckets cannot be summed into a critical path. The
+architect (`ESC-20261201-162503`) requires bounded bind→request correlation
+before any optimization is chosen: the host `translate` bucket measures the host
+translation around compiler-pool calls and stage joins, not the guest lowering
+the Cycle 57 fixture measured. What is settled is the negative: the Metal
+compiler is not the floor (`pso` totals 2.8-4.1 s over 13.7 k creations with a
+38-45 ms maximum), the archive is bypassed for every creation, and dedup is
+noise.
+
+**The other levers are bounded by the same numbers.** `MTLBinaryArchive` stays opt-in
+(ADR-186: a loaded archive crashed the host during serialization; ADR-196: no
+repeatable speedup), now keyed by the canonical digest so a future archive entry
+is stable across guest ids. Its ceiling is the `pso` total, not the tail.
+
+**Two slots per host lane.** `Wave64TwoSlot` is implemented in
+`victory-shader`: a 32-lane host thread carries console lane `L` in (lane
+`L mod 32`, slot `L div 32`), so `mask-across`, `reduction-across`,
+`first-across` and `lane-read-across` are in-register operations on two slot
+files with no barrier and no staging (`stage_dwords = 0`, LDS bound 8,192
+dwords with a named `NO_STAGE`). CPU tests assert all 64 console lanes per
+family against the console model; the M4 Max GPU proves the same with 64
+lane-tagged rows (`mask=40`, `reduction=2016`, `first=0`, `lane-read=40`).
+Production residual admissions gained: **0**. Every residual read in the Cycle
+57 census sits inside multi-block divergent control flow, and a single-block
+body is refused by name as `CONTROL`; the mode falls back to halves, so no
+previously admitted shape changed. The next step is a per-slot duplication of
+`exit`/`fill_phis` with the branch condition OR-combined, which is what turns a
+divergent region into something the two-slot algebra can express.
+
+**Compliant capture.** The Cycle 57 predicate capture (rejected by ADR-227) is
+replaced by a strictly compliant, inert-by-default diagnostic: debug-register
+execution breakpoints with exact save/restore, a pre-touched 16-record lock-free
+ring, no allocation/formatting/logging/syscall inside the handler, and deferred
+emission. Fourteen tests assert the old mechanism is gone and the new one is
+bounded. The named target is settled as a **negative**: the boot marker at
+`+0x23cf683` is a `c0000005` write to address `0` with `rax=0`, i.e. the title's
+termination store, and a store is not a conditional branch; the timing
+comparison remains inside `[0x2215a60, 0x2215c35]` but no exact RVA is proven, and
+none is guessed.
+
+**Boots.** Four 240 s boots on the integrated tree, two of them an
+identical-binary pair (`BINARY_IDENTICAL=yes`):
+
+| boot | window | presents | >= 1 s | worst ms | watchdog | host exit | host refusals |
+|---|---|---:|---:|---:|---|---:|---:|
+| #193 | 240 s | 2,383 | 23 | 1,375 | yes | 0 | 0 |
+| #194 | 240 s | 2,321 | 32 | 1,304 | yes | 0 | 0 |
+| #195 | 240 s | 2,448 | 27 | 1,368 | yes | 0 | 1 (pre-existing class) |
+| #196 | 240 s | 2,379 | 31 | 1,450 | yes | 0 | 0 |
+
+`0` D3DMetal in every boot, `graphics/host-cannot-register` and
+`mesh/host-translation` remain `0`, `compute/translation` is 113-126.
+#195's single refusal is `invalid-argument: incompatible RTV storage/view format`
+on one draw/pass; the same class appears once in `c52-boot157` and not in the
+identical-binary partner, so it is a pre-existing intermittent, named and not
+counted as a Cycle 58 regression. The pair is **2/2 watchdogs**, not the 0/2 the
+cycle aimed at, and the tail bind is unchanged within noise (Cycle 57 pair:
+1,256-1,361 ms).
+
+**World frame.** With `VICTORY_METAL_FRAME_AUDIT` armed the frame audit's
+`waitUntilCompleted` stalls the host for seconds while pipeline requests queue;
+#191/#192 died at 2,297 / early because of it. One audited sample in #192 at
+window-present 2,000 is a rich frame: 8,290,295 / 8,294,400 non-black, 3,485
+distinct texels, 32 luma buckets, per-channel means 0.32/0.22/0.34. The
+presented drawable at 2,400 in #195 is a uniform clear (32,32,44). No boot
+reached 2,400-3,600 with the pointer and scene together, so **continuous world
+rendering is not proven** this cycle; the last multi-frame observation remains
+#181.
+
+**Regression.** `c58-regression.sh` at the integrated HEAD: **250 steps, 0
+failures, 0 PARTIAL**, including `aaa-preboot-gate.sh --runs 2`, the two
+identical-binary boots and `git diff --check`. The thirteen Cycle 58 additions
+are the census wiring and its well-formed GPU line, the canonical-identity CPU
+and GPU proofs, the four two-slot family verdicts and their lane-tagged GPU
+rows, the compliance assertions for the capture ring, and the boot-runner,
+metrics and verify-harness syntax checks. Three environment incidents are
+recorded, not hidden: a sibling checkout rebuilt the shared Wine prefix during
+the first sweep (three guest-side steps had no `WINE`), and a loaded machine
+timed out the self-locking `victory-metal --lib` binary once; both were re-run
+on the finished build and pass.
+
+**Next.** Correlate guest first binds with host requests and compiler-pool waits,
+profile the 75,980-byte fixture in matched execution profiles, keep the compile
+gate at four sessions, and test request concurrency independently at that cap.
+The frame audit stays off for acceptance boots; the acceptance target is zero
+watchdog firings and zero measured first binds >= 300 ms, which no Cycle 58 boot
+met.
