@@ -79,6 +79,15 @@ pub(crate) struct Shader {
     spilled: OnceLock<[u8; 32]>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Why [`Shader::translated`] found nothing, once it ran: the lowering's
+    /// own bounded reason (`GFX10 code at 0x…: <what> is not supported`).
+    ///
+    /// Kept so a refused stage names the instruction family it needs instead
+    /// of only "it did not translate": with a console container the shutdown
+    /// is either a missing module or a lowering refusal, and those are
+    /// different tasks.
+    #[cfg(windows)]
+    translation_error: OnceLock<Option<String>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -187,6 +196,8 @@ impl Shader {
             spilled: OnceLock::new(),
             #[cfg(windows)]
             translated: OnceLock::new(),
+            #[cfg(windows)]
+            translation_error: OnceLock::new(),
         }
     }
 
@@ -518,9 +529,23 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
+                // Recorded before the option is handed out: a stage the
+                // registration refused states this reason beside its refusal
+                // ([`Shader::translation_error`]).
+                let _ = self
+                    .translation_error
+                    .set(done.as_ref().err().cloned());
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// The lowering's own reason [`Shader::translated`] returned nothing, once
+    /// it has run: `GFX10 code at 0x…: <what> is not supported`, the console
+    /// module's own named refusal. `None` before a translation was attempted,
+    /// and for a stage that translated.
+    pub(crate) fn translation_error(&self) -> Option<&str> {
+        self.translation_error.get().and_then(|e| e.as_deref())
     }
 }
 
@@ -650,6 +675,7 @@ impl Shader {
             container: Mutex::new(Vec::new()),
             spilled: OnceLock::new(),
             translated: cell,
+            translation_error: OnceLock::new(),
         })
     }
 }
@@ -881,10 +907,27 @@ fn native_stages(
             };
             Some(linked.unwrap_or(shader))
         };
-        let dxil = translated
-            .and_then(|shader| shader.translated())
-            .map(|t| t.host.dxil.as_slice());
-        programs.push(pso::select_stage_program(stage, &raw, dxil)?);
+        let lowered = translated.and_then(|shader| shader.translated());
+        let dxil = lowered.map(|t| t.host.dxil.as_slice());
+        let program = match pso::select_stage_program(stage, &raw, dxil) {
+            Ok(program) => program,
+            // A console container carries no real DXIL module (its bitcode is a
+            // stub) and the local lowering of it refused: the selection's
+            // refusal alone names only the absent module, which hides the
+            // instruction family the console program actually needs. State the
+            // lowering's own bounded reason beside it. The class, the stage and
+            // the selection's word are unchanged, so a census that counts
+            // `compute/translation` keeps counting it the same way.
+            Err(pso::PipelineError::Translation(why)) if dxil.is_none() => {
+                let lowered_refusal = translated.and_then(|shader| shader.translation_error());
+                return Err(pso::PipelineError::Translation(match lowered_refusal {
+                    Some(reason) => format!("{why}; the console lowering refused: {reason}"),
+                    None => why,
+                }));
+            }
+            Err(error) => return Err(error),
+        };
+        programs.push(program);
         translations.push(translated.cloned());
     }
     Ok((programs, translations))
@@ -2401,6 +2444,313 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Cycle 54 (C54-COMPUTE-DXIL): the compute container the boot's refusals
+    /// name is *parsed*, and the pipeline's refusal word is the selection's,
+    /// not a missing-program one.
+    ///
+    /// Boot #168 (`.swarm/logs/c53-boot168/guest.log`) had 169 compute PSO
+    /// registrations refused with exactly [`UNTRANSLATED_COMPUTE`] and 169
+    /// `shader does not translate ... stage="compute"` warnings beside them:
+    /// the translation *was* attempted and the console lowering refused it.
+    /// These tests hold both halves of that statement to the bytes.
+    ///
+    /// The container is constructed, not captured (no title shader bytes are in
+    /// the repository). Only the fields the parsers read are filled in:
+    /// `DXBC` header, a `DXIL` part whose program header says kind 5 / SM 6.6
+    /// with a 4-byte stub bitcode, an `XDAT` table with one kind-0x0d entry,
+    /// the `XBCH`/`FSSM` wrapper (real zlib) and one compute-slot record.
+    mod c54_compute_dxil {
+        use crate::native_metal::pso::{
+            PipelineStage, REAL_DXIL_BITCODE_FLOOR, carries_real_dxil, select_stage_program,
+        };
+        use victory_shader::emit::{Options, translate_shader};
+        use victory_shader::native::StageIo;
+        use victory_shader::{Container, FourCC, HwStage, native_programs};
+
+        /// The refusal word Boot #168 recorded 7,546 times, byte for byte.
+        const UNTRANSLATED_COMPUTE: &str = "DXIL translation failed: the compute stage's console \
+                                            container carries no real DXIL module (a bitcode size \
+                                            below 512 bytes is a stub) and it did not translate";
+
+        // GFX10 the one console wave's LDS sync cannot cover (the shape
+        // `emit::lower::tests::no_barrier_in_divergent_code` lowers and
+        // refuses in halves): lanes with v0 = 0 write, every lane reads.
+        const V_LSHLREV_V1_2_V0: u32 = 0x3402_0082; // v_lshlrev_b32 v1, 2, v0
+        const SAVE_EXEC: u32 = 0xBE80_047E; // s_mov_b64 s[0:1], exec
+        const CMPX_V0_EQ_0: u32 = 0x7DA4_0080; // v_cmpx_eq_u32 exec, 0, v0
+        const RESTORE_EXEC: u32 = 0xBEFE_0400; // s_mov_b64 exec, s[0:1]
+        const DS_WRITE_V1_V0: [u32; 2] = [0xD834_0000, 0x0000_0001]; // ds_write_b32 v1, v0
+        const DS_READ_V2_V1_4: [u32; 2] = [0xD8D8_0004, 0x0200_0001]; // ds_read_b32 v2, v1 offset:4
+        const S_ENDPGM: u32 = 0xBF81_0000;
+
+        /// `s_cbranch_execz` over the next `words` words.
+        fn skip(words: u32) -> u32 {
+            0xBF88_0000 | words
+        }
+
+        /// The refused shape: a write and a read of LDS both inside a per-lane
+        /// branch, so no group barrier can go between them.
+        fn divergent_lds() -> Vec<u32> {
+            let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(4)];
+            w.extend(DS_WRITE_V1_V0);
+            w.extend(DS_READ_V2_V1_4);
+            w.push(RESTORE_EXEC);
+            w.push(S_ENDPGM);
+            w
+        }
+
+        /// The same accesses straight-line: the one barrier both host halves
+        /// need can be placed, so the lowering admits it.
+        fn synced_lds() -> Vec<u32> {
+            let mut w = vec![V_LSHLREV_V1_2_V0];
+            w.extend(DS_WRITE_V1_V0);
+            w.extend(DS_READ_V2_V1_4);
+            w.push(S_ENDPGM);
+            w
+        }
+
+        /// A console `DXBC` container of the family the refusals name: stub
+        /// `DXIL` bitcode beside the `XDAT`-indexed native compute program.
+        fn console_compute(code: &[u32]) -> Vec<u8> {
+            const RECORD: usize = 0x54;
+            const STAGE_DATA: usize = 0x40;
+            const SLOT_CS: usize = 0x60;
+            const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+            let words = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+
+            // The FSSM payload: six graphics slots, then the compute record.
+            let mut payload = 6u64.to_le_bytes().to_vec();
+            payload.resize(SLOT_CS + 8, 0);
+            for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+                payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+            }
+            let record = payload.len();
+            payload[SLOT_CS..SLOT_CS + 8].copy_from_slice(&(record as u64).to_le_bytes());
+            let code_at = record + RECORD + STAGE_DATA;
+            payload.extend_from_slice(&(code_at as u64).to_le_bytes());
+            payload.extend_from_slice(&(code.len() as u64 * 4).to_le_bytes());
+            // flags at +0x14: wave64 (bit 5 clear, as the console writes it).
+            payload.resize(record + 0x48, 0);
+            // +0x4c LDS bytes: 512 (COMPUTE_PGM_RSRC2 bits 15-23 hold the
+            // size in 512-byte granules).
+            payload.extend_from_slice(&512u32.to_le_bytes());
+            // +0x50 VGPRs used (bits 0-9).
+            payload.extend_from_slice(&32u32.to_le_bytes());
+            payload.resize(record + RECORD, 0);
+            debug_assert_eq!(payload.len(), record + RECORD);
+            // Stage data: COMPUTE_PGM_RSRC2 at +0x24 (user SGPRs 0, LDS 1
+            // granule), the 64-thread group at +0x28.
+            payload.resize(record + RECORD + STAGE_DATA, 0);
+            let rsrc2 = 1u32 << 15 | 2 << 1;
+            payload[record + RECORD + 0x24..record + RECORD + 0x28]
+                .copy_from_slice(&rsrc2.to_le_bytes());
+            for (i, n) in [64u32, 1, 1].into_iter().enumerate() {
+                let at = record + RECORD + 0x28 + 4 * i;
+                payload[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+            payload.extend(words(code));
+
+            let mut fssm = b"FSSM".to_vec();
+            fssm.extend_from_slice(&0x101u32.to_le_bytes());
+            fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            fssm.extend_from_slice(&payload);
+
+            let stream = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
+            let mut xbch = b"XBCH".to_vec();
+            xbch.extend_from_slice(&3u32.to_le_bytes());
+            xbch.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+            xbch.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+            xbch.extend_from_slice(&stream);
+
+            // The `DXIL` part: header (kind 5, SM 6.6), the XDAT table, the
+            // blob, then the 4-byte stub the console leaves in place of the
+            // bitcode.
+            let mut part = vec![0u8; 0x18];
+            part[..4].copy_from_slice(&(5u32 << 16 | 6 << 4 | 6).to_le_bytes());
+            part[8..12].copy_from_slice(b"DXIL");
+            part[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+            part.extend_from_slice(b"XDAT");
+            part.extend_from_slice(&1u32.to_le_bytes());
+            part.extend_from_slice(&0x24u32.to_le_bytes());
+            let entry = part.len();
+            part.extend_from_slice(&[0u8; 12]);
+            let blob_at = part.len();
+            part.extend_from_slice(&xbch);
+            let stub_at = part.len();
+            part.extend_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
+            // The program-size dword counts whole dwords, so the part (the
+            // deflated blob's length is arbitrary) is padded to one.
+            while part.len() % 4 != 0 {
+                part.push(0);
+            }
+            part[entry..entry + 4].copy_from_slice(&0x0du32.to_le_bytes());
+            part[entry + 4..entry + 8].copy_from_slice(&(blob_at as u32).to_le_bytes());
+            part[entry + 8..entry + 12].copy_from_slice(&(xbch.len() as u32).to_le_bytes());
+            part[0x10..0x14].copy_from_slice(&((stub_at - 8) as u32).to_le_bytes());
+            part[0x14..0x18].copy_from_slice(&4u32.to_le_bytes());
+            let dwords = (part.len() / 4) as u32;
+            part[4..8].copy_from_slice(&dwords.to_le_bytes());
+
+            // The container: header, one part offset, the part.
+            let total = 0x20 + 4 + 8 + part.len();
+            let mut out = b"DXBC".to_vec();
+            out.extend_from_slice(&[0; 16]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&0x24u32.to_le_bytes());
+            out.extend_from_slice(&FourCC::DXIL.0);
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(&part);
+            assert_eq!(out.len(), total);
+            out
+        }
+
+        /// The halves the Windows build translates with under Wine (Boot
+        /// #168: `host_wave32` and `narrow_waves` both set, D3DMetal).
+        fn wine_options() -> Options {
+            Options {
+                narrow_waves: true,
+                host_wave32: true,
+                ..Options::default()
+            }
+        }
+
+        /// The compute program is in the container and is read out of it: the
+        /// gap is not (a) "never parsed".
+        #[test]
+        fn the_compute_program_is_parsed_out_of_the_container() {
+            let raw = console_compute(&divergent_lds());
+            let c = Container::parse(&raw).expect("c54dxil: the constructed container parses");
+            let part = c.part(FourCC::DXIL).expect("c54dxil: a DXIL part");
+            let programs = native_programs(part.data).expect("c54dxil: the XDAT/FSSM blob decodes");
+            assert_eq!(programs.len(), 1, "c54dxil: one program");
+            let program = &programs[0];
+            let threads = match &program.io {
+                StageIo::Cs(cs) => cs.threads,
+                other => panic!("c54dxil: a compute record, got {other:?}"),
+            };
+            assert_eq!(
+                (program.stage, program.wave64, threads),
+                (HwStage::Cs, true, [64, 1, 1]),
+                "c54dxil: compute slot at payload + 0x60, kind 5, wave64, 64 threads"
+            );
+            assert_eq!(
+                victory_shader::dxil::DxilProgram::parse(part.data)
+                    .expect("c54dxil: a program header")
+                    .bitcode
+                    .len(),
+                4,
+                "c54dxil: the bitcode is a 4-byte stub, not a module"
+            );
+            assert!(
+                !carries_real_dxil(&raw),
+                "c54dxil: a 4-byte stub is below the {REAL_DXIL_BITCODE_FLOOR}-byte floor"
+            );
+        }
+
+        /// The exact word Boot #168 counted: reproduced from the production
+        /// selection function, not from a copy of the format string.
+        #[test]
+        fn the_compute_refusal_word_is_the_boot_168_one() {
+            let raw = console_compute(&divergent_lds());
+            let refused = select_stage_program(PipelineStage::Compute, &raw, None)
+                .expect_err("c54dxil: no real module and no translation is a refusal");
+            assert_eq!(
+                refused.to_string(),
+                UNTRANSLATED_COMPUTE,
+                "c54dxil: the 169 compute refusals' word"
+            );
+        }
+
+        /// The lowering is the gate: the same container's console program is
+        /// refused by the one-console-wave LDS sync, and the sibling whose
+        /// LDS accesses a barrier can order translates.
+        #[test]
+        fn the_compute_lowering_is_what_refuses() {
+            let refused = translate_shader(&console_compute(&divergent_lds()), wine_options())
+                .expect_err("c54dxil: divergent one-wave LDS has no barrier to place");
+            let word = refused.to_string();
+            assert!(
+                word.contains("LDS one console wave64 shares without barriers"),
+                "c54dxil: the measured family, got {word}"
+            );
+
+            // The admitted sibling: the same bytes minus the divergence that
+            // hides the barrier. It translates, so the container family and
+            // the compute lowering entry point both work; only the shapes the
+            // halves' proof cannot cover refuse.
+            let translated =
+                translate_shader(&console_compute(&synced_lds()), wine_options())
+                    .expect("c54dxil: a synced one-wave LDS compute program translates");
+            let dxil = translated.host.dxil;
+            assert!(
+                victory_shader::dxil::DxilProgram::parse(
+                    Container::parse(&dxil)
+                        .expect("c54dxil: the translation is a container")
+                        .part(FourCC::DXIL)
+                        .expect("c54dxil: with a DXIL part")
+                        .data
+                )
+                .expect("c54dxil: and a program header")
+                .bitcode
+                .len()
+                    >= REAL_DXIL_BITCODE_FLOOR as usize,
+                "c54dxil: the emitter writes a real module, not a stub"
+            );
+
+            // The pipeline boundary takes it: the same stage that refused the
+            // stub container selects this translation from the *same* console
+            // container, so no part of the registration path is missing for
+            // compute — only the lowering of the shapes it cannot express.
+            let console = console_compute(&synced_lds());
+            let program = select_stage_program(PipelineStage::Compute, &console, Some(&dxil))
+                .expect("c54dxil: a translated compute container is selected");
+            assert_eq!(program.stage, PipelineStage::Compute);
+            assert_eq!(program.entry, "main");
+            assert_eq!(
+                program.dxil, dxil,
+                "c54dxil: the emitter's container is what the converter gets"
+            );
+        }
+        /// A container with no native program at all is still a *named*
+        /// refusal: the pipeline never hands the converter a 4-byte stub.
+        #[test]
+        fn a_container_without_a_program_is_a_named_refusal_not_a_stub() {
+            let mut raw = console_compute(&synced_lds());
+            // Retag the XDAT entry off the native kind (0x0d): the blob is
+            // still there, but no program is indexed.
+            let xdat = raw
+                .windows(4)
+                .position(|w| w == b"XDAT")
+                .expect("c54dxil: the part has an XDAT table");
+            let kind_at = xdat + 12;
+            raw[kind_at..kind_at + 4].copy_from_slice(&0x0au32.to_le_bytes());
+            let c = Container::parse(&raw).expect("c54dxil: still a container");
+            assert!(
+                native_programs(c.part(FourCC::DXIL).unwrap().data)
+                    .expect("c54dxil: the part decodes")
+                    .is_empty(),
+                "c54dxil: no program is indexed"
+            );
+            let word = translate_shader(&raw, wine_options())
+                .expect_err("c54dxil: a container without a compute program does not translate")
+                .to_string();
+            assert!(
+                word.contains("without a vertex, pixel, compute, mesh or amplification program"),
+                "c54dxil: the lowering's named refusal, got {word}"
+            );
+            assert_eq!(
+                select_stage_program(PipelineStage::Compute, &raw, None)
+                    .expect_err("c54dxil: no module, no translation")
+                    .to_string(),
+                UNTRANSLATED_COMPUTE,
+                "c54dxil: the pipeline's named refusal, never a stub upload"
+            );
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
