@@ -2488,6 +2488,18 @@ pub(crate) mod null_handle_refusals {
         std::array::from_fn(|index| COUNTS[index].load(Relaxed))
     }
 
+    /// Zeroes every counter and its one-shot name flag: a test starts from a
+    /// known state.
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        for count in &COUNTS {
+            count.store(0, Relaxed);
+        }
+        for named in &NAMED {
+            named.store(false, Relaxed);
+        }
+    }
+
     /// The classes with a non-zero count, for the cumulative census line.
     pub(crate) fn pairs() -> Vec<(&'static str, u64)> {
         NAMES

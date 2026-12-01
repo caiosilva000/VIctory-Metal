@@ -2167,6 +2167,44 @@ mod tests {
 
     use crate::test_support::serial;
 
+    /// Boot #179's warning named this exact pair:
+    /// `no shared xmem range for 0x44a00000+4294967296`.
+    ///
+    /// `4294967296` is `1 << 32`, the wire's largest binding length
+    /// (`MAX_RESOURCE_LEN`): the seam carries the address and the length as two
+    /// independent `u64`s and never folds the length into the address. A
+    /// 32-bit-truncation bug would report `0x44a00000` for both forms below.
+    #[test]
+    fn the_logged_four_gib_length_stays_a_length_not_an_address_carry() {
+        let _serial = serial();
+        uninstall_for_test();
+        const ADDRESS: u64 = 0x44a0_0000;
+        const WIRE_CAP: u64 = 1 << 32;
+        let resolver = ShareResolver;
+
+        let error = resolver
+            .resolve(ADDRESS, WIRE_CAP)
+            .expect_err("no view maps this range");
+        assert_eq!(
+            error,
+            SeamError::Unmapped {
+                address: ADDRESS,
+                len: WIRE_CAP,
+            },
+            "the refused pair is the logged one"
+        );
+        assert_eq!(
+            error.to_string(),
+            "no shared xmem range for 0x44a00000+4294967296",
+            "the boot's warning is exactly this pair"
+        );
+        // The address is untouched: a truncation-then-re-expansion would have
+        // produced `0` (the high dword) or `0x1_44a0_0000` for the two 32-bit
+        // halves, never the original 48-bit-capable address.
+        assert_eq!(error.to_string().matches("0x44a00000").count(), 1);
+        assert_ne!(error.to_string(), "no shared xmem range for 0x0+4294967296");
+    }
+
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };

@@ -539,32 +539,36 @@ fn c54_compile_stability_runs_many_pipelines_from_many_threads() {
         elapsed.as_millis(),
     );
     println!(
-        "c54cs gate: sessions={} nested={} peak_active={} violations={} timeouts={} \
-         max_wait_us={} libraries_outside_session={} functions_outside_session={} \
+        "c54cs gate: sessions={} nested={} peak_active={} cap={} violations={} timeouts={} \
+         max_wait_us={} waited_ms={} libraries_outside_session={} functions_outside_session={} \
          urgent={} speculative={} yields={}",
         gate.sessions,
         gate.nested,
         gate.peak_active,
+        gate.cap,
         gate.violations,
         gate.timeouts,
         gate.max_wait_us,
+        gate.waited_us / 1_000,
         gate.libraries_outside_session,
         gate.functions_outside_session,
         gate.urgent,
         gate.speculative,
         gate.yields,
     );
-    // The invariant the fix installs: one compile session at a time, no
-    // bounded wait expired, and every creation joined the same admission
-    // point (sessions cover all 189 registrations plus the depth-only work).
+    // The invariant the fix installs: never more than the named cap inside the
+    // Metal compiler, no bounded wait expired, and every creation joined the
+    // same admission point (sessions cover all 189 registrations plus the
+    // depth-only work).
     assert_eq!(
         gate.violations, 0,
-        "no two threads were inside the Metal compiler at once"
+        "no more than the cap of threads were inside the Metal compiler at once"
     );
     assert!(
-        gate.peak_active <= 1,
-        "the gate admitted at most one session at a time: peak_active={}",
-        gate.peak_active
+        gate.peak_active <= gate.cap,
+        "the gate admitted at most its named cap: peak_active={} cap={}",
+        gate.peak_active,
+        gate.cap
     );
     assert_eq!(gate.timeouts, 0, "no bounded wait expired");
     // The whole compile is inside one session: no stage library was loaded and

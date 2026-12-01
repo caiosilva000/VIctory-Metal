@@ -146,20 +146,45 @@ const FAIL_ON_ARCHIVE_MISS: usize = 1 << 2;
 /// turns into a named refusal for that pipeline instead of blocking a guest
 /// socket forever. Concurrent holders, peak holders and violations are counted
 /// so a stress test can prove the invariant instead of asserting it by reading.
+///
+/// Cycle 56: boot #179 spent one 30.26 s frame inside the world-load
+/// registration burst — 2,645 pipelines at 11.4 ms each, all serialized here —
+/// and the title's own fatal-error path ran at the end of that stall. The gate
+/// now admits [`DEFAULT_CONCURRENT_COMPILE_SESSIONS`] sessions at once (a named,
+/// bounded cap, `VICTORY_METAL_COMPILE_SESSIONS`, 1..=4), so the admission wall
+/// time halves while every stage load and function lookup stays inside a
+/// session. `peak_active` is the measured concurrency, `cap` the bound it must
+/// not exceed, and `violations` counts every observation of a breach; the
+/// zero-outside-session invariant is unchanged and still reported.
 struct CompileGate {
     state: std::sync::Mutex<GateState>,
     ready: std::sync::Condvar,
 }
 
-#[derive(Default)]
 struct GateState {
-    busy: bool,
+    /// Sessions inside the gate right now (outermost entries only).
+    active: usize,
+    /// The named bound on `active`; `0` until the first admission reads the
+    /// configured cap (the static gate cannot read the environment in a const).
+    cap: usize,
     urgent_waiting: usize,
+}
+
+impl Default for GateState {
+    fn default() -> Self {
+        // A test-made gate uses the same configured cap as the process gate.
+        Self {
+            active: 0,
+            cap: compile_session_cap(),
+            urgent_waiting: 0,
+        }
+    }
 }
 
 static COMPILE_GATE: CompileGate = CompileGate {
     state: std::sync::Mutex::new(GateState {
-        busy: false,
+        active: 0,
+        cap: 0,
         urgent_waiting: 0,
     }),
     ready: std::sync::Condvar::new(),
@@ -170,6 +195,7 @@ static GATE_SPECULATIVE: AtomicUsize = AtomicUsize::new(0);
 static GATE_YIELDS: AtomicUsize = AtomicUsize::new(0);
 static GATE_WAITS: AtomicUsize = AtomicUsize::new(0);
 static GATE_WAIT_MAX_US: AtomicUsize = AtomicUsize::new(0);
+static GATE_WAIT_TOTAL_US: AtomicUsize = AtomicUsize::new(0);
 static GATE_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 static GATE_NESTED: AtomicUsize = AtomicUsize::new(0);
 static GATE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -178,7 +204,7 @@ static GATE_VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
 static GATE_LIBRARIES_OUTSIDE: AtomicUsize = AtomicUsize::new(0);
 static GATE_FUNCTIONS_OUTSIDE: AtomicUsize = AtomicUsize::new(0);
 
-/// How long one thread may wait for the compile slot before it is refused.
+/// How long one thread may wait for a compile slot before it is refused.
 ///
 /// A single mesh creation was measured at 207-788 ms, so the default leaves
 /// room for a queue of a few hundred creations and still bounds a wedged
@@ -195,6 +221,39 @@ pub fn gate_timeout_ms() -> u64 {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_GATE_TIMEOUT_MS)
+}
+
+/// The named default for how many compile sessions may be inside the gate at
+/// once.
+///
+/// One was ADR-217's answer to a nine-thread compiler crash; two halves the
+/// world-load admission wall time measured on boot #179 without approaching
+/// that shape. A measurement can raise or lower it with
+/// [`COMPILE_SESSIONS_ENV`]; the value is clamped to
+/// [`MAX_CONCURRENT_COMPILE_SESSIONS`] so no configuration can re-create the
+/// nine-thread burst.
+pub const DEFAULT_CONCURRENT_COMPILE_SESSIONS: usize = 2;
+
+/// The hard ceiling [`compile_session_cap`] clamps to.
+pub const MAX_CONCURRENT_COMPILE_SESSIONS: usize = 4;
+
+/// The environment variable that overrides the compile-session cap.
+pub const COMPILE_SESSIONS_ENV: &str = "VICTORY_METAL_COMPILE_SESSIONS";
+
+/// The bounded number of compile sessions admitted at once.
+///
+/// Read once per process. A value outside `1..=MAX_CONCURRENT_COMPILE_SESSIONS`
+/// is clamped rather than refused, so a typo can neither disable the gate nor
+/// remove its bound.
+pub(crate) fn compile_session_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var(COMPILE_SESSIONS_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|value| value.clamp(1, MAX_CONCURRENT_COMPILE_SESSIONS))
+            .unwrap_or(DEFAULT_CONCURRENT_COMPILE_SESSIONS)
+    })
 }
 
 thread_local! {
@@ -246,11 +305,16 @@ pub struct CompileGateReport {
     pub nested: usize,
     /// Longest single wait for admission, in microseconds.
     pub max_wait_us: usize,
+    /// Total time every admission spent waiting, in microseconds.
+    pub waited_us: usize,
     /// Bounded waits that expired and were refused by name.
     pub timeouts: usize,
-    /// Most sessions that were inside the gate at once. Must be `1`.
+    /// Most sessions that were inside the gate at once. Must be `<= cap`.
     pub peak_active: usize,
-    /// Times the invariant "one session at a time" was observed broken.
+    /// The named bound on `peak_active` (`1..=MAX_CONCURRENT_COMPILE_SESSIONS`).
+    pub cap: usize,
+    /// Times the invariant "no more than `cap` sessions at a time" was
+    /// observed broken.
     pub violations: usize,
     /// `MTLLibrary` loads performed with no compile session held. Must be `0`:
     /// loading a stage library is compiler work and belongs inside the gate.
@@ -282,8 +346,10 @@ pub fn compile_gate_report() -> CompileGateReport {
         sessions: GATE_WAITS.load(Ordering::Relaxed),
         nested: GATE_NESTED.load(Ordering::Relaxed),
         max_wait_us: GATE_WAIT_MAX_US.load(Ordering::Relaxed),
+        waited_us: GATE_WAIT_TOTAL_US.load(Ordering::Relaxed),
         timeouts: GATE_TIMEOUTS.load(Ordering::Relaxed),
         peak_active: GATE_PEAK_ACTIVE.load(Ordering::Relaxed),
+        cap: compile_session_cap(),
         violations: GATE_VIOLATIONS.load(Ordering::Relaxed),
         libraries_outside_session: GATE_LIBRARIES_OUTSIDE.load(Ordering::Relaxed),
         functions_outside_session: GATE_FUNCTIONS_OUTSIDE.load(Ordering::Relaxed),
@@ -319,6 +385,12 @@ impl CompileGate {
         let deadline = std::time::Instant::now() + timeout;
         let started = std::time::Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // The static gate's state cannot read the environment in a const; the
+        // first admission binds the configured cap (`0` means "not read yet").
+        if state.cap == 0 {
+            state.cap = compile_session_cap();
+        }
+        let cap = state.cap.max(1);
         // Register a first bind *before* the wait so a speculative waiter
         // already queued cannot take the next slot ahead of it (Cycle 52).
         if !speculative {
@@ -326,11 +398,9 @@ impl CompileGate {
         }
         let mut yielded = false;
         loop {
-            let blocked = if speculative {
-                state.busy || state.urgent_waiting > 0
-            } else {
-                state.busy
-            };
+            // Both kinds wait for a free slot; only a speculative entry also
+            // yields to a first bind that is already waiting (Cycle 52).
+            let blocked = state.active >= cap || (speculative && state.urgent_waiting > 0);
             if !blocked {
                 break;
             }
@@ -359,7 +429,7 @@ impl CompileGate {
             state.urgent_waiting = state.urgent_waiting.saturating_sub(1);
             GATE_URGENT.fetch_add(1, Ordering::Relaxed);
         }
-        state.busy = true;
+        state.active += 1;
         let wait_us: usize = started
             .elapsed()
             .as_micros()
@@ -367,9 +437,10 @@ impl CompileGate {
             .unwrap_or(usize::MAX);
         GATE_WAITS.fetch_add(1, Ordering::Relaxed);
         GATE_WAIT_MAX_US.fetch_max(wait_us, Ordering::Relaxed);
+        GATE_WAIT_TOTAL_US.fetch_add(wait_us, Ordering::Relaxed);
         let active = GATE_ACTIVE.fetch_add(1, Ordering::Relaxed) + 1;
         GATE_PEAK_ACTIVE.fetch_max(active, Ordering::Relaxed);
-        if active != 1 {
+        if active > cap {
             GATE_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
         }
         GATE_DEPTH.with(|depth| depth.set(1));
@@ -388,7 +459,7 @@ impl Drop for GatePass<'_> {
         }
         GATE_DEPTH.with(|depth| depth.set(0));
         let mut state = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.busy = false;
+        state.active = state.active.saturating_sub(1);
         GATE_ACTIVE.fetch_sub(1, Ordering::Relaxed);
         drop(state);
         self.gate.ready.notify_all();
@@ -400,10 +471,14 @@ impl Drop for GatePass<'_> {
 ///
 /// The registry takes exactly one of these per pipeline registration, before
 /// it touches the metallib bytes, and `binary_archive::create_pipeline` joins
-/// it instead of taking a second one.
+/// it instead of taking a second one. Up to
+/// [`DEFAULT_CONCURRENT_COMPILE_SESSIONS`] sessions may be held at once (the
+/// named cap); `peak_active` and `violations` in [`CompileGateReport`] measure
+/// it.
 pub struct CompileSession(#[allow(dead_code)] GatePass<'static>);
 
-/// Takes the one compile slot, or reports the bounded wait expired.
+/// Takes a compile slot (one of up to [`compile_session_cap`]), or reports the
+/// bounded wait expired.
 ///
 /// `None` is a refusal for the caller to name; it is never a silent skip.
 pub fn compile_session() -> Option<CompileSession> {
@@ -961,14 +1036,16 @@ fn report_compile() {
     let gate = compile_gate_report();
     eprintln!(
         "victory-metal-host: compile_gate_sessions sessions={} nested={} peak_active={} \
-         violations={} timeouts={} max_wait_us={} urgent={} speculative={} yields={} \
-         libraries_outside_session={} functions_outside_session={}",
+         cap={} violations={} timeouts={} max_wait_us={} waited_ms={} urgent={} \
+         speculative={} yields={} libraries_outside_session={} functions_outside_session={}",
         gate.sessions,
         gate.nested,
         gate.peak_active,
+        gate.cap,
         gate.violations,
         gate.timeouts,
         gate.max_wait_us,
+        gate.waited_us / 1_000,
         gate.urgent,
         gate.speculative,
         gate.yields,
@@ -998,6 +1075,9 @@ mod tests {
             state: std::sync::Mutex::new(GateState::default()),
             ready: std::sync::Condvar::new(),
         };
+        // The priority rule is only observable with one slot: the first bind
+        // must go before a speculative *waiter* that was already queued.
+        gate.state.lock().unwrap().cap = 1;
         let order = std::sync::Mutex::new(Vec::new());
         let held = gate
             .enter_within(true, Duration::from_secs(5))
@@ -1035,8 +1115,9 @@ mod tests {
         assert_eq!(order[0], "bind", "order {order:?}");
     }
 
-    /// Cycle 54b: the gate is one creation at a time, the entry is reentrant
-    /// for the holding thread, and a bounded wait that expires is a refusal.
+    /// Cycle 54b: in the serial configuration the gate is one creation at a
+    /// time, the entry is reentrant for the holding thread, and a bounded wait
+    /// that expires is a refusal.
     ///
     /// The `peak` counter is incremented *inside* the guarded region by every
     /// worker, so `peak == 1` is a measurement of the invariant, not a reading
@@ -1047,6 +1128,9 @@ mod tests {
             state: std::sync::Mutex::new(GateState::default()),
             ready: std::sync::Condvar::new(),
         };
+        // The serial reading is pinned here; the configured cap is measured by
+        // `compile_gate_admits_every_session_under_its_cap` instead.
+        gate.state.lock().unwrap().cap = 1;
         // Reentrant: a second entry on the same thread joins the first session
         // instead of blocking on it.
         let outer = gate
@@ -1097,6 +1181,68 @@ mod tests {
         });
         assert!(refusal.is_none(), "the bounded wait expired and refused");
         drop(held);
+    }
+
+    /// Cycle 56: the gate admits exactly the named cap, never more, and the
+    /// peak it reports is the measured concurrency.
+    ///
+    /// A gate with the serial cap would leave `peak` at one and fail; the
+    /// configured cap (default two) lets the second session in immediately.
+    #[test]
+    fn compile_gate_admits_every_session_under_its_cap() {
+        let gate = CompileGate {
+            state: std::sync::Mutex::new(GateState::default()),
+            ready: std::sync::Condvar::new(),
+        };
+        let cap = {
+            let mut state = gate.state.lock().unwrap();
+            state.cap = state.cap.clamp(2, 4);
+            state.cap
+        };
+        let release = std::sync::atomic::AtomicBool::new(false);
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..(cap * 2) {
+                let (gate, release, active, peak) = (&gate, &release, &active, &peak);
+                scope.spawn(move || {
+                    let _pass = gate
+                        .enter_within(false, Duration::from_secs(10))
+                        .expect("idle gate");
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            // The first `cap` sessions hold the gate; the rest wait. A gate
+            // that still admits one at a time never reaches the cap.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while peak.load(Ordering::SeqCst) < cap {
+                assert!(
+                    Instant::now() < deadline,
+                    "the gate admitted only {} of its cap of {cap} sessions",
+                    peak.load(Ordering::SeqCst)
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            cap,
+            "the gate admitted exactly its cap at once"
+        );
+        assert_eq!(
+            gate.state.lock().unwrap().active, 0,
+            "every session left the gate"
+        );
+        println!(
+            "c56gate verdict: cap={cap} peak={} sessions_returned_to_zero=true",
+            peak.load(Ordering::SeqCst)
+        );
     }
 
     const SOURCE: &str = r#"

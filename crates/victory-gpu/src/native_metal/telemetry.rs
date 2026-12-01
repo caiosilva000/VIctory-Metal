@@ -2119,6 +2119,10 @@ impl std::fmt::Display for TelemetrySnapshot {
             )?,
             None => write!(f, " first_call_failure=none hr=0x0")?,
         }
+        // Cycle 56: the C55 fail-closed classes under the one name a boot can
+        // grep, so a transition that hands the title a null object cannot hide
+        // behind a cumulative census line. A clean frame shows an empty list.
+        write!(f, "{}", null_success_refusals_field())?;
         write!(
             f,
             "{}",
@@ -2214,6 +2218,22 @@ fn name_count_list(counts: &BTreeMap<&'static str, u64>, name: &str) -> String {
     }
     text.push(']');
     text
+}
+
+/// The `, null_success_refusals=[class=count; ...]` field.
+///
+/// Every class is a guest-visible call that used to report success while
+/// handing the title a null object or a null data pointer (C55's
+/// [`crate::native_metal::queue::null_handle_refusals`]). The frame line now
+/// carries the whole census, so the next boot proves at the transition whether
+/// any such call happened: a clean world-load frame prints
+/// `null_success_refusals=[]`.
+fn null_success_refusals_field() -> String {
+    let counts: BTreeMap<&'static str, u64> =
+        crate::native_metal::queue::null_handle_refusals::pairs()
+            .into_iter()
+            .collect();
+    name_count_list(&counts, "null_success_refusals")
 }
 
 /// One `, name=[opcode:count ...]` field for the frame line.
@@ -2615,6 +2635,23 @@ mod tests {
 
     fn telemetry() -> FrameTelemetry {
         FrameTelemetry::new()
+    }
+
+    /// Cycle 56: the frame line names every fail-closed null-success class,
+    /// and an empty list when nothing refused. `null_success_refusals` is the
+    /// field the next boot's transition is proven against: the title-side null
+    /// write is not a shim return, so it must stay empty.
+    #[test]
+    fn the_frame_line_carries_the_null_success_refusal_classes() {
+        use crate::native_metal::queue::null_handle_refusals as classes;
+        classes::reset();
+        assert_eq!(null_success_refusals_field(), ", null_success_refusals=[]");
+        classes::note(classes::MAP_WITHOUT_BACKING);
+        assert_eq!(
+            null_success_refusals_field(),
+            ", null_success_refusals=[map-without-backing=1]"
+        );
+        classes::reset();
     }
 
     /// A frame whose only cost is `record_us`.
