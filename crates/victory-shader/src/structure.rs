@@ -66,8 +66,18 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
+    /// The last variable each node tests: a conjunction with a branch born
+    /// above them all is a walk with a one-node table, not the two-operand
+    /// apply (see [`Bools::and_above`]).
+    width: Vec<u32>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
+    /// `ite` with a constant branch is an `and`, an `or` or a `not`; these
+    /// tables hold those results, keyed by two nodes or one instead of the
+    /// three the general apply hashes. They dominate the pass.
+    ands: Map<(Bool, Bool), Bool>,
+    ors: Map<(Bool, Bool), Bool>,
+    nots: Map<Bool, Bool>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -158,8 +168,12 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
+            width: vec![0, 0],
             unique: Map::default(),
             memo: Map::default(),
+            ands: Map::default(),
+            ors: Map::default(),
+            nots: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -223,6 +237,10 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
+        self.width.push(
+            v.max(self.width[lo.0 as usize])
+                .max(self.width[hi.0 as usize]),
+        );
         self.unique.insert((v, lo, hi), b);
         b
     }
@@ -266,16 +284,142 @@ impl Bools {
         r
     }
 
+    /// Whether `b` tests no variable `a` can test. A block's reach condition
+    /// only knows variables born before it, and the EXEC values its
+    /// instructions read are born in it, so most guards are disjoint from the
+    /// reach condition: `a` neither decides them nor implies them.
+    fn disjoint(&self, a: Bool, b: Bool) -> bool {
+        if a == Bool::TRUE || a == Bool::FALSE || b == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        self.nodes[b.0 as usize].0 > self.width[a.0 as usize]
+    }
+
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return b;
+        }
+        if a == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        if b == Bool::TRUE || a == b {
+            return a;
+        }
+        if let Some(&r) = self.ands.get(&(a, b)) {
+            return r;
+        }
+        if self.nodes[b.0 as usize].0 > self.width[a.0 as usize] {
+            return self.and_above(a, b, &mut Map::default());
+        }
+        let top = |b: Bool| self.nodes[b.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        let lo = self.and(a0, b0);
+        let hi = self.and(a1, b1);
+        let r = self.mk(v, lo, hi);
+        if !self.overflow {
+            if self.ands.len() >= MAX_MEMO {
+                self.ands.clear();
+            }
+            self.ands.insert((a, b), r);
+        }
+        r
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        if a == Bool::TRUE || b == Bool::TRUE {
+            return Bool::TRUE;
+        }
+        if a == Bool::FALSE || a == b {
+            return b;
+        }
+        if b == Bool::FALSE {
+            return a;
+        }
+        if let Some(&r) = self.ors.get(&(a, b)) {
+            return r;
+        }
+        if self.nodes[b.0 as usize].0 > self.width[a.0 as usize] {
+            return self.or_above(a, b, &mut Map::default());
+        }
+        let top = |b: Bool| self.nodes[b.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        let lo = self.or(a0, b0);
+        let hi = self.or(a1, b1);
+        let r = self.mk(v, lo, hi);
+        if !self.overflow {
+            if self.ors.len() >= MAX_MEMO {
+                self.ors.clear();
+            }
+            self.ors.insert((a, b), r);
+        }
+        r
+    }
+
+    /// `a ∧ b` when every variable of `b` is above every variable of `a`:
+    /// `b` replaces `a`'s true leaves, a walk of `a` with a one-node table
+    /// instead of the two-operand apply. Reach conditions are built this way
+    /// (a lane condition conjoined with a branch born after it).
+    fn and_above(&mut self, a: Bool, b: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        match a {
+            Bool::TRUE => b,
+            Bool::FALSE => Bool::FALSE,
+            _ => {
+                if let Some(&r) = memo.get(&a) {
+                    return r;
+                }
+                let (v, lo, hi) = self.nodes[a.0 as usize];
+                let l = self.and_above(lo, b, memo);
+                let h = self.and_above(hi, b, memo);
+                let r = self.mk(v, l, h);
+                memo.insert(a, r);
+                r
+            }
+        }
+    }
+
+    /// `a ∨ b` when every variable of `b` is above every variable of `a`:
+    /// `b` replaces `a`'s false leaves.
+    fn or_above(&mut self, a: Bool, b: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        match a {
+            Bool::TRUE => Bool::TRUE,
+            Bool::FALSE => b,
+            _ => {
+                if let Some(&r) = memo.get(&a) {
+                    return r;
+                }
+                let (v, lo, hi) = self.nodes[a.0 as usize];
+                let l = self.or_above(lo, b, memo);
+                let h = self.or_above(hi, b, memo);
+                let r = self.mk(v, l, h);
+                memo.insert(a, r);
+                r
+            }
+        }
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        if a == Bool::TRUE {
+            return Bool::FALSE;
+        }
+        if a == Bool::FALSE {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = self.nots.get(&a) {
+            return r;
+        }
+        let (v, lo, hi) = self.nodes[a.0 as usize];
+        let lo = self.not(lo);
+        let hi = self.not(hi);
+        let r = self.mk(v, lo, hi);
+        if !self.overflow {
+            if self.nots.len() >= MAX_MEMO {
+                self.nots.clear();
+            }
+            self.nots.insert(a, r);
+        }
+        r
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
@@ -852,7 +996,16 @@ impl<'a> Lanes<'a> {
                             {
                                 return guard;
                             }
-                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
+                            let guard = if cond[n] == Bool::FALSE {
+                                None
+                            } else if b.disjoint(cond[n], e) {
+                                // No atom of `e` was known before the block,
+                                // so reaching it neither decides nor implies
+                                // them: the guard is the EXEC value itself.
+                                Some(e)
+                            } else {
+                                (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]))
+                            };
                             last_guard = Some((e, guard));
                             guard
                         }
@@ -867,11 +1020,19 @@ impl<'a> Lanes<'a> {
                 Exit::Jump(t) => LaneExit::Jump(t),
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
-                Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
-                    taken,
-                    not_taken,
-                },
+                Exit::Branch { taken, not_taken } => {
+                    let when = self.when[n].unwrap_or(Bool::FALSE);
+                    let when = if cond[n] != Bool::FALSE && b.disjoint(cond[n], when) {
+                        when
+                    } else {
+                        b.given(when, cond[n])
+                    };
+                    LaneExit::Branch {
+                        when,
+                        taken,
+                        not_taken,
+                    }
+                }
             })
             .collect();
         if self.b.overflow {
@@ -1393,14 +1554,50 @@ impl<'a> Lanes<'a> {
 
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
+    /// `masks_in_order` already swept every block over the forward edges,
+    /// which is exactly the first round, so its result is the start.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
-        let n = self.p.blocks.len();
-        let mut cond = vec![Bool::FALSE; n];
+        let mut cond = self.first.clone();
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
         }
+        // The seed already holds the forward-edge sweep, so the next round
+        // only has the back edges to add: the forward contributions are the
+        // ones `masks_in_order` ORed into it. Recomputing them (a walk of
+        // every reach condition per edge) is what most of this pass cost.
+        let mut delta = vec![Bool::FALSE; cond.len()];
+        let mut changed = false;
+        for i in 1..self.order.len() {
+            let s = self.order[i];
+            let mut c = cond[s];
+            for k in 0..self.incoming[s].len() {
+                let (q, taken) = self.incoming[s][k];
+                if i > self.index[q] {
+                    continue;
+                }
+                let e = self.edge(cond[q], q, taken);
+                let e = self.b.forget(e, i, &mut Map::default());
+                if e != Bool::FALSE {
+                    c = self.b.or(c, e);
+                }
+            }
+            delta[s] = c;
+            changed |= c != cond[s];
+        }
+        if changed {
+            cond = delta;
+        }
+        if self.b.overflow {
+            return Err(TOO_LARGE);
+        }
         for _ in 0..MAX_ROUNDS {
-            let mut changed = false;
+            if self.b.overflow {
+                return Err(TOO_LARGE);
+            }
+            if !changed {
+                return Ok(cond);
+            }
+            changed = false;
             for i in 1..self.order.len() {
                 let s = self.order[i];
                 let mut c = Bool::FALSE;
@@ -1416,12 +1613,6 @@ impl<'a> Lanes<'a> {
                     cond[s] = c;
                     changed = true;
                 }
-            }
-            if self.b.overflow {
-                return Err(TOO_LARGE);
-            }
-            if !changed {
-                return Ok(cond);
             }
         }
         Err(ShaderError::Isa {
@@ -1838,6 +2029,28 @@ mod tests {
                     f = if bits >> v & 1 == 1 { hi } else { lo };
                 }
             }
+        }
+    }
+
+    /// The specialised applies must agree with the general `ite` they
+    /// replaced (and with each other on shared diagrams).
+    #[test]
+    fn and_or_and_not_match_ite() {
+        let (mut b, xs) = atoms(10);
+        let mut pool: Vec<Bool> = xs.clone();
+        let mut s = 12345u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (s >> 33) as usize
+        };
+        for round in 0..200 {
+            let a = pool[next() % pool.len()];
+            let c = pool[next() % pool.len()];
+            let got = b.and(a, c);
+            assert_eq!(got, b.ite(a, c, Bool::FALSE), "and round {round}");
+            let got = b.or(a, c);
+            assert_eq!(got, b.ite(a, Bool::TRUE, c), "or round {round}");
+            pool.push(got);
         }
     }
 

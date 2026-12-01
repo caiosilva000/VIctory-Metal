@@ -6,7 +6,8 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use super::{NARROW_WAVES_WITHOUT_HOST_WAVE32, UserData};
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
@@ -651,6 +652,9 @@ struct Lower<'a> {
     balloting: Set<Value>,
     /// Block writing each value.
     def_block: Map<Value, usize>,
+    /// Instruction index in [`Lower::def_block`]'s block writing each value:
+    /// finding it at a use scanned the block's instructions again.
+    def_index: Map<Value, usize>,
     /// Masks structure keeps out of `masks` (`other`: a constant, a uniform
     /// select, a copy) whose high dword is a value of its own: the low dword,
     /// by the high dword, so a read of the high dword finds the mask
@@ -1106,6 +1110,63 @@ fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Addre
     if fixed_below { lowest } else { lowest.max(code_end & !3) }
 }
 
+/// A register set as a bit per register: it is part of the walk's memo key,
+/// and a `BTreeSet` allocated on every clone and hashed a tree.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Regs([u64; 5]);
+
+impl Regs {
+    fn of(reg: Reg) -> Self {
+        let mut regs = Regs::default();
+        regs.insert(reg);
+        regs
+    }
+
+    fn insert(&mut self, reg: Reg) {
+        let (word, bit) = Self::at(reg);
+        self.0[word] |= 1 << bit;
+    }
+
+    fn remove(&mut self, reg: Reg) {
+        let (word, bit) = Self::at(reg);
+        self.0[word] &= !(1 << bit);
+    }
+
+    fn contains(&self, reg: Reg) -> bool {
+        let (word, bit) = Self::at(reg);
+        self.0[word] & (1 << bit) != 0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&word| word == 0)
+    }
+
+    fn at(reg: Reg) -> (usize, u32) {
+        let bit = match reg {
+            Reg::V(r) => u32::from(r),
+            Reg::S(r) => 128 + u32::from(r),
+            Reg::Scc => 256,
+        };
+        ((bit / 64) as usize, bit % 64)
+    }
+}
+
+/// Scratch reused by [`Lower::dead_on_edge`]'s walks: the stack, node set
+/// and branch memo were allocated once per call.
+#[derive(Default)]
+struct Walk {
+    stack: Vec<Bool>,
+    seen: Set<Bool>,
+    memo: Map<Bool, (bool, bool)>,
+    /// `konst` and `compared` answers for the walk's current `env`: a guard
+    /// tests the same compares again and again, and the whole visit decides
+    /// them on the same constants. `epoch` names the `env` they were decided
+    /// on; a change retires every entry instead of walking the tables.
+    konst: Map<Value, (u32, Option<u32>)>,
+    compared: Map<Value, (u32, Option<bool>)>,
+    epoch: u32,
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, keep: Option<&KeptOutputs>) -> Self {
         let p = x.p;
@@ -1125,6 +1186,17 @@ impl<'a> Lower<'a> {
                     .iter()
                     .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
                     .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+            })
+            .collect();
+        let def_index: Map<Value, usize> = p
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, inst)| inst.writes.iter().map(move |w| (w.1, i)))
             })
             .collect();
         // The high dword of a mask structure keeps in `other`, by the low one,
@@ -1464,6 +1536,7 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             balloting: Set::default(),
             def_block,
+            def_index,
             other_highs,
             in_fill_phis: false,
             cur_ir: 0,
@@ -12618,43 +12691,65 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let mut tainted = Set::default();
+        let mut work = vec![(b, n, Rc::new(Map::default()), Regs::of(reg))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: Map<(usize, Regs), Rc<Map<Value, u32>>> = Map::default();
+        let mut walk = Walk::default();
+        let mut known: Vec<(Value, Option<u32>)> = Vec::new();
         let mut visits = 0;
-        while let Some((b, n, mut env, mut regs)) = work.pop() {
+        while let Some((b, n, env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
-            let known: Vec<_> = block
-                .phis
-                .iter()
-                .map(|phi| (phi.value, self.konst(&env, phi.args[n])))
-                .collect();
-            for (v, k) in known {
-                match k {
-                    Some(k) => env.insert(v, k),
-                    None => env.remove(&v),
-                };
+            walk.epoch += 1;
+            known.clear();
+            known.extend(
+                block
+                    .phis
+                    .iter()
+                    .map(|phi| (phi.value, self.konst(&env, phi.args[n], &mut walk))),
+            );
+            // Phis only replace what an earlier path knew; a block that tells
+            // the walk nothing new shares its predecessor's map instead of
+            // copying it (a path can carry hundreds of them).
+            let mut changed: Option<Map<Value, u32>> = None;
+            for &(v, k) in &known {
+                if env.get(&v).copied() != k {
+                    let map = changed.get_or_insert_with(|| (*env).clone());
+                    match k {
+                        Some(k) => {
+                            map.insert(v, k);
+                        }
+                        None => {
+                            map.remove(&v);
+                        }
+                    }
+                }
             }
+            let mut env = match changed {
+                Some(map) => Rc::new(map),
+                None => env,
+            };
             for phi in &block.phis {
-                if regs.contains(&phi.reg) {
+                if regs.contains(phi.reg) {
                     tainted.insert(phi.value);
                 }
             }
             let key = (b, regs.clone());
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
-                    .iter()
-                    .filter(|&(v, k)| env.get(v) == Some(k))
-                    .map(|(&v, &k)| (v, k))
-                    .collect();
-                if agreed.len() == old.len() {
+                // Every fact the earlier path knew still holds: nothing new
+                // is reachable this way. A smaller map cannot hold them all.
+                if old.len() <= env.len() && old.iter().all(|(v, k)| env.get(v) == Some(k)) {
                     continue;
                 }
-                env = agreed;
+                let mut agreed = (*env).clone();
+                agreed.retain(|v, k| old.get(v) == Some(k));
+                env = Rc::new(agreed);
             }
-            at.insert(key, env.clone());
+            at.insert(key, Rc::clone(&env));
+            // Both this block's phis and the memo's narrowing changed what the
+            // walk knows.
+            walk.epoch += 1;
             visits += 1;
             if visits > 4 * p.blocks.len() + 64 {
                 return false;
@@ -12664,11 +12759,13 @@ impl<'a> Lower<'a> {
                     break;
                 }
                 let guard = st.guards[b][i];
-                if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
+                if !tainted.is_empty()
+                    && guard.is_some_and(|g| self.touches(g, &env, &tainted, &mut walk))
+                {
                     return false;
                 }
                 // The closing branch is the lane's exit, tested below.
-                if inst.reads.iter().any(|r| regs.contains(&r.0))
+                if inst.reads.iter().any(|r| regs.contains(r.0))
                     && !inst.name().starts_with("s_cbranch")
                 {
                     // Scalar arithmetic only passes the value on.
@@ -12688,7 +12785,7 @@ impl<'a> Lower<'a> {
                     // always overwrite the register unconditionally.
                     for &(r, _) in &inst.writes {
                         if guard.is_none() || !matches!(r, Reg::V(_)) {
-                            regs.remove(&r);
+                            regs.remove(r);
                         }
                     }
                 }
@@ -12713,9 +12810,10 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
-                    !(no && yes && self.touches(when, &env, &tainted))
-                        && (!yes || go(taken, env.clone(), regs.clone()))
+                    walk.memo.clear();
+                    let (no, yes) = self.can_be(when, &env, &mut walk);
+                    !(no && yes && self.touches(when, &env, &tainted, &mut walk))
+                        && (!yes || go(taken, Rc::clone(&env), regs.clone()))
                         && (!no || go(not_taken, env, regs))
                 }
             };
@@ -12728,14 +12826,21 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
-        let mut stack = vec![b];
-        let mut seen = HashSet::new();
-        while let Some(b) = stack.pop() {
+    fn touches(
+        &self,
+        b: Bool,
+        env: &Map<Value, u32>,
+        tainted: &Set<Value>,
+        walk: &mut Walk,
+    ) -> bool {
+        walk.stack.clear();
+        walk.seen.clear();
+        walk.stack.push(b);
+        while let Some(b) = walk.stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
             };
-            if !seen.insert(b) {
+            if !walk.seen.insert(b) {
                 continue;
             }
             let v = match atom {
@@ -12749,10 +12854,10 @@ impl<'a> Lower<'a> {
             if v.is_some_and(|v| tainted.contains(&v)) {
                 return true;
             }
-            match v.and_then(|v| self.compared(env, v)) {
-                Some(true) => stack.push(hi),
-                Some(false) => stack.push(lo),
-                None => stack.extend([lo, hi]),
+            match v.and_then(|v| self.compared(env, v, walk)) {
+                Some(true) => walk.stack.push(hi),
+                Some(false) => walk.stack.push(lo),
+                None => walk.stack.extend([lo, hi]),
             }
         }
         false
@@ -12762,13 +12867,13 @@ impl<'a> Lower<'a> {
     fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &Map<Value, u32>,
+        walk: &mut Walk,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
         }
-        if let Some(&r) = memo.get(&b) {
+        if let Some(&r) = walk.memo.get(&b) {
             return r;
         }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
@@ -12776,28 +12881,24 @@ impl<'a> Lower<'a> {
             Atom::Lane(v) | Atom::Uniform(v) => Some(v),
             _ => None,
         };
-        let r = match v.and_then(|v| self.compared(env, v)) {
-            Some(true) => self.can_be(hi, env, memo),
-            Some(false) => self.can_be(lo, env, memo),
+        let r = match v.and_then(|v| self.compared(env, v, walk)) {
+            Some(true) => self.can_be(hi, env, walk),
+            Some(false) => self.can_be(lo, env, walk),
             None => {
-                let (a, c) = self.can_be(lo, env, memo);
-                let (d, e) = self.can_be(hi, env, memo);
+                let (a, c) = self.can_be(lo, env, walk);
+                let (d, e) = self.can_be(hi, env, walk);
                 (a || d, c || e)
             }
         };
-        memo.insert(b, r);
+        walk.memo.insert(b, r);
         r
     }
 
     /// The block, instruction index, and instruction writing `v`.
     fn def_site(&self, v: Value) -> Option<(usize, usize, &'a Inst)> {
         let b = *self.def_block.get(&v)?;
-        let (i, inst) = self.x.p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))?;
-        Some((b, i, inst))
+        let i = *self.def_index.get(&v)?;
+        Some((b, i, &self.x.p.blocks[b].insts[i]))
     }
 
     /// The instruction writing `v`.
@@ -12807,7 +12908,18 @@ impl<'a> Lower<'a> {
 
     /// The constant `v` holds, `env` giving phi values: unguarded moves of
     /// unmodified constants.
-    fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
+    fn konst(&self, env: &Map<Value, u32>, v: Value, walk: &mut Walk) -> Option<u32> {
+        if let Some(&(epoch, k)) = walk.konst.get(&v)
+            && epoch == walk.epoch
+        {
+            return k;
+        }
+        let r = self.konst_uncached(env, v, walk);
+        walk.konst.insert(v, (walk.epoch, r));
+        r
+    }
+
+    fn konst_uncached(&self, env: &Map<Value, u32>, v: Value, walk: &mut Walk) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -12833,24 +12945,41 @@ impl<'a> Lower<'a> {
             }
             _ => return None,
         };
-        self.konst_operand(env, inst, op)
+        self.konst_operand(env, inst, op, walk)
     }
 
-    fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    fn konst_operand(
+        &self,
+        env: &Map<Value, u32>,
+        inst: &Inst,
+        op: &Operand,
+        walk: &mut Walk,
+    ) -> Option<u32> {
         match *op {
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
             Operand::Scalar { code, .. } if code != NULL => {
-                self.konst(env, inst.read(Reg::S(code))?)
+                self.konst(env, inst.read(Reg::S(code))?, walk)
             }
-            Operand::Vector { reg, .. } => self.konst(env, inst.read(Reg::V(reg))?),
+            Operand::Vector { reg, .. } => self.konst(env, inst.read(Reg::V(reg))?, walk),
             _ => None,
         }
     }
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn compared(&self, env: &Map<Value, u32>, v: Value, walk: &mut Walk) -> Option<bool> {
+        if let Some(&(epoch, r)) = walk.compared.get(&v)
+            && epoch == walk.epoch
+        {
+            return r;
+        }
+        let r = self.compared_uncached(env, v, walk);
+        walk.compared.insert(v, (walk.epoch, r));
+        r
+    }
+
+    fn compared_uncached(&self, env: &Map<Value, u32>, v: Value, walk: &mut Walk) -> Option<bool> {
         let inst = self.def_inst(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
@@ -12865,8 +12994,8 @@ impl<'a> Lower<'a> {
             _ => return None,
         };
         let (a, b) = (
-            self.konst_operand(env, inst, a)?,
-            self.konst_operand(env, inst, b)?,
+            self.konst_operand(env, inst, a, walk)?,
+            self.konst_operand(env, inst, b, walk)?,
         );
         let (sa, sb) = (a as i32, b as i32);
         Some(match (op, ty) {
