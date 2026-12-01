@@ -385,6 +385,100 @@ fn checked_identity(
     })
 }
 
+// ------------------------------------------------- streamed list identities
+//
+// A recording longer than [`MAX_COMMANDS_V3`] becomes several submissions, and
+// both exactly-once guards on the host key an executed list by
+// `(list_id, list_generation)` alone, *ignoring the submission sequence*:
+//
+// * `victory_metal::cmdlist::ListLedger::begin` refuses an identity that is
+//   already in flight or completed with **any** sequence
+//   (`executed_identities.contains(&identity_key)`), and
+// * `victory_metal::macos::device::DeviceState::list_was_executed` keeps the
+//   same `(list_id, list_generation)` set.
+//
+// So a continuation cannot carry its list's recording identity: the host would
+// read it as a replay of the first submission and drop the draw it carries
+// (Boot #171: `list 92 generation 104 was already executed`, 49 refusals).
+//
+// The recording identity instead stays exactly what it always meant — one
+// recording, one generation, replay-refused — and every continuation after the
+// first carries a **virtual list id** derived from it:
+//
+// ```text
+// bit 63        tag: this id names a continuation, not a recorded list
+// bits 16..63   47-bit logical list id (the identity the producer recorded)
+// bits 0..16    16-bit part index inside this recording (1, 2, 3, ...)
+// ```
+//
+// The mapping is a pure function of `(logical list id, part)`, so
+// * a continuation delivered twice carries the same virtual identity and the
+//   same sequence, and both host guards still refuse it — exactly-once is not
+//   weakened into "accept everything";
+// * a re-recording of the same list generation reproduces the same virtual
+//   identities, so re-executing it is refused exactly as before;
+// * the logical identity stays recoverable ([`logical_list_identity`]), which
+//   is what telemetry counts "one list, N submissions" with.
+//
+// The tag bit keeps continuation ids out of the recorded list-id space: guest
+// list ids come from a monotonic counter that starts at 1
+// (`list::metal_list_id`), so they only reach bit 63 after 2^63 command-list
+// objects. The two bounds are therefore unreachable in a boot, and the
+// producer refuses to split rather than silently wrap if one is ever hit.
+
+/// Bit 63 of a virtual list id: this identity names a streamed continuation.
+const CONTINUATION_ID_TAG: u64 = 1 << 63;
+
+/// Bits of a virtual list id that carry the part index inside one recording.
+const CONTINUATION_PART_BITS: u32 = 16;
+
+/// Largest part index a continuation identity can carry, exclusive: 65,536
+/// continuations of 1,024 commands each, 67 million commands in one recording.
+const CONTINUATION_PART_LIMIT: u32 = 1 << CONTINUATION_PART_BITS;
+
+/// Largest logical list id a continuation identity can carry, exclusive: a
+/// 47-bit id, 140 trillion recorded lists.
+const LOGICAL_LIST_ID_LIMIT: u64 = 1 << (u64::BITS - 1 - CONTINUATION_PART_BITS);
+
+/// The virtual identity of part `part` of `identity`'s recording.
+///
+/// `part == 0` is the recording itself and keeps its recorded identity
+/// unchanged, so an unsplit list is byte-for-byte what it always was.
+fn continuation_identity(identity: ListIdentity, part: u32) -> Option<ListIdentity> {
+    if part == 0 {
+        return Some(identity);
+    }
+    if part >= CONTINUATION_PART_LIMIT || identity.list_id >= LOGICAL_LIST_ID_LIMIT {
+        return None;
+    }
+    Some(ListIdentity {
+        list_id: CONTINUATION_ID_TAG
+            | (identity.list_id << CONTINUATION_PART_BITS)
+            | u64::from(part),
+        list_generation: identity.list_generation,
+    })
+}
+
+/// The recorded identity a wire identity belongs to, and its part index.
+///
+/// A recording's own identity is part 0; a continuation's virtual id decodes
+/// back to the list id and generation it was split from, so a boot can count
+/// one list's submissions as one list instead of N unrelated ids.
+pub fn logical_list_identity(identity: ListIdentity) -> (ListIdentity, u32) {
+    if identity.list_id & CONTINUATION_ID_TAG == 0 {
+        return (identity, 0);
+    }
+    let part = (identity.list_id & u64::from(CONTINUATION_PART_LIMIT - 1)) as u32;
+    let list_id = (identity.list_id & !CONTINUATION_ID_TAG) >> CONTINUATION_PART_BITS;
+    (
+        ListIdentity {
+            list_id,
+            list_generation: identity.list_generation,
+        },
+        part,
+    )
+}
+
 /// What `IASetPrimitiveTopology` asks the native path to do with one value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopologyChange {
@@ -1028,7 +1122,8 @@ pub mod command_drop_census {
             ProducerError::TooManyColorAttachments(_)
             | ProducerError::TooManyBarriers(_)
             | ProducerError::TooManyCommands(_) => CAPACITY,
-            ProducerError::SequenceExhausted
+            ProducerError::ListIdentitySpaceExhausted
+            | ProducerError::SequenceExhausted
             | ProducerError::ReplySequenceMismatch { .. }
             | ProducerError::SinkRejected { .. } => OTHER,
         }
@@ -1266,6 +1361,10 @@ pub enum ProducerError {
     TooManyBarriers(usize),
     /// The submission command budget is full.
     TooManyCommands(usize),
+    /// A streamed list ran out of the identity space a continuation needs
+    /// (2^16 parts, or a 47-bit logical list id). Unreachable in a boot: the
+    /// split is refused by name instead of ever wrapping onto a used identity.
+    ListIdentitySpaceExhausted,
     /// The session sequence counter wrapped.
     SequenceExhausted,
     /// The sink answered a different sequence.
@@ -1360,6 +1459,7 @@ impl ProducerError {
             Self::TooManyColorAttachments(_) => names::PRODUCER_TOO_MANY_COLOR_ATTACHMENTS,
             Self::TooManyBarriers(_) => names::PRODUCER_TOO_MANY_BARRIERS,
             Self::TooManyCommands(_) => names::PRODUCER_TOO_MANY_COMMANDS,
+            Self::ListIdentitySpaceExhausted => names::PRODUCER_LIST_IDENTITY_EXHAUSTED,
             Self::SequenceExhausted => names::PRODUCER_SEQUENCE_EXHAUSTED,
             Self::ReplySequenceMismatch { .. } => names::SEQUENCE_MISMATCH,
             Self::SinkRejected { .. } => names::HOST_REFUSED,
@@ -1413,6 +1513,9 @@ impl fmt::Display for ProducerError {
             }
             Self::TooManyCommands(count) => {
                 write!(f, "{count} commands exceed {MAX_COMMANDS_V3}")
+            }
+            Self::ListIdentitySpaceExhausted => {
+                write!(f, "the streamed list ran out of continuation identities")
             }
             Self::SequenceExhausted => write!(f, "the submission sequence wrapped"),
             Self::ReplySequenceMismatch { expected, actual } => {
@@ -1745,6 +1848,14 @@ pub struct MetalProducer {
     /// [`MetalProducer::flush_all`]. A recording that never reaches
     /// [`MAX_COMMANDS_V3`] leaves this empty.
     finished: Vec<SubmissionV3>,
+    /// Part index of the segment being recorded: 0 for the recording itself,
+    /// 1, 2, ... for each continuation a capacity split began.
+    ///
+    /// It selects the segment's identity ([`continuation_identity`]) so no two
+    /// submissions of one recording share a list identity, and it is reset by
+    /// [`MetalProducer::flush_all`] and [`MetalProducer::abandon`] so the next
+    /// recording of the same list reproduces the same identities.
+    part: u32,
 }
 
 /// The stage whose title PSO the native host refused to register.
@@ -1788,12 +1899,25 @@ impl MetalProducer {
             descriptor_heaps: None,
             emitted_descriptor_heaps: None,
             finished: Vec::new(),
+            part: 0,
         })
     }
 
     /// Identity carried by this producer's submissions.
     pub fn identity(&self) -> ListIdentity {
         self.identity
+    }
+
+    /// The identity of the part `part` of this recording.
+    ///
+    /// Part 0 is the recording's own identity; each continuation a capacity
+    /// split began is `1, 2, ...` and carries a virtual list id derived from it
+    /// ([`continuation_identity`]). Every submission of one recording therefore
+    /// names a distinct identity, which is what lets the host's exactly-once
+    /// ledger admit all of them — see the identity note above.
+    fn identity_for_part(&self, part: u32) -> Result<ListIdentity, ProducerError> {
+        continuation_identity(self.identity, part)
+            .ok_or(ProducerError::ListIdentitySpaceExhausted)
     }
 
     /// Commands recorded and not yet flushed.
@@ -2841,6 +2965,7 @@ impl MetalProducer {
     pub fn abandon(&mut self) {
         self.commands.clear();
         self.finished.clear();
+        self.part = 0;
         self.pass_open = false;
         self.pass.colors.clear();
         self.pass.depth_stencil = None;
@@ -2937,15 +3062,38 @@ impl MetalProducer {
             !self.commands.is_empty(),
             "only a non-empty recording can be split"
         );
+        // The continuation's identity is decided before anything is sealed, so
+        // an exhausted identity space refuses the split with the recording
+        // still intact instead of half-sealed.
+        let part = self.part;
+        let next = part
+            .checked_add(1)
+            .ok_or(ProducerError::ListIdentitySpaceExhausted)?;
+        let continuation = self.identity_for_part(next)?;
+        let identity = self.identity_for_part(part)?;
         let reopen_pass = self.pass_open;
         // `make_room` reserved the `EndRenderPass` slot before calling here.
         self.close_pass()?;
         let commands = std::mem::take(&mut self.commands);
+        let sealed = commands.len();
         self.finished.push(SubmissionV3 {
             sequence: UNASSIGNED_SEQUENCE,
-            list: Some(self.identity),
+            list: Some(identity),
             commands,
         });
+        self.part = next;
+        // One bounded line per split: a boot can count "one list, N
+        // submissions" from the recorded list id and the part index, even
+        // though the host sees a distinct identity per submission.
+        tracing::debug!(
+            list_id = self.identity.list_id,
+            list_generation = self.identity.list_generation,
+            part,
+            continuations = next,
+            continuation_list_id = continuation.list_id,
+            commands = sealed,
+            "native list streamed: a continuation was sealed"
+        );
         // A submission is its own command buffer: encoder-scoped echoes start
         // empty and the next work re-states them.
         self.emitted_compute_pipeline = None;
@@ -4942,12 +5090,18 @@ impl MetalProducer {
         self.close_pass_split()?;
         self.materialize_latent_clear()?;
         self.flush_pending_clears()?;
+        let identity = self.identity_for_part(self.part)?;
         let commands = std::mem::take(&mut self.commands);
         self.finished.push(SubmissionV3 {
             sequence: UNASSIGNED_SEQUENCE,
-            list: Some(self.identity),
+            list: Some(identity),
             commands,
         });
+        // The recording is over: its next recording (a `Close` after a
+        // `Reset`, or a second close of the same generation) starts at part 0
+        // again, so it reproduces the same identities and a re-execution of
+        // the same recording is still refused by the host.
+        self.part = 0;
         self.emitted_compute_pipeline = None;
         self.emitted_mesh_pipeline = None;
         // A submission is its own command buffer: it states its descriptor
@@ -7707,6 +7861,183 @@ mod tests {
         );
     }
 
+    /// The identity rule of a streamed list: part 0 keeps the recorded
+    /// identity, every continuation after it carries its own derived one that
+    /// still decodes back to the same recorded list and generation.
+    ///
+    /// Both host guards key an executed list by `(list_id, generation)` alone,
+    /// so reusing the recorded identity for a continuation is exactly the
+    /// `AlreadyExecuted` replay Boot #171 refused 49 times.
+    #[test]
+    fn a_streamed_list_names_one_distinct_identity_per_part() {
+        const DISPATCHES: usize = MAX_COMMANDS_V3 + 10;
+        let mut producer = MetalProducer::new(92, 104).expect("producer");
+        producer.set_compute_pipeline(0x700).expect("pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 1, 1])
+            .expect("threadgroup");
+        for _ in 0..DISPATCHES {
+            producer.dispatch(1, 1, 1).expect("dispatch");
+        }
+        let submissions = producer.flush_all().expect("flush_all");
+        assert!(submissions.len() > 1, "the list must stream");
+
+        let mut identities = Vec::new();
+        for (part, submission) in submissions.iter().enumerate() {
+            let identity = submission.list.expect("every submission names a list");
+            assert_eq!(identity.list_generation, 104, "the generation is unchanged");
+            let (logical, decoded_part) = logical_list_identity(identity);
+            assert_eq!(
+                (logical.list_id, logical.list_generation, decoded_part),
+                (92, 104, part as u32),
+                "submission {part} must decode to the recorded list and its part"
+            );
+            if part == 0 {
+                assert_eq!(
+                    identity,
+                    producer.identity(),
+                    "the recording itself keeps its recorded identity"
+                );
+            } else {
+                assert_eq!(identity.list_id, (1 << 63) | (92 << 16) | part as u64);
+                assert_ne!(identity.list_id, producer.identity().list_id);
+            }
+            identities.push((identity.list_id, identity.list_generation));
+        }
+        let mut sorted = identities.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            identities.len(),
+            "two submissions of one recording share an identity"
+        );
+    }
+
+    /// The virtual identity encoding is exact at both bounds: the largest
+    /// representable pair fills the word, and anything past it is refused
+    /// instead of wrapping onto an identity already executed.
+    #[test]
+    fn a_continuation_identity_is_bound_exact() {
+        let recorded = ListIdentity {
+            list_id: 92,
+            list_generation: 104,
+        };
+        assert_eq!(
+            continuation_identity(recorded, 0),
+            Some(recorded),
+            "part 0 is the recording itself, unchanged"
+        );
+        assert_eq!(
+            continuation_identity(recorded, 1).map(|identity| identity.list_id),
+            Some((1 << 63) | (92 << 16) | 1)
+        );
+        assert_eq!(
+            continuation_identity(recorded, CONTINUATION_PART_LIMIT - 1).map(|identity| identity
+                .list_id
+                & 0xFFFF),
+            Some(u64::from(CONTINUATION_PART_LIMIT - 1))
+        );
+        assert_eq!(
+            continuation_identity(recorded, CONTINUATION_PART_LIMIT),
+            None,
+            "a part past the field is refused, never wrapped"
+        );
+        let largest = ListIdentity {
+            list_id: LOGICAL_LIST_ID_LIMIT - 1,
+            list_generation: u32::MAX,
+        };
+        assert_eq!(
+            continuation_identity(largest, CONTINUATION_PART_LIMIT - 1).map(|identity| identity
+                .list_id),
+            Some(u64::MAX),
+            "the largest representable pair fills the word exactly"
+        );
+        assert_eq!(
+            continuation_identity(
+                ListIdentity {
+                    list_id: LOGICAL_LIST_ID_LIMIT,
+                    list_generation: 1,
+                },
+                1
+            ),
+            None,
+            "a list id past the field is refused, never shifted onto another"
+        );
+    }
+
+    /// An exhausted identity space refuses the split by name with the
+    /// recording untouched: no half-sealed submission, no wrapped identity.
+    #[test]
+    fn an_exhausted_identity_space_refuses_the_split() {
+        const DISPATCHES: usize = MAX_COMMANDS_V3 + 10;
+        let mut producer = MetalProducer::new(0x54_E0, 1).expect("producer");
+        producer.set_compute_pipeline(0x700).expect("pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 1, 1])
+            .expect("threadgroup");
+        // Stand the producer on the last representable part: the next split
+        // needs part 65,536, which the identity field cannot carry.
+        producer.part = CONTINUATION_PART_LIMIT - 1;
+        let mut error = None;
+        for _ in 0..DISPATCHES {
+            if let Err(refusal) = producer.dispatch(1, 1, 1) {
+                error = Some(refusal);
+                break;
+            }
+        }
+        let error = error.expect("the split past the identity field is refused");
+        assert_eq!(
+            error,
+            ProducerError::ListIdentitySpaceExhausted,
+            "the refusal is the named identity-space one"
+        );
+        assert!(
+            producer.finished.is_empty(),
+            "a refused split seals nothing"
+        );
+        assert!(
+            !producer.commands().is_empty(),
+            "the recording is kept, not half-sealed"
+        );
+    }
+
+    /// The identity a part carries is a pure function of the recording and the
+    /// part index, so re-recording the same generation reproduces it: a
+    /// re-execution of the same recording is refused exactly as before.
+    #[test]
+    fn a_rerecorded_generation_reproduces_the_same_continuation_identities() {
+        const DISPATCHES: usize = MAX_COMMANDS_V3 + 10;
+        let mut producer = MetalProducer::new(93, 7).expect("producer");
+        producer.set_compute_pipeline(0x700).expect("pipeline");
+        producer
+            .set_compute_threadgroup_size([8, 1, 1])
+            .expect("threadgroup");
+        let mut identities = Vec::new();
+        for recording in 0..2 {
+            for _ in 0..DISPATCHES {
+                producer.dispatch(1, 1, 1).expect("dispatch");
+            }
+            let submissions = producer.flush_all().expect("flush_all");
+            assert!(submissions.len() > 1, "recording {recording} must stream");
+            let recorded: Vec<(u64, u32)> = submissions
+                .iter()
+                .map(|submission| {
+                    let identity = submission.list.expect("identity");
+                    (identity.list_id, identity.list_generation)
+                })
+                .collect();
+            if recording == 0 {
+                identities = recorded;
+            } else {
+                assert_eq!(
+                    recorded, identities,
+                    "a second recording of the same generation must reuse its identities"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_sink_receives_the_submission_and_the_reply_is_checked() {
         let mut producer = MetalProducer::new(13, 1).expect("producer");
@@ -7743,6 +8074,7 @@ mod tests {
             ProducerError::TooManyColorAttachments(9),
             ProducerError::TooManyBarriers(9),
             ProducerError::TooManyCommands(9),
+            ProducerError::ListIdentitySpaceExhausted,
             ProducerError::SequenceExhausted,
             ProducerError::ReplySequenceMismatch {
                 expected: 1,

@@ -67,6 +67,8 @@ use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use victory_metal::wire::ListIdentity;
+
 /// How many recent frames the window keeps (all of them, in order).
 pub const WINDOW_FRAMES: usize = 4096;
 
@@ -905,6 +907,8 @@ pub mod submit_refusals {
     pub const PRODUCER_TOO_MANY_BARRIERS: &str = "producer_too_many_barriers";
     /// `ProducerError::TooManyCommands`.
     pub const PRODUCER_TOO_MANY_COMMANDS: &str = "producer_too_many_commands";
+    /// `ProducerError::ListIdentitySpaceExhausted`.
+    pub const PRODUCER_LIST_IDENTITY_EXHAUSTED: &str = "producer_list_identity_exhausted";
     /// `ProducerError::SequenceExhausted`.
     pub const PRODUCER_SEQUENCE_EXHAUSTED: &str = "producer_sequence_exhausted";
     /// A refusal whose reason is not in [`SUBMIT_REFUSAL_NAMES`].
@@ -934,6 +938,7 @@ pub const SUBMIT_REFUSAL_NAMES: &[&str] = &[
     submit_refusals::PRODUCER_TOO_MANY_COLOR_ATTACHMENTS,
     submit_refusals::PRODUCER_TOO_MANY_BARRIERS,
     submit_refusals::PRODUCER_TOO_MANY_COMMANDS,
+    submit_refusals::PRODUCER_LIST_IDENTITY_EXHAUSTED,
     submit_refusals::PRODUCER_SEQUENCE_EXHAUSTED,
     submit_refusals::UNKNOWN,
 ];
@@ -1007,6 +1012,9 @@ pub struct SubmitRefusalSite {
     pub list_id: u64,
     /// Command-list generation (0 when the submission named no list).
     pub list_generation: u32,
+    /// Continuation index inside that recording: 0 for the recording itself,
+    /// `1..N` for each continuation a capacity split sealed.
+    pub list_part: u32,
     /// Index of the first work/handle-bearing command in the submission.
     pub command_index: Option<u32>,
     /// Wire opcode of that command (`None` when the stream had no such command).
@@ -1023,10 +1031,11 @@ impl SubmitRefusalSite {
     /// The one compact field list the frame line and the boot log share.
     pub fn fields(&self) -> String {
         format!(
-            "sequence={} list={} generation={} index={} opcode={} class={} reason={}",
+            "sequence={} list={} generation={} part={} index={} opcode={} class={} reason={}",
             self.sequence,
             self.list_id,
             self.list_generation,
+            self.list_part,
             self.command_index
                 .map_or_else(|| "none".to_string(), |index| index.to_string()),
             self.opcode
@@ -1044,6 +1053,121 @@ impl SubmitRefusalSite {
 /// The histogram slot for `reason`, if it is one of [`SUBMIT_REFUSAL_NAMES`].
 pub(crate) fn submit_refusal_index(reason: &str) -> Option<usize> {
     SUBMIT_REFUSAL_NAMES.iter().position(|&known| known == reason)
+}
+
+/// How many logical lists the streamed-submission census keeps a row for.
+///
+/// The totals are exact; only the per-list detail is bounded, and it is
+/// deliberately the *first* streamed lists a boot names, exactly like
+/// [`MAX_SUBMIT_REFUSAL_SITES`], so an early split is never lost to a long run.
+pub const MAX_STREAMED_LISTS: usize = 16;
+
+/// One logical command list that arrived as more than one submission.
+///
+/// A recording longer than the wire's `MAX_COMMANDS_V3` bound is sealed into
+/// several submissions, each with its own list identity (see the identity note
+/// in [`crate::native_metal::producer`]). The host sees N identities; this row
+/// is how a boot still reads it as **one list, N submissions**: `list_id` and
+/// `list_generation` are the recorded identity the continuations were split
+/// from, never a synthetic one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedListRow {
+    /// The recorded list id the continuations were split from.
+    pub list_id: u64,
+    /// The recording generation those continuations belong to.
+    pub list_generation: u32,
+    /// Submissions delivered for it in the batch that streamed it.
+    pub submissions: u32,
+    /// Commands those submissions carried.
+    pub commands: u64,
+}
+
+/// One logical list's share of one enqueued submission batch.
+///
+/// The transport feeds this after a batch is fully committed, so a batch a
+/// local encode refusal dropped counts nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedListShare {
+    /// The recorded list identity (decode a continuation id with
+    /// [`crate::native_metal::producer::logical_list_identity`]).
+    pub logical: ListIdentity,
+    /// Submissions of this list in the batch (1 for an unsplit list).
+    pub submissions: u32,
+    /// Commands those submissions carried.
+    pub commands: u64,
+}
+
+/// Session totals of the streamed-submission census.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamedListTotals {
+    /// Distinct logical lists kept as rows (at most [`MAX_STREAMED_LISTS`]).
+    pub retained_lists: usize,
+    /// Logical lists that streamed but were past the retention cap.
+    pub overflow_lists: u64,
+    /// Every submission handed to the transport that named a list.
+    pub submissions: u64,
+    /// The subset of those that were continuations (part 1 and later).
+    pub continuations: u64,
+    /// Commands those submissions carried.
+    pub commands: u64,
+}
+
+#[derive(Debug, Default)]
+struct StreamedListCensus {
+    rows: Vec<StreamedListRow>,
+    overflow_lists: u64,
+    submissions: u64,
+    continuations: u64,
+    commands: u64,
+}
+
+impl StreamedListCensus {
+    /// Counts one logical list's share of one enqueued batch.
+    fn note(&mut self, logical: ListIdentity, submissions: u32, commands: u64) {
+        if submissions == 0 {
+            return;
+        }
+        self.submissions = self.submissions.saturating_add(u64::from(submissions));
+        self.commands = self.commands.saturating_add(commands);
+        self.continuations = self
+            .continuations
+            .saturating_add(u64::from(submissions).saturating_sub(1));
+        // A list only earns a row once it actually streamed: an unsplit list is
+        // one submission and already visible in the submit counters.
+        if submissions < 2 {
+            return;
+        }
+        let key = (logical.list_id, logical.list_generation);
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| (row.list_id, row.list_generation) == key)
+        {
+            row.submissions = row.submissions.max(submissions);
+            row.commands = row.commands.saturating_add(commands);
+            return;
+        }
+        if self.rows.len() < MAX_STREAMED_LISTS {
+            self.rows.push(StreamedListRow {
+                list_id: logical.list_id,
+                list_generation: logical.list_generation,
+                submissions,
+                commands,
+            });
+        } else {
+            self.overflow_lists = self.overflow_lists.saturating_add(1);
+        }
+    }
+
+    fn totals(&self) -> StreamedListTotals {
+        StreamedListTotals {
+            retained_lists: self.rows.len(),
+            overflow_lists: self.overflow_lists,
+            submissions: self.submissions,
+            continuations: self.continuations,
+            commands: self.commands,
+        }
+    }
 }
 
 /// The table name a submission refusal is counted under.
@@ -1112,6 +1236,9 @@ pub struct FrameTelemetry {
     submit_refusal_sites: Mutex<Vec<SubmitRefusalSite>>,
     /// Refusals whose detail was not retained after the cap.
     submit_refusal_site_overflow: AtomicU64,
+    /// How many submissions each streamed logical list arrived as (session
+    /// totals, bounded rows: one list, N submissions).
+    streamed_lists: Mutex<StreamedListCensus>,
     /// Frames the installed native presenter accepted.
     presents_ok: AtomicU64,
     /// Frames the native presenter (or its absence) refused.
@@ -1413,6 +1540,42 @@ impl FrameTelemetry {
         self.submit_refusal_site_overflow.load(Ordering::Relaxed)
     }
 
+    /// Counts one enqueued batch's submissions by the logical list they belong
+    /// to.
+    ///
+    /// Each entry names a recorded list identity (a continuation id decoded with
+    /// [`crate::native_metal::producer::logical_list_identity`]) and how many of
+    /// the batch's submissions it arrived as. The census keeps one row per
+    /// *streamed* list, so a boot can still read "one list, N submissions"
+    /// although every continuation names its own wire identity. Totals are
+    /// exact; only the rows are bounded.
+    pub fn note_streamed_batch(&self, shares: &[StreamedListShare]) {
+        let mut census = self
+            .streamed_lists
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for share in shares {
+            census.note(share.logical, share.submissions, share.commands);
+        }
+    }
+
+    /// The streamed-list rows, in the order the lists first split.
+    pub fn streamed_list_rows(&self) -> Vec<StreamedListRow> {
+        self.streamed_lists
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rows
+            .clone()
+    }
+
+    /// The streamed-list census totals (exact, independent of the row cap).
+    pub fn streamed_list_totals(&self) -> StreamedListTotals {
+        self.streamed_lists
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .totals()
+    }
+
     /// Empties the refusal-site totals, histogram and detail (tests only).
     ///
     /// The session totals are deliberately not reset in production; this hook
@@ -1651,6 +1814,8 @@ impl FrameTelemetry {
             unknown_handle_sites: self.unknown_handle_sites(),
             submit_refusal_sites: self.submit_refusal_sites(),
             submit_refusal_site_overflow: self.submit_refusal_site_overflow(),
+            streamed_list_totals: self.streamed_list_totals(),
+            streamed_list_rows: self.streamed_list_rows(),
             pipeline_registration_epoch: crate::native_metal::pso::registration_epoch(),
             pipeline_registrations_successful: crate::native_metal::pso::successful_registrations(),
             pipeline_registrations_in_flight: crate::native_metal::pso::registrations_in_flight(),
@@ -1781,6 +1946,11 @@ pub struct TelemetrySnapshot {
     pub submit_refusal_sites: Vec<SubmitRefusalSite>,
     /// Refusals counted but not retained past the cap.
     pub submit_refusal_site_overflow: u64,
+    /// Streamed-submission census totals (one logical list, N submissions).
+    pub streamed_list_totals: StreamedListTotals,
+    /// The first [`MAX_STREAMED_LISTS`] logical lists that streamed, with how
+    /// many submissions each arrived as.
+    pub streamed_list_rows: Vec<StreamedListRow>,
     /// Monotonic native pipeline registration epoch (settled registrations).
     pub pipeline_registration_epoch: u64,
     /// Native pipeline registrations that completed successfully.
@@ -1900,6 +2070,33 @@ impl std::fmt::Display for TelemetrySnapshot {
             "{}",
             name_count_list(&self.named_submit_refusals, "named_submit_refusals")
         )?;
+        // Cycle 54e: one logical list, N submissions. The host sees a distinct
+        // identity per continuation, so this census is where a boot counts them
+        // as one list again.
+        write!(
+            f,
+            ", streamed_lists={}/{} overflow={} submissions={} continuations={} commands={}",
+            self.streamed_list_totals.retained_lists,
+            MAX_STREAMED_LISTS,
+            self.streamed_list_totals.overflow_lists,
+            self.streamed_list_totals.submissions,
+            self.streamed_list_totals.continuations,
+            self.streamed_list_totals.commands
+        )?;
+        if !self.streamed_list_rows.is_empty() {
+            write!(f, ", streamed_list_detail=[")?;
+            for (index, row) in self.streamed_list_rows.iter().enumerate() {
+                if index > 0 {
+                    write!(f, "; ")?;
+                }
+                write!(
+                    f,
+                    "list={} generation={} submissions={} commands={}",
+                    row.list_id, row.list_generation, row.submissions, row.commands
+                )?;
+            }
+            write!(f, "]")?;
+        }
         Ok(())
     }
 }
@@ -2208,6 +2405,24 @@ pub fn note_submit_refused(reason: &'static str) {
 /// Records one `UnknownHandle` submission in the process-wide telemetry.
 pub fn note_submit_refusal_site(site: SubmitRefusalSite) -> SubmitRefusalSite {
     global().note_submit_refusal_site(site)
+}
+
+/// Counts one enqueued batch's submissions by the logical list they belong to.
+///
+/// This is what keeps "one list, N submissions" countable although every
+/// continuation of a split recording names its own wire identity.
+pub fn note_streamed_batch(shares: &[StreamedListShare]) {
+    global().note_streamed_batch(shares);
+}
+
+/// The process-wide streamed-list rows (one logical list each).
+pub fn streamed_list_rows() -> Vec<StreamedListRow> {
+    global().streamed_list_rows()
+}
+
+/// The process-wide streamed-submission census totals.
+pub fn streamed_list_totals() -> StreamedListTotals {
+    global().streamed_list_totals()
 }
 
 /// The process-wide `UnknownHandle` command-class histogram.
@@ -3171,6 +3386,7 @@ mod tests {
             "call_failures=",
             "first_call_failure=",
             "named_submit_refusals=",
+            "streamed_lists=",
         ];
         let mut from = 0;
         for field in order {
@@ -3179,7 +3395,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("{field} missing or out of order in {line}"));
             from += found;
         }
-        assert!(line.ends_with("named_submit_refusals=[]"), "{line}");
+        assert!(
+            line.ends_with(
+                "streamed_lists=0/16 overflow=0 submissions=0 continuations=0 commands=0"
+            ),
+            "{line}"
+        );
     }
 
     /// One refusal-site record with every field set.
@@ -3188,6 +3409,7 @@ mod tests {
             sequence,
             list_id: u64::from(sequence) + 100,
             list_generation: 3,
+            list_part: 0,
             command_index: Some(4),
             opcode: Some(22),
             class,
@@ -3308,5 +3530,109 @@ mod tests {
         );
         assert!(line.contains("index=4 opcode=22 class=pipeline:mesh"), "{line}");
         assert!(!line.contains('\n'));
+    }
+
+    /// One logical list delivered as N submissions is one census row: the host
+    /// sees a distinct wire identity per continuation, and this is where a boot
+    /// counts them back as "one list, N submissions".
+    #[test]
+    fn a_streamed_list_is_one_row_with_every_submission() {
+        let telemetry = telemetry();
+        let list = ListIdentity {
+            list_id: 92,
+            list_generation: 104,
+        };
+        telemetry.note_streamed_batch(&[StreamedListShare {
+            logical: list,
+            submissions: 4,
+            commands: 2_448,
+        }]);
+
+        let rows = telemetry.streamed_list_rows();
+        assert_eq!(rows.len(), 1, "one logical list keeps one row");
+        assert_eq!(
+            rows[0],
+            StreamedListRow {
+                list_id: 92,
+                list_generation: 104,
+                submissions: 4,
+                commands: 2_448,
+            }
+        );
+        let totals = telemetry.streamed_list_totals();
+        assert_eq!(totals.submissions, 4);
+        assert_eq!(totals.continuations, 3);
+        assert_eq!(totals.commands, 2_448);
+        assert_eq!(totals.retained_lists, 1);
+        assert_eq!(totals.overflow_lists, 0);
+
+        let line = telemetry.snapshot().to_string();
+        assert!(
+            line.contains("streamed_lists=1/16 overflow=0 submissions=4 continuations=3"),
+            "{line}"
+        );
+        assert!(
+            line.contains("streamed_list_detail=[list=92 generation=104 submissions=4"),
+            "{line}"
+        );
+    }
+
+    /// A batch that names several lists is counted per list, and an unsplit one
+    /// earns no row: the census names the lists that streamed, while its totals
+    /// still count every submission.
+    #[test]
+    fn an_unsplit_list_is_counted_but_keeps_no_row() {
+        let telemetry = telemetry();
+        telemetry.note_streamed_batch(&[
+            StreamedListShare {
+                logical: ListIdentity {
+                    list_id: 7,
+                    list_generation: 1,
+                },
+                submissions: 1,
+                commands: 40,
+            },
+            StreamedListShare {
+                logical: ListIdentity {
+                    list_id: 8,
+                    list_generation: 2,
+                },
+                submissions: 3,
+                commands: 2_500,
+            },
+        ]);
+        let rows = telemetry.streamed_list_rows();
+        assert_eq!(rows.len(), 1, "only the streamed list keeps a row");
+        assert_eq!((rows[0].list_id, rows[0].list_generation), (8, 2));
+        let totals = telemetry.streamed_list_totals();
+        assert_eq!((totals.submissions, totals.continuations), (4, 2));
+        assert_eq!(totals.commands, 2_540);
+    }
+
+    /// The row set is bounded; the totals stay exact past it.
+    #[test]
+    fn the_streamed_list_rows_are_bounded() {
+        let telemetry = telemetry();
+        let overflow = 4;
+        let shares: Vec<StreamedListShare> = (1..=(MAX_STREAMED_LISTS as u64 + overflow))
+            .map(|list_id| StreamedListShare {
+                logical: ListIdentity {
+                    list_id,
+                    list_generation: 1,
+                },
+                submissions: 2,
+                commands: 20,
+            })
+            .collect();
+        telemetry.note_streamed_batch(&shares);
+        let totals = telemetry.streamed_list_totals();
+        assert_eq!(totals.retained_lists, MAX_STREAMED_LISTS);
+        assert_eq!(totals.overflow_lists, overflow);
+        assert_eq!(
+            totals.submissions,
+            2 * (MAX_STREAMED_LISTS as u64 + overflow),
+            "the totals are exact past the cap"
+        );
+        assert_eq!(telemetry.streamed_list_rows().len(), MAX_STREAMED_LISTS);
     }
 }

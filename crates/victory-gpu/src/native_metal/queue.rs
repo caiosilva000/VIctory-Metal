@@ -58,6 +58,7 @@ use crate::native_metal::present::{
 };
 use crate::native_metal::producer::{self, ProducerError};
 use crate::native_metal::telemetry::submit_refusals;
+use crate::native_metal::telemetry::StreamedListShare;
 
 /// `E_FAIL`: the refusal code for everything that is not an unsupported
 /// operation or an invalid argument.
@@ -466,6 +467,11 @@ impl<S: V3Sink> NativeQueue<S> {
         // frame they belong to. They are committed only after the batch is
         // proven encodable, so a local refusal spends nothing.
         let mut unsequenced: Vec<(usize, SubmissionV3)> = Vec::new();
+        // Cycle 54e: one logical list, N submissions. Continuations of a split
+        // recording name distinct wire identities, so the batch's frames are
+        // grouped back by the recorded identity they were split from and the
+        // census is fed only once the batch is fully committed below.
+        let mut shares: Vec<StreamedListShare> = Vec::new();
         for (index, submission) in submissions.iter().enumerate() {
             if submission.commands.is_empty() {
                 // An empty stream is not a frame: it is never handed to the
@@ -503,6 +509,21 @@ impl<S: V3Sink> NativeQueue<S> {
                     .saturating_add(u64::try_from(registration.in_flight).unwrap_or(u64::MAX))
             });
             let frame_index = encoded.len();
+            if let Some(list) = candidate.list {
+                let (logical, _part) = producer::logical_list_identity(list);
+                let commands = u64::try_from(candidate.commands.len()).unwrap_or(u64::MAX);
+                match shares.iter_mut().find(|share| share.logical == logical) {
+                    Some(share) => {
+                        share.submissions = share.submissions.saturating_add(1);
+                        share.commands = share.commands.saturating_add(commands);
+                    }
+                    None => shares.push(StreamedListShare {
+                        logical,
+                        submissions: 1,
+                        commands,
+                    }),
+                }
+            }
             encoded.push(OutboundFrame {
                 sequence: candidate.sequence,
                 list: candidate.list,
@@ -530,6 +551,7 @@ impl<S: V3Sink> NativeQueue<S> {
         for frame in &encoded {
             self.highest_sequence = self.highest_sequence.max(frame.sequence);
         }
+        crate::native_metal::telemetry::note_streamed_batch(&shares);
         let count = encoded.len();
         self.outbound.extend(encoded);
         Ok(count)
@@ -722,14 +744,23 @@ fn is_unknown_handle_refusal(reason: &str) -> bool {
 ///
 /// `reason` is the host text when the transport carried it; an `UnknownHandle`
 /// reply has no trailer, so the record says that by keeping the reason empty.
+///
+/// A frame that is a continuation of a split list names a virtual list id on
+/// the wire (see [`crate::native_metal::producer`]); the record reports the
+/// *logical* list it was split from so a refusal still reads "list 92", and the
+/// part index keeps the continuation distinguishable.
 fn note_refused_site(frame: &OutboundFrame, reason: Option<&str>) {
     use crate::native_metal::telemetry::{self, SubmitRefusalSite, refusal_sites};
 
     let probe = frame.probe;
+    let list = frame
+        .list
+        .map(crate::native_metal::producer::logical_list_identity);
     let site = SubmitRefusalSite {
         sequence: frame.sequence,
-        list_id: frame.list.map_or(0, |list| list.list_id),
-        list_generation: frame.list.map_or(0, |list| list.list_generation),
+        list_id: list.map_or(0, |(logical, _)| logical.list_id),
+        list_generation: list.map_or(0, |(logical, _)| logical.list_generation),
+        list_part: list.map_or(0, |(_, part)| part),
         command_index: probe.map(|probe| probe.index),
         opcode: probe.map(|probe| probe.opcode),
         class: probe.map_or(refusal_sites::UNCLASSIFIED, |probe| probe.class),
@@ -3592,7 +3623,7 @@ mod tests {
         );
         let line = telemetry::global().snapshot().to_string();
         assert!(line.contains("refusal_sites=[pipeline:compute=1]"), "{line}");
-        assert!(line.contains("sequence=1 list=21 generation=1 index=0"), "{line}");
+        assert!(line.contains("sequence=1 list=21 generation=1 part=0 index=0"), "{line}");
     }
 
     /// Two closed title lists submitted one after the other reach the sink in
@@ -4962,6 +4993,53 @@ mod tests {
         let carried = decode_submission_v3(&queue.sink().frames[0]).expect("canonical v3");
         assert_eq!(carried.sequence, 1, "the first real frame is sequence 1");
         assert_eq!(carried.list.map(|list| list.list_id), Some(101));
+    }
+
+    /// One streamed list enqueued as N submissions is counted as one list with
+    /// N submissions, although each frame names its own wire identity.
+    #[test]
+    fn a_streamed_list_is_one_census_row_after_enqueue() {
+        let _serial = serialized();
+        reset_sequences(1);
+        const LIST_ID: u64 = 0x54_E7;
+        let mut list = MetalList::new(LIST_ID).expect("list");
+        {
+            let producer = list.producer_mut();
+            producer.set_compute_pipeline(0x700).expect("pipeline");
+            producer
+                .set_compute_threadgroup_size([8, 1, 1])
+                .expect("threadgroup");
+            for _ in 0..(victory_metal::wire_v3::MAX_COMMANDS_V3 + 10) {
+                producer.dispatch(1, 1, 1).expect("dispatch");
+            }
+        }
+        list.close().expect("close");
+        let batch = list.take();
+        assert!(batch.len() > 1, "the list must stream into several frames");
+
+        let mut queue = NativeQueue::new(RecordingSink::default());
+        assert_eq!(queue.enqueue(&batch), Ok(batch.len()));
+
+        let rows: Vec<_> = telemetry::streamed_list_rows()
+            .into_iter()
+            .filter(|row| row.list_id == LIST_ID)
+            .collect();
+        assert_eq!(rows.len(), 1, "one logical list keeps one row");
+        assert_eq!(rows[0].list_generation, 1);
+        assert_eq!(
+            rows[0].submissions as usize,
+            batch.len(),
+            "every continuation of the recording is counted as one list's submission"
+        );
+        let expected_commands: u64 = batch
+            .iter()
+            .map(|submission| u64::try_from(submission.commands.len()).unwrap_or(u64::MAX))
+            .sum();
+        assert_eq!(rows[0].commands, expected_commands);
+        assert!(
+            telemetry::streamed_list_totals().continuations >= (batch.len() - 1) as u64,
+            "the continuations are counted session-wide"
+        );
     }
 
     /// Two lists closed, one empty and one with a frame: the empty one yields
