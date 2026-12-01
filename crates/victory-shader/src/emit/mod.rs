@@ -275,7 +275,9 @@ mod rect;
 mod root_signature;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
-pub use mesh_pack::{MeshPackProof, MeshPruneReason, MeshRowProof, mesh_pack_proof};
+pub use mesh_pack::{
+    MeshPackProof, MeshPruneReason, MeshRowProof, fits_mesh_output_budget, mesh_pack_proof,
+};
 pub use rect::{rectangle_gs, right_angle};
 pub use root_signature::{
     DescriptorKind, DescriptorRange, MAX_BLOB_BYTES, MAX_ROOT_PARAMETERS, MAX_STATIC_SAMPLERS,

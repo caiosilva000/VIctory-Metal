@@ -194,7 +194,7 @@ pub(crate) fn mesh_output_bytes(dxil: &[u8]) -> Result<Option<u32>, ShaderError>
 
 /// Whether a translated mesh shader fits Metal's output budget by the runtime's
 /// own count. Malformed containers are reported, not silently fitted.
-pub(crate) fn fits_mesh_output_budget(dxil: &[u8]) -> Result<bool, ShaderError> {
+pub fn fits_mesh_output_budget(dxil: &[u8]) -> Result<bool, ShaderError> {
     Ok(
         mesh_output_bytes(dxil)?
             .is_none_or(|bytes| bytes <= METAL_MESH_OUTPUT_BYTES),

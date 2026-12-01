@@ -16,7 +16,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP,
+    EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -278,18 +279,33 @@ static IMAGE_BASES: [std::sync::atomic::AtomicUsize; 32] =
 static IMAGE_ENDS: [std::sync::atomic::AtomicUsize; 32] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 32];
 
+/// The first image mapped, which is the title's executable: its RVAs are the
+/// ones a crash names. Read before the fatal-predicate arm resolves an RVA.
+static MAIN_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A title image of `size` bytes was mapped at `base`.
 pub(crate) fn note_image(base: usize, size: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     if IMAGE_BASES.iter().any(|b| b.load(Relaxed) == base) {
         return;
     }
+    // The first mapped image is the executable; title DLLs come after it.
+    let _ = MAIN_IMAGE.compare_exchange(0, base, Relaxed, Relaxed);
     for (place, end) in IMAGE_BASES.iter().zip(&IMAGE_ENDS) {
         if place.compare_exchange(0, base, Relaxed, Relaxed).is_ok() {
             end.store(base + size, Relaxed);
             return;
         }
     }
+}
+
+/// The `(base, end)` of the mapped title image containing `address`.
+fn image_containing(address: usize) -> Option<(usize, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    IMAGE_BASES.iter().zip(&IMAGE_ENDS).find_map(|(base, end)| {
+        let (base, end) = (base.load(Relaxed), end.load(Relaxed));
+        (base != 0 && address >= base && address < end).then_some((base, end))
+    })
 }
 
 /// Whether the exception is a breakpoint of [`STEP_OVER`]: then the thread
@@ -395,6 +411,283 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    arm_fatal_predicate();
+}
+
+/// An armed fatal-predicate capture: the branch the title's fatal routine is
+/// entered through, the bytes it had, and the comparison decoded before it.
+struct FatalPredicate {
+    rva: u32,
+    site: usize,
+    original: [u8; 32],
+    len: usize,
+    decoded: crate::fatal_predicate::Site,
+    started: std::time::Instant,
+}
+
+/// Armed only while `VICTORY_FATAL_PREDICATE_CAPTURE` names an RVA that
+/// decodes as a conditional branch; off is the default and costs nothing.
+static FATAL_PREDICATE: std::sync::OnceLock<FatalPredicate> = std::sync::OnceLock::new();
+static FATAL_PREDICATE_CAPTURED: AtomicBool = AtomicBool::new(false);
+/// The thread stepping over the restored branch, or 0. A single-step
+/// exception is ours only while it names this thread.
+static FATAL_PREDICATE_STEPPING: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Arms `VICTORY_FATAL_PREDICATE_CAPTURE` before any title thread runs.
+///
+/// The value is one or more RVAs (hex, `0x` optional, comma-separated). Each
+/// is decoded first: only a conditional branch is armed, and a site that is
+/// not one is refused by name with its bytes. Nothing is assumed about the
+/// consult's candidate; a wrong RVA is reported, not patched.
+fn arm_fatal_predicate() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(value) = std::env::var_os("VICTORY_FATAL_PREDICATE_CAPTURE") else {
+        return;
+    };
+    let candidates = crate::fatal_predicate::parse_candidates(Some(value.as_os_str()));
+    if candidates.is_empty() {
+        tracing::warn!(
+            value = %value.to_string_lossy(),
+            "VICTORY_FATAL_PREDICATE_CAPTURE names no RVA; the capture stays inert"
+        );
+        return;
+    }
+    let base = MAIN_IMAGE.load(Relaxed);
+    if base == 0 {
+        tracing::warn!(
+            "VICTORY_FATAL_PREDICATE_CAPTURE: no title image is mapped; refusing to arm"
+        );
+        return;
+    }
+    for rva in candidates {
+        let Ok(rva_usize) = usize::try_from(rva) else {
+            continue;
+        };
+        let Some((_image_base, image_end)) = image_containing(base + rva_usize) else {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "VICTORY_FATAL_PREDICATE_CAPTURE: this RVA is outside the mapped image"
+            );
+            continue;
+        };
+        let roof = base + rva_usize;
+        let room = image_end.saturating_sub(roof).min(crate::fatal_predicate::MAX_INSTRUCTION_BYTES);
+        if room < 2 {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                "VICTORY_FATAL_PREDICATE_CAPTURE: no room for an instruction"
+            );
+            continue;
+        }
+        // SAFETY: the bytes are inside the mapped title image's code.
+        let code = unsafe { std::slice::from_raw_parts(roof as *const u8, room) };
+        let before_len = rva_usize.min(crate::fatal_predicate::BEFORE_BYTES);
+        // SAFETY: the bytes end exactly at the site, inside the same image.
+        let before = unsafe {
+            std::slice::from_raw_parts((roof - before_len) as *const u8, before_len)
+        };
+        match crate::fatal_predicate::decode_site(code, before) {
+            Ok(decoded) => {
+                let mut original = [0u8; 32];
+                original[..room].copy_from_slice(code);
+                if !crate::patch::patch_code(
+                    base as u64,
+                    rva,
+                    &[original[0]],
+                    &[0xcc],
+                ) {
+                    tracing::warn!(
+                        rva = format_args!("{rva:#x}"),
+                        "VICTORY_FATAL_PREDICATE_CAPTURE: the trap could not be written; refusing"
+                    );
+                    continue;
+                }
+                let armed = FatalPredicate {
+                    rva,
+                    site: roof,
+                    original,
+                    len: decoded.len,
+                    decoded,
+                    started: std::time::Instant::now(),
+                };
+                let _ = FATAL_PREDICATE.set(armed);
+                tracing::warn!(
+                    rva = format_args!("{rva:#x}"),
+                    condition = ?decoded.condition,
+                    compare = decoded.compare.name(),
+                    bytes = %crate::fatal_predicate::hex(&original[..decoded.len.min(room)]),
+                    "title_fatal_predicate_armed"
+                );
+                return;
+            }
+            Err(refusal) => {
+                tracing::warn!(
+                    rva = format_args!("{rva:#x}"),
+                    reason = refusal.reason(),
+                    bytes = %crate::fatal_predicate::hex(code),
+                    "VICTORY_FATAL_PREDICATE_CAPTURE: not armed at this RVA"
+                );
+            }
+        }
+    }
+    tracing::warn!(
+        "VICTORY_FATAL_PREDICATE_CAPTURE: no candidate decoded as a conditional branch; the capture stays inert"
+    );
+}
+
+/// Captures the armed predicate once and preserves the title's control flow.
+///
+/// At the trap the original bytes are restored, the thread's trap flag is set
+/// so the branch runs exactly once, and the handler returns
+/// `EXCEPTION_CONTINUE_EXECUTION`; the single-step exception that follows
+/// clears the flag. No register is changed except the trap flag itself, which
+/// is cleared before the title runs again. `None` for every other exception.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+unsafe fn fatal_predicate_exception(info: *mut EXCEPTION_POINTERS) -> Option<i32> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let armed = FATAL_PREDICATE.get()?;    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    let thread = unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadId()
+    };
+    if record.ExceptionCode == EXCEPTION_SINGLE_STEP {
+        if FATAL_PREDICATE_STEPPING.load(SeqCst) == thread {
+            FATAL_PREDICATE_STEPPING.store(0, SeqCst);
+            context.EFlags &= !0x100;
+            return Some(-1); // EXCEPTION_CONTINUE_EXECUTION
+        }
+        return None;
+    }
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT
+        || record.ExceptionAddress as usize != armed.site
+    {
+        return None;
+    }
+    // The site is restored at the first trap, so a second one is another
+    // thread racing the restore. Let it reach the normal crash report.
+    if FATAL_PREDICATE_CAPTURED.swap(true, SeqCst) {
+        return None;
+    }
+    let mut registers = [0u64; 16];
+    for (number, value) in registers.iter_mut().enumerate() {
+        *value = gpr_read(context, number as u8);
+    }
+    let mut xmm = [0u64; 16];
+    for (number, value) in xmm.iter_mut().enumerate() {
+        // SAFETY: the context record's floating-point save area is valid for
+        // the faulting thread.
+        *value = unsafe { context.Anonymous.FltSave.XmmRegisters[number].Low };
+    }
+    let memory = [&armed.decoded.left, &armed.decoded.right]
+        .into_iter()
+        .find(|operand| {
+            operand.kind == crate::fatal_predicate::OperandKind::Memory && operand.rip_relative
+        })
+        .and_then(|operand| {
+            let at = armed.site.wrapping_add(armed.decoded.len).wrapping_add(operand.value as usize);
+            readable_u32(at).map(u64::from)
+        });
+    let values = crate::fatal_predicate::Values {
+        registers: &registers,
+        xmm: &xmm,
+        flags: context.EFlags,
+        memory,
+    };
+    let edge = crate::fatal_predicate::taken(&armed.decoded, &values);
+    let classification = crate::fatal_predicate::classify(&armed.decoded, &values);
+    let caller_rva = {
+        let stack = context.Rsp as usize;
+        // The branch is a leaf: the return address of its caller sits at
+        // [rsp]. The stack is this thread's own and mapped.
+        // SAFETY: reads eight bytes of the current thread's stack.
+        let return_address = unsafe { (stack as *const u64).read_unaligned() } as usize;
+        image_containing(return_address).map(|(base, _)| return_address - base)
+    };
+    let caller_rva = caller_rva
+        .map(|rva| format!("{rva:#x}"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let micros = armed.started.elapsed().as_micros() as u64;
+    tracing::warn!(
+        counter = "title_fatal_predicate_taken",
+        classification = classification.name(),
+        site_rva = format_args!("{:#x}", armed.rva),
+        caller_rva = %caller_rva,
+        edge = if edge { "taken" } else { "not-taken" },
+        tid = thread,
+        us = micros,
+        flags = format_args!("{:#x}", context.EFlags),
+        compare = armed.decoded.compare.name(),
+        left = %crate::fatal_predicate::operand_text(&armed.decoded.left, &values),
+        right = %crate::fatal_predicate::operand_text(&armed.decoded.right, &values),
+        bytes = %crate::fatal_predicate::hex(&armed.original[..armed.len.min(armed.original.len())]),
+        "title_fatal_predicate_taken"
+    );
+    // Put the original opcode back before the thread runs the branch.
+    if !crate::patch::patch_code(
+        MAIN_IMAGE.load(SeqCst) as u64,
+        armed.rva,
+        &[0xcc],
+        &[armed.original[0]],
+    ) {
+        tracing::warn!(
+            "title_fatal_predicate_taken: the site could not be restored; leaving the title's control flow"
+        );
+        return None;
+    }
+    FATAL_PREDICATE_STEPPING.store(thread, SeqCst);
+    context.EFlags |= 0x100;
+    Some(-1) // EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// Reads a general register without changing it.
+fn gpr_read(context: &CONTEXT, n: u8) -> u64 {
+    match n & 15 {
+        0 => context.Rax,
+        1 => context.Rcx,
+        2 => context.Rdx,
+        3 => context.Rbx,
+        4 => context.Rsp,
+        5 => context.Rbp,
+        6 => context.Rsi,
+        7 => context.Rdi,
+        8 => context.R8,
+        9 => context.R9,
+        10 => context.R10,
+        11 => context.R11,
+        12 => context.R12,
+        13 => context.R13,
+        14 => context.R14,
+        _ => context.R15,
+    }
+}
+
+/// Reads a `u32` only when `address` is in a committed, readable page:
+/// the constant a float predicate compares against. Its address is never
+/// logged, only the value.
+fn readable_u32(address: usize) -> Option<u32> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: asks the address space's bookkeeping, not `address` itself.
+    let found = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    if found == 0
+        || info.State != MEM_COMMIT
+        || info.Protect & PAGE_GUARD != 0
+        || info.Protect & 0xff == PAGE_NOACCESS
+    {
+        return None;
+    }
+    let end = info.BaseAddress as usize + info.RegionSize;
+    if address.checked_add(4)? > end {
+        return None;
+    }
+    // SAFETY: four bytes inside a committed, readable page.
+    Some(unsafe { (address as *const u32).read_unaligned() })
 }
 
 /// What the vectored handler reports as it happens.
@@ -817,6 +1110,13 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // The opt-in fatal-predicate capture sees its own trap and single step
+    // before any other handling; off, it returns immediately for every
+    // exception.
+    // SAFETY: the system passes valid exception pointers.
+    if let Some(continue_here) = unsafe { fatal_predicate_exception(info) } {
+        return continue_here;
+    }
     // A trap of the title's that `VICTORY_STEP_OVER` lets it go on behind.
     // SAFETY: the system passes valid exception pointers.
     if unsafe { step_over(info) } {

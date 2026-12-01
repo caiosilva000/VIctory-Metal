@@ -462,7 +462,7 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
-                let (done, cached) = {
+                let (done, probe) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                     if container.is_empty()
                         && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
@@ -493,7 +493,8 @@ impl Shader {
                             hash = %self.hash,
                             user_data = t.host.user_data.len(),
                             samplers = t.host.samplers.len(),
-                            cached,
+                            cached = probe.is_hit(),
+                            cache_probe = probe.name(),
                             ms,
                             user_ms,
                             kernel_ms,
@@ -522,7 +523,8 @@ impl Shader {
                         stage = self.stage,
                         hash = %self.hash,
                         error = %e,
-                        cached,
+                        cached = probe.is_hit(),
+                        cache_probe = probe.name(),
                         ms,
                         user_ms,
                         kernel_ms,
@@ -580,18 +582,18 @@ fn idle_without_rays(container: &[u8], bvh_no_hit: bool) -> bool {
 
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
-fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
+fn translate(container: &[u8]) -> (Result<Translated, String>, crate::shader_cache::CacheProbe) {
     let _translate = crate::guest_timing::guard(crate::guest_timing::Bucket::Translate);
     if idle_without_rays(container, crate::shader_cache::bvh_no_hit()) {
         return (
             Err("screen-probe ray activation skipped without rays (VICTORY_BVH_NO_HIT=1)".to_owned()),
-            false,
+            crate::shader_cache::CacheProbe::Disabled,
         );
     }
-    let (translated, cached) = crate::shader_cache::host_shader(container);
+    let (translated, probe) = crate::shader_cache::host_shader_probed(container);
     (
         translated.and_then(|shader| with_resources(container, shader)),
-        cached,
+        probe,
     )
 }
 
@@ -2034,18 +2036,144 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
         .then(|| std::ptr::slice_from_raw_parts(code.code, code.size))
 }
 
+/// A job's place in the prewarm queue: heavy containers first, then FIFO.
+///
+/// Cycle 57: the queue used to be a plain `mpsc` channel, so a 56-68 KB
+/// compute container that needs ~0.5-1.1 s to translate could sit behind
+/// dozens of millisecond-sized ones and be claimed by the bind path instead.
+/// Two properties are kept: only the heavy class is reordered, and within a
+/// class the order is still creation order.
+#[cfg(any(windows, test))]
+mod prewarm_queue {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::sync::{Condvar, Mutex};
+
+    /// The queue bound; beyond it creation latency wins and first bind takes
+    /// the job itself, exactly as before.
+    pub(super) const CAPACITY: usize = 8192;
+    /// A container at least this large takes the heavy class. It covers the
+    /// 56-68 KB compute containers that dominated the measured stall.
+    pub(super) const HEAVY_BYTES: usize = 48 * 1024;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Key {
+        heavy: bool,
+        seq: u64,
+    }
+
+    impl Ord for Key {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // `BinaryHeap` is a max-heap: heavy sorts greater; among equals
+            // the smaller sequence number (created first) sorts greater.
+            self.heavy
+                .cmp(&other.heavy)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    struct Queued<J> {
+        key: Key,
+        job: J,
+    }
+
+    impl<J> PartialEq for Queued<J> {
+        fn eq(&self, other: &Self) -> bool {
+            self.key == other.key
+        }
+    }
+
+    impl<J> Eq for Queued<J> {}
+
+    impl<J> PartialOrd for Queued<J> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl<J> Ord for Queued<J> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.key.cmp(&other.key)
+        }
+    }
+
+    pub(super) struct PrewarmQueue<J> {
+        jobs: Mutex<BinaryHeap<Queued<J>>>,
+        ready: Condvar,
+        next_seq: AtomicU64,
+    }
+
+    impl<J> PrewarmQueue<J> {
+        pub(super) fn new() -> Self {
+            Self {
+                jobs: Mutex::new(BinaryHeap::new()),
+                ready: Condvar::new(),
+                next_seq: AtomicU64::new(0),
+            }
+        }
+
+        /// Queues `job`, or returns false when the bound is reached.
+        pub(super) fn push(&self, heavy: bool, job: J) -> bool {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.len() >= CAPACITY {
+                return false;
+            }
+            let seq = self.next_seq.fetch_add(1, AtomicOrdering::Relaxed);
+            jobs.push(Queued {
+                key: Key { heavy, seq },
+                job,
+            });
+            self.ready.notify_one();
+            true
+        }
+
+        /// The next job, waiting while the queue is empty.
+        pub(super) fn pop(&self) -> J {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(queued) = jobs.pop() {
+                    return queued.job;
+                }
+                jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        /// The next job if one is queued, without waiting.
+        #[cfg(test)]
+        pub(super) fn try_pop(&self) -> Option<J> {
+            self.jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+                .map(|queued| queued.job)
+        }
+    }
+
+    /// Whether any stage of the pipeline carries a heavy container.
+    pub(super) fn is_heavy(shaders: &[std::sync::Arc<super::Shader>]) -> bool {
+        shaders.iter().any(|shader| shader.size >= HEAVY_BYTES)
+    }
+}
+
 /// Queue owned PSO inputs so COM release can proceed independently. First
 /// bind can claim queued work directly or join an in-flight registration.
 #[cfg(windows)]
 fn prewarm_native(pipeline: &Pipeline) {
-    use std::sync::{Mutex, OnceLock, mpsc};
+    use std::sync::{Mutex, OnceLock};
     type Job = (Arc<Mutex<Registration>>, Arc<make::Pending>, Vec<Arc<Shader>>);
-    static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+    static QUEUE: OnceLock<Arc<prewarm_queue::PrewarmQueue<Job>>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(8192);
-        let rx = Arc::new(Mutex::new(rx));
+        let queue: Arc<prewarm_queue::PrewarmQueue<Job>> =
+            Arc::new(prewarm_queue::PrewarmQueue::new());
         for index in 0..crate::native_metal::client::PREWARM_WORKERS {
-            let rx = Arc::clone(&rx);
+            let queue = Arc::clone(&queue);
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("native-psos-{index}"))
                 .spawn(move || {
@@ -2053,8 +2181,7 @@ fn prewarm_native(pipeline: &Pipeline) {
                         slot.set(crate::native_metal::client::FIRST_BIND_SOCKETS + index)
                     });
                     loop {
-                        let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        let Ok((native, host, shaders)) = job else { break };
+                        let (native, host, shaders) = queue.pop();
                         crate::prewarm::note_started();
                         let paused = std::time::Instant::now();
                         let slot = allow_prewarm(
@@ -2077,19 +2204,43 @@ fn prewarm_native(pipeline: &Pipeline) {
                 tracing::warn!(%error, "could not start native pipeline worker");
             }
         }
-        tx
+        queue
     });
     // A full queue preserves creation latency. First bind handles overflow.
-    if queue
-        .try_send((
+    let heavy = prewarm_queue::is_heavy(&pipeline.shaders);
+    if queue.push(
+        heavy,
+        (
             Arc::clone(&pipeline.native),
             Arc::clone(&pipeline.host),
             pipeline.shaders.clone(),
-        ))
-        .is_ok()
-    {
+        ),
+    ) {
         crate::prewarm::note_queued();
     }
+}
+
+/// A heavy container is translated before lighter ones queued after it, so a
+/// later bind finds it done instead of paying its whole conversion.
+#[cfg(any(windows, test))]
+#[test]
+fn heavy_containers_are_converted_before_lighter_ones() {
+    let queue = prewarm_queue::PrewarmQueue::<u32>::new();
+    assert!(queue.push(false, 1));
+    assert!(queue.push(true, 2));
+    assert!(queue.push(false, 3));
+    assert!(queue.push(true, 4));
+    // Heavies first, each class still in creation order.
+    assert_eq!(queue.try_pop(), Some(2));
+    assert_eq!(queue.try_pop(), Some(4));
+    assert_eq!(queue.try_pop(), Some(1));
+    assert_eq!(queue.try_pop(), Some(3));
+    assert_eq!(queue.try_pop(), None);
+    // The measured class (56-68 KB compute) is heavy; a small shader is not.
+    let heavy = Arc::new(Shader::new("compute", &vec![0u8; 59 * 1024]));
+    let light = Arc::new(Shader::new("pixel", &vec![0u8; 4 * 1024]));
+    assert!(prewarm_queue::is_heavy(&[heavy]));
+    assert!(!prewarm_queue::is_heavy(&[light]));
 }
 
 fn hand_out(

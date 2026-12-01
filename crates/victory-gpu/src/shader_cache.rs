@@ -63,6 +63,37 @@ pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Why a lookup did or did not serve an entry (Cycle 57). The old `cached`
+/// bool could not tell a first sight of a container from an entry that was
+/// present but unreadable, or from a run with no cache at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheProbe {
+    /// An entry was read back unchanged.
+    Hit,
+    /// No entry existed for this content; the container was converted.
+    MissKey,
+    /// An entry existed but could not be read or decoded; it was removed and
+    /// the container converted again.
+    MissUnreadable,
+    /// No cache is open (`VICTORY_SHADER_CACHE_DIR=none` or open failed).
+    Disabled,
+}
+
+impl CacheProbe {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::MissKey => "miss-key",
+            Self::MissUnreadable => "miss-unreadable",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn is_hit(self) -> bool {
+        self == Self::Hit
+    }
+}
+
 /// What a translation depends on besides its container: the translator
 /// (`victory_shader::SOURCE_HASH`: its sources, manifest, the lock file and
 /// the compiler), the entry's encoding (this file's text) and the
@@ -276,18 +307,26 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
 /// registration can publish the translation's rows without the console payload
 /// being parsed again (task C32) — on a hit as on a miss.
 pub fn host_shader(container: &[u8]) -> (Result<CachedShader, String>, bool) {
+    let (translated, probe) = host_shader_probed(container);
+    (translated, probe.is_hit())
+}
+
+/// [`host_shader`] with the lookup's own reason, so a caller can state
+/// whether a slow conversion was a first sight (`miss-key`), an unreadable
+/// entry (`miss-unreadable`), or no cache at all (`disabled`).
+pub fn host_shader_probed(container: &[u8]) -> (Result<CachedShader, String>, CacheProbe) {
     let options = runtime_options();
     let translate =
         |c: &[u8]| victory_shader::emit::translate_shader(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
-    let (translated, cached) = match CACHE.get() {
-        Some(cache) => cached(cache, build, container, translate),
-        None => (translate(container), false),
+    let (translated, probe) = match CACHE.get() {
+        Some(cache) => cached_probe(cache, build, container, translate),
+        None => (translate(container), CacheProbe::Disabled),
     };
     if let Ok(shader) = &translated {
         crate::pipeline::census::remember_translation(shader);
     }
-    (translated, cached)
+    (translated, probe)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -322,12 +361,23 @@ impl<F: Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync> Converter for T
     }
 }
 
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync,
 ) -> (Result<CachedShader, String>, bool) {
+    let (result, probe) = cached_probe(cache, build, container, translate);
+    (result, probe.is_hit())
+}
+
+fn cached_probe(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<CachedShader, String> + Send + Sync,
+) -> (Result<CachedShader, String>, CacheProbe) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -341,6 +391,7 @@ fn cached(
             .unwrap_or_else(|e| e.into_inner())
             .take()
     };
+    let mut probe = CacheProbe::MissKey;
     for _ in 0..2 {
         let path = match cache.get_or_convert(&converter, &input) {
             Ok(path) => path,
@@ -352,7 +403,7 @@ fn cached(
         if let Some(shader) = made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader translated and cached");
-            return (shader, false);
+            return (shader, CacheProbe::MissKey);
         }
         if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
@@ -363,16 +414,24 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return (shader, hit);
+            return (
+                shader,
+                if hit {
+                    CacheProbe::Hit
+                } else {
+                    CacheProbe::MissKey
+                },
+            );
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
+        probe = CacheProbe::MissUnreadable;
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     // A translation whose entry could not be written is not made again.
     (
         made().unwrap_or_else(|| (converter.translate)(container)),
-        false,
+        probe,
     )
 }
 

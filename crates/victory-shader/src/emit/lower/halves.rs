@@ -2061,6 +2061,140 @@ mod cross_half_tests {
         );
     }
 
+    /// The console wave's block structure and [`super::super::barriers::in_step`]
+    /// for a fixture: which blocks every lane of the group runs together, the
+    /// same number of times, so that a group barrier can go there.
+    fn step_blocks(words: &[u32], threads: u32) -> (crate::ir::Program, Vec<bool>) {
+        let n = native(words, threads);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let step = super::super::barriers::in_step(&p, &st);
+        (p, step)
+    }
+
+    /// The block of `p` that holds an instruction named `marker`, preferring a
+    /// block other than the entry when `not_entry`.
+    fn block_with(p: &crate::ir::Program, marker: &str, not_entry: bool) -> usize {
+        (0..p.blocks.len())
+            .find(|&b| {
+                (!not_entry || b != 0) && p.blocks[b].insts.iter().any(|i| i.name() == marker)
+            })
+            .unwrap_or_else(|| panic!("no block holds {marker}"))
+    }
+
+    /// Cycle 57: the shapes that stay refused are refused because their read
+    /// sits in a block [`in_step`] does not prove — a lane branch's region, or a
+    /// loop whose pass count differs between console waves. A group barrier
+    /// there is skipped by the lanes that did not take the branch (the dispatch
+    /// hangs) or separates two passes of the same loop (a stale value), so no
+    /// safe barrier block can serve them. That is a property of the placement,
+    /// not of the operation: the entry block of every one of these programs *is*
+    /// `in_step`, and the same operation placed there translates (see
+    /// `cross_half_family_table_and_the_staging_bound` and `tests/
+    /// c57_wave64_mask_reduce.rs`).
+    #[test]
+    fn the_residual_refusals_are_blocks_no_barrier_can_enter() {
+        // (family, placement, words, threads, the instruction's name, skip the
+        // entry block when looking for it)
+        let cases: Vec<(&str, &str, Vec<u32>, u32, &str, bool)> = vec![
+            (
+                "mask-across",
+                "loop body of a per-wave count",
+                super::lane_mask_tests::per_wave_count_loop_reading_inside(),
+                128,
+                "v_cmp_gt_u32",
+                false,
+            ),
+            (
+                "reduction-across",
+                "lane region",
+                reduction_in_a_lane_region(),
+                64,
+                "v_readlane_b32",
+                false,
+            ),
+            (
+                "reduction-across",
+                "loop body of a per-wave count",
+                reduction_in_a_per_wave_loop(),
+                128,
+                "v_readlane_b32",
+                false,
+            ),
+            (
+                "first-across",
+                "lane region",
+                first_lane_in_a_lane_region(),
+                64,
+                "v_readfirstlane_b32",
+                false,
+            ),
+            (
+                "first-across",
+                "loop body of a per-wave count",
+                first_lane_in_a_per_wave_loop(),
+                64,
+                "v_readfirstlane_b32",
+                true,
+            ),
+            (
+                "lane-read-across",
+                "lane region",
+                lane_read_in_a_lane_region(),
+                64,
+                "v_readlane_b32",
+                false,
+            ),
+            (
+                "lds-across",
+                "lane region",
+                lds_accesses_in_a_lane_region(),
+                64,
+                "ds_read_b32",
+                false,
+            ),
+        ];
+        for (family, placement, words, threads, marker, not_entry) in cases {
+            let (p, step) = step_blocks(&words, threads);
+            assert!(step[0], "{family} ({placement}): the entry block is in step");
+            let b = block_with(&p, marker, not_entry);
+            assert!(
+                !step[b],
+                "{family} ({placement}): block {b} of {} is in step: a barrier could go there",
+                p.blocks.len()
+            );
+            let divergent = step.iter().filter(|s| !**s).count();
+            println!(
+                "c57wave step: family={family} placement=\"{placement}\" block={b}/{blocks} \
+                 in_step=false divergent_blocks={divergent} entry_in_step=true",
+                blocks = p.blocks.len()
+            );
+        }
+    }
+
+    /// The one residual that is *not* a placement: `v_readlane_b32` whose lane
+    /// index is per-lane asks for a different console lane in each lane, and the
+    /// exchange carries one dword per half, not a 64-lane permutation. It is
+    /// refused in a block a barrier *can* enter, which is what separates the two
+    /// reasons a lane read refuses: a per-lane index keeps the word even where
+    /// the exchange could be emitted.
+    #[test]
+    fn a_per_lane_lane_read_is_refused_in_a_step_block() {
+        let (p, step) = step_blocks(&lane_read_per_lane_index(), 64);
+        assert!(step[0], "the entry block is in step");
+        let b = block_with(&p, "v_readlane_b32", false);
+        assert!(step[b], "the read is in a block a barrier can enter: {b}");
+        let why = match lower_with(&lane_read_per_lane_index(), 64, 0, true) {
+            Ok(_) => panic!("a per-lane lane read lowered"),
+            Err(e) => e.to_string(),
+        };
+        assert!(why.contains(LANE_READ_WHY), "{why}");
+        println!(
+            "c57wave step: family=lane-read-across placement=\"per-lane index in the entry \
+             block\" in_step=true reason=\"one dword per half, not a 64-lane permutation\""
+        );
+    }
+
     /// The five families of a wave64 compute program on a 32-lane host, one
     /// row each: a shape the design proves safe (lowered in halves, through
     /// the named staging buffer and its barriers) and the adversarial shape

@@ -355,3 +355,55 @@
 //! lanes, lane-tagged `[tid, value, readback]`, both halves). A read of
 //! another lane's dword in the same block still returns `None` from the pass
 //! and keeps `LDS_ACROSS`, byte for byte.
+
+//! # Cycle 57: the remaining families, re-censused and left refused
+//!
+//! Source: `.swarm/logs/c56-boot180/guest.log`, the same words counted by
+//! distinct `(offset, word)` pairs (92 sites; the shell line that produced them
+//! is in `tests/c57_wave64_mask_reduce.rs`). The two boots did not load the same
+//! shaders, and a site is a place and a word rather than a shader, so this is
+//! the current *shape* of the bucket, not a re-count of #179's 152:
+//!
+//! | class | sites at #180 | shaders at #179 |
+//! |-------|-------------:|----------------:|
+//! | `MASK_ACROSS` | 50 | 61 |
+//! | `REDUCTION_ACROSS` | 16 | 16 |
+//! | `FIRST_ACROSS` | 12 | 11 |
+//! | `LANE_MASK` | 4 | 4 |
+//! | a lane-mask join of an untracked mask | 4 | 4 |
+//! | `LANE_READ_ACROSS` | 3 | 3 |
+//! | `LDS_ACROSS` | 1 | 53 |
+//! | a mesh pass over 32 KiB, a descriptor read as data | 2 | — |
+//!
+//! `LDS_ACROSS`'s 1 site against #179's 53 shaders is cycle 56's own-place
+//! proof showing up (132 → 114 pipeline attempts between the two boots); the
+//! other rows are the families this cycle was asked about, and they did not
+//! move. Cycle 57's finding is that they *cannot* move by a barrier placement,
+//! and that it proved it rather than assuming it:
+//!
+//! * `tests/c57_wave64_mask_reduce.rs` turns each family into fixtures, prints
+//!   one `c57wave verdict: family=… refused=… admitted=…` line per family, and
+//!   pins the counts; it also enforces the staging bound
+//!   `4 * (LDS dwords + 2 * ceil(threads / 64)) <= 32768` through the emitter
+//!   (a reduction in a step block beside 32 KiB of LDS keeps `NO_STAGE`, the
+//!   same shape beside 32,256 B translates).
+//! * `lower/halves.rs`'s `the_residual_refusals_are_blocks_no_barrier_can_enter`
+//!   builds each refused fixture, asks `barriers::in_step`, and shows the block
+//!   holding the family's instruction is one every lane of the group does *not*
+//!   run the same number of times — while the program's entry block is. The
+//!   refusal is the placement, and a barrier there would hang or read a stale
+//!   value.
+//! * `a_per_lane_lane_read_is_refused_in_a_step_block` records the one refusal
+//!   that is not a placement: a per-lane lane index, whose exchange would need a
+//!   64-lane permutation rather than one dword per half.
+//!
+//! The lane-mask class is not a cross-half family at all: its two words name no
+//! wave size and its sites (`mask_dword`'s untracked-mask table, `fill_phis`'s
+//! untracked join) are in `emit::lower`, so the same program is refused on a
+//! 64-lane host. Closing it is a mask-representation change, not a barrier.
+//!
+//! Two admitted shapes gained their first lane-tagged hardware proofs this
+//! cycle — a mask written in a lane region and read at the join, and a group of
+//! two console waves reducing each wave on its own slot pair
+//! (`victory-metal/tests/wave_lower_gpu.rs`). Predicted next boot:
+//! `compute/translation=114`, unchanged.

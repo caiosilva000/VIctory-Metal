@@ -91,6 +91,30 @@
 //! exchange would not fit beside the program's LDS keeps [`NO_STAGE`] rather
 //! than overflowing the host's threadgroup memory.
 //!
+//! # Cycle 57: what the census leaves, and why no barrier block serves it
+//!
+//! Boot #180's census (`.swarm/logs/c56-boot180/guest.log`) is 92 distinct
+//! refusal *sites* — a place and a word, not a shader: `mask-across` 50,
+//! `reduction-across` 16, `first-across` 12, the lane-mask class 8,
+//! `lane-read-across` 3, `lds-across` 1, plus one mesh and one descriptor site.
+//! Every shape admitted above has its read in a block `barriers::in_step`
+//! proves; every residual shape's read is in one it does not — a lane branch's
+//! region, or a loop whose pass count differs between console waves — where a
+//! group barrier is skipped by the lanes that did not take the branch (the
+//! dispatch hangs) or separates two passes of one loop (a stale value). **No
+//! safe barrier block serves them**, so cycle 57 admits no new shape of these
+//! families; the transport left to build is either an address-disjointness
+//! proof that two halves never touch one dword, or running a console wave as
+//! two lanes per host lane so that no value ever crosses.
+//!
+//! `victory-shader`'s `tests/c57_wave64_mask_reduce.rs` censuses the families as
+//! values (fixtures, verdict lines, the staging bound, and the boot's three
+//! counts); `lower/halves.rs`'s
+//! `the_residual_refusals_are_blocks_no_barrier_can_enter` proves the `in_step`
+//! half of the sentence, family by family. The lane-mask class's two words name
+//! no wave size and its sites are `emit::lower`'s mask tables: it is a missing
+//! *mask representation*, not a missing barrier.
+//!
 //! # Family 2's own place
 //!
 //! A read whose address value, offset and width are the ones every write since

@@ -3705,6 +3705,11 @@ pub fn select_stage_program(
         )));
     }
     let program = stage_program(stage, translated)?;
+    // The mesh/pixel link step is defined on the console container, and this is
+    // the one place both forms are in hand: keep it beside the translated
+    // container so a later over-budget pre-flight re-lowers the program instead
+    // of a container that no longer carries it.
+    remember_console_container(&program, raw);
     // The raw console payload is only in hand here: the converter gets the
     // translated container, so the translation facts must be computed from
     // `raw` now and published once registration names the pipeline id.
@@ -3917,6 +3922,66 @@ pub fn stage_user_data_dwords(program: &StageProgram) -> u32 {
     {
         0
     }
+}
+
+/// The console containers the selected mesh and pixel programs were lowered
+/// from.
+///
+/// A stage program this pipeline layer selects carries the emitter's container:
+/// a `DXIL` module plus the emitted signatures, with no console program left in
+/// it. The mesh/pixel link step is defined on the **console** container (that is
+/// where the program can be re-lowered with pruned outputs), so the bytes are
+/// kept beside the translated container, keyed the same way
+/// [`STAGE_CONSTANTS_LAYOUTS`] is.
+///
+/// Only the two stages the link step consumes are kept, and the map is small: a
+/// selection and the pipeline's registration happen one after the other, so a
+/// handful of entries covers the compile sessions in flight. Keeping every
+/// translated stage (18,000+ in a boot) would cost hundreds of megabytes.
+static CONSOLE_CONTAINERS: LazyLock<Mutex<HashMap<[u8; 32], Vec<u8>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The most mesh/pixel console containers kept for the link pre-flight.
+const MAX_CONSOLE_CONTAINERS: usize = 256;
+
+/// Keeps the console container a selected mesh or pixel program was lowered
+/// from.
+///
+/// Only the translated case needs it: a pass-through container is its own
+/// console payload and the link step cannot improve it. The first selection of
+/// a translated container wins, so two containers that translate to the same
+/// bytes cannot silently swap programs.
+pub fn remember_console_container(program: &StageProgram, console: &[u8]) {
+    if !matches!(program.stage, PipelineStage::Mesh | PipelineStage::Pixel) {
+        return;
+    }
+    let key = stage_program_key(program);
+    let mut known = CONSOLE_CONTAINERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if known.len() >= MAX_CONSOLE_CONTAINERS && !known.contains_key(&key) {
+        known.clear();
+    }
+    known.entry(key).or_insert_with(|| console.to_vec());
+}
+
+/// The container [`fit_mesh_programs_to_budget`] must hand the link step for
+/// `program`.
+///
+/// The console container it was selected from when this layer lowered it (the
+/// only form the emitter can re-lower), otherwise the program's own bytes: a
+/// container built outside `select_stage_program` is the best — and for a
+/// pass-through module, the only — form available, and the link step decides
+/// what it can do with it exactly as before.
+#[cfg(any(windows, test))]
+fn mesh_link_container(program: &StageProgram) -> Vec<u8> {
+    let key = stage_program_key(program);
+    CONSOLE_CONTAINERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| program.dxil.clone())
 }
 
 /// The layout of every stage container a pipeline selected, keyed by the
@@ -4774,6 +4839,15 @@ fn mesh_link_options() -> victory_shader::emit::Options {
 /// all, a malformed reflection, ...) leaves the original programs in place: the
 /// host still names the refusal it was going to name, and this pre-flight never
 /// invents a new one.
+///
+/// The step is only useful on the **console** container a stage program was
+/// lowered from. A program this pipeline layer selected itself carries the
+/// emitter's container (a `DXIL` module and the emitted signatures, no console
+/// program), which `translate_linked` cannot re-lower: passing it here once
+/// made this pre-flight a no-op for exactly the class it exists for (the live
+/// 38,400-byte world-load mesh reached the host and was refused by Metal after
+/// an upload). [`mesh_link_container`] returns the container the program was
+/// selected from, so the packer sees the program it can actually prune.
 #[cfg(any(windows, test))]
 fn fit_mesh_programs_to_budget(
     programs: &[StageProgram],
@@ -4794,9 +4868,11 @@ fn fit_mesh_programs_to_budget(
     let pixel = programs
         .iter()
         .find(|program| program.stage == PipelineStage::Pixel);
+    let mesh_source = mesh_link_container(mesh);
+    let pixel_source = pixel.map(mesh_link_container);
     let linked = victory_shader::emit::translate_linked(
-        &mesh.dxil,
-        pixel.map(|program| program.dxil.as_slice()),
+        &mesh_source,
+        pixel_source.as_deref(),
         mesh_link_options(),
     );
     match linked {
@@ -4823,11 +4899,59 @@ fn fit_mesh_programs_to_budget(
         {
             // The link step's existing named refusal: the payload cannot be
             // expressed inside the budget after pruning, so it is refused
-            // whole rather than truncated.
+            // whole rather than truncated. Publish the packer's own footprint
+            // beside it, so a boot names what is still required instead of only
+            // the limit it crossed.
+            publish_mesh_budget_refusal(&mesh_source, pixel_source.as_deref());
             Err(PipelineError::Translation(what.to_string()))
         }
         Err(_) => Ok(None),
     }
+}
+
+/// Logs the packer's measurement of a pair it refused as over budget.
+///
+/// `mesh_pack_proof` is the same decision `translate_linked` makes (rows the
+/// pixel stage provably never reads are pruned, never truncated), so its
+/// before/after footprint is what the next boot reads beside the refusal: the
+/// declared bytes, the bytes the read rows still need, and how many rows went.
+#[cfg(any(windows, test))]
+fn publish_mesh_budget_refusal(mesh: &[u8], pixel: Option<&[u8]>) {
+    // A title repeats the same refused pair per pipeline; one line per distinct
+    // measurement is enough for a census and keeps the log bounded.
+    let Ok(Some(proof)) = victory_shader::emit::mesh_pack_proof(mesh, pixel) else {
+        return;
+    };
+    let key = (
+        proof.declared_aligned,
+        proof.aligned_after,
+        proof.retained.len(),
+    );
+    static SEEN: LazyLock<Mutex<Vec<(u32, u32, usize)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
+        if seen.contains(&key) {
+            return;
+        }
+        if seen.len() >= 64 {
+            seen.clear();
+        }
+        seen.push(key);
+    }
+    tracing::warn!(
+        declared_aligned = proof.declared_aligned,
+        declared_packed = proof.declared_packed,
+        aligned_after = proof.aligned_after,
+        packed_after = proof.packed_after,
+        retained = proof.retained.len(),
+        pruned = proof.pruned.len(),
+        vertices = proof.vertices,
+        primitives = proof.primitives,
+        limit = proof.limit,
+        linkage_proven = proof.linkage_proven,
+        "mesh outputs the pixel stage reads still exceed Metal's 32 KiB budget after \
+         pruning; the pipeline is refused by name before any upload"
+    );
 }
 
 #[cfg(any(windows, test))]
@@ -7508,8 +7632,7 @@ mod tests {
     /// The 38,400-byte class: 64 declared vertices of position, 36 full rows
     /// and one two-component system value no mapping table names. Its aligned
     /// layout is `64 * 600 = 38,400`, 5,632 bytes over the budget.
-    fn mesh_container_38_400() -> Vec<u8> {
-        use victory_shader::FourCC;
+    fn mesh_container_38_400() -> Vec<u8> {        use victory_shader::FourCC;
         let mut rows: Vec<(u32, u8)> = vec![(1, 0xF)]; // SV_Position
         rows.extend(std::iter::repeat_n((0u32, 0xFu8), 36));
         rows.push((24, 0x3)); // an unnamed system value, two components
@@ -7518,6 +7641,210 @@ mod tests {
             (FourCC::PSG1, &mesh_rows_part(&[])),
             (FourCC::PSV0, &mesh_psv0(64, 0)),
         ])
+    }
+
+    /// A synthetic console **mesh** container: the shape
+    /// [`native_stage_container`] builds, with the mesh stage info filled in
+    /// (threads, declared maxima, triangle topology) and no outputs. The code
+    /// is public ISA words only, never an asset.
+    fn native_mesh_stage_container(
+        code: &[u32],
+        threads: u16,
+        vertices: u16,
+        primitives: u16,
+    ) -> Vec<u8> {
+        const SLOT_COUNT: u64 = 6;
+        const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+        const RECORD_SIZE: u64 = 0x54;
+        const RECORD_REGS: usize = 0x50;
+        const STAGE_DATA: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
+        const MESH_INFO: usize = 0x448;
+        const XDAT_OFFSET: usize = 0x18;
+        const NATIVE_KIND: u32 = 0x0d;
+        const FSSM_VERSION: u32 = 0x101;
+        const XBCH_VERSION: u32 = 3;
+
+        let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut payload = SLOT_COUNT.to_le_bytes().to_vec();
+        payload.resize(0x68, 0);
+        for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        }
+        let record = payload.len() as u64;
+        payload[0x48..0x50].copy_from_slice(&record.to_le_bytes());
+        let stage_at = record as usize + RECORD_SIZE as usize;
+        let code_at = record + RECORD_SIZE + STAGE_DATA as u64;
+        payload.extend_from_slice(&code_at.to_le_bytes());
+        payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&[0; 4]);
+        payload.extend_from_slice(&0u32.to_le_bytes()); // wave64
+        payload.resize(record as usize + RECORD_REGS, 0);
+        payload.extend_from_slice(&(8u32 | 31 << 20).to_le_bytes());
+        payload.resize(stage_at, 0);
+        payload.resize(stage_at + STAGE_DATA, 0);
+        let info = stage_at + MESH_INFO;
+        payload[info..info + 2].copy_from_slice(&threads.to_le_bytes());
+        payload[info + 2..info + 4].copy_from_slice(&vertices.to_le_bytes());
+        payload[info + 4..info + 6].copy_from_slice(&primitives.to_le_bytes());
+        payload[info + 7] = 2; // triangle topology
+        payload.truncate(stage_at + STAGE_DATA);
+        payload.extend_from_slice(&code);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+
+        let stream = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
+        let mut blob = b"XBCH".to_vec();
+        blob.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+        blob.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&stream);
+
+        let mut part = vec![0u8; XDAT_OFFSET];
+        let version = (13u32 << 16) | (6 << 4); // mesh, SM 6.0
+        part[..4].copy_from_slice(&version.to_le_bytes());
+        part[8..12].copy_from_slice(b"DXIL");
+        part.extend_from_slice(b"XDAT");
+        part.extend_from_slice(&1u32.to_le_bytes());
+        part.extend_from_slice(&0x24u32.to_le_bytes());
+        let blob_at = part.len() + 12;
+        for value in [NATIVE_KIND, blob_at as u32, blob.len() as u32] {
+            part.extend_from_slice(&value.to_le_bytes());
+        }
+        part.extend_from_slice(&blob);
+        let bitcode_at = part.len();
+        part.extend_from_slice(&[0; 4]);
+        part[16..20].copy_from_slice(&((bitcode_at - 8) as u32).to_le_bytes());
+        part[20..24].copy_from_slice(&4u32.to_le_bytes());
+        while part.len() % 4 != 0 {
+            part.push(0);
+        }
+        let dwords = (part.len() / 4) as u32;
+        part[4..8].copy_from_slice(&dwords.to_le_bytes());
+        dxbc_container(&[(victory_shader::FourCC::DXIL, &part)])
+    }
+
+    /// The 38,400-byte class's translated container: 128 vertices of a
+    /// 300-byte aligned vertex (position, 17 full rows, one three-channel row)
+    /// with a usable `DXIL` module but no console program left in it. This is
+    /// the shape every stage program reaches the pre-flight in.
+    fn translated_mesh_38_400() -> Vec<u8> {
+        use victory_shader::FourCC;
+        let mut rows: Vec<(u32, u8)> = vec![(1, 0xF)]; // SV_Position
+        rows.extend(std::iter::repeat_n((0u32, 0xFu8), 17));
+        rows.push((0, 0x7)); // a three-channel row: 16 + 17*16 + 12 = 300
+        let bitcode = vec![0x42u8; 600];
+        dxbc_container(&[
+            (FourCC::OSG1, &mesh_rows_part(&rows)),
+            (FourCC::PSG1, &mesh_rows_part(&[])),
+            (FourCC::PSV0, &mesh_psv0(128, 0)),
+            (FourCC::DXIL, &dxil_part_with_bitcode(13, 6, 6, &bitcode)),
+        ])
+    }
+
+    /// A synthetic console pixel container: [`native_stage_container`]'s
+    /// `DXIL` part plus the `SV_Target` output signature a pixel export names.
+    /// It reads no input, so the link step proves every mesh row unread.
+    fn native_pixel_stage_container() -> Vec<u8> {
+        use victory_shader::FourCC;
+        let code = [
+            0x7E04_02FFu32, // v_mov_b32 v2, 1.0
+            1.0f32.to_bits(),
+            0xF800_180F, // exp mrt0 v2, v2, v2, v2 done
+            0x0202_0202,
+            0xBF81_0000, // s_endpgm
+        ];
+        let base = native_stage_container(0, 0x30, &code);
+        let parsed = victory_shader::Container::parse(&base).expect("the console pixel parses");
+        let part = parsed
+            .part(FourCC::DXIL)
+            .expect("a DXIL part")
+            .data
+            .to_vec();
+        // `SV_Target`, float32, register 0, four channels. The emitter's
+        // signature reader needs the component type the proof-only rows omit.
+        let mut osg = Vec::new();
+        osg.extend(1u32.to_le_bytes());
+        osg.extend(8u32.to_le_bytes());
+        let mut row = [0u8; 32];
+        row[12..16].copy_from_slice(&64u32.to_le_bytes());
+        row[16..20].copy_from_slice(&3u32.to_le_bytes());
+        row[24] = 0xF;
+        osg.extend_from_slice(&row);
+        dxbc_container(&[(FourCC::DXIL, &part), (FourCC::OSG1, &osg)])
+    }
+
+    /// A translated pixel container with a usable `DXIL` module. The bitcode
+    /// length is not shared with any other test's container: the console
+    /// containers are keyed by the translated bytes, so two tests registering
+    /// the same container would swap their console programs.
+    fn translated_pixel() -> Vec<u8> {
+        use victory_shader::FourCC;
+        let bitcode = vec![0x6du8; 600];
+        dxbc_container(&[(FourCC::DXIL, &dxil_part_with_bitcode(0, 6, 6, &bitcode))])
+    }
+
+    /// The pre-flight must re-lower the **console** container a stage program
+    /// was selected from, not the emitter's container it carries.
+    ///
+    /// The translated container holds a `DXIL` module and the emitted
+    /// signatures; it has no console program, so the link step cannot prune it
+    /// and the old code path was a no-op for exactly the 38,400-byte class it
+    /// exists for (the live world-load mesh reached the host and was refused by
+    /// Metal after an upload). `select_stage_program` is the one place both
+    /// forms are in hand, so it keeps the console bytes beside the translated
+    /// container and the pre-flight re-lowers the pair from them.
+    #[test]
+    fn the_mesh_budget_preflight_re_lowers_the_console_container() {
+        let console_mesh = native_mesh_stage_container(&[0xBF81_0000], 64, 64, 0);
+        let console_pixel = native_pixel_stage_container();
+        let emitted_mesh = translated_mesh_38_400();
+        let emitted_pixel = translated_pixel();
+        assert!(
+            mesh_outputs_over_budget(&emitted_mesh),
+            "the translated container declares 38,400 bytes"
+        );
+
+        let mesh =
+            select_stage_program(PipelineStage::Mesh, &console_mesh, Some(&emitted_mesh))
+                .expect("the translated mesh is selected");
+        let pixel =
+            select_stage_program(PipelineStage::Pixel, &console_pixel, Some(&emitted_pixel))
+                .expect("the translated pixel is selected");
+        assert_eq!(mesh.dxil, emitted_mesh, "the stage program is the translated one");
+        // The console container is what the link step needs, and it is exactly
+        // the bytes the program was lowered from.
+        assert_eq!(mesh_link_container(&mesh), console_mesh);
+        assert_eq!(mesh_link_container(&pixel), console_pixel);
+
+        // Without a selection (a prebuilt stage program) the program's own
+        // bytes are all there is, exactly as before.
+        let mut other = translated_mesh_38_400();
+        let at = other.len() - 1;
+        other[at] ^= 0xFF;
+        let prebuilt = StageProgram {
+            stage: PipelineStage::Mesh,
+            dxil: other,
+            entry: "main".to_string(),
+        };
+        assert_eq!(mesh_link_container(&prebuilt), prebuilt.dxil);
+
+        // The pre-flight now re-lowers the pair instead of passing the
+        // over-budget translated container through to the host.
+        let fitted = fit_mesh_programs_to_budget(&[mesh, pixel])
+            .expect("the link step decides the pair")
+            .expect("the pair is re-lowered from the console containers");
+        let fitted_mesh = fitted
+            .iter()
+            .find(|program| program.stage == PipelineStage::Mesh)
+            .expect("a mesh stage");
+        assert_ne!(fitted_mesh.dxil, emitted_mesh);
+        assert!(
+            !mesh_outputs_over_budget(&fitted_mesh.dxil),
+            "the re-lowered mesh is inside the budget"
+        );
     }
 
     /// The 38,400-byte class is measured: the proof counts an unnamed system

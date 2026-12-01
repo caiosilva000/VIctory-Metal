@@ -1150,6 +1150,18 @@ fn lowered_wave_fixtures_emit_dxil() {
         ("first_lane_tid", first_lane_of_the_thread_id(), 64, 0),
         ("lane_read_uniform", lane_read_of_a_uniform_value(), 64, 0),
         ("lds_own_place", lds_own_place_in_a_region(), 64, 512),
+        (
+            "mask_joined_from_a_region",
+            mask_written_in_a_region_read_at_the_join(),
+            64,
+            0,
+        ),
+        (
+            "two_wave_reduction",
+            reduction(V_ADD_U32, 0x80, V_MOV_V3_V0),
+            128,
+            0,
+        ),
     ] {
         let dxil = lowered_dxil(&words, threads, lds, lds > 0);
         assert!(dxil.len() > 4, "{name}: no DXIL");
@@ -1684,4 +1696,127 @@ fn a_lanes_own_lds_place_in_a_region_runs_like_the_console_on_metal() {
     for lane in 32..40u32 {
         assert_eq!(read_back(lane), lane, "upper half, lane {lane}");
     }
+}
+
+// ----- cycle 57: the admitted shapes' per-wave structure -------------------
+
+/// `v_cmp_gt_u32 vcc, 40, v0` / `s_and_saveexec_b64 s[0:1], vcc` / an
+/// EXEC-zero skip over a second compare / `s_mov_b64 exec, s[0:1]` / the mask
+/// read as data: a lane mask written *inside a lane region* and read after
+/// reconvergence, at the join the region reconverges to. The region is a block
+/// no group barrier can enter; the join is a block every lane of the group
+/// runs, so the halves' ballots meet there and the console's 64 bits are
+/// rebuilt (cycle 56's "closing shape"; the CPU table is
+/// `crates/victory-shader/tests/c57_wave64_mask_reduce.rs`).
+///
+/// The second compare is `60 > v0`, which leaves the region's mask equal to the
+/// branch's (`lanes < 40`): the count is 40 and the ballot's **high** dword is
+/// `0xff` — the bits 32..63 that live in the other host wave. A lowering that
+/// balloted each half on its own would give the lower half's lanes 32 and the
+/// upper half's 8, and a high dword of 0 in both.
+fn mask_written_in_a_region_read_at_the_join() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085, // v_lshlrev_b32 v16, 5, v0 (this lane's UAV row)
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0 (the branch's mask)
+        0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+        0xBF88_0001, // s_cbranch_execz +1 (skip the region)
+        0x7D88_00BC, // region: v_cmp_gt_u32 vcc, 60, v0
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1] (the join: every lane)
+        0xBE8C_106A, // s_bcnt1_i32_b64 s12, vcc
+        0x7E02_020C, // v_mov_b32 v1, s12
+        0x7E04_026B, // v_mov_b32 v2, vcc_hi
+    ]);
+    w.extend(store(0, 0)); // the lane id
+    w.extend(store(1, 4)); // the mask's count
+    w.extend(store(2, 8)); // the mask's high dword
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The console semantics of [`mask_written_in_a_region_read_at_the_join`], three
+/// dwords per lane: the thread id, 40 bits set, and `0xff` in the ballot's high
+/// dword. Every lane of the console wave reads the same 64-bit number.
+fn console_join_mask() -> Vec<u32> {
+    (0..64u32).flat_map(|l| [l, 40, 0xff]).collect()
+}
+
+/// Cycle 57's mask proof: a lane mask written inside a lane region and read at
+/// the block the region rejoins is lowered to a ballot of both halves at that
+/// block, exchanged through the staging array, and every lane of the console
+/// wave — in both host halves — reads the console's count 40 and high dword
+/// `0xff`. Lane-tagged: lane `l` and lane `l ^ 32` (the other half) must be
+/// *equal*, and the upper half must not read its own 8-bit mask or a high dword
+/// of 0.
+#[test]
+#[ignore = "hardware: run once on an exclusive GPU with --ignored --test-threads=1"]
+fn a_mask_joined_from_a_lane_region_runs_lane_tagged_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+    let threads = 64u32;
+    let want = console_join_mask();
+    let got = run(&mask_written_in_a_region_read_at_the_join(), threads, 0, false);
+    assert_lanes("mask joined from a region", &got, &want, 3);
+
+    // The lane <-> lane^32 relation, stated on its own: a lane and the lane of
+    // the other host half hold the same console mask.
+    for lane in 0..32u32 {
+        let other = lane ^ 32;
+        assert_eq!(
+            got[lane as usize * 8 + 1],
+            got[other as usize * 8 + 1],
+            "lanes {lane} and {other} agree on the mask's count"
+        );
+        assert_eq!(
+            got[lane as usize * 8 + 2],
+            got[other as usize * 8 + 2],
+            "lanes {lane} and {other} agree on the high dword"
+        );
+    }
+    // And the values themselves are the console's, in both halves.
+    for lane in [0u32, 15, 31, 32, 33, 39, 47, 63] {
+        println!(
+            "c57wave gpu mask-join: lane={lane} lane_id={} count={} high=0x{:x}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1],
+            got[lane as usize * 8 + 2]
+        );
+    }
+    assert_eq!(got[0], 0, "lane 0 tagged itself");
+    assert_eq!(got[32 * 8], 32, "lane 32 tagged itself");
+}
+
+/// Cycle 57's two-console-wave reduction proof: one group of 128 threads is two
+/// console waves, and the staging array gives each wave its own slot pair
+/// (`s & !1` / `s | 1`). The whole-wave sum of the thread id is therefore 2,016
+/// for wave 0 and 6,112 for wave 1, and lane `l` of wave 1 must not read wave
+/// 0's partial. Every previous reduction proof ran one console wave (64
+/// threads), so this is the slot mapping's first lane-tagged hardware proof.
+#[test]
+#[ignore = "hardware: run once on an exclusive GPU with --ignored --test-threads=1"]
+fn a_two_console_wave_group_reduces_each_wave_on_its_own_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+    let threads = 128u32;
+    let want: Vec<u32> = (0..threads)
+        .map(|l| console_reduction(threads, l, |a, b| a + b, |t| t))
+        .collect();
+    let got = run(&reduction(V_ADD_U32, 0x80, V_MOV_V3_V0), threads, 0, false);
+    assert_lanes("two-wave reduction", &got, &want, 1);
+
+    // Lane-tagged: the two halves of one console wave agree, and the two waves
+    // differ by exactly the sums of their own lanes.
+    for lane in 0..threads {
+        assert_eq!(
+            got[lane as usize * 8],
+            got[(lane ^ 32) as usize * 8],
+            "lanes {lane} and {} agree (one console wave)",
+            lane ^ 32
+        );
+    }
+    assert_eq!(got[0], 2016, "wave 0 sums 0..63");
+    assert_eq!(got[64 * 8], 6112, "wave 1 sums 64..127, not 0..127");
+    println!(
+        "c57wave gpu two-wave reduction: wave0={} wave1={} lanes=64 group=128",
+        got[0],
+        got[64 * 8]
+    );
 }
